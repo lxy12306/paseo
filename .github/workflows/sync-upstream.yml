@@ -1,0 +1,132 @@
+name: Weekly upstream sync
+
+on:
+  schedule:
+    - cron: "17 1 * * 1" # Monday 09:17 in Shanghai
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: sync-upstream-main
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.repository == 'lxy12306/paseo' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      branch: ${{ steps.stage.outputs.branch }}
+      upstream: ${{ steps.merge.outputs.upstream }}
+      candidate: ${{ steps.merge.outputs.candidate }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      STAGE: weekly-sync/${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Create a temporary branch at the original fork main
+        id: stage
+        run: |
+          gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+            -f ref="refs/heads/$STAGE" -f sha="$GITHUB_SHA" --silent
+          echo "branch=$STAGE" >> "$GITHUB_OUTPUT"
+
+      - name: Merge the upstream commit into the temporary branch
+        id: merge
+        run: |
+          upstream=$(gh api repos/getpaseo/paseo/git/ref/heads/main --jq '.object.sha')
+          gh api --method POST "repos/$GITHUB_REPOSITORY/merges" \
+            -f base="$STAGE" -f head="$upstream" \
+            -f commit_message="Merge getpaseo/paseo main at $upstream" --silent
+          candidate=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$STAGE" --jq '.object.sha')
+          echo "upstream=$upstream" >> "$GITHUB_OUTPUT"
+          echo "candidate=$candidate" >> "$GITHUB_OUTPUT"
+          echo "Testing $candidate against upstream $upstream." >> "$GITHUB_STEP_SUMMARY"
+
+  verify:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      ONNXRUNTIME_NODE_INSTALL: skip
+      NPM_CONFIG_AUDIT: "false"
+      NPM_CONFIG_FUND: "false"
+      E2E_WORKERS: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.prepare.outputs.candidate }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check that both histories are in the candidate
+        env:
+          UPSTREAM: ${{ needs.prepare.outputs.upstream }}
+        run: |
+          git merge-base --is-ancestor "$GITHUB_SHA" HEAD
+          git merge-base --is-ancestor "$UPSTREAM" HEAD
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        run: node scripts/npm-retry.mjs ci
+
+      - name: Build and check the merged code
+        run: |
+          npm run build:server
+          npm run build --workspace=@getpaseo/expo-two-way-audio
+          npm run format:check
+          npm run lint
+          npm run typecheck
+
+      - name: Test the CLI, daemon and orchestration
+        run: |
+          node --test scripts/builtin-plugins-dist.test.mjs
+          npx --no-install vitest run --maxWorkers=1 --bail=1 \
+            packages/cli/src/cli-surface.test.ts packages/cli/src/startup-boundary.test.ts \
+            packages/server/src/server/plugins/plugin-paseo-api.e2e.test.ts \
+            plugins/agent-orchestration/server/planning.test.ts
+
+      - name: Test the orchestration panel in Chromium
+        run: |
+          npx --no-install playwright install --with-deps chromium --only-shell
+          npm run test:e2e --workspace=@getpaseo/app -- e2e/browser/plugin-workspace-panels.spec.ts
+
+  finish:
+    needs: [prepare, verify]
+    if: always() && needs.prepare.outputs.branch != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      STAGE: ${{ needs.prepare.outputs.branch }}
+      CANDIDATE: ${{ needs.prepare.outputs.candidate }}
+    steps:
+      - name: Advance main to the exact tested commit
+        if: needs.prepare.result == 'success' && needs.verify.result == 'success'
+        run: |
+          repo_id=$(gh api "repos/$GITHUB_REPOSITORY" --jq .node_id)
+          gh api graphql -f repo="$repo_id" -f base="$GITHUB_SHA" -f head="$CANDIDATE" -f query='
+            mutation($repo: ID!, $base: GitObjectID!, $head: GitObjectID!) {
+              updateRefs(input: {repositoryId: $repo, refUpdates: [{
+                name: "refs/heads/main", beforeOid: $base, afterOid: $head, force: false
+              }]}) { clientMutationId }
+            }'
+          echo "Verified main at $CANDIDATE." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove the temporary branch
+        if: always()
+        run: |
+          matches=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/heads/$STAGE" --jq '.[].ref')
+          if grep -Fxq "refs/heads/$STAGE" <<< "$matches"; then
+            gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$STAGE" --silent
+          fi
