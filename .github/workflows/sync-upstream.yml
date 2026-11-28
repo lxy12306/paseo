@@ -12,121 +12,90 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  prepare:
-    if: github.repository == 'lxy12306/paseo' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: write
-    outputs:
-      branch: ${{ steps.stage.outputs.branch }}
-      upstream: ${{ steps.merge.outputs.upstream }}
-      candidate: ${{ steps.merge.outputs.candidate }}
-    env:
-      GH_TOKEN: ${{ github.token }}
-      STAGE: weekly-sync/${{ github.run_id }}-${{ github.run_attempt }}
-    steps:
-      - name: Create a temporary branch at the original fork main
-        id: stage
-        run: |
-          gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
-            -f ref="refs/heads/$STAGE" -f sha="$GITHUB_SHA" --silent
-          echo "branch=$STAGE" >> "$GITHUB_OUTPUT"
-
-      - name: Merge the upstream commit into the temporary branch
-        id: merge
-        run: |
-          upstream=$(gh api repos/getpaseo/paseo/git/ref/heads/main --jq '.object.sha')
-          gh api --method POST "repos/$GITHUB_REPOSITORY/merges" \
-            -f base="$STAGE" -f head="$upstream" \
-            -f commit_message="Merge getpaseo/paseo main at $upstream" --silent
-          candidate=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$STAGE" --jq '.object.sha')
-          echo "upstream=$upstream" >> "$GITHUB_OUTPUT"
-          echo "candidate=$candidate" >> "$GITHUB_OUTPUT"
-          echo "Testing $candidate against upstream $upstream." >> "$GITHUB_STEP_SUMMARY"
-
   verify:
-    needs: prepare
+    if: github.repository == 'lxy12306/paseo' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
       contents: read
-    env:
-      ONNXRUNTIME_NODE_INSTALL: skip
-      NPM_CONFIG_AUDIT: "false"
-      NPM_CONFIG_FUND: "false"
-      E2E_WORKERS: "1"
+    outputs:
+      candidate: ${{ steps.merge.outputs.candidate }}
+      upstream: ${{ steps.merge.outputs.upstream }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ needs.prepare.outputs.candidate }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Check that both histories are in the candidate
-        env:
-          UPSTREAM: ${{ needs.prepare.outputs.upstream }}
+      - name: Merge upstream into a local checkout
+        id: merge
         run: |
-          git merge-base --is-ancestor "$GITHUB_SHA" HEAD
-          git merge-base --is-ancestor "$UPSTREAM" HEAD
+          git fetch --no-tags https://github.com/getpaseo/paseo.git refs/heads/main
+          upstream=$(git rev-parse FETCH_HEAD)
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            merge --no-ff -m "Merge getpaseo/paseo main at $upstream" "$upstream"
+          candidate=$(git rev-parse HEAD)
+          git merge-base --is-ancestor "$GITHUB_SHA" "$candidate"
+          git merge-base --is-ancestor "$upstream" "$candidate"
+          if [[ "$candidate" != "$GITHUB_SHA" ]]; then
+            git update-ref refs/heads/tested-sync "$candidate"
+            git bundle create "$RUNNER_TEMP/tested.bundle" refs/heads/tested-sync "^$GITHUB_SHA" "^$upstream"
+          fi
+          echo "candidate=$candidate" >> "$GITHUB_OUTPUT"
+          echo "upstream=$upstream" >> "$GITHUB_OUTPUT"
+          echo "Testing $candidate with upstream $upstream." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Save the exact merge commit before running its code
+        if: steps.merge.outputs.candidate != github.sha
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tested-upstream-merge
+          path: ${{ runner.temp }}/tested.bundle
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 3
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
           cache: npm
 
-      - name: Install dependencies
-        run: node scripts/npm-retry.mjs ci
-
-      - name: Build and check the merged code
+      - name: Build, check and test the merged code and its Chromium panel
         run: |
-          npm run build:server
-          npm run build --workspace=@getpaseo/expo-two-way-audio
-          npm run format:check
-          npm run lint
-          npm run typecheck
+          git show "$GITHUB_SHA:.github/scripts/test-upstream-merge.sh" > "$RUNNER_TEMP/test-upstream-merge.sh"
+          bash "$RUNNER_TEMP/test-upstream-merge.sh"
 
-      - name: Test the CLI, daemon and orchestration
-        run: |
-          node --test scripts/builtin-plugins-dist.test.mjs
-          npx --no-install vitest run --maxWorkers=1 --bail=1 \
-            packages/cli/src/cli-surface.test.ts packages/cli/src/startup-boundary.test.ts \
-            packages/server/src/server/plugins/plugin-paseo-api.e2e.test.ts \
-            plugins/agent-orchestration/server/planning.test.ts
-
-      - name: Test the orchestration panel in Chromium
-        run: |
-          npx --no-install playwright install --with-deps chromium --only-shell
-          npm run test:e2e --workspace=@getpaseo/app -- e2e/browser/plugin-workspace-panels.spec.ts
-
-  finish:
-    needs: [prepare, verify]
-    if: always() && needs.prepare.outputs.branch != ''
+  publish:
+    needs: verify
+    if: needs.verify.outputs.candidate != github.sha
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-      STAGE: ${{ needs.prepare.outputs.branch }}
-      CANDIDATE: ${{ needs.prepare.outputs.candidate }}
     steps:
-      - name: Advance main to the exact tested commit
-        if: needs.prepare.result == 'success' && needs.verify.result == 'success'
-        run: |
-          repo_id=$(gh api "repos/$GITHUB_REPOSITORY" --jq .node_id)
-          gh api graphql -f repo="$repo_id" -f base="$GITHUB_SHA" -f head="$CANDIDATE" -f query='
-            mutation($repo: ID!, $base: GitObjectID!, $head: GitObjectID!) {
-              updateRefs(input: {repositoryId: $repo, refUpdates: [{
-                name: "refs/heads/main", beforeOid: $base, afterOid: $head, force: false
-              }]}) { clientMutationId }
-            }'
-          echo "Verified main at $CANDIDATE." >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          ssh-key: ${{ secrets.PASEO_SYNC_DEPLOY_KEY }}
 
-      - name: Remove the temporary branch
-        if: always()
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: tested-upstream-merge
+          path: ${{ runner.temp }}/paseo-sync
+
+      - name: Publish the tested commit if the fork main still has its original head
+        env:
+          CANDIDATE: ${{ needs.verify.outputs.candidate }}
+          UPSTREAM: ${{ needs.verify.outputs.upstream }}
         run: |
-          matches=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/heads/$STAGE" --jq '.[].ref')
-          if grep -Fxq "refs/heads/$STAGE" <<< "$matches"; then
-            gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$STAGE" --silent
-          fi
+          git fetch --no-tags https://github.com/getpaseo/paseo.git "$UPSTREAM"
+          bundle="$RUNNER_TEMP/paseo-sync/tested.bundle"
+          git bundle verify "$bundle"
+          git fetch "$bundle" refs/heads/tested-sync
+          test "$(git rev-parse FETCH_HEAD)" = "$CANDIDATE"
+          test "$(git show -s --format=%P "$CANDIDATE")" = "$GITHUB_SHA $UPSTREAM"
+          git push --force-with-lease="refs/heads/main:$GITHUB_SHA" origin "$CANDIDATE:refs/heads/main"
+          test "$(git ls-remote --heads origin refs/heads/main | cut -f1)" = "$CANDIDATE"
+          echo "Updated $GITHUB_REPOSITORY/main to the tested commit $CANDIDATE." >> "$GITHUB_STEP_SUMMARY"
