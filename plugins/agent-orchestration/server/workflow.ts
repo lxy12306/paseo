@@ -158,6 +158,7 @@ export class PythonWorkflow {
     };
     signal.addEventListener("abort", stop, { once: true });
     let done = false;
+    let failure: string | undefined;
     let protocolError: unknown;
     const lines = createInterface({ input: child.stdout });
     child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
@@ -189,6 +190,9 @@ export class PythonWorkflow {
         } else if (event.op === "done") {
           done = true;
           child.stdin.end();
+        } else if (event.op === "failed") {
+          failure = String(event.error);
+          child.stdin.end();
         } else {
           throw new Error("Unrecognized workflow event.");
         }
@@ -211,8 +215,10 @@ export class PythonWorkflow {
       const code = await close;
       signal.throwIfAborted();
       if (protocolError) throw protocolError;
-      if (code !== 0 || !done)
-        throw new Error(this.stderr.trim() || `Python exited before finishing (${code}).`);
+      if (code !== 0 || !done || failure) {
+        const details = [failure, this.stderr.trim()].filter(Boolean).join("\n");
+        throw new Error(details || `Python exited before finishing (${code}).`);
+      }
     } finally {
       signal.removeEventListener("abort", stop);
       lines.close();

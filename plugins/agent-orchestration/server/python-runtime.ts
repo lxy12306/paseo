@@ -67,8 +67,16 @@ def receive(loop):
         else:
             future.set_result(response.get("value"))
 
-    for line in os.fdopen(os.dup(0), "rb", buffering=0):
-        loop.call_soon_threadsafe(deliver, json.loads(line))
+    with os.fdopen(os.dup(0), "rb", buffering=0) as stream:
+        for line in stream:
+            response = json.loads(line)
+            try:
+                loop.call_soon_threadsafe(deliver, response)
+            except RuntimeError:
+                # A canceled sibling can reply after asyncio.run has closed the loop.
+                if loop.is_closed():
+                    return
+                raise
 
 
 async def request(op, **data):
@@ -156,8 +164,10 @@ try:
     asyncio.run(execute())
     sys.stdout.flush()
     send({"op": "done"})
-except BaseException:
+except BaseException as error:
     sys.stdout.flush()
+    summary = "".join(traceback.format_exception_only(type(error), error)).strip()
+    send({"op": "failed", "error": summary})
     traceback.print_exc()
     sys.exit(1)
 `;

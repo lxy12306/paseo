@@ -1053,6 +1053,9 @@ test("a failed parallel worker cancels its active sibling before the next Python
         ]),
       });
     const slowId = h.current()!.members.find((m) => m.id === "slow")!.agentId!;
+    const error = h.current()!.error!;
+    expect(error.split("\n")[0]).toContain("Invalid workflow result");
+    expect(error).not.toContain("Event loop is closed");
     expect((await h.client.fetchAgent({ agentId: slowId }))?.agent.archivedAt).toEqual(
       expect.any(String),
     );
