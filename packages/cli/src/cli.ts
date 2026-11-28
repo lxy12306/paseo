@@ -1,4 +1,5 @@
 import { createHostCommand } from "./commands/host/index.js";
+import { orchestrationCommand } from "./commands/orchestration.js";
 import { pairCommand } from "./commands/daemon/pair.js";
 import { Command, Option } from "commander";
 import { createAgentCommand } from "./commands/agent/index.js";
@@ -60,6 +61,8 @@ export function createCli(): Command {
   addDaemonHostOption(program);
 
   program.addCommand(createHostCommand());
+  program.addCommand(orchestrationCommand("swarm"));
+  program.addCommand(orchestrationCommand("workflow"));
 
   // Primary agent commands (top-level)
   addJsonAndDaemonHostOptions(addLsOptions(program.command("ls"))).action(withOutput(runLsCommand));

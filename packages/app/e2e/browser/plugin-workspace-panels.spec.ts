@@ -257,8 +257,109 @@ async function capture(page: Page, testInfo: TestInfo, name: string): Promise<vo
   await testInfo.attach(name, { path: screenshot, contentType: "image/png" });
 }
 
+async function withOrchestrationPanel(
+  page: Page,
+  check: (fixture: { repoPath: string; agentId: string }) => Promise<void>,
+) {
+  const workspace = await seedWorkspace({ repoPrefix: "orchestration-panel-" });
+  const { client, workspaceId, repoPath } = workspace;
+  const plugin = "agent-orchestration";
+  const prior = await client.getDaemonConfig();
+  try {
+    await client.patchDaemonConfig({ pluginsEnabled: true });
+    await client.installDirectoryPlugin(
+      path.resolve(__dirname, "../../../../plugins/agent-orchestration"),
+    );
+    const agent = await client.createAgent({
+      provider: "mock",
+      model: "ten-sentences",
+      cwd: repoPath,
+      workspaceId,
+    });
+    await page.setViewportSize(WIDE_VIEWPORT);
+    await gotoAppShell(page);
+    await page.goto(buildAgentRoute(workspaceId, agent.id));
+    await expectCommandAvailable(page, "Open orchestration");
+    await check({ repoPath, agentId: agent.id });
+  } finally {
+    await client.removePlugin(plugin).catch(() => undefined);
+    await client.patchDaemonConfig({ pluginsEnabled: prior.config.pluginsEnabled ?? false });
+    await workspace.cleanup();
+  }
+}
+
 test.describe("plugin workspace panels and Command Center", () => {
   test.describe.configure({ timeout: 240_000 });
+
+  test("runs a reviewed Python script in the orchestration panel and follows a swarm board on compact screens", async ({
+    page,
+  }, testInfo) => {
+    await withOrchestrationPanel(page, async ({ repoPath, agentId }) => {
+      const script = 'phase("Check")\nprint("Workflow check passed")';
+      await writeFile(path.join(repoPath, "review.py"), script);
+      await submitMessage(page, "/run-workflow review.py");
+      await expect(page.getByText(script, { exact: true })).toBeVisible();
+      await page.getByLabel("Project script path").fill("review.py");
+      await page.getByRole("button", { name: "Save a copy" }).click();
+      await expect(page.getByRole("alert").filter({ hasText: /exist/i })).toBeVisible();
+      await page.getByLabel("Project script path").fill("saved.py");
+      await page.getByRole("button", { name: "Save a copy" }).click();
+      await expect(page.getByText("Saved saved.py")).toBeVisible();
+      await page.getByRole("button", { name: "Approve and run" }).click();
+      await expect(page.getByText("Workflow check passed", { exact: true })).toBeVisible();
+      await capture(page, testInfo, "workflow-wide");
+      await expect(page.getByText("Completed", { exact: true }).first()).toBeVisible();
+      await page
+        .getByTestId(`workspace-tab-agent_${agentId}`)
+        .filter({ visible: true })
+        .first()
+        .click();
+      await submitMessage(page, "/swarm Review this change");
+      await page.setViewportSize(COMPACT_VIEWPORT);
+      await page.emulateMedia({ colorScheme: "dark" });
+      await expect(page.getByText("Swarm board", { exact: true })).toBeVisible();
+      await page.getByLabel("Board message").fill("Shared review notes");
+      await page.getByRole("button", { name: "Post", exact: true }).click();
+      await expect(page.getByText("Shared review notes", { exact: true })).toBeVisible();
+      await page.getByRole("button", { name: "Graph", exact: true }).click();
+      await expect(page.getByLabel("Swarm mentions")).toBeVisible();
+      await page.getByRole("button", { name: "Previous" }).click();
+      await page.getByRole("button", { name: "Live", exact: true }).click();
+      await capture(page, testInfo, "swarm-compact");
+    });
+  });
+
+  test("shows a failed workflow and runs a corrected project script after a new approval", async ({
+    page,
+  }) => {
+    await withOrchestrationPanel(page, async ({ repoPath, agentId }) => {
+      const file = path.join(repoPath, "measure.py");
+      const original = 'raise ValueError("fixture measurement missing")';
+      await writeFile(file, original);
+      await submitMessage(page, "/run-workflow measure.py");
+      await expect(page.getByText(original, { exact: true })).toBeVisible();
+      await page.getByRole("button", { name: "Approve and run" }).click();
+      await expect(page.getByText("Failed", { exact: true }).first()).toBeVisible();
+      const failure = page.getByText(/ValueError: fixture measurement missing/);
+      await expect(failure).toBeVisible();
+      await expect(page.getByRole("button", { name: "Approve and run" })).toHaveCount(0);
+
+      await page
+        .getByTestId(`workspace-tab-agent_${agentId}`)
+        .filter({ visible: true })
+        .first()
+        .click();
+      const corrected = 'log("measurement 23")';
+      await writeFile(file, corrected);
+      await submitMessage(page, "/run-workflow measure.py");
+      await expect(page.getByText(corrected, { exact: true })).toBeVisible();
+      await expect(failure).toHaveCount(0);
+      await expect(page.getByText("measurement 23", { exact: true })).toHaveCount(0);
+      await page.getByRole("button", { name: "Approve and run" }).click();
+      await expect(page.getByText("measurement 23", { exact: true })).toBeVisible();
+      await expect(page.getByText("Completed", { exact: true }).first()).toBeVisible();
+    });
+  });
 
   test("follows workspace, agent, host, compact, and unavailable state", async ({
     page,
