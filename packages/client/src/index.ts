@@ -450,6 +450,8 @@ export interface PaseoAgentHandle {
    * provider has applied the patch; a provider that cannot apply a key live rejects it.
    */
   setOptions(patch: Record<string, unknown>): Promise<void>;
+  /** Change this conversation's model within its current provider. */
+  setModel(modelId: string): Promise<void>;
   /** Top-level keys replace; `null` removes the key. Needs a host with `entityMetadata`. */
   setMetadata(patch: Record<string, JsonValue>): Promise<void>;
   /** Sends a prompt and resolves when that turn finishes or needs attention. */
@@ -1155,6 +1157,7 @@ function createAgentHandleFactory(
       setOptions: async (patch) => {
         await daemonClient.setAgentOptions(id, patch);
       },
+      setModel: (modelId) => daemonClient.setAgentModel(id, modelId),
       setMetadata: async (patch) => {
         const metadata = await daemonClient.setAgentMetadata(id, patch);
         if (current) current = { ...current, metadata };

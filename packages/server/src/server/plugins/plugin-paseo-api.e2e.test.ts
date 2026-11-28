@@ -1,3 +1,16 @@
+import { createPaseoApi } from "@getpaseo/client";
+import { Client as McpClient } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import {
+  approve,
+  cancel,
+  inspect,
+  launch,
+  observeRun,
+  prepare,
+  sendPost,
+  type Run,
+} from "../../../../../plugins/agent-orchestration/shared/contracts.js";
 import { measureMainThreadWork } from "../../test-utils/main-thread-work.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -593,4 +606,723 @@ test("keeps reload and enable responsive while compiling a real plugin", async (
     .length(2)
     .parse(JSON.parse(stdout));
   for (const result of results) expect(result.blockingMs).toBeLessThan(20);
+});
+
+const orchestrationPlugin = "agent-orchestration";
+
+test("reviews exact Python source, reuses a reviewer across stages, and reruns the saved workflow", async () => {
+  const h = await setupOrchestration();
+  try {
+    const script = [
+      'phase("Review")',
+      'reviewer = agent(role="Reviewer")',
+      'verdict = await reviewer(\'Respond with exactly: {"ok":false}\', {"type":"object","required":["ok"],"properties":{"ok":{"type":"boolean"}}})',
+      'if not verdict["ok"]:',
+      '    phase("Recheck")',
+      '    verdict = await reviewer(\'Respond with exactly: {"ok":true}\', {"type":"object","required":["ok"],"properties":{"ok":{"type":"boolean"}}})',
+      'print("passed" if verdict["ok"] else "failed")',
+    ].join("\n");
+    await h.call("orchestration.launch", { mode: "workflow", request: "Review", script });
+    await expect.poll(() => h.current()?.status).toBe("approval");
+    const { id: runId, digest } = h.current()!;
+    expect(h.current()?.members).toHaveLength(0);
+    await expect(h.call("orchestration.approve", { runId, digest: "outdated" })).rejects.toThrow();
+    await h.call("orchestration.save", { runId, digest, path: "review.py" });
+    await h.call(approve.name, { runId, digest });
+    await expect.poll(() => h.current()?.status).toBe("done");
+    expect(h.current()?.members).toHaveLength(1);
+    expect(h.current()?.phases).toEqual(["Review", "Recheck"]);
+    expect(h.current()?.logs).toContainEqual(expect.objectContaining({ text: "passed" }));
+    await h.call("orchestration.launch", { mode: "workflow", request: "Run review.py" });
+    await expect.poll(() => h.current()).toMatchObject({ digest, script, status: "approval" });
+  } finally {
+    await h.close();
+  }
+}, 60_000);
+const orchestrationDirectory = fileURLToPath(
+  new URL("../../../../../plugins/agent-orchestration", import.meta.url),
+);
+
+async function setupOrchestration(options: Parameters<typeof createTestAgentClient>[1] = {}) {
+  const daemon = await createTestPaseoDaemon({
+    daemonVersion: resolveDaemonVersion(import.meta.url),
+    pluginsEnabled: true,
+    mcpEnabled: true,
+    agentClients: {
+      codex: createTestAgentClient("codex", { ...options, supportsMcpServers: true }),
+    },
+  });
+  const client = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws` });
+  const api = createPaseoApi(client);
+  try {
+    await client.connect();
+    await expect(client.installDirectoryPlugin(orchestrationDirectory)).resolves.toMatchObject({
+      id: orchestrationPlugin,
+      status: "running",
+    });
+    const workspace = await api.workspaces.create({
+      source: { kind: "directory", path: daemon.staticDir },
+    });
+    const parent = await workspace.agents.create({ config: { provider: "codex/gpt-5.4" } });
+    const agentId = parent.id;
+    let current: Run | null = null;
+    const subscription = client.observePluginRpc(orchestrationPlugin, observeRun.name, { agentId });
+    subscription.subscribe({
+      snapshot: () => {},
+      update: (message) => {
+        if (message.type === "plugin.rpc.event") {
+          current = observeRun.event.parse(message.payload.event).run;
+        }
+      },
+    });
+    await subscription.ready;
+    const tools = new Map<string, McpClient>();
+    return {
+      daemon,
+      agentId,
+      workspace,
+      client,
+      current: () => current,
+      async tool(caller: string, name: string, args: Record<string, unknown>) {
+        let mcp = tools.get(caller);
+        if (!mcp) {
+          mcp = new McpClient({ name: "orchestration-test", version: "1" });
+          await mcp.connect(
+            new StreamableHTTPClientTransport(
+              new URL(`http://127.0.0.1:${daemon.port}/mcp/agents?callerAgentId=${caller}`),
+            ),
+          );
+          tools.set(caller, mcp);
+        }
+        return mcp.callTool({ name, arguments: args });
+      },
+      call: (method: string, input: Record<string, unknown>) =>
+        client.invokePluginRpc(orchestrationPlugin, method, { agentId, ...input }),
+      async close() {
+        await Promise.all([...tools.values()].map((tool) => tool.close()));
+        await subscription.release();
+        await api.dispose();
+        await client.close();
+        await daemon.close();
+      },
+    };
+  } catch (error) {
+    await api.dispose();
+    await client.close();
+    await daemon.close();
+    throw error;
+  }
+}
+
+test("a workflow accepts a submitted result when the worker ends without a text reply", async () => {
+  const release = Promise.withResolvers<void>();
+  const h = await setupOrchestration({
+    beforeTurnComplete: async (prompt) => {
+      if (typeof prompt === "string" && prompt.includes("Respond with exactly:")) {
+        await release.promise;
+      }
+    },
+  });
+  try {
+    const script = 'log(await agent("Respond with exactly:", {"type":"integer"}, role="Counter"))';
+    await h.call(launch.name, { mode: "workflow", request: "Count", script });
+    await expect.poll(() => h.current()?.status).toBe("approval");
+    const { id: runId, digest } = h.current()!;
+    await h.call(approve.name, { runId, digest });
+    await expect.poll(() => h.current()?.members[0]?.status).toBe("running");
+    const worker = h.current()!.members[0]!.agentId!;
+    expect((await h.tool(worker, "workflow_finish", { value: 0 })).isError).not.toBe(true);
+    release.resolve();
+    await expect.poll(() => h.current()?.status).toBe("done");
+    expect(h.current()?.logs).toContainEqual(expect.objectContaining({ text: "0" }));
+  } finally {
+    release.resolve();
+    await h.close();
+  }
+}, 60_000);
+
+test("a live swarm changes its roster, wakes a group and requires an independent review before sign-off", async () => {
+  const reviewGate = Promise.withResolvers<void>();
+  const verified = Promise.withResolvers<void>();
+  const h = await setupOrchestration({
+    beforeTurnComplete: async (prompt) => {
+      if (typeof prompt !== "string") return;
+      if (prompt.startsWith("You are @verifier")) await reviewGate.promise;
+      if (prompt.includes("independent checks passed")) verified.resolve();
+    },
+  });
+  try {
+    await h.call("orchestration.launch", { mode: "swarm", request: "Review both packages" });
+    const manage = (name: string, args: Record<string, unknown>) => h.tool(h.agentId, name, args);
+    const member = (name: string) => h.current()?.members.find((m) => m.id === name);
+    await manage("swarm_add", {
+      name: "verifier",
+      kind: "verifier",
+      brief: 'Test each change. Respond with exactly: {"approved":true}',
+    });
+    await manage("swarm_add", {
+      name: "alpha",
+      group: "editors",
+      brief: "Check the first package.",
+    });
+    await expect.poll(() => member("verifier")?.status).toBe("running");
+    const alphaId = member("alpha")!.agentId!;
+    await manage("swarm_add", {
+      name: "beta",
+      group: "editors",
+      brief: "Check the second package.",
+    });
+    await expect.poll(() => member("beta")?.status).toBe("waiting");
+    await h.call(sendPost.name, {
+      runId: h.current()!.id,
+      to: "editors",
+      text: "Respond with exactly: checked again",
+    });
+    await expect
+      .poll(() => [member("alpha")?.result?.summary, member("beta")?.result?.summary])
+      .toEqual(["checked again", "checked again"]);
+    expect(member("alpha")?.agentId).toBe(alphaId);
+    expect(await manage("swarm_model", { name: "alpha", model: "gpt-5.4-mini" })).not.toMatchObject(
+      { isError: true },
+    );
+    await expect
+      .poll(() => member("alpha"))
+      .toMatchObject({ agentId: alphaId, model: "gpt-5.4-mini" });
+    expect(h.current()?.posts).toContainEqual(
+      expect.objectContaining({ recipients: ["alpha", "beta"] }),
+    );
+    expect(await manage("swarm_finish", { summary: "too early" })).toMatchObject({ isError: true });
+    await manage("swarm_remove", { name: "beta" });
+    expect(member("beta")?.status).toBe("retired");
+    await expect.poll(() => member("verifier")?.agentId).toEqual(expect.any(String));
+    const reviewer = member("verifier")!.agentId!;
+    await h.tool(reviewer, "swarm_review", { approved: true, details: "Tests passed." });
+    reviewGate.resolve();
+    await verified.promise;
+    await manage("swarm_finish", { summary: "Verified changes." });
+    await expect
+      .poll(() => h.current())
+      .toMatchObject({ status: "done", summary: "Verified changes." });
+  } finally {
+    reviewGate.resolve();
+    await h.close();
+  }
+}, 45_000);
+
+test("runs a saved workflow from the CLI with isolated parallel workers and a remembered approval", async () => {
+  const h = await setupOrchestration();
+  const cwd = h.daemon.staticDir;
+  const execute = promisify(execFile);
+  const cli = fileURLToPath(new URL("../../../../cli/src/index.ts", import.meta.url));
+  const command = (...args: string[]) =>
+    execute(process.execPath, [
+      "--conditions=source",
+      "--import",
+      "tsx",
+      cli,
+      "run-workflow",
+      h.agentId,
+      ...args,
+      "--json",
+      "--host",
+      "127.0.0.1:" + h.daemon.port,
+    ]);
+  try {
+    await execute("git", ["init", "-b", "main"], { cwd });
+    await execute(
+      "git",
+      [
+        "-c",
+        "user.email=test@example.test",
+        "-c",
+        "user.name=Test",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "Initial",
+      ],
+      { cwd },
+    );
+    await writeFile(
+      path.join(cwd, "parallel.py"),
+      [
+        'phase("Discover")',
+        'files = await agent(\'Respond with exactly: ["b","a"]\', {"type":"array","items":{"type":"string"}}, role="Discover")',
+        'phase("Review")',
+        "async def review(f):",
+        '    return await agent("Respond with exactly: " + f, {"type":"string"}, role=f, model="gpt-5.4-mini", workspace="branch")',
+        "results = await parallel(files, review)",
+        'assert results == ["b","a"]',
+        'assert await pipeline(results, lambda f: f.upper()) == ["B","A"]',
+        'log(args["label"], *results)',
+      ].join("\n"),
+    );
+    const launchArgs = ["parallel.py", "--args", '{"label":"checked"}'];
+    const { stdout } = await command(...launchArgs);
+    const loaded = JSON.parse(stdout);
+    expect(loaded).toMatchObject({ status: "approval", path: "parallel.py" });
+    await command("--approve", loaded.digest, "--remember", "conversation");
+    await expect.poll(() => h.current()?.status, { timeout: 15_000 }).toBe("done");
+    const dirs = h
+      .current()!
+      .members.filter((m) => m.phase === 1)
+      .map((m) => m.directory!);
+    expect(new Set(dirs).size).toBe(2);
+    expect(dirs).not.toContain(cwd);
+    for (const directory of dirs)
+      await expect(
+        execute("git", ["rev-parse", "--is-inside-work-tree"], { cwd: directory }),
+      ).resolves.toMatchObject({ stdout: "true\n" });
+    expect(h.current()!.logs).toContainEqual({ phase: 1, text: "checked b a" });
+    const followed = await command(...launchArgs, "--follow");
+    const last = JSON.parse(followed.stdout.trim().split("\n").at(-1)!);
+    expect(last).toMatchObject({ status: "done", digest: loaded.digest });
+  } finally {
+    await h.close();
+  }
+}, 60_000);
+
+test("a live swarm assigns its own verifier and wakes the monitor once when review stalls", async () => {
+  const monitor = Promise.withResolvers<void>();
+  let wakes = 0;
+  const h = await setupOrchestration({
+    onStartTurn(prompt) {
+      if (typeof prompt === "string" && prompt.startsWith("You are @monitor")) {
+        wakes++;
+        monitor.resolve();
+      }
+    },
+  });
+  try {
+    await h.call("orchestration.launch", { mode: "swarm", request: "Check a package" });
+    await h.tool(h.agentId, "swarm_add", { name: "author", brief: "Check the package." });
+    await monitor.promise;
+    await expect
+      .poll(() => h.current()?.members.map((m) => [m.id, m.status]))
+      .toEqual([
+        ["monitor", "waiting"],
+        ["author", "waiting"],
+        ["verifier", "waiting"],
+      ]);
+    expect(wakes).toBe(1);
+    expect(h.current()?.status).toBe("running");
+    await h.call(cancel.name, { runId: h.current()!.id });
+  } finally {
+    await h.close();
+  }
+}, 45_000);
+
+test("remembered workspace approval follows the reviewed bytes even if the file changes on disk", async () => {
+  const h = await setupOrchestration();
+  try {
+    const file = path.join(h.daemon.staticDir, "audit.py");
+    const original = 'log("reviewed")\n';
+    const replacement = 'log("changed")\n';
+    const launchFile = (agentId: string) =>
+      h.call("orchestration.launch", { agentId, mode: "workflow", request: "audit.py" });
+    const runFor = async (agentId: string) =>
+      inspect.output.parse(await h.call(inspect.name, { agentId })).run;
+    await writeFile(file, original);
+    await launchFile(h.agentId);
+    const first = (await runFor(h.agentId))!;
+    expect(first).toMatchObject({ status: "approval", script: original });
+    await writeFile(file, replacement);
+    await h.call(approve.name, { runId: first.id, digest: first.digest, remember: "workspace" });
+    await expect
+      .poll(() => h.current())
+      .toMatchObject({ status: "done", logs: [{ text: "reviewed" }] });
+
+    const other = await h.workspace.agents.create({ config: { provider: "codex/gpt-5.4" } });
+    await launchFile(other.id);
+    const changed = (await runFor(other.id))!;
+    expect(changed).toMatchObject({ status: "approval", script: replacement, logs: [] });
+    expect(changed.digest).not.toBe(first.digest);
+    await expect(
+      h.call(approve.name, { agentId: other.id, runId: changed.id, digest: first.digest }),
+    ).rejects.toThrow(/review/i);
+    await h.call(cancel.name, { agentId: other.id, runId: changed.id });
+    await writeFile(file, original);
+    await launchFile(other.id);
+    await expect
+      .poll(() => runFor(other.id))
+      .toMatchObject({ status: "done", digest: first.digest, logs: [{ text: "reviewed" }] });
+    expect(h.current()?.id).toBe(first.id);
+  } finally {
+    await h.close();
+  }
+}, 45_000);
+
+test("two simultaneous approvals run Python exactly once and a stale cancel cannot stop the next run", async () => {
+  const h = await setupOrchestration();
+  try {
+    const script = 'with open("executions.txt", "a") as f:\n    f.write("once\\n")';
+    await h.call("orchestration.launch", { mode: "workflow", request: "Count executions", script });
+    const first = inspect.output.parse(await h.call(inspect.name, {})).run!;
+    const allow = () =>
+      h.call(approve.name, { runId: first.id, digest: first.digest, remember: "conversation" });
+    const decisions = await Promise.allSettled([allow(), allow()]);
+    expect(decisions.map((d) => d.status).sort()).toEqual(["fulfilled", "rejected"]);
+    await expect.poll(() => h.current()?.status).toBe("done");
+    expect(await readFile(path.join(h.daemon.staticDir, "executions.txt"), "utf8")).toBe("once\n");
+
+    await h.call("orchestration.launch", {
+      mode: "workflow",
+      request: "Next",
+      script: 'log("next")',
+    });
+    const next = inspect.output.parse(await h.call(inspect.name, {})).run!;
+    expect(next.id).not.toBe(first.id);
+    await expect(h.call(cancel.name, { runId: first.id })).rejects.toThrow();
+    await h.call(approve.name, { runId: next.id, digest: next.digest });
+    await expect
+      .poll(() => h.current())
+      .toMatchObject({ status: "done", logs: [{ text: "next" }] });
+  } finally {
+    await h.close();
+  }
+}, 45_000);
+
+test.each(["swarm", "workflow"] as const)(
+  "a user launching a %s task reaches the coordinator as a user message",
+  async (mode) => {
+    const received = Promise.withResolvers<string>();
+    const h = await setupOrchestration({
+      onStartTurn(prompt) {
+        if (typeof prompt === "string" && prompt.includes("Review fixture 719"))
+          received.resolve(prompt);
+      },
+    });
+    try {
+      await h.call("orchestration.launch", { mode, request: "Review fixture 719" });
+      const prompt = await received.promise;
+      expect(prompt).toMatch(
+        mode === "swarm" ? /^Coordinate a live Paseo swarm/ : /^\[Paseo workflow /,
+      );
+      expect(prompt.trimEnd().endsWith("Review fixture 719")).toBe(true);
+    } finally {
+      await h.close();
+    }
+  },
+  30_000,
+);
+
+test("a failed parallel worker cancels its active sibling before the next Python phase", async () => {
+  const slowStarted = Promise.withResolvers<void>();
+  const interrupted = Promise.withResolvers<void>();
+  const h = await setupOrchestration({
+    onInterrupt() {
+      interrupted.resolve();
+    },
+    async beforeTurnComplete(prompt) {
+      if (typeof prompt !== "string") return;
+      if (prompt.endsWith("SLOW_FIXTURE")) {
+        slowStarted.resolve();
+        await interrupted.promise;
+      } else if (prompt.endsWith("Respond with exactly: invalid")) {
+        await slowStarted.promise;
+      }
+    },
+  });
+  try {
+    const script = [
+      'phase("Read")',
+      "async def check(name):",
+      '    prompt = "SLOW_FIXTURE" if name == "slow" else "Respond with exactly: invalid"',
+      '    return await agent(prompt, {"type": "integer"}, role=name)',
+      'await parallel(["slow", "bad"], check)',
+      'phase("Publish")',
+      'log("unreachable")',
+    ].join("\n");
+    await h.call("orchestration.launch", {
+      mode: "workflow",
+      request: "Parallel validation",
+      script,
+    });
+    const run = inspect.output.parse(await h.call(inspect.name, {})).run!;
+    await h.call(approve.name, { runId: run.id, digest: run.digest });
+    await expect
+      .poll(() => h.current(), { timeout: 12_000 })
+      .toMatchObject({
+        status: "failed",
+        phases: ["Read"],
+        logs: [],
+        error: expect.stringContaining("Invalid workflow result"),
+        members: expect.arrayContaining([
+          expect.objectContaining({ id: "slow", status: "canceled" }),
+          expect.objectContaining({ id: "bad", status: "failed" }),
+        ]),
+      });
+    const slowId = h.current()!.members.find((m) => m.id === "slow")!.agentId!;
+    expect((await h.client.fetchAgent({ agentId: slowId }))?.agent.archivedAt).toEqual(
+      expect.any(String),
+    );
+  } finally {
+    interrupted.resolve();
+    await h.close();
+  }
+}, 45_000);
+
+test("a verifier must review the new worker result when a revision changes during its review", async () => {
+  const entered = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+  const release = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+  let reviews = 0;
+  const h = await setupOrchestration({
+    async beforeTurnComplete(prompt) {
+      if (typeof prompt !== "string" || !prompt.startsWith("You are @verifier")) return;
+      const index = reviews++;
+      entered[index].resolve();
+      await release[index].promise;
+    },
+  });
+  try {
+    await h.call("orchestration.launch", { mode: "swarm", request: "Review iterative changes" });
+    await h.tool(h.agentId, "swarm_add", { name: "author", brief: "Review the fixture." });
+    await entered[0].promise;
+    const member = (name: string) => h.current()!.members.find((m) => m.id === name)!;
+    const check = (approved: boolean, details: string) =>
+      h.tool(member("verifier").agentId!, "swarm_review", { approved, details });
+    const finish = () => h.tool(h.agentId, "swarm_finish", { summary: "Reviewed revision two" });
+    await check(true, "Version one passed.");
+    await h.call(sendPost.name, {
+      runId: h.current()!.id,
+      to: "author",
+      text: "Respond with exactly: revision two",
+    });
+    await expect.poll(() => member("author").result?.summary).toBe("revision two");
+    release[0].resolve();
+    await entered[1].promise;
+    expect(await finish()).toMatchObject({ isError: true });
+    expect(
+      await h.tool(member("author").agentId!, "swarm_review", {
+        approved: true,
+        details: "self review",
+      }),
+    ).toMatchObject({ isError: true });
+    expect(h.current()!.posts.some((p) => p.text === "self review")).toBe(false);
+    await check(true, "Version two passed.");
+    release[1].resolve();
+    await expect.poll(() => member("verifier").status).toBe("waiting");
+    expect(await finish()).not.toMatchObject({ isError: true });
+    await expect.poll(() => h.current()?.status).toBe("done");
+    expect(reviews).toBe(2);
+  } finally {
+    release.forEach((gate) => gate.resolve());
+    await h.close();
+  }
+}, 45_000);
+
+test.each(["swarm", "workflow"] as const)(
+  "a coordinator failure releases the %s run for a retry",
+  async (mode) => {
+    const h = await setupOrchestration();
+    try {
+      await h.call("orchestration.launch", { mode, request: "Emit a turn failure" });
+      await expect
+        .poll(() => h.current())
+        .toMatchObject({
+          status: "failed",
+          error: expect.stringContaining("Requested fake provider failure"),
+        });
+      await h.call("orchestration.launch", {
+        mode: "workflow",
+        request: "Retry",
+        script: 'log("recovered")',
+      });
+      const next = inspect.output.parse(await h.call(inspect.name, {})).run!;
+      await h.call(approve.name, { runId: next.id, digest: next.digest });
+      await expect
+        .poll(() => h.current())
+        .toMatchObject({ status: "done", logs: [{ text: "recovered" }] });
+    } finally {
+      await h.close();
+    }
+  },
+  30_000,
+);
+
+test("a swarm in a plain directory can recover from a Git workspace request", async () => {
+  const h = await setupOrchestration();
+  try {
+    await h.call("orchestration.launch", {
+      mode: "swarm",
+      request: "Check the text in this directory",
+    });
+    await h.tool(h.agentId, "swarm_add", {
+      name: "isolated",
+      brief: "Check the file.",
+      workspace: "branch",
+    });
+    const member = (name: string) => h.current()?.members.find((m) => m.id === name);
+    await expect
+      .poll(() => member("isolated"))
+      .toMatchObject({
+        status: "failed",
+        error: expect.stringMatching(/Git repository.*inherit/i),
+      });
+    expect(await h.tool(h.agentId, "swarm_remove", { name: "isolated" })).not.toMatchObject({
+      isError: true,
+    });
+    await h.tool(h.agentId, "swarm_add", {
+      name: "local",
+      brief: "Respond with exactly: recovered",
+      workspace: "inherit",
+    });
+    await expect
+      .poll(() => member("local"))
+      .toMatchObject({ status: "waiting", result: { summary: "recovered" } });
+    expect(member("isolated")?.status).toBe("retired");
+    expect(
+      h.current()!.posts.filter((p) => p.from === "isolated" && p.text.includes("Git repository")),
+    ).toHaveLength(1);
+    await h.call(cancel.name, { runId: h.current()!.id });
+  } finally {
+    await h.close();
+  }
+}, 30_000);
+
+test("a Python workflow rejects invalid worker output and stops its interpreter on cancellation", async () => {
+  const h = await setupOrchestration();
+  try {
+    const start = async (script: string) => {
+      await h.call("orchestration.launch", { mode: "workflow", request: "Check results", script });
+      await expect.poll(() => h.current()?.status).toBe("approval");
+      const { id, digest } = h.current()!;
+      await h.call(approve.name, { runId: id, digest });
+      return id;
+    };
+    await start('await agent("Respond with exactly: invalid", {"type":"integer"})');
+    await expect
+      .poll(() => h.current())
+      .toMatchObject({
+        status: "failed",
+        error: expect.stringContaining("Invalid workflow result"),
+      });
+    const id = await start("import os, asyncio\nlog(os.getpid())\nawait asyncio.sleep(60)");
+    await expect.poll(() => h.current()?.logs?.length).toBe(1);
+    const pid = Number(h.current()!.logs![0].text);
+    await h.call(cancel.name, { runId: id });
+    await expect
+      .poll(() => {
+        try {
+          process.kill(pid, 0);
+          return "alive";
+        } catch (error) {
+          return (error as NodeJS.ErrnoException).code;
+        }
+      })
+      .toBe("ESRCH");
+    await expect.poll(() => h.current()?.status).toBe("canceled");
+  } finally {
+    await h.close();
+  }
+}, 45_000);
+
+test("a Paseo dynamic workflow waits for approval and fans out with a prior phase's output", async () => {
+  const reviewed: string[] = [];
+  const onStartTurn: NonNullable<Parameters<typeof createTestAgentClient>[1]>["onStartTurn"] = (
+    prompt,
+  ) => {
+    const text = typeof prompt === "string" ? prompt : "";
+    const item = /^Item to process \(data\): (.*)$/m.exec(text);
+    if (item) reviewed.push(JSON.parse(item[1]));
+  };
+  const h = await setupOrchestration({ onStartTurn });
+  try {
+    const phases = [
+      {
+        name: "Find files",
+        tasks: [
+          {
+            id: "find",
+            prompt: 'Respond with exactly: {"summary":"Two files","items":["one.ts","two.ts"]}',
+          },
+        ],
+      },
+      {
+        name: "Review",
+        each: { from: "find", prompt: 'Respond with exactly: {"summary":"Reviewed"}' },
+      },
+    ];
+    await h.call(prepare.name, {
+      mode: "workflow",
+      request: `Respond with exactly: ${JSON.stringify({ phases })}`,
+    });
+    await expect
+      .poll(() => h.current())
+      .toMatchObject({ status: "approval", members: [], plan: { phases } });
+    expect(reviewed).toEqual([]);
+    await h.call(approve.name, { runId: h.current()?.id });
+    await expect
+      .poll(() => h.current())
+      .toMatchObject({
+        status: "done",
+        members: [
+          { id: "find", status: "done", result: { items: ["one.ts", "two.ts"] } },
+          { id: "find[1]", status: "done", result: { summary: "Reviewed" } },
+          { id: "find[2]", status: "done", result: { summary: "Reviewed" } },
+        ],
+      });
+    expect(reviewed.sort()).toEqual(["one.ts", "two.ts"]);
+  } finally {
+    await h.close();
+  }
+});
+
+test("a Paseo swarm gives workers a scoped board and reopens a peer's completed turn for a directed message", async () => {
+  const gate = Promise.withResolvers<void>();
+  const followUp = Promise.withResolvers<string>();
+  const h = await setupOrchestration({
+    beforeTurnComplete: async (prompt) => {
+      if (typeof prompt !== "string") return;
+      if (prompt.startsWith("Role: verifier\n")) await gate.promise;
+      if (prompt.startsWith("Continue your assignment.")) followUp.resolve(prompt);
+    },
+  });
+  const mcp = new McpClient({ name: "swarm-plugin-test", version: "1" });
+  try {
+    const phases = [
+      {
+        name: "Check",
+        tasks: [
+          { id: "parser", prompt: 'Respond with exactly: {"summary":"Ready"}' },
+          { id: "verifier", prompt: 'Respond with exactly: {"summary":"Checked"}' },
+        ],
+      },
+    ];
+    await h.call(prepare.name, {
+      mode: "swarm",
+      request: `Respond with exactly: ${JSON.stringify({ phases })}`,
+    });
+    await expect.poll(() => h.current()?.status).toBe("approval");
+    const runId = h.current()?.id;
+    await h.call(approve.name, { runId });
+    await expect
+      .poll(() => h.current()?.members)
+      .toMatchObject([
+        { id: "parser", status: "done" },
+        { id: "verifier", status: "running", agentId: expect.any(String) },
+      ]);
+    const verifierId = h.current()?.members[1].agentId;
+    const url = new URL(`http://127.0.0.1:${h.daemon.port}/mcp/agents?callerAgentId=${verifierId}`);
+    await mcp.connect(new StreamableHTTPClientTransport(url));
+    const posted = await mcp.callTool({
+      name: "swarm_post",
+      arguments: { to: "parser", text: "Please confirm the parser check." },
+    });
+    expect(posted).toMatchObject({ content: [{ type: "text", text: "Posted to the board." }] });
+    await expect(followUp.promise).resolves.toContain("Please confirm the parser check.");
+    await h.call(sendPost.name, { runId, text: "Checks noted." });
+    await expect
+      .poll(() => h.current()?.posts)
+      .toEqual([
+        { id: 1, from: "verifier", to: "parser", text: "Please confirm the parser check." },
+        { id: 2, from: "You", text: "Checks noted." },
+      ]);
+    await h.call(cancel.name, { runId });
+    await expect.poll(() => h.current()?.status).toBe("canceled");
+  } finally {
+    gate.resolve();
+    await mcp.close();
+    await h.close();
+  }
 });

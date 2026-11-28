@@ -13,6 +13,15 @@ describe("canonical CLI surface", () => {
     expect(lazyHelp).toBe(fullHelp);
   });
 
+  it.each([
+    ["swarm", "--post <message>"],
+    ["run-workflow", "--approve <sha256>"],
+  ])("loads the orchestration options for %s", async (name, option) => {
+    const cli = await createCliForArgv([name, "--help"]);
+    const command = cli.commands.find((entry) => entry.name() === name);
+    expect(command?.helpInformation()).toContain(option);
+  });
+
   it.each(["send", "agent send"])("%s accepts an explicit behavior override", async (path) => {
     const cli = await createCli();
     const owner =

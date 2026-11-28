@@ -50,6 +50,19 @@ const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     },
   },
   {
+    name: "swarm",
+    args: ["<agent>", "[task...]"],
+    description: "Coordinate a live team in a Paseo conversation",
+    load: async () => (await import("./commands/orchestration.js")).orchestrationCommand("swarm"),
+  },
+  {
+    name: "run-workflow",
+    args: ["<agent>", "[task...]"],
+    description: "Generate, approve or rerun a Python workflow",
+    load: async () =>
+      (await import("./commands/orchestration.js")).orchestrationCommand("workflow"),
+  },
+  {
     name: "import",
     args: ["<id>"],
     description: "Import an existing provider session as a Paseo agent",

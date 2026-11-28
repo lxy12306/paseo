@@ -1077,7 +1077,7 @@ class FakeAgentSession implements AgentSession {
     }
 
     const respondExactlyMatch =
-      /respond with exactly:\s*([^\n\r]+)\s*$/i.exec(prompt) ??
+      /respond with exactly:\s*([^\n\r]*)\s*$/i.exec(prompt) ??
       /respond with exactly:\s*([^\n\r]+)/i.exec(prompt);
     if (respondExactlyMatch) {
       return (respondExactlyMatch[1] ?? "").trim();
