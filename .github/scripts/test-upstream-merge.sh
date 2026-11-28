@@ -16,8 +16,9 @@ npm run typecheck
 node --test scripts/builtin-plugins-dist.test.mjs scripts/trace-daemon*.test.mjs
 npx --no-install vitest run --maxWorkers=1 --bail=1 \
   packages/cli/src/cli-surface.test.ts packages/cli/src/startup-boundary.test.ts \
-  packages/server/src/server/plugins/plugin-paseo-api.e2e.test.ts \
   plugins/agent-orchestration/server/planning.test.ts
+npm exec --workspace=@getpaseo/server --offline -- vitest run --maxWorkers=1 --bail=1 \
+  src/server/plugins/plugin-paseo-api.e2e.test.ts
 
 if [[ $(uname -s) == Linux ]]; then
   npx --no-install playwright install --with-deps chromium --only-shell
