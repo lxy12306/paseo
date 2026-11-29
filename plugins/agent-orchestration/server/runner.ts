@@ -125,7 +125,7 @@ export class Orchestration {
         state.swarm = new LiveSwarm(ctx);
         if (!fromAgent)
           await sendUserRequest(
-            "Coordinate a live Paseo swarm for the following task. Call swarm_add on the Paseo tool server to assign named workers with distinct briefs. The board is shared within this swarm. Independent verifiers and the idle monitor are provided. Use swarm_read_board, swarm_post, swarm_remove and swarm_model as the task evolves. End this turn while workers run. When verified, call swarm_finish and report to the user.\n\n" +
+            "Coordinate a live Paseo swarm for the following task. Call swarm_add on the Paseo tool server to assign named workers with distinct briefs. Honor any requested provider, saved agent profile or model for each member using the corresponding swarm_add fields. For Pi, use provider: pi. Omit model unless a particular model is requested. The board is shared within this swarm. Independent verifiers and the idle monitor are provided. Use swarm_read_board, swarm_post, swarm_remove and swarm_model as the task evolves. End this turn while workers run. When verified, call swarm_finish and report to the user.\n\n" +
               "[Paseo swarm " +
               state.run.id +
               "]\n" +

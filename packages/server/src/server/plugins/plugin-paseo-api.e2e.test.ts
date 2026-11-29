@@ -650,6 +650,7 @@ async function setupOrchestration(options: Parameters<typeof createTestAgentClie
     mcpEnabled: true,
     agentClients: {
       codex: createTestAgentClient("codex", { ...options, supportsMcpServers: true }),
+      pi: createTestAgentClient("pi", { supportsMcpServers: true }),
     },
   });
   const client = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws` });
@@ -808,6 +809,100 @@ test("a live swarm changes its roster, wakes a group and requires an independent
     await h.close();
   }
 }, 45_000);
+
+test("a Codex swarm uses Pi's default model and exchanges board messages across providers", async () => {
+  const h = await setupOrchestration();
+  try {
+    await h.call(launch.name, { mode: "swarm", request: "Check two packages" });
+    const member = (name: string) => h.current()?.members.find((m) => m.id === name);
+    await expect(
+      h.tool(h.agentId, "swarm_add", {
+        name: "scan",
+        provider: "pi",
+        brief: "Scan the first package.",
+      }),
+    ).not.toMatchObject({ isError: true });
+    await expect
+      .poll(() => member("scan"))
+      .toMatchObject({ provider: "pi", model: "test-model", status: "waiting" });
+    const scanId = member("scan")!.agentId!;
+    expect((await h.client.fetchAgent({ agentId: scanId }))?.agent).toMatchObject({
+      provider: "pi",
+      model: "test-model",
+    });
+    await h.tool(h.agentId, "swarm_add", { name: "check", brief: "Check the second package." });
+    await expect
+      .poll(() => member("check"))
+      .toMatchObject({ provider: "codex", model: "gpt-5.4", status: "waiting" });
+    await expect(
+      h.tool(scanId, "swarm_post", {
+        to: "check",
+        text: "Respond with exactly: Pi report received",
+      }),
+    ).not.toMatchObject({ isError: true });
+    await expect.poll(() => member("check")?.result?.summary).toBe("Pi report received");
+    await expect(
+      h.tool(h.agentId, "swarm_model", { name: "scan", model: "test-model-alt" }),
+    ).not.toMatchObject({ isError: true });
+    await expect
+      .poll(() => member("scan"))
+      .toMatchObject({ provider: "pi", model: "test-model-alt", agentId: scanId });
+    expect((await h.client.fetchAgent({ agentId: scanId }))?.agent).toMatchObject({
+      provider: "pi",
+      model: "test-model-alt",
+    });
+  } finally {
+    await h.close();
+  }
+});
+
+test("a swarm honors a Pi profile and reports an invalid Pi model without starting a worker", async () => {
+  const h = await setupOrchestration();
+  try {
+    await h.client.patchDaemonConfig({
+      agentProfiles: [{ id: "pi-scan", name: "Pi Scan", provider: "pi", model: "test-model-alt" }],
+    });
+    await h.call(launch.name, { mode: "swarm", request: "Check the selected package" });
+    const member = (name: string) => h.current()?.members.find((m) => m.id === name);
+    await expect(
+      h.tool(h.agentId, "swarm_add", {
+        name: "scan",
+        profile: "Pi Scan",
+        brief: "Scan the package.",
+      }),
+    ).not.toMatchObject({ isError: true });
+    await expect
+      .poll(() => member("scan"))
+      .toMatchObject({ provider: "pi", model: "test-model-alt", status: "waiting" });
+    await h.tool(h.agentId, "swarm_add", {
+      name: "bad",
+      brief: "Check a second package.",
+      provider: "pi",
+      model: "gpt-5.4",
+    });
+    await expect
+      .poll(() => member("bad"))
+      .toMatchObject({
+        provider: "pi",
+        status: "failed",
+        error: 'Provider "pi" does not offer model "gpt-5.4".',
+      });
+    expect(member("bad")?.agentId).toBeUndefined();
+    await expect(
+      h.tool(h.agentId, "swarm_model", { name: "bad", model: "test-model" }),
+    ).not.toMatchObject({ isError: true });
+    await expect
+      .poll(() => member("bad"))
+      .toMatchObject({
+        provider: "pi",
+        model: "test-model",
+        status: "waiting",
+        agentId: expect.any(String),
+      });
+  } finally {
+    await h.close();
+  }
+});
 
 test("runs a saved workflow from the CLI with isolated parallel workers and a remembered approval", async () => {
   const h = await setupOrchestration();

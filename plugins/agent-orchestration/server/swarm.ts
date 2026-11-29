@@ -66,13 +66,17 @@ export class LiveSwarm {
   }
 
   private reserve(input: Omit<SwarmMember, "kind"> & { kind: NonNullable<Member["kind"]> }) {
+    const provider = input.provider ?? (input.profile ? undefined : this.ctx.parent.provider);
     const member: Member = {
       id: input.name,
       phase: 0,
       kind: input.kind,
       status: "waiting",
       group: input.group,
-      model: input.model ?? this.ctx.parent.model ?? undefined,
+      provider,
+      model:
+        input.model ??
+        (provider === this.ctx.parent.provider ? (this.ctx.parent.model ?? undefined) : undefined),
       brief: input.brief,
     };
     const seat: Seat = {
@@ -84,6 +88,8 @@ export class LiveSwarm {
         this.ctx.create(input.name, {
           key: input.name,
           workspace: input.workspace,
+          provider: input.provider,
+          type: input.profile,
           model: member.model,
         }),
     };
@@ -251,6 +257,11 @@ export class LiveSwarm {
     const messages = seat.inbox.splice(0);
     const handle = await (seat.handle ??= seat.create());
     if (!this.running() || this.retired(seat)) return;
+    if (!seat.member.agentId) {
+      const agent = handle.current();
+      seat.member.provider = agent?.provider ?? seat.member.provider;
+      seat.member.model = agent?.model ?? seat.member.model;
+    }
     seat.member.agentId = handle.id;
     seat.member.directory = handle.cwd ?? undefined;
     this.ctx.publish();

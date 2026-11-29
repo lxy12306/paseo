@@ -2,6 +2,7 @@ import type { PaseoAgent, PaseoAgentHandle } from "@getpaseo/client";
 import type { Member, Run } from "../shared/contracts.js";
 
 export interface WorkerConfig {
+  provider?: string;
   model?: string;
   workspace?: "inherit" | "branch" | "share";
   type?: string;

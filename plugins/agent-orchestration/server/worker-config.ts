@@ -6,42 +6,81 @@ export async function workerConfig(
   parent: PaseoAgent,
   selection?: WorkerConfig,
 ): Promise<PaseoAgentConfig> {
-  const { type: name = "self", model: requested } = selection ?? {};
-  let provider = parent.provider;
-  let model = parent.model;
-  let modeId = parent.currentModeId;
-  let thinkingOptionId = parent.thinkingOptionId;
-  let options = { ...parent.options };
-  let systemPrompt: string | undefined;
-  if (name === "research") {
-    systemPrompt =
-      "Research the workspace in read-only mode. Return findings without editing files.";
-    modeId =
-      parent.availableModes.find((mode) => ["read-only", "plan"].includes(mode.id))?.id ?? modeId;
-    if (provider === "codex") options.sandbox_mode = "read-only";
-  } else if (name !== "self") {
-    const profiles = (await paseo.config.get()).config.agentProfiles ?? [];
-    const profile = profiles.find((p) => p.id === name || p.name === name);
-    if (!profile) throw new Error("Unknown Paseo agent profile: " + name);
-    provider = profile.provider;
-    if (provider !== parent.provider) {
-      model = null;
-      modeId = null;
-      thinkingOptionId = null;
-      options = {};
-    }
-    model = profile.model ?? model;
-    modeId = profile.modeId ?? modeId;
-    thinkingOptionId = profile.thinkingOptionId ?? thinkingOptionId;
-    options = { ...options, ...(profile.options ?? profile.featureValues) };
-    systemPrompt = profile.systemPrompt;
-  }
-  if (requested && requested !== "inherit") model = requested;
+  const { type = "self", provider: requestedProvider, model: requestedModel } = selection ?? {};
+  const { provider, model, ...settings } = await workerDefaults(
+    paseo,
+    parent,
+    type,
+    requestedProvider,
+  );
+  const selectedModel = requestedModel && requestedModel !== "inherit" ? requestedModel : model;
+  const checkCatalog = requestedProvider !== undefined && provider !== parent.provider;
+  const modelId =
+    selectedModel && !checkCatalog
+      ? selectedModel
+      : await selectModel(paseo, provider, parent.cwd, selectedModel);
+  return { ...settings, provider: `${provider}/${modelId}` };
+}
+
+function inheritedSettings(parent: PaseoAgent, provider: string) {
+  if (provider !== parent.provider) return { options: {} };
   return {
-    provider: model ? `${provider}/${model}` : provider,
-    modeId: modeId ?? undefined,
-    thinkingOptionId: thinkingOptionId ?? undefined,
-    options,
-    systemPrompt,
+    model: parent.model ?? undefined,
+    modeId: parent.currentModeId ?? undefined,
+    thinkingOptionId: parent.thinkingOptionId ?? undefined,
+    options: { ...parent.options },
   };
+}
+
+async function workerDefaults(
+  paseo: PaseoApi,
+  parent: PaseoAgent,
+  type: string,
+  requestedProvider = parent.provider,
+) {
+  if (type === "self") {
+    return { provider: requestedProvider, ...inheritedSettings(parent, requestedProvider) };
+  }
+  if (type === "research") {
+    const defaults = inheritedSettings(parent, parent.provider);
+    const mode = parent.availableModes.find((candidate) =>
+      ["read-only", "plan"].includes(candidate.id),
+    );
+    return {
+      ...defaults,
+      provider: parent.provider,
+      modeId: mode?.id ?? defaults.modeId,
+      options: {
+        ...defaults.options,
+        ...(parent.provider === "codex" ? { sandbox_mode: "read-only" } : {}),
+      },
+      systemPrompt:
+        "Research the workspace in read-only mode. Return findings without editing files.",
+    };
+  }
+  const profiles = (await paseo.config.get()).config.agentProfiles ?? [];
+  const profile = profiles.find((candidate) => candidate.id === type || candidate.name === type);
+  if (!profile) throw new Error("Unknown Paseo agent profile: " + type);
+  const defaults = inheritedSettings(parent, profile.provider);
+  return {
+    provider: profile.provider,
+    model: profile.model ?? defaults.model,
+    modeId: profile.modeId ?? defaults.modeId,
+    thinkingOptionId: profile.thinkingOptionId ?? defaults.thinkingOptionId,
+    options: { ...defaults.options, ...(profile.options ?? profile.featureValues) },
+    systemPrompt: profile.systemPrompt,
+  };
+}
+
+async function selectModel(paseo: PaseoApi, provider: string, cwd: string, model?: string) {
+  const catalog = await paseo.providers.listModels(provider, { cwd });
+  if (catalog.error)
+    throw new Error(`Could not list models for provider "${provider}": ${catalog.error}`);
+  const selectable = (catalog.models ?? []).filter((candidate) => candidate.isSelectable !== false);
+  if (!selectable.length) throw new Error(`Provider "${provider}" has no selectable models.`);
+  const chosen = model
+    ? selectable.find((candidate) => candidate.id === model || candidate.aliases?.includes(model))
+    : (selectable.find((candidate) => candidate.isDefault) ?? selectable[0]);
+  if (!chosen) throw new Error(`Provider "${provider}" does not offer model "${model}".`);
+  return chosen.id;
 }

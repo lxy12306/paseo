@@ -6,6 +6,8 @@ Use `/swarm <task>` for a live team or `/run-workflow <task>` for a Python workf
 
 The main conversation coordinates the team. Give it new instructions while the workers run. It can add and retire named members, assign groups, choose a model for a worker, or change the model of a waiting worker in the same conversation. Member briefs, reports and reviews appear on the shared board. Address `@name`, `@group`, or `@all` to wake the recipients. The panel shows the roster, searchable posts and a graph that replays mentions in order.
 
+Members inherit the coordinator's provider and model unless you choose another. In a Codex conversation, `/swarm Have scan use Pi to read the test fixtures and review use Codex to summarize the results` creates a mixed team. Ask for a specific model ID from the selected provider or a saved Paseo agent profile such as `pi-scan`. The roster shows the provider and model for each member. A waiting member can switch models within its provider and keep its conversation.
+
 The coordinator gets an independent verifier for each group of up to four workers. Verifiers inspect the changes, run tests and send findings to their authors. Updated results trigger another review. The monitor can alert the team when work is idle before sign-off. The coordinator reports the outcome in the original conversation.
 
 ## Dynamic workflows

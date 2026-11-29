@@ -362,7 +362,7 @@ function LiveResults({
                 )}
               </View>
               <Text selectable style={styles.muted}>
-                {[m.kind, m.group, m.model, m.directory].filter(Boolean).join(" · ")}
+                {[m.kind, m.group, m.provider, m.model, m.directory].filter(Boolean).join(" · ")}
               </Text>
               <Text selectable style={styles.text}>
                 {m.brief}

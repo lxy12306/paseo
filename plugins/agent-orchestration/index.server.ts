@@ -50,7 +50,7 @@ export default function contribute(server: PluginServerContext) {
   const add = defineAgentTool({
     name: "swarm_add",
     description:
-      "Coordinator: add a named worker now with a brief and optional group and model. Omit workspace for read-only tasks and plain directories. Use workspace branch for overlapping edits in a committed Git repository.",
+      "Coordinator: add a named worker or verifier with a brief. To use another agent provider, pass provider (for example pi) or a saved Paseo agent profile name or ID as profile. Pass model to pick a model ID from that provider, or omit it to use the provider default or profile model. With no provider or profile, inherit the coordinator's provider and model. Omit workspace for read-only tasks and plain directories. Use workspace branch for overlapping edits in a committed Git repository.",
     input: swarmMember,
     execute(input, { agent }) {
       return { text: JSON.stringify(orchestration.swarmFor(agent.id, true).swarm.add(input)) };
@@ -68,7 +68,7 @@ export default function contribute(server: PluginServerContext) {
   const model = defineAgentTool({
     name: "swarm_model",
     description:
-      "Coordinator: switch a waiting member to a model offered by the same provider and keep its conversation.",
+      "Coordinator: switch a waiting member to another model within that member's provider and keep its conversation.",
     input: z.object({ name: z.string(), model: z.string().min(1) }),
     async execute(input, { agent }) {
       await orchestration.swarmFor(agent.id, true).swarm.setModel(input.name, input.model);

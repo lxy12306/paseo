@@ -32,17 +32,21 @@ export const result = z.object({
   items: z.array(z.string().trim().min(1).max(500)).max(maxParallel).optional(),
 });
 export const placement = z.enum(["inherit", "branch", "share"]);
-export const swarmMember = z.object({
-  name: z.string().regex(/^[a-z][a-z0-9-]{0,47}$/),
-  brief: z.string().trim().min(1),
-  group: z
-    .string()
-    .regex(/^[a-z][a-z0-9-]{0,47}$/)
-    .optional(),
-  kind: z.enum(["worker", "verifier"]).optional(),
-  model: z.string().min(1).optional(),
-  workspace: placement.optional(),
-});
+export const swarmMember = z
+  .object({
+    name: z.string().regex(/^[a-z][a-z0-9-]{0,47}$/),
+    brief: z.string().trim().min(1),
+    group: z
+      .string()
+      .regex(/^[a-z][a-z0-9-]{0,47}$/)
+      .optional(),
+    kind: z.enum(["worker", "verifier"]).optional(),
+    provider: z.string().trim().min(1).optional(),
+    profile: z.string().trim().min(1).optional(),
+    model: z.string().trim().min(1).optional(),
+    workspace: placement.optional(),
+  })
+  .refine(({ provider, profile }) => !provider || !profile, "Choose a provider or a profile.");
 export type SwarmMember = z.infer<typeof swarmMember>;
 export const member = z.object({
   id: z.string(),
@@ -61,6 +65,7 @@ export const member = z.object({
   kind: z.enum(["worker", "verifier", "monitor"]).optional(),
   group: z.string().optional(),
   model: z.string().optional(),
+  provider: z.string().optional(),
   directory: z.string().optional(),
   brief: z.string().optional(),
   result: result.optional(),
