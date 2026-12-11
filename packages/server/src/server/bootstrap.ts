@@ -1033,7 +1033,8 @@ export async function createPaseoDaemon(
       prompt: daemonConfigStore.get().resumePrompt ?? "Resume working.",
     }),
     eligible: async (record) =>
-      !record.workspaceId || !(await workspaceRegistry?.get(record.workspaceId))?.archivedAt,
+      record.labels["agent-orchestration/structured"] !== "true" &&
+      (!record.workspaceId || !(await workspaceRegistry?.get(record.workspaceId))?.archivedAt),
     dispatch: (agentId, prompt) => {
       if (!wsServer) throw new Error("Daemon is not accepting agent messages");
       return sendPromptToAgent({

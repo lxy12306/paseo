@@ -43,6 +43,10 @@ export interface PluginSettings<Schema extends ZodType> {
 }
 
 export interface PluginServerContext extends PluginLifecycleRegistration {
+  /** Durable plugin-owned storage on this daemon, when configured. */
+  dataDirectory?: string;
+  /** Runs after the plugin has registered its handlers and startup completes. */
+  onReady?(callback: (paseo: PaseoApi) => void | Promise<void>): void;
   registerSettings<Schema extends ZodType>(
     definition: import("../settings.js").SettingsDefinition<Schema>,
   ): PluginSettings<Schema>;

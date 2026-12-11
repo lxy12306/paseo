@@ -4003,6 +4003,18 @@ export class DaemonClientCore {
     return status.agent;
   }
 
+  async closeAgentSession(agentId: string): Promise<void> {
+    // COMPAT(agentSessionClose): added in v0.18.1, remove after 2027-06-10.
+    if (this.lastServerInfoMessage?.features?.agentSessionClose !== true)
+      throw new Error("Update the Paseo daemon to close and resume Agent sessions.");
+    const response =
+      await this.sendNamespacedCorrelatedSessionRequest<"agent.session.close.response">({
+        message: { type: "agent.session.close.request", agentId },
+        timeout: 30_000,
+      });
+    if (response.error) throw new Error(response.error);
+  }
+
   async refreshAgent(agentId: string, requestId?: string): Promise<AgentRefreshedStatusPayload> {
     const resolvedRequestId = this.createRequestId(requestId);
     const message = this.codec.parseInbound({

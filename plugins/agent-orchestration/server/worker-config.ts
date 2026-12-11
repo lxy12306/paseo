@@ -14,12 +14,30 @@ export async function workerConfig(
     requestedProvider,
   );
   const selectedModel = requestedModel && requestedModel !== "inherit" ? requestedModel : model;
-  const checkCatalog = requestedProvider !== undefined && provider !== parent.provider;
+  const checkCatalog =
+    selection?.structured || (requestedProvider !== undefined && provider !== parent.provider);
   const modelId =
     selectedModel && !checkCatalog
       ? selectedModel
       : await selectModel(paseo, provider, parent.cwd, selectedModel);
-  return { ...settings, provider: `${provider}/${modelId}` };
+  const thinking = selection?.thinking;
+  if (thinking) {
+    const catalog = await paseo.providers.listModels(provider, { cwd: parent.cwd });
+    const chosen = catalog.models?.find((candidate) => candidate.id === modelId);
+    if (!chosen?.thinkingOptions?.some((option) => option.id === thinking))
+      throw new Error(`Model "${modelId}" does not offer thinking level "${thinking}".`);
+  }
+  return {
+    ...settings,
+    provider: `${provider}/${modelId}`,
+    ...(thinking ? { thinkingOptionId: thinking } : {}),
+    ...(selection?.readOnly && provider === "codex"
+      ? {
+          modeId: undefined,
+          options: { ...settings.options, sandbox_mode: "read-only", approval_policy: "never" },
+        }
+      : {}),
+  };
 }
 
 function inheritedSettings(parent: PaseoAgent, provider: string) {

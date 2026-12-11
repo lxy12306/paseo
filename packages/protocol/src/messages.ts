@@ -2122,6 +2122,12 @@ export const RefreshAgentRequestMessageSchema = z.object({
   requestId: z.string(),
 });
 
+export const AgentSessionCloseRequestSchema = z.object({
+  type: z.literal("agent.session.close.request"),
+  agentId: z.string(),
+  requestId: z.string(),
+});
+
 export const CancelAgentRequestMessageSchema = z.object({
   type: z.literal("cancel_agent_request"),
   agentId: z.string(),
@@ -3770,6 +3776,7 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   ResumeAgentRequestMessageSchema,
   ImportAgentRequestMessageSchema,
   RefreshAgentRequestMessageSchema,
+  AgentSessionCloseRequestSchema,
   CancelAgentRequestMessageSchema,
   ShutdownServerRequestMessageSchema,
   RestartServerRequestMessageSchema,
@@ -4241,6 +4248,7 @@ export const ServerInfoStatusPayloadSchema = z
         agentBackgroundWork: z.boolean().optional(),
         // COMPAT(agentBackgroundWorkStop): added after v0.15.0, remove after 2027-05-03.
         agentBackgroundWorkStop: z.boolean().optional(),
+        agentSessionClose: z.boolean().optional(),
         // COMPAT(projectedSubagentTimeline): added after v0.8.0, remove gates after 2027-03-14; retain wire field.
         projectedSubagentTimeline: z.boolean().optional(),
         wholeTurnTimeline: z.boolean().optional(),
@@ -5913,6 +5921,11 @@ export const AgentDeletedMessageSchema = z.object({
     agentId: z.string(),
     requestId: z.string(),
   }),
+});
+
+export const AgentSessionCloseResponseSchema = z.object({
+  type: z.literal("agent.session.close.response"),
+  payload: z.object({ agentId: z.string(), error: z.string().nullable(), requestId: z.string() }),
 });
 
 export const AgentArchivedMessageSchema = z.object({
@@ -8037,6 +8050,7 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   AgentPermissionResolvedMessageSchema,
   AgentDeletedMessageSchema,
   AgentArchivedMessageSchema,
+  AgentSessionCloseResponseSchema,
   CloseItemsResponseSchema,
   DiffSubscribeResponseSchema,
   CheckoutStatusResponseSchema,

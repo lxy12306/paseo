@@ -31,6 +31,20 @@ log("Checks passed")
 
 Workers inherit the parent provider, model, mode and workspace by default. Set `model` to a model ID the provider offers. Set `type_name` to `self`, `research`, or a Paseo agent profile ID or name. Both `workspace="branch"` and `workspace="share"` use Paseo-managed Git worktrees with separate working files and shared Git storage. A removed swarm member's isolated checkout must be clean and its commits landed first. Finished workflow workspaces remain available for inspecting and integrating changes.
 
+## Structured workflows
+
+Describe a task with `/run-workflow <task>` and ask the Agent for a draft. It proposes a structured workflow that opens in the canvas when the task fits the available nodes. Open **Orchestration** and select **New workflow** to assemble a draft yourself. Switch to **Python** to edit the same definition and apply the changes before approval. A structured Python file consists of a versioned JSON definition passed to `await workflow(r"""…""")`. The runtime displays free-form Python runs in the same panel, and the canvas accepts definitions written in this structured format.
+
+Use **Open workflow** in Orchestration to browse Python files or reopen a recent workflow from the conversation. Use **Parent folder** to browse outside the workspace or enter a folder on the Paseo host and select **Browse folder**. Opening creates a new draft for review, and the workflow executes in the original workspace. To export a copy outside the workspace, enter a folder on the Paseo host under **Save a copy**. When you switch while editing, the previous draft retains your local changes in recent workflows.
+
+During review, enter a request under **Changes for AI** and select **Ask AI to edit**. The Agent reads the saved draft, including any local changes submitted with the request, and proposes a revision for review. The Agent can also use `workflow_get_draft` and `workflow_propose` from the conversation. If a draft changes while you are editing locally, the panel keeps your changes and lets you choose which version to use.
+
+The first node creates a shared directory for the run. Add **Create Agent** and **Run Agent** nodes to choose a Provider or Agent Profile, select a model and thinking level, and reuse the conversation across turns. Declare the relative input and output paths on each turn. Agents can use `workflow_read_artifact` and `workflow_write_artifact` to exchange metadata. Use the shared directory section of the panel to inspect and edit artifacts. Existing Python scripts receive the path in `WORKFLOW_SHARED_DIR`.
+
+Connect ordered nodes and add parallel branches, conditions based on artifacts, bounded loops, and **Wait for input** nodes. Use a separate Agent to arbitrate conflicting reviews and route the result with a condition. Code edits run in the original workspace. Write-capable nodes targeting the same workspace wait for each other across runs. Providers with enforced workspace read-only access can review while a writer runs.
+
+Structured runs save their state on the daemon. After a restart or plugin reload, an unanswered question remains available and completed nodes retain their results. An interrupted Agent turn resumes in the original conversation, using the workspace and existing artifacts to determine what remains. The panel shows nodes that are waiting for user input or the workspace.
+
 ## Terminal
 
 ```sh

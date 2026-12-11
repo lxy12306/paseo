@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
-import { link, mkdir, open, realpath, rm, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { link, mkdir, open, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { homedir } from "node:os";
 import { createInterface } from "node:readline";
 import { Ajv, type ValidateFunction } from "ajv";
 import { execCommand, spawnProcess, terminateProcess } from "@getpaseo/plugin/server";
@@ -50,32 +52,85 @@ export function scriptDigest(script: string) {
   return createHash("sha256").update(script).digest("hex");
 }
 
-async function projectFile(cwd: string, name: string, write: boolean) {
+function pathInside(root: string, candidate: string, location: string) {
+  const relative = path.relative(root, candidate);
+  if (relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative))
+    throw new Error("Choose a path inside " + location + ".");
+  return candidate;
+}
+
+async function projectFile(cwd: string, name: string, write: boolean, location = "this workspace") {
   const root = await realpath(cwd);
-  const file = path.resolve(root, name);
+  const file = pathInside(root, path.resolve(root, name), location);
   if (path.extname(file) !== ".py") throw new Error("Choose a Python .py file.");
-  const inside = (candidate: string) => {
-    const relative = path.relative(root, candidate);
-    if (relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative))
-      throw new Error("Choose a script inside this workspace.");
-    return candidate;
-  };
-  inside(file);
-  if (!write) return inside(await realpath(file));
+  if (!write) return pathInside(root, await realpath(file), location);
   let dir = root;
   for (const part of path.relative(root, path.dirname(file)).split(path.sep).filter(Boolean)) {
     const next = path.join(dir, part);
     await mkdir(next, { recursive: true });
-    dir = inside(await realpath(next));
+    dir = pathInside(root, await realpath(next), location);
   }
   return path.join(dir, path.basename(file));
 }
 
+async function workflowFolder(cwd: string, sourceDirectory?: string) {
+  if (sourceDirectory === undefined) return realpath(cwd);
+  const selected = sourceDirectory.replace(/^~(?=$|[/\\])/, () => homedir());
+  if (!path.isAbsolute(selected))
+    throw new Error("Enter an absolute folder path on this Paseo host.");
+  const root = await realpath(selected);
+  if (!(await stat(root)).isDirectory())
+    throw new Error("Choose a folder that contains your workflows.");
+  return root;
+}
+
+export async function workflowFiles(cwd: string, directory: string, sourceDirectory?: string) {
+  const root = await workflowFolder(cwd, sourceDirectory);
+  const location = sourceDirectory === undefined ? "this workspace" : "the selected folder";
+  const candidate = pathInside(root, path.resolve(root, directory), location);
+  const folder = pathInside(root, await realpath(candidate), location);
+  const relative = (target: string) => path.relative(root, target).split(path.sep).join("/");
+  const entries = (await readdir(folder, { withFileTypes: true })).flatMap<{
+    kind: "folder" | "file";
+    name: string;
+    path: string;
+  }>((entry) => {
+    const file = { name: entry.name, path: relative(path.join(folder, entry.name)) };
+    if (entry.isDirectory()) return [{ kind: "folder" as const, ...file }];
+    if (entry.isFile() && path.extname(entry.name) === ".py")
+      return [{ kind: "file" as const, ...file }];
+    return [];
+  });
+  entries.sort(
+    (a, b) =>
+      b.kind.localeCompare(a.kind) || a.name.localeCompare(b.name, undefined, { numeric: true }),
+  );
+  const rootParent = path.dirname(root);
+  return {
+    directory: relative(folder),
+    ...(sourceDirectory === undefined ? {} : { sourceDirectory: root }),
+    parent: folder === root ? undefined : relative(path.dirname(folder)),
+    ...(folder === root && rootParent !== root ? { rootParent } : {}),
+    entries,
+  };
+}
+
+export async function readWorkflowSourceFile(cwd: string, name: string, sourceDirectory?: string) {
+  if (sourceDirectory === undefined) return { path: name, script: await readScript(cwd, name) };
+  const root = await workflowFolder(cwd, sourceDirectory);
+  const file = await projectFile(root, name, false, "the selected folder");
+  return { path: file, script: await readPythonFile(file) };
+}
+
 export async function readScript(cwd: string, name: string) {
-  const handle = await open(await projectFile(cwd, name, false), "r");
+  return readPythonFile(await projectFile(cwd, name, false));
+}
+
+async function readPythonFile(file: string) {
+  const handle = await open(file, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
   try {
-    const stat = await handle.stat();
-    if (!stat.isFile() || stat.size > sourceLimit)
+    const fileInfo = await handle.stat();
+    if (!fileInfo.isFile() || fileInfo.size > sourceLimit)
       throw new Error("Choose a Python file under 256 KB.");
     const script = await handle.readFile("utf8");
     if (!script.trim() || Buffer.byteLength(script) > sourceLimit)
@@ -86,8 +141,15 @@ export async function readScript(cwd: string, name: string) {
   }
 }
 
-export async function saveScript(cwd: string, name: string, source: string) {
-  const file = await projectFile(cwd, name, true);
+export async function saveScript(
+  cwd: string,
+  name: string,
+  source: string,
+  destinationDirectory?: string,
+) {
+  const root = await workflowFolder(cwd, destinationDirectory);
+  const location = destinationDirectory === undefined ? "this workspace" : "the selected folder";
+  const file = await projectFile(root, name, true, location);
   const temp = path.join(path.dirname(file), ".workflow-" + randomUUID());
   await writeFile(temp, source, { flag: "wx", mode: 0o600 });
   try {
@@ -95,6 +157,7 @@ export async function saveScript(cwd: string, name: string, source: string) {
   } finally {
     await rm(temp, { force: true });
   }
+  return destinationDirectory === undefined ? name : file;
 }
 
 interface Worker {
@@ -209,6 +272,7 @@ export class PythonWorkflow {
         history,
         args: this.args,
         workspaces: [parent.cwd],
+        shared_directory: run.sharedDirectory,
         conversation: parent.id,
         step: history.length,
       });
@@ -282,9 +346,14 @@ export class PythonWorkflow {
       member.status = "running";
       ctx.publish();
       const instruction = `Return the result with workflow_finish using this JSON Schema: ${JSON.stringify(schema)}. If the tool is unavailable, reply with just the JSON value.`;
+      const artifactInstruction = ctx.run.sharedDirectory
+        ? "Workflow shared directory: " +
+          ctx.run.sharedDirectory +
+          ". Exchange metadata with workflow_read_artifact and workflow_write_artifact. Edit project code in your workspace.\n\n"
+        : "";
       const reply = await ctx.turn(
         handle,
-        instruction + "\n\n" + input.prompt,
+        artifactInstruction + instruction + "\n\n" + input.prompt,
         member,
         () => call.submitted !== undefined,
       );

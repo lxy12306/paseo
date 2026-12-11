@@ -442,6 +442,8 @@ export interface PaseoAgentHandle {
    * Interrupts a running turn and returns the refreshed snapshot.
    */
   reload(options?: { requestId?: string }): Promise<PaseoAgentRefetchResult | null>;
+  /** Closes the provider runtime while retaining the conversation and its Paseo identity. */
+  closeSession(): Promise<void>;
   send(text: string, options?: PaseoAgentSendOptions): Promise<void>;
   respondToPermission(options: PaseoAgentRespondToPermissionOptions): Promise<void>;
   /**
@@ -1150,6 +1152,9 @@ function createAgentHandleFactory(
         const result = await daemonClient.fetchAgent({ agentId: id });
         current = result?.agent ?? null;
         return result;
+      },
+      closeSession: async () => {
+        await daemonClient.closeAgentSession(id);
       },
       send: async (text, options) => {
         await daemonClient.sendAgentMessage(id, text, options);

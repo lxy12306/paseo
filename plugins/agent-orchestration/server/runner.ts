@@ -1,12 +1,33 @@
 import { randomUUID } from "node:crypto";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { PaseoAgent, PaseoAgentHandle, PaseoApi } from "@getpaseo/client";
 import { execCommand } from "@getpaseo/plugin/server";
-import { PythonWorkflow, readScript, saveScript, scriptDigest } from "./workflow.js";
+import {
+  PythonWorkflow,
+  readScript,
+  readWorkflowSourceFile,
+  saveScript,
+  scriptDigest,
+  workflowFiles,
+} from "./workflow.js";
 import { workerConfig } from "./worker-config.js";
 import { LiveSwarm } from "./swarm.js";
-import type { Execution, WorkerConfig } from "./execution.js";
-import type { BoardPost, Member, Mode, Result, Run } from "../shared/contracts.js";
+import { StructuredWorkflow } from "./structured-workflow.js";
+import { WorkflowStore } from "./workflow-store.js";
+import { parseWorkflowSource, type ExecutionNode } from "../shared/workflow-definition.js";
+import { type Execution, type WorkerConfig, untilAbort } from "./execution.js";
+import type {
+  BoardPost,
+  Member,
+  Mode,
+  ReplaceWorkflowReview,
+  Result,
+  Run,
+  WorkflowOpenSource,
+} from "../shared/contracts.js";
 import {
   expandAssignments,
   planningPrompt,
@@ -32,6 +53,7 @@ interface State {
   stop?: Promise<void>;
   swarm?: LiveSwarm;
   workflow?: PythonWorkflow;
+  structured?: StructuredWorkflow;
   phase?: {
     work: Map<string, { member: Member; assignment: Assignment; handle?: PaseoAgentHandle }>;
     pending: Map<string, BoardPost[]>;
@@ -44,6 +66,266 @@ export class Orchestration {
   private stopping = false;
   private states = new Map<string, State>();
   private watchers = new Map<string, Set<(run: Run | null) => void>>();
+  private restoring?: Promise<void>;
+  private readonly store: WorkflowStore;
+
+  constructor(private readonly dataDirectory?: string) {
+    this.store = new WorkflowStore(
+      dataDirectory ?? mkdtempSync(join(tmpdir(), "paseo-workflows-")),
+    );
+  }
+
+  restore(paseo: PaseoApi) {
+    return (this.restoring ??= this.restoreSaved(paseo));
+  }
+
+  private async restoreSaved(paseo: PaseoApi) {
+    const latest = new Map(
+      (await this.store.records()).map((record) => [record.owner, record.run]),
+    );
+    await Promise.all(
+      [...latest].map(async ([id, run]) => {
+        if (this.states.has(id) || this.stopping) return;
+        const parent = (await paseo.agents.ref(id).refresh())?.agent;
+        if (!parent || this.states.has(id) || this.stopping) return;
+        const state: State = {
+          run,
+          parent,
+          paseo,
+          abort: new AbortController(),
+          active: new Map(),
+          isolated: new Set(),
+        };
+        this.states.set(id, state);
+        if (run.mode === "workflow" && run.status === "approval") {
+          state.workflow = new PythonWorkflow(this.execution(state), run.args);
+        } else if (run.status === "running" && run.definition && !parent.archivedAt) {
+          state.structured = new StructuredWorkflow(this.execution(state), this.store);
+          this.start(state, () => this.runStructured(state));
+        } else if (run.definition && (run.status === "failed" || run.status === "canceled")) {
+          state.structured = new StructuredWorkflow(this.execution(state), this.store);
+          await state.structured.stop().catch((error: unknown) => {
+            run.error = [run.error, errorText(error)].filter(Boolean).join("\n");
+          });
+          await state.structured.checkpoint();
+        } else if (run.status === "running") {
+          run.status = "failed";
+          run.error =
+            "The process was interrupted. Run the saved Python source again to start a new run.";
+          await this.store.save(id, run);
+        }
+        this.publish(state);
+      }),
+    );
+  }
+
+  private currentReview(agentId: string, runId: string, digest: string) {
+    const state = this.get(agentId, runId);
+    if (state.run.status !== "approval" || state.run.digest !== digest)
+      throw new Error("The workflow review has changed. Read the latest draft and try again.");
+    return state;
+  }
+
+  async revise(agentId: string, runId: string, digest: string, script: string, args?: Run["args"]) {
+    this.currentReview(agentId, runId, digest);
+    await this.propose(agentId, script, args, false);
+  }
+
+  async requestEdit(
+    agentId: string,
+    {
+      runId,
+      digest,
+      script,
+      instruction,
+    }: {
+      runId: string;
+      digest: string;
+      script?: string;
+      instruction: string;
+    },
+  ) {
+    const state = this.currentReview(agentId, runId, digest);
+    if (script !== undefined && script !== state.run.script)
+      await this.revise(agentId, runId, digest, script);
+    this.currentReview(agentId, runId, state.run.digest!);
+    await state.paseo.agents.ref(agentId).send(
+      `Edit the Paseo workflow draft for run ${runId}. Call workflow_get_draft to read the current source and base version first. Use workflow_propose with the returned base and the updated definition or Python. Preserve unrelated edits and keep this as a draft for user review. Do not approve or execute it.
+
+${instruction}`,
+      { activeTurnBehavior: "queue" },
+    );
+  }
+
+  workflowDraft(agentId: string) {
+    const run = this.states.get(agentId)?.run;
+    if (run?.mode !== "workflow" || !run.script || !run.digest)
+      throw new Error("No workflow source is available in this conversation.");
+    return {
+      base: { runId: run.id, digest: run.digest },
+      status: run.status,
+      task: run.request,
+      script: run.script,
+      definition: run.definition,
+      args: run.args,
+    };
+  }
+
+  async submitAgentWorkflow(
+    agentId: string,
+    input: {
+      task: string;
+      script: string;
+      args?: Run["args"];
+      base?: { runId: string; digest: string };
+    },
+    paseo: PaseoApi,
+  ) {
+    const current = this.inspect(agentId);
+    if (input.base) {
+      const { runId, digest } = input.base;
+      if (current?.mode !== "workflow" || current.id !== runId || current.digest !== digest)
+        throw new Error(
+          "The workflow draft changed. Call workflow_get_draft before proposing an edit.",
+        );
+      if (current.status === "approval")
+        return this.revise(agentId, runId, digest, input.script, input.args);
+      if (!["done", "failed", "canceled"].includes(current.status))
+        throw new Error("This workflow is executing. Edit its definition after it finishes.");
+      return this.launch(
+        agentId,
+        {
+          mode: "workflow",
+          request: current.request,
+          script: input.script,
+          args: input.args ?? current.args,
+          forceReview: true,
+        },
+        paseo,
+        true,
+      );
+    }
+    if (current?.mode === "workflow" && current.status === "planning")
+      return this.propose(agentId, input.script, input.args, false);
+    if (current?.mode === "workflow" && current.status === "approval")
+      throw new Error("Call workflow_get_draft and include its base to edit this workflow.");
+    return this.launch(
+      agentId,
+      {
+        mode: "workflow",
+        request: input.task,
+        script: input.script,
+        args: input.args,
+        forceReview: true,
+      },
+      paseo,
+      true,
+    );
+  }
+
+  async workflowFiles(
+    agentId: string,
+    directory: string,
+    paseo: PaseoApi,
+    sourceDirectory?: string,
+  ) {
+    const parent = (await paseo.agents.ref(agentId).refresh())?.agent;
+    if (!parent || parent.archivedAt) throw new Error("Open a workspace agent to browse files.");
+    return workflowFiles(parent.cwd, directory, sourceDirectory);
+  }
+
+  async workflowHistory(agentId: string) {
+    const records = await this.store.records();
+    return records
+      .filter(({ owner, run }) => owner === agentId && run.mode === "workflow" && run.script)
+      .slice(-20)
+      .toReversed()
+      .map(({ run }) => ({
+        runId: run.id,
+        request: run.request,
+        path: run.path,
+        status: run.status,
+        startedAt: run.startedAt,
+      }));
+  }
+
+  private async readWorkflow(agentId: string, source: WorkflowOpenSource, paseo: PaseoApi) {
+    if (source.kind === "history") {
+      const entry = await this.store.load(source.runId);
+      if (entry?.owner !== agentId || entry.run.mode !== "workflow" || !entry.run.script)
+        throw new Error("This workflow is unavailable in this conversation.");
+      const { request, script, path, args } = entry.run;
+      return { request, script, path, args };
+    }
+    const parent = (await paseo.agents.ref(agentId).refresh())?.agent;
+    if (!parent || parent.archivedAt) throw new Error("Open a workspace agent to browse files.");
+    const loaded = await readWorkflowSourceFile(parent.cwd, source.path, source.sourceDirectory);
+    return { request: "Open " + loaded.path, ...loaded };
+  }
+
+  async openWorkflow(
+    agentId: string,
+    source: WorkflowOpenSource,
+    review: ReplaceWorkflowReview | undefined,
+    paseo: PaseoApi,
+  ) {
+    await this.restore(paseo);
+    const selected = await this.readWorkflow(agentId, source, paseo);
+    const definition = parseWorkflowSource(selected.script);
+    if (definition && !this.dataDirectory)
+      throw new Error("Update the Paseo daemon to run structured workflows.");
+    let replacement: Pick<ReplaceWorkflowReview, "runId" | "digest"> | undefined;
+    if (review) {
+      const current = this.currentReview(agentId, review.runId, review.digest);
+      replacement = { runId: review.runId, digest: review.digest };
+      if (review.script !== undefined && review.script !== current.run.script) {
+        await this.revise(agentId, review.runId, review.digest, review.script);
+        replacement.digest = scriptDigest(review.script);
+      }
+    }
+    await this.launch(
+      agentId,
+      { mode: "workflow", ...selected, forceReview: true, replaceReview: replacement },
+      paseo,
+      true,
+    );
+  }
+
+  answer(agentId: string, runId: string, node: string, answer: string) {
+    const { structured } = this.get(agentId, runId);
+    if (!structured) throw new Error("This is not a structured workflow.");
+    return structured.answer(node, answer);
+  }
+
+  private artifactRun(agentId: string, runId?: string) {
+    const run =
+      runId === undefined
+        ? [...this.states.values()].find(
+            ({ run: candidate }) =>
+              candidate.mode === "workflow" &&
+              candidate.status === "running" &&
+              candidate.members.some((member) => member.agentId === agentId),
+          )?.run
+        : this.get(agentId, runId).run;
+    if (!run?.sharedDirectory) throw new Error("No shared directory is available for this run.");
+    return run.id;
+  }
+
+  agentProcessFile(agentId: string) {
+    return this.store.agentProcessFile(agentId);
+  }
+
+  artifacts(agentId: string, runId?: string) {
+    return this.store.list(this.artifactRun(agentId, runId));
+  }
+
+  readArtifact(agentId: string, name: string, runId?: string) {
+    return this.store.read(this.artifactRun(agentId, runId), name);
+  }
+
+  writeArtifact(agentId: string, name: string, content: string, runId?: string) {
+    return this.store.write(this.artifactRun(agentId, runId), name, content);
+  }
 
   observe(agentId: string, emit: (run: Run | null) => void, signal: AbortSignal) {
     if (signal.aborted) return;
@@ -61,20 +343,35 @@ export class Orchestration {
     emit(this.inspect(agentId));
   }
 
-  private async initialize(agentId: string, mode: Mode, request: string, paseo: PaseoApi) {
+  private async initialize(
+    agentId: string,
+    mode: Mode,
+    request: string,
+    paseo: PaseoApi,
+    replacement?: Pick<ReplaceWorkflowReview, "runId" | "digest">,
+  ) {
+    await this.restore(paseo);
     const previous = this.states.get(agentId);
     if (previous && !activeStatuses.has(previous.run.status)) {
       await previous.stop;
       await previous.job;
     }
-    this.assertAvailable(agentId);
+    this.assertAvailable(agentId, replacement);
     const parent = (await paseo.agents.ref(agentId).refresh())?.agent;
     if (!parent || parent.archivedAt || parent.providerUnavailable) {
       throw new Error("Open an available parent agent before starting orchestration.");
     }
-    this.assertAvailable(agentId);
+    this.assertAvailable(agentId, replacement);
     const state: State = {
-      run: { id: randomUUID(), mode, request, status: "planning", members: [], posts: [] },
+      run: {
+        id: randomUUID(),
+        startedAt: Date.now(),
+        mode,
+        request,
+        status: "planning",
+        members: [],
+        posts: [],
+      },
       parent,
       paseo,
       abort: new AbortController(),
@@ -110,11 +407,25 @@ export class Orchestration {
 
   async launch(
     agentId: string,
-    input: { mode: Mode; request: string; script?: string; args?: Run["args"] },
+    input: {
+      mode: Mode;
+      request: string;
+      script?: string;
+      args?: Run["args"];
+      forceReview?: true;
+      path?: string;
+      replaceReview?: Pick<ReplaceWorkflowReview, "runId" | "digest">;
+    },
     paseo: PaseoApi,
     fromAgent = false,
   ) {
-    const state = await this.initialize(agentId, input.mode, input.request, paseo);
+    const state = await this.initialize(
+      agentId,
+      input.mode,
+      input.request,
+      paseo,
+      input.replaceReview,
+    );
     const ctx = this.execution(state);
     const sendUserRequest = (text: string) =>
       paseo.agents.ref(agentId).send(text, { activeTurnBehavior: "steer" });
@@ -135,11 +446,13 @@ export class Orchestration {
         state.run.logs = [];
         state.run.phases = [];
         state.run.args = input.args;
+        state.run.path = input.path;
         state.workflow = new PythonWorkflow(ctx, input.args);
         const saved = /^(?:run\s+)?(?:"([^"]+\.py)"|'([^']+\.py)'|([^\s]+\.py))$/i.exec(
           input.request.trim(),
         );
-        if (input.script !== undefined) await this.propose(agentId, input.script);
+        if (input.script !== undefined)
+          await this.propose(agentId, input.script, undefined, !input.forceReview);
         else if (saved) {
           state.run.path = saved[1] ?? saved[2] ?? saved[3];
           await this.propose(agentId, await readScript(state.parent.cwd, state.run.path!));
@@ -147,7 +460,7 @@ export class Orchestration {
           await sendUserRequest(
             "[Paseo workflow " +
               state.run.id +
-              "] Write a Python workflow for this task and call workflow_propose with the full source. If the tool is unavailable, return the script in one fenced Python block. " +
+              '] Design a workflow for this task. Call workflow_propose with a structured definition unless the user requests free-form Python or needs a Python-only capability. The user will review and edit your draft before running it. If the tool is unavailable, return a single fenced Python block, using await workflow(r"""JSON definition""") for a structured draft. ' +
               workflowInstructions +
               "\n\n" +
               input.request,
@@ -166,12 +479,16 @@ export class Orchestration {
     }
   }
 
-  async propose(agentId: string, script: string, args?: Run["args"]) {
+  async propose(agentId: string, script: string, args?: Run["args"], autoApprove = true) {
     const state = this.states.get(agentId);
     if (!state?.workflow || !["planning", "approval"].includes(state.run.status))
       throw new Error("No workflow is awaiting a script.");
     if (!script.trim() || Buffer.byteLength(script) > 256000)
       throw new Error("Submit a Python script under 256 KB.");
+    const definition = parseWorkflowSource(script);
+    if (definition && !this.dataDirectory)
+      throw new Error("Update the Paseo daemon to run structured workflows.");
+    state.run.definition = definition;
     state.run.script = script;
     if (args) {
       state.run.args = args;
@@ -180,7 +497,9 @@ export class Orchestration {
     state.run.digest = scriptDigest(script);
     const digest = state.run.digest;
     state.run.status = "approval";
+    await this.store.save(agentId, state.run);
     this.publish(state);
+    if (!autoApprove) return;
     const key = "agent-orchestration/allow-" + digest;
     const workspace = state.parent.workspaceId
       ? state.paseo.workspaces.ref(state.parent.workspaceId)
@@ -192,13 +511,28 @@ export class Orchestration {
       await this.approve(agentId, state.run.id, digest);
   }
 
-  async save(agentId: string, runId: string, digest: string, path: string) {
+  async save(
+    agentId: string,
+    runId: string,
+    digest: string,
+    path: string,
+    destinationDirectory?: string,
+  ) {
     const state = this.get(agentId, runId);
     if (!state.run.script || state.run.digest !== digest)
       throw new Error("Review the current script before saving.");
-    await saveScript(state.parent.cwd, path, state.run.script);
-    if (state.run.digest === digest) state.run.path = path;
+    const savedPath = await saveScript(
+      state.parent.cwd,
+      path,
+      state.run.script,
+      destinationDirectory,
+    );
+    if (state.run.digest === digest) {
+      state.run.path = savedPath;
+      await this.store.save(agentId, state.run);
+    }
     this.publish(state);
+    return savedPath;
   }
 
   swarmFor(agentId: string, owner = false) {
@@ -214,14 +548,14 @@ export class Orchestration {
     );
   }
 
-  workflowResult(agentId: string, value: unknown) {
+  async workflowResult(agentId: string, value: unknown) {
     for (const state of this.states.values()) {
       if (
-        state.workflow &&
+        (state.workflow || state.structured) &&
         state.run.status === "running" &&
         state.run.members.some((m) => m.agentId === agentId)
       )
-        return state.workflow.finish(agentId, value);
+        return (state.structured ?? state.workflow!).finish(agentId, value);
     }
     throw new Error("No workflow turn is waiting for this agent.");
   }
@@ -275,7 +609,7 @@ export class Orchestration {
       .flatMap((item) => (item.type === "assistant_message" ? [item.text] : []))
       .join("\n");
     const source = readWorkflowSource(output);
-    if (source) await this.propose(agentId, source);
+    if (source) await this.propose(agentId, source, undefined, false);
     else {
       state.run.status = "failed";
       state.run.error =
@@ -291,6 +625,7 @@ export class Orchestration {
       parent: state.parent,
       signal: state.abort.signal,
       publish: () => this.publish(state),
+      ref: (id) => state.paseo.agents.ref(id),
       create: (title, config) => this.create(state, title, "worker", config),
       retire: async (worker) => {
         const id = worker.workspaceId;
@@ -360,9 +695,41 @@ export class Orchestration {
           throw new Error("The reviewed script is no longer waiting for approval.");
       }
       state.run.status = "running";
+      await this.store.save(agentId, state.run);
       this.publish(state);
+      if (state.run.definition) {
+        state.structured = new StructuredWorkflow(this.execution(state), this.store);
+        this.start(state, () => this.runStructured(state));
+        return;
+      }
       this.start(state, async () => {
-        await workflow.execute();
+        const directory: ExecutionNode = {
+          key: "shared-directory",
+          nodeId: "shared-directory",
+          kind: "shared-directory",
+          label: "Create shared directory",
+          status: "running",
+        };
+        state.run.execution = [directory];
+        this.publish(state);
+        try {
+          state.run.sharedDirectory = await this.store.createSharedDirectory(state.run.id);
+          directory.status = "done";
+          await this.store.save(agentId, state.run);
+          this.publish(state);
+          await workflow.execute();
+        } catch (error) {
+          if (!state.abort.signal.aborted) {
+            state.run.status = "failed";
+            state.run.error = errorText(error);
+            if (directory.status !== "done") {
+              directory.status = "failed";
+              directory.error = state.run.error;
+            }
+            await this.store.save(agentId, state.run);
+          }
+          throw error;
+        }
         state.abort.signal.throwIfAborted();
         state.run.summary = [
           ...state.run.logs!.map((entry) => entry.text),
@@ -374,6 +741,7 @@ export class Orchestration {
         );
         state.run.status = "done";
         this.publish(state);
+        await this.store.save(agentId, state.run);
       });
       return;
     }
@@ -427,7 +795,9 @@ export class Orchestration {
   async cancel(agentId: string, runId: string) {
     const state = this.get(agentId, runId);
     if (state.stop) return state.stop;
-    const retry = state.run.status === "canceled" && state.active.size > 0;
+    const retry =
+      state.run.status === "canceled" &&
+      (state.active.size > 0 || Boolean(state.structured && state.run.error));
     if (!retry && !activeStatuses.has(state.run.status)) return;
     state.abort.abort();
     state.run.status = "canceled";
@@ -442,7 +812,12 @@ export class Orchestration {
         member.status = "canceled";
       }
     }
-    state.stop = this.stopWorkers(state)
+    if (state.run.mode === "workflow") await this.store.save(agentId, state.run);
+    state.stop = (
+      state.structured
+        ? state.structured.stop().then(() => state.active.clear())
+        : this.stopWorkers(state)
+    )
       .catch((error: unknown) => {
         state.run.error = errorText(error);
         throw error;
@@ -455,10 +830,39 @@ export class Orchestration {
     await state.stop;
   }
 
+  private async runStructured(state: State) {
+    const workflow = state.structured!;
+    try {
+      await workflow.execute();
+      state.abort.signal.throwIfAborted();
+      state.run.summary = state.run.members
+        .map((member) => member.id + ": " + (member.result?.summary ?? member.status))
+        .join("\n");
+      state.run.status = "done";
+      await workflow.checkpoint();
+    } catch (error) {
+      if (state.abort.signal.aborted) return;
+      state.abort.abort();
+      state.run.status = "failed";
+      state.run.error = errorText(error);
+      await workflow
+        .stop()
+        .then(() => state.active.clear())
+        .catch((failure: unknown) => {
+          state.run.error += "\n" + errorText(failure);
+        });
+      await workflow.checkpoint();
+    }
+  }
+
   async dispose() {
     this.stopping = true;
     await Promise.allSettled(
-      [...this.states.values()].map(({ parent, run }) => this.cancel(parent.id, run.id)),
+      [...this.states.values()].map((state) => {
+        if (!state.structured) return this.cancel(state.parent.id, state.run.id);
+        state.abort.abort();
+        return state.job;
+      }),
     );
   }
 
@@ -598,6 +1002,12 @@ export class Orchestration {
         "agent-orchestration/mode": run.mode,
         "agent-orchestration/run": run.id,
         "agent-orchestration/role": role,
+        ...(config?.structured
+          ? {
+              "agent-orchestration/structured": "true",
+              "agent-orchestration/access": config.readOnly ? "read-only" : "write",
+            }
+          : {}),
       },
     };
     let space = parent.workspaceId ? paseo.workspaces.ref(parent.workspaceId) : undefined;
@@ -643,7 +1053,7 @@ export class Orchestration {
   private async turn(
     state: State,
     agent: PaseoAgentHandle,
-    prompt: string,
+    prompt: string | null,
     member?: Member,
     hasSubmittedResult?: () => boolean,
   ) {
@@ -652,7 +1062,12 @@ export class Orchestration {
     state.active.set(agent.id, agent);
     try {
       const deadline = Date.now() + turnTimeout;
-      let response = await untilAbort(agent.run(prompt, { timeoutMs: turnTimeout }), signal);
+      let response = await untilAbort(
+        prompt === null
+          ? agent.waitForFinish(turnTimeout)
+          : agent.run(prompt, { timeoutMs: turnTimeout }),
+        signal,
+      );
       while (response.status === "permission") {
         if (member) member.status = "permission";
         this.publish(state);
@@ -714,8 +1129,15 @@ export class Orchestration {
       throw new Error(`Paseo could not stop an active worker: ${errorText(failed.reason)}`);
   }
 
-  private assertAvailable(agentId: string) {
+  private assertAvailable(
+    agentId: string,
+    replacement?: Pick<ReplaceWorkflowReview, "runId" | "digest">,
+  ) {
     if (this.stopping) throw new Error("The orchestration plugin is shutting down.");
+    if (replacement) {
+      this.currentReview(agentId, replacement.runId, replacement.digest);
+      return;
+    }
     const prior = this.states.get(agentId);
     if (
       prior &&
@@ -755,29 +1177,22 @@ export class Orchestration {
   }
 }
 
-export const workflowInstructions =
-  "The approved script runs in the project directory in a separate Python process. Use top-level await, phase(name), log(*values), await parallel(items, fn), await pipeline(items, fn), args, WORKSPACES, CONVERSATION_ID, STEP_INDEX or await trajectory(). Use await agent(prompt, schema, role=...) once or keep a = agent(role=...) and call await a(prompt, schema) across turns. Each schema is JSON Schema. Worker options are model (a model ID from this Paseo provider), workspace ('inherit', 'branch' or 'share') and type_name ('self', 'research', or a configured Paseo agent profile ID or name). Print or log final results. Ask the user to approve the displayed script.";
+export const workflowInstructions = [
+  "For an editable canvas, submit definition={version:1,nodes:[...]}. Base fields for every node are kind, id (unique ASCII letters/digits/underscore/hyphen) and label.",
+  "The shared directory is created automatically before all nodes. Do not add a directory node.",
+  'create-agent adds access ("write" or "read-only") and optional provider, profile, model, thinking. Pick provider or profile, and omit overrides you do not need.',
+  "agent-turn adds agent (the ID of an earlier create-agent node), prompt, and optional inputs and outputs arrays of relative artifact paths.",
+  "user-input adds question and output. parallel adds branches (an array of ordered node arrays).",
+  "condition adds condition={file,key?,equals}, whenTrue and otherwise (ordered node arrays).",
+  "loop adds maxIterations, until={file,key?,equals}, body and onLimit (ordered node arrays).",
+  "Tell Agents to use the workflow artifact tools for declared handoffs and work in their Workspace for code changes.",
+  "To edit existing work, first call workflow_get_draft and include the returned base object. Preserve node IDs and unaffected settings.",
+  "Use script for free-form Python when requested or required.",
+  "The approved script runs in the project directory in a separate Python process. Use top-level await, phase(name), log(*values), await parallel(items, fn), await pipeline(items, fn), args, WORKSPACES, CONVERSATION_ID, STEP_INDEX or await trajectory(). Use await agent(prompt, schema, role=...) once or keep a = agent(role=...) and call await a(prompt, schema) across turns. Each schema is JSON Schema. Worker options are model (a model ID from this Paseo provider), workspace ('inherit', 'branch' or 'share') and type_name ('self', 'research', or a configured Paseo agent profile ID or name). Print or log final results. Ask the user to review the displayed draft.",
+].join(" ");
 
 function errorText(error: unknown) {
   return (error instanceof Error ? error.message : String(error)).slice(0, 1200);
-}
-
-function untilAbort<T>(pending: Promise<T>, signal: AbortSignal) {
-  return new Promise<T>((resolve, reject) => {
-    const abort = () => reject(signal.reason);
-    signal.addEventListener("abort", abort, { once: true });
-    if (signal.aborted) abort();
-    void pending.then(
-      (value) => {
-        signal.removeEventListener("abort", abort);
-        return resolve(value);
-      },
-      (error: unknown) => {
-        signal.removeEventListener("abort", abort);
-        return reject(error);
-      },
-    );
-  });
 }
 
 async function waitForPermission(agent: PaseoAgentHandle, signal: AbortSignal, deadline: number) {

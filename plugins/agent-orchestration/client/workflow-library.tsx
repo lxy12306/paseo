@@ -1,0 +1,418 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { Pressable, StyleSheet, Text, View } from "react-native";
+import { useRpc, type PluginAgentPanelProps } from "@getpaseo/plugin/client";
+import { TextInput } from "@getpaseo/plugin/client/ui";
+import { z } from "zod";
+import {
+  listWorkflowFiles,
+  listWorkflowHistory,
+  openWorkflow,
+  type ReplaceWorkflowReview,
+  type WorkflowOpenSource,
+} from "../shared/contracts.js";
+
+type Colors = PluginAgentPanelProps["theme"]["colors"];
+type Styles = ReturnType<typeof makeStyles>;
+type Files = z.infer<typeof listWorkflowFiles.output>;
+type History = z.infer<typeof listWorkflowHistory.output>;
+
+interface LibraryProps {
+  agentId: string;
+  colors: Colors;
+  disabled?: boolean;
+  review?: ReplaceWorkflowReview;
+}
+
+export function WorkflowLibrary({ agentId, colors, disabled, review }: LibraryProps) {
+  const [expanded, setExpanded] = useState(false);
+  const styles = useMemo(() => makeStyles(colors), [colors]);
+  const toggle = useCallback(() => setExpanded((current) => !current), []);
+  const close = useCallback(() => setExpanded(false), []);
+
+  return (
+    <View style={styles.section}>
+      <View style={styles.row}>
+        <LibraryButton
+          styles={styles}
+          label={expanded ? "Close workflow browser" : "Open workflow"}
+          disabled={disabled && !expanded}
+          action={toggle}
+        />
+      </View>
+      {expanded && (
+        <Browser
+          agentId={agentId}
+          styles={styles}
+          disabled={disabled}
+          review={review}
+          close={close}
+        />
+      )}
+    </View>
+  );
+}
+
+function Browser({
+  agentId,
+  styles,
+  disabled,
+  review,
+  close,
+}: Omit<LibraryProps, "colors"> & {
+  styles: Styles;
+  close(): void;
+}) {
+  const filesRpc = useRpc(listWorkflowFiles);
+  const historyRpc = useRpc(listWorkflowHistory);
+  const openRpc = useRpc(openWorkflow);
+  const [tab, setTab] = useState<"files" | "recent">("files");
+  const [directory, setDirectory] = useState("");
+  const [sourceDirectory, setSourceDirectory] = useState<string>();
+  const [folder, setFolder] = useState("");
+  const [files, setFiles] = useState<Files>();
+  const [history, setHistory] = useState<History>();
+  const [manual, setManual] = useState("");
+  const [opening, setOpening] = useState(false);
+  const [error, setError] = useState("");
+  const showFiles = useCallback(() => setTab("files"), []);
+  const showRecent = useCallback(() => setTab("recent"), []);
+
+  useEffect(() => {
+    if (tab !== "files") return;
+    let current = true;
+    setError("");
+    setFiles(undefined);
+    void filesRpc({ agentId, directory, sourceDirectory })
+      .then((result) => (current ? setFiles(result) : undefined))
+      .catch((failure: unknown) => {
+        if (current) setError(failure instanceof Error ? failure.message : String(failure));
+      });
+    return () => {
+      current = false;
+    };
+  }, [agentId, directory, filesRpc, sourceDirectory, tab]);
+
+  useEffect(() => {
+    if (tab !== "recent") return;
+    let current = true;
+    setError("");
+    setHistory(undefined);
+    void historyRpc({ agentId })
+      .then((result) => (current ? setHistory(result) : undefined))
+      .catch((failure: unknown) => {
+        if (current) setError(failure instanceof Error ? failure.message : String(failure));
+      });
+    return () => {
+      current = false;
+    };
+  }, [agentId, historyRpc, tab]);
+
+  const open = useCallback(
+    (source: WorkflowOpenSource) => {
+      setOpening(true);
+      setError("");
+      void openRpc({ agentId, source, review })
+        .then(close)
+        .catch((failure: unknown) => {
+          setError(failure instanceof Error ? failure.message : String(failure));
+        })
+        .finally(() => setOpening(false));
+    },
+    [agentId, close, openRpc, review],
+  );
+  const canonicalRoot = files?.sourceDirectory ?? sourceDirectory;
+  const openFile = useCallback(
+    (path: string) => open({ kind: "file", path, sourceDirectory: canonicalRoot }),
+    [canonicalRoot, open],
+  );
+  const openRecent = useCallback((runId: string) => open({ kind: "history", runId }), [open]);
+  const openManual = useCallback(() => openFile(manual.trim()), [manual, openFile]);
+  const browse = useCallback((nextFolder?: string) => {
+    setSourceDirectory(nextFolder);
+    setFolder(nextFolder ?? "");
+    setDirectory("");
+    setManual("");
+  }, []);
+  const browseFolder = useCallback(() => browse(folder.trim()), [browse, folder]);
+  const browseWorkspace = useCallback(() => browse(), [browse]);
+  const moveUp = useCallback(() => {
+    if (files?.parent !== undefined) setDirectory(files.parent);
+    else if (files?.rootParent) browse(files.rootParent);
+  }, [browse, files]);
+  const currentFolder = [canonicalRoot ?? "Workspace", files?.directory]
+    .filter(Boolean)
+    .join(" / ");
+  const blocked = disabled || opening;
+
+  return (
+    <View style={styles.card}>
+      <View style={styles.row}>
+        <LibraryButton
+          styles={styles}
+          label="Workflow files"
+          selected={tab === "files"}
+          action={showFiles}
+        />
+        <LibraryButton
+          styles={styles}
+          label="Recent workflows"
+          selected={tab === "recent"}
+          action={showRecent}
+        />
+      </View>
+      {tab === "files" ? (
+        <>
+          <View style={styles.row}>
+            <TextInput
+              accessibilityLabel="Folder on Paseo host"
+              placeholder="Folder on Paseo host"
+              placeholderTextColor={styles.muted.color}
+              style={styles.input}
+              value={folder}
+              onChangeText={setFolder}
+              autoCapitalize="none"
+              autoCorrect={false}
+            />
+            <LibraryButton
+              styles={styles}
+              label="Browse folder"
+              disabled={opening || !folder.trim()}
+              action={browseFolder}
+            />
+            {sourceDirectory && (
+              <LibraryButton
+                styles={styles}
+                label="Use workspace"
+                disabled={opening}
+                action={browseWorkspace}
+              />
+            )}
+          </View>
+          <View style={styles.row}>
+            {(files?.parent !== undefined || files?.rootParent) && (
+              <LibraryButton
+                styles={styles}
+                label="Parent folder"
+                disabled={opening}
+                action={moveUp}
+              />
+            )}
+            <Text selectable style={styles.muted}>
+              {currentFolder}
+            </Text>
+          </View>
+          <FileEntries
+            styles={styles}
+            files={files}
+            disabled={blocked}
+            loadFolder={setDirectory}
+            openFile={openFile}
+          />
+          <View style={styles.row}>
+            <TextInput
+              accessibilityLabel="Workflow file path"
+              placeholder="Workflow path within folder"
+              placeholderTextColor={styles.muted.color}
+              style={styles.input}
+              value={manual}
+              onChangeText={setManual}
+              autoCapitalize="none"
+              autoCorrect={false}
+            />
+            <LibraryButton
+              styles={styles}
+              label="Open file"
+              disabled={blocked || !manual.trim()}
+              action={openManual}
+            />
+          </View>
+        </>
+      ) : (
+        <HistoryEntries
+          styles={styles}
+          history={history}
+          disabled={blocked}
+          currentRunId={review?.runId}
+          openRecent={openRecent}
+        />
+      )}
+      {opening && (
+        <Text accessibilityLiveRegion="polite" style={styles.muted}>
+          Opening workflow…
+        </Text>
+      )}
+      {Boolean(error) && (
+        <Text accessibilityRole="alert" style={styles.error}>
+          {error}
+        </Text>
+      )}
+    </View>
+  );
+}
+
+function FileEntries({
+  styles,
+  files,
+  disabled,
+  loadFolder,
+  openFile,
+}: {
+  styles: Styles;
+  files?: Files;
+  disabled?: boolean;
+  loadFolder(path: string): void;
+  openFile(path: string): void;
+}) {
+  if (!files) return null;
+  if (files.entries.length === 0)
+    return <Text style={styles.muted}>No folders or Python files</Text>;
+  return (
+    <View style={styles.entries}>
+      {files.entries.map(({ kind, name, path }) => (
+        <LibraryRow
+          key={path}
+          styles={styles}
+          title={kind === "folder" ? name + "/" : name}
+          value={path}
+          disabled={disabled}
+          select={kind === "folder" ? loadFolder : openFile}
+        />
+      ))}
+    </View>
+  );
+}
+
+function HistoryEntries({
+  styles,
+  history,
+  disabled,
+  currentRunId,
+  openRecent,
+}: {
+  styles: Styles;
+  history?: History;
+  disabled?: boolean;
+  currentRunId?: string;
+  openRecent(runId: string): void;
+}) {
+  if (!history) return null;
+  const previous = history.workflows.filter(({ runId }) => runId !== currentRunId);
+  if (previous.length === 0) return <Text style={styles.muted}>No previous workflows</Text>;
+  return (
+    <View style={styles.entries}>
+      {previous.map(({ runId, request, path, startedAt, status }) => (
+        <LibraryRow
+          key={runId}
+          styles={styles}
+          title={path ?? request}
+          value={runId}
+          detail={[status, startedAt && new Date(startedAt).toLocaleString()]
+            .filter(Boolean)
+            .join(" · ")}
+          disabled={disabled}
+          select={openRecent}
+        />
+      ))}
+    </View>
+  );
+}
+
+function LibraryRow({
+  styles,
+  title,
+  value,
+  detail,
+  disabled,
+  select,
+}: {
+  styles: Styles;
+  title: string;
+  value: string;
+  detail?: string;
+  disabled?: boolean;
+  select(value: string): void;
+}) {
+  const press = useCallback(() => select(value), [select, value]);
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={title}
+      disabled={disabled}
+      onPress={press}
+      style={styles.entry}
+    >
+      <Text numberOfLines={1} style={styles.text}>
+        {title}
+      </Text>
+      {detail && <Text style={styles.muted}>{detail}</Text>}
+    </Pressable>
+  );
+}
+
+function LibraryButton({
+  styles,
+  label,
+  selected,
+  disabled,
+  action,
+}: {
+  styles: Styles;
+  label: string;
+  selected?: boolean;
+  disabled?: boolean;
+  action(): void;
+}) {
+  const surface = useMemo(
+    () => [styles.button, selected && styles.selected, disabled && styles.disabled],
+    [styles, selected, disabled],
+  );
+  return (
+    <Pressable accessibilityRole="button" disabled={disabled} onPress={action} style={surface}>
+      <Text style={styles.text}>{label}</Text>
+    </Pressable>
+  );
+}
+
+function makeStyles(colors: Colors) {
+  return StyleSheet.create({
+    section: { gap: 8 },
+    card: {
+      gap: 10,
+      borderWidth: 1,
+      borderColor: colors.border,
+      borderRadius: 8,
+      padding: 10,
+      backgroundColor: colors.surface1,
+    },
+    row: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 },
+    entries: { gap: 4 },
+    entry: {
+      borderColor: colors.border,
+      backgroundColor: colors.surface0,
+      borderBottomWidth: 1,
+      padding: 8,
+      gap: 2,
+    },
+    button: {
+      borderWidth: 1,
+      borderColor: colors.border,
+      borderRadius: 6,
+      padding: 8,
+      backgroundColor: colors.surface2,
+    },
+    selected: { borderColor: colors.accent },
+    disabled: { opacity: 0.5 },
+    text: { color: colors.foreground },
+    muted: { color: colors.foregroundMuted },
+    error: { color: colors.statusDanger },
+    input: {
+      flexGrow: 1,
+      minWidth: 140,
+      borderWidth: 1,
+      borderColor: colors.border,
+      borderRadius: 6,
+      padding: 8,
+      color: colors.foreground,
+    },
+  });
+}

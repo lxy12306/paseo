@@ -23,7 +23,7 @@ export default function contribute(client: PluginClientContext) {
         name,
         description: name.endsWith("swarm")
           ? "Coordinate a live team of agents"
-          : "Generate or reuse a Python workflow",
+          : "Draft an editable workflow or load a Python file",
         argumentHint: "<task>",
         context: "agent",
         async onSubmit({ agent, args, openPanel, rpc }) {

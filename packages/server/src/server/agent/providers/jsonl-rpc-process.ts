@@ -1,3 +1,4 @@
+import { readFile, rm, writeFile } from "node:fs/promises";
 import { type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
 import type { Logger } from "pino";
 
@@ -53,6 +54,7 @@ export interface JsonlRpcProcessOptions {
   logger: Logger;
   diagnosticName?: string;
   defaultRequestTimeoutMs?: number;
+  processFile?: string;
   spawn?: (launch: JsonlRpcLaunch) => ChildProcessWithoutNullStreams;
 }
 
@@ -64,9 +66,13 @@ function assertChildWithPipes(
   }
 }
 
-function spawnJsonlRpcProcess(launch: JsonlRpcLaunch): ChildProcessWithoutNullStreams {
+function spawnJsonlRpcProcess(
+  launch: JsonlRpcLaunch,
+  detached: boolean,
+): ChildProcessWithoutNullStreams {
   const child = spawnProcess(launch.command, launch.args, {
     wrap: launch.wrap,
+    detached,
     cwd: launch.cwd,
     envOverlay: launch.env,
     stdio: ["pipe", "pipe", "pipe"],
@@ -75,9 +81,19 @@ function spawnJsonlRpcProcess(launch: JsonlRpcLaunch): ChildProcessWithoutNullSt
   return child;
 }
 
+async function readProcessRecord(file: string) {
+  try {
+    return await readFile(file, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return undefined;
+  }
+}
+
 export class JsonlRpcProcess {
   private readonly child: ChildProcessWithoutNullStreams;
   private readonly diagnosticName: string;
+  private readonly processFile?: string;
   private readonly pending = new Map<string, PendingRequest>();
   private readonly messageSubscribers = new Set<(message: Record<string, unknown>) => void>();
   private readonly exitSubscribers = new Set<(exit: JsonlRpcExit) => void>();
@@ -108,7 +124,10 @@ export class JsonlRpcProcess {
         );
       },
     });
-    this.child = (options.spawn ?? spawnJsonlRpcProcess)(options.launch);
+    this.processFile = options.processFile;
+    this.child = options.spawn
+      ? options.spawn(options.launch)
+      : spawnJsonlRpcProcess(options.launch, this.processFile !== undefined);
     this.child.stdout.on("data", (chunk) => {
       this.handleStdoutChunk(chunk);
     });
@@ -137,6 +156,36 @@ export class JsonlRpcProcess {
       }
       this.failAll(error);
     });
+  }
+
+  static async start(options: JsonlRpcProcessOptions) {
+    const processFile =
+      options.spawn || process.platform === "win32"
+        ? undefined
+        : options.launch.env?.PASEO_WORKFLOW_PROCESS_FILE;
+    if (!processFile) return new JsonlRpcProcess(options);
+
+    const recorded = await readProcessRecord(processFile);
+    if (recorded) {
+      const pid = Number(recorded);
+      if (!Number.isSafeInteger(pid) || pid <= 1)
+        throw new Error("Invalid workflow process record.");
+      try {
+        process.kill(-pid, 0);
+        throw new Error("The preceding Workflow Agent process group is still active.");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+      }
+    }
+
+    const rpc = new JsonlRpcProcess({ ...options, processFile });
+    try {
+      if (rpc.child.pid) await writeFile(processFile, String(rpc.child.pid), { mode: 0o600 });
+    } catch (error) {
+      await rpc.close().catch(() => undefined);
+      throw error;
+    }
+    return rpc;
   }
 
   onMessage(callback: (message: Record<string, unknown>) => void): () => void {
@@ -238,19 +287,29 @@ export class JsonlRpcProcess {
   }
 
   async close(error = new Error(`${this.diagnosticName} process is closed`)): Promise<void> {
-    if (this.disposed) return;
+    if (this.closing) return this.closing;
+    if (this.disposed && !this.processFile) return;
     this.failAll(error);
-    this.closing = this.terminate();
-    await this.closing;
+    const closing = this.terminate();
+    this.closing = closing;
+    try {
+      await closing;
+    } catch (failure) {
+      if (this.closing === closing) this.closing = null;
+      throw failure;
+    }
   }
 
   private async terminate(): Promise<void> {
-    try {
-      this.child.stdin.end();
-    } catch {
-      // Ignore cleanup races.
+    if (!this.processFile) {
+      try {
+        this.child.stdin.end();
+      } catch {
+        // Ignore cleanup races.
+      }
     }
     const result = await terminateWithTreeKill(this.child, {
+      ownsProcessGroup: this.processFile !== undefined,
       gracefulTimeoutMs: GRACEFUL_SHUTDOWN_TIMEOUT_MS,
       forceTimeoutMs: FORCE_SHUTDOWN_TIMEOUT_MS,
       onForceSignal: () => {
@@ -261,10 +320,16 @@ export class JsonlRpcProcess {
       },
     });
     if (result === "kill-timeout") {
+      if (this.processFile) throw new Error("Could not stop the Workflow Agent process group.");
       this.options.logger.warn(
         { timeoutMs: FORCE_SHUTDOWN_TIMEOUT_MS },
         `${this.diagnosticName} process did not report exit after SIGKILL`,
       );
+    } else if (
+      this.processFile &&
+      (await readProcessRecord(this.processFile)) === String(this.child.pid)
+    ) {
+      await rm(this.processFile, { force: true });
     }
   }
 

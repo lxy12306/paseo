@@ -7,6 +7,9 @@ import {
   inspect,
   launch,
   observeRun,
+  listWorkflowFiles,
+  listWorkflowHistory,
+  openWorkflow,
   prepare,
   sendPost,
   type Run,
@@ -24,7 +27,7 @@ import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import { EventEmitter, once } from "node:events";
 import { resolveDaemonVersion } from "../daemon-version.js";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, expect, test } from "vitest";
@@ -714,6 +717,204 @@ async function setupOrchestration(options: Parameters<typeof createTestAgentClie
     throw error;
   }
 }
+
+test("opens saved workflows for review and keeps the previous edited draft in history", async () => {
+  const h = await setupOrchestration();
+  try {
+    const script =
+      'from pathlib import Path\np = Path("executions.txt")\np.write_text((p.read_text() if p.exists() else "") + "once")';
+    const dir = path.join(h.daemon.staticDir, "Workflows");
+    await mkdir(dir);
+    await writeFile(path.join(dir, "Saved review.py"), script);
+    await writeFile(path.join(dir, "notes.txt"), "not a workflow");
+
+    const root = listWorkflowFiles.output.parse(await h.call(listWorkflowFiles.name, {}));
+    expect(root.entries).toContainEqual({ kind: "folder", name: "Workflows", path: "Workflows" });
+    const subfolder = listWorkflowFiles.output.parse(
+      await h.call(listWorkflowFiles.name, { directory: "Workflows" }),
+    );
+    expect(subfolder).toEqual({
+      directory: "Workflows",
+      parent: "",
+      entries: [{ kind: "file", name: "Saved review.py", path: "Workflows/Saved review.py" }],
+    });
+    await expect(h.call(listWorkflowFiles.name, { directory: ".." })).rejects.toThrow(
+      "inside this workspace",
+    );
+
+    const source = { kind: "file", path: "Workflows/Saved review.py" };
+    await h.call(openWorkflow.name, { source });
+    await expect
+      .poll(() => h.current())
+      .toMatchObject({
+        path: source.path,
+        script,
+        status: "approval",
+      });
+    const first = h.current()!;
+    await h.call(approve.name, { runId: first.id, digest: first.digest, remember: "conversation" });
+    await expect.poll(() => h.current()?.status).toBe("done");
+
+    // Opening a file explicitly means reviewing it, even when its exact bytes were remembered.
+    await h.call(openWorkflow.name, { source });
+    await expect.poll(() => h.current()).toMatchObject({ script, status: "approval" });
+    const second = h.current()!;
+    expect(second.id).not.toBe(first.id);
+    expect(await readFile(path.join(h.daemon.staticDir, "executions.txt"), "utf8")).toBe("once");
+
+    const history = { kind: "history", runId: first.id };
+    const edited = script + '\nprint("unsaved editor change")';
+    await expect(
+      h.call(openWorkflow.name, {
+        source: history,
+        review: { runId: second.id, digest: "stale", script: edited },
+      }),
+    ).rejects.toThrow("review has changed");
+    await h.call(openWorkflow.name, {
+      source: history,
+      review: { runId: second.id, digest: second.digest, script: edited },
+    });
+    await expect.poll(() => h.current()?.id).not.toBe(second.id);
+    expect(h.current()).toMatchObject({ script, status: "approval" });
+    const opened = h.current()!;
+    const recent = listWorkflowHistory.output.parse(await h.call(listWorkflowHistory.name, {}));
+    expect(recent.workflows).toContainEqual(
+      expect.objectContaining({ runId: second.id, status: "approval" }),
+    );
+    await h.call(openWorkflow.name, {
+      source: { kind: "history", runId: second.id },
+      review: { runId: opened.id, digest: opened.digest },
+    });
+    await expect.poll(() => h.current()).toMatchObject({ script: edited, status: "approval" });
+    expect(await readFile(path.join(dir, "Saved review.py"), "utf8")).toBe(script);
+    expect(await readFile(path.join(h.daemon.staticDir, "executions.txt"), "utf8")).toBe("once");
+  } finally {
+    await h.close();
+  }
+});
+
+test("opens a workflow from a selected directory and executes in the original workspace", async () => {
+  const h = await setupOrchestration();
+  const root = await mkdtemp(path.join(tmpdir(), "paseo-external-workflows-"));
+  roots.push(root);
+  try {
+    const library = path.join(root, "Workflow library");
+    await mkdir(path.join(library, "Nested"), { recursive: true });
+    const externalPath = path.join(library, "Nested", "Plan.py");
+    const script = 'from pathlib import Path\nPath("workflow-cwd.txt").write_text(str(Path.cwd()))';
+    await writeFile(externalPath, script);
+    await writeFile(path.join(root, "Outside.py"), 'print("outside the selection")');
+    await symlink(path.join(root, "Outside.py"), path.join(library, "Link.py"));
+    const canonicalLibrary = await realpath(library);
+    const canonicalWorkspace = await realpath(h.daemon.staticDir);
+
+    const workspace = listWorkflowFiles.output.parse(await h.call(listWorkflowFiles.name, {}));
+    expect(workspace.rootParent).toBe(path.dirname(canonicalWorkspace));
+    const selected = listWorkflowFiles.output.parse(
+      await h.call(listWorkflowFiles.name, {
+        sourceDirectory: library,
+      }),
+    );
+    expect(selected).toMatchObject({
+      sourceDirectory: canonicalLibrary,
+      rootParent: path.dirname(canonicalLibrary),
+      entries: [{ kind: "folder", name: "Nested", path: "Nested" }],
+    });
+    const nested = listWorkflowFiles.output.parse(
+      await h.call(listWorkflowFiles.name, {
+        directory: "Nested",
+        sourceDirectory: library,
+      }),
+    );
+    expect(nested).toMatchObject({
+      directory: "Nested",
+      parent: "",
+      entries: [{ kind: "file", name: "Plan.py", path: "Nested/Plan.py" }],
+    });
+
+    await expect(
+      h.call(openWorkflow.name, {
+        source: { kind: "file", path: externalPath },
+      }),
+    ).rejects.toThrow("inside this workspace");
+    await expect(
+      h.call(openWorkflow.name, {
+        source: { kind: "file", path: "Link.py", sourceDirectory: library },
+      }),
+    ).rejects.toThrow("inside the selected folder");
+
+    await h.call(openWorkflow.name, {
+      source: { kind: "file", path: "Nested/Plan.py", sourceDirectory: library },
+    });
+    await expect
+      .poll(() => h.current())
+      .toMatchObject({
+        path: await realpath(externalPath),
+        script,
+        status: "approval",
+      });
+    const opened = h.current()!;
+    expect(opened.sharedDirectory).toBeUndefined();
+    await h.call(approve.name, { runId: opened.id, digest: opened.digest });
+    await expect.poll(() => h.current()?.status).toBe("done");
+    expect(await readFile(path.join(h.daemon.staticDir, "workflow-cwd.txt"), "utf8")).toBe(
+      canonicalWorkspace,
+    );
+  } finally {
+    await h.close();
+  }
+});
+
+test("AI draft edits use a base revision and preserve a newer manual change", async () => {
+  const h = await setupOrchestration();
+  try {
+    const definition = {
+      version: 1,
+      nodes: [
+        {
+          id: "wait",
+          kind: "user-input",
+          question: "Ready?",
+          label: "Original",
+          output: "answer.txt",
+        },
+      ],
+    };
+    const proposal = await h.tool(h.agentId, "workflow_propose", { task: "Approval", definition });
+    expect(proposal.isError).not.toBe(true);
+    await expect.poll(() => h.current()?.status).toBe("approval");
+    const first = h.current()!;
+    const read = await h.tool(h.agentId, "workflow_get_draft", {});
+    const content =
+      Array.isArray(read.content) && read.content.find((item) => item.type === "text");
+    expect(content).toBeTruthy();
+    if (!content || content.type !== "text") throw new Error("No workflow draft returned.");
+    const { base, script } = JSON.parse(content.text);
+    expect(base).toEqual({ runId: first.id, digest: first.digest });
+
+    await h.call("orchestration.workflow.revise", {
+      runId: first.id,
+      digest: first.digest,
+      script: script.replace("Original", "Manual"),
+    });
+    const stale = await h.tool(h.agentId, "workflow_propose", {
+      task: "Apply AI edit",
+      definition,
+      base,
+    });
+    expect(stale.isError).toBe(true);
+    expect(
+      await h.tool(h.agentId, "workflow_propose", {
+        task: "Apply AI edit",
+        definition,
+      }),
+    ).toMatchObject({ isError: true });
+    await expect.poll(() => h.current()?.definition?.nodes[0]?.label).toBe("Manual");
+    expect(h.current()?.status).toBe("approval");
+  } finally {
+    await h.close();
+  }
+});
 
 test("a workflow accepts a submitted result when the worker ends without a text reply", async () => {
   const release = Promise.withResolvers<void>();

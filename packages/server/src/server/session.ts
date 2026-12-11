@@ -3282,6 +3282,8 @@ export class Session {
     switch (msg.type) {
       case "agent.detach.request":
         return this.handleDetachAgentRequest(msg.agentId, msg.requestId);
+      case "agent.session.close.request":
+        return this.handleAgentSessionClose(msg);
       default:
         return undefined;
     }
@@ -5412,6 +5414,19 @@ export class Session {
         },
       });
     }
+  }
+
+  private async handleAgentSessionClose(
+    msg: Extract<SessionInboundMessage, { type: "agent.session.close.request" }>,
+  ) {
+    const { agentId, requestId } = msg;
+    let error: string | null = null;
+    try {
+      await closeAgentCommand({ agentManager: this.agentManager }, agentId);
+    } catch (cause) {
+      error = getErrorMessage(cause);
+    }
+    this.emit({ type: "agent.session.close.response", payload: { agentId, requestId, error } });
   }
 
   private async handleRefreshAgentRequest(

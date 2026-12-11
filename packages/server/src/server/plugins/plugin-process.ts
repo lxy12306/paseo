@@ -1,3 +1,4 @@
+import { join } from "node:path";
 import { PluginAgentTools } from "./agent-tools.js";
 import { PluginHookHandlers } from "./lifecycle/index.js";
 import { evaluateBundle } from "./bundle-evaluator.js";
@@ -597,7 +598,12 @@ export function createPluginWorker(options: {
           send({ type: "settings.changed", settingsId }),
         )
       : null;
+    const startup: Array<(api: PaseoApi) => void | Promise<void>> = [];
     const contributedCleanup = contribute({
+      dataDirectory: message.settingsDirectory
+        ? join(message.settingsDirectory, "data")
+        : undefined,
+      onReady: (callback) => startup.push(callback),
       handle,
       registerProvider,
       registerUsageSource,
@@ -639,6 +645,13 @@ export function createPluginWorker(options: {
       usageSources: usageSourceMetadata,
     });
     readySent = true;
+    const api = paseo;
+    for (const start of startup)
+      void Promise.resolve()
+        .then(() => start(api))
+        .catch((error) => {
+          console.error("Plugin startup callback failed", error);
+        });
   }
 
   async function shutdown(): Promise<void> {

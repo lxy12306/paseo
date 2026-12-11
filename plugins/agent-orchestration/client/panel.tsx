@@ -2,7 +2,24 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { useRpc, useSubscription, type PluginAgentPanelProps } from "@getpaseo/plugin/client";
 import { ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
-import { approve, cancel, observeRun, save, sendPost, type Run } from "../shared/contracts.js";
+import {
+  answerInput,
+  approve,
+  cancel,
+  launch,
+  listArtifacts,
+  observeRun,
+  readArtifact,
+  reviseWorkflow,
+  requestWorkflowEdit,
+  save,
+  sendPost,
+  writeArtifact,
+  type Run,
+} from "../shared/contracts.js";
+import { workflowSource, type ExecutionNode } from "../shared/workflow-definition.js";
+import { WorkflowEditor } from "./workflow-editor.js";
+import { WorkflowLibrary } from "./workflow-library.js";
 import { BoardGraph } from "./board-graph.js";
 
 const statuses: Record<Run["status"], string> = {
@@ -63,6 +80,23 @@ function RunPanel({
   const subscription = useSubscription(observeRun, { agentId }, (event) => setRun(event.run));
   const styles = useMemo(() => createStyles(colors, layout.compact), [colors, layout.compact]);
   const live = subscription.status === "live";
+  const create = useRpc(launch);
+  const [createError, setCreateError] = useState("");
+  const [creating, setCreating] = useState(false);
+  const createWorkflow = useCallback(() => {
+    setCreateError("");
+    setCreating(true);
+    void create({
+      agentId,
+      mode: "workflow",
+      request: "New workflow",
+      script: workflowSource({ version: 1, nodes: [] }),
+    })
+      .catch((error: unknown) => {
+        setCreateError(error instanceof Error ? error.message : String(error));
+      })
+      .finally(() => setCreating(false));
+  }, [agentId, create]);
 
   return (
     <ScrollView
@@ -75,6 +109,23 @@ function RunPanel({
           {subscription.error.message}
         </Text>
       )}
+      {Boolean(createError) && (
+        <Text accessibilityRole="alert" style={styles.danger}>
+          {createError}
+        </Text>
+      )}
+      {live && (!run || ["done", "failed", "canceled"].includes(run.status)) && (
+        <View style={styles.row}>
+          <Action
+            label="New workflow"
+            styles={styles}
+            primary
+            onPress={createWorkflow}
+            disabled={creating}
+          />
+          <WorkflowLibrary agentId={agentId} colors={colors} disabled={creating} />
+        </View>
+      )}
       {run ? (
         <RunDetails
           key={run.id}
@@ -82,6 +133,7 @@ function RunPanel({
           run={run}
           live={live}
           styles={styles}
+          colors={colors}
           navigation={navigation}
         />
       ) : (
@@ -98,13 +150,17 @@ interface RunDetailsProps {
   run: Run;
   live: boolean;
   styles: Styles;
+  colors: PluginAgentPanelProps["theme"]["colors"];
   navigation: Navigation;
 }
-function RunDetails({ agentId, run, live, styles, navigation }: RunDetailsProps) {
+function RunDetails({ agentId, run, live, styles, colors, navigation }: RunDetailsProps) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const approveRun = useRpc(approve);
   const stopRun = useRpc(cancel);
+  const revise = useRpc(reviseWorkflow);
+  const requestEdit = useRpc(requestWorkflowEdit);
+  const [dirty, setDirty] = useState(false);
   const [remember, setRemember] = useState<"conversation" | "workspace">();
   const plannerId = run.plannerId;
   const active = ["planning", "approval", "running"].includes(run.status);
@@ -134,6 +190,16 @@ function RunDetails({ agentId, run, live, styles, navigation }: RunDetailsProps)
     () => void act(() => stopRun({ agentId, runId: run.id })),
     [act, stopRun, agentId, run.id],
   );
+  const applySource = useCallback(
+    (script: string, digest: string) =>
+      void act(() => revise({ agentId, runId: run.id, digest, script })),
+    [act, revise, agentId, run.id],
+  );
+  const askAi = useCallback(
+    (instruction: string, script: string, digest: string) =>
+      requestEdit({ agentId, runId: run.id, digest, script, instruction }),
+    [requestEdit, agentId, run.id],
+  );
   const openAgent = useCallback(
     (id?: string) => {
       if (id) navigation?.openAgent({ agentId: id });
@@ -155,12 +221,26 @@ function RunDetails({ agentId, run, live, styles, navigation }: RunDetailsProps)
             {error || run.error}
           </Text>
         )}
+        {run.script && run.status === "approval" && run.digest && (
+          <WorkflowEditor
+            agentId={agentId}
+            runId={run.id}
+            initialSource={run.script}
+            digest={run.digest}
+            definition={run.definition}
+            disabled={disabled}
+            askAi={askAi}
+            theme={colors}
+            dirty={setDirty}
+            save={applySource}
+          />
+        )}
         {run.script && (
           <ScriptPreview
             agentId={agentId}
             run={run}
             styles={styles}
-            disabled={disabled}
+            disabled={disabled || dirty}
             act={act}
             remember={remember}
             chooseApproval={chooseApproval}
@@ -172,7 +252,7 @@ function RunDetails({ agentId, run, live, styles, navigation }: RunDetailsProps)
               styles={styles}
               label="Approve and run"
               primary
-              disabled={disabled}
+              disabled={disabled || dirty}
               onPress={onApprove}
             />
           )}
@@ -189,6 +269,46 @@ function RunDetails({ agentId, run, live, styles, navigation }: RunDetailsProps)
           )}
         </View>
       </View>
+      <RunOutput
+        run={run}
+        agentId={agentId}
+        styles={styles}
+        navigation={navigation}
+        openAgent={openAgent}
+        disabled={disabled}
+      />
+    </>
+  );
+}
+
+function RunOutput({
+  run,
+  agentId,
+  styles,
+  navigation,
+  openAgent,
+  disabled,
+}: {
+  run: Run;
+  agentId: string;
+  styles: Styles;
+  navigation: Navigation;
+  openAgent: ActionProps["onPress"];
+  disabled: boolean;
+}) {
+  return (
+    <>
+      {run.sharedDirectory && <SharedArtifacts agentId={agentId} run={run} styles={styles} />}
+      {run.execution?.map((node) => (
+        <WorkflowExecution
+          key={node.key}
+          node={node}
+          run={run}
+          agentId={agentId}
+          styles={styles}
+          openAgent={openAgent}
+        />
+      ))}
       <Stages run={run} styles={styles} openAgent={navigation ? openAgent : undefined} />
       <LiveResults run={run} styles={styles} navigation={navigation} openAgent={openAgent} />
       {run.mode === "swarm" && (run.posts.length > 0 || run.status === "running") && (
@@ -200,6 +320,198 @@ function RunDetails({ agentId, run, live, styles, navigation }: RunDetailsProps)
         </Text>
       )}
     </>
+  );
+}
+
+const workflowStatuses: Record<ExecutionNode["status"], string> = {
+  queued: "Waiting for workspace",
+  waiting: "Waiting for input",
+  running: "Working",
+  done: "Completed",
+  failed: "Failed",
+};
+
+function WorkflowExecution({
+  node,
+  run,
+  agentId,
+  openAgent,
+  styles,
+}: {
+  node: ExecutionNode;
+  run: Run;
+  agentId: string;
+  openAgent: ActionProps["onPress"];
+  styles: Styles;
+}) {
+  const submit = useRpc(answerInput);
+  const [value, setValue] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const answer = useCallback(() => {
+    setBusy(true);
+    setError("");
+    void submit({ agentId, runId: run.id, node: node.key, answer: value })
+      .catch((failure: unknown) =>
+        setError(failure instanceof Error ? failure.message : String(failure)),
+      )
+      .finally(() => setBusy(false));
+  }, [submit, agentId, run.id, node.key, value]);
+  const member = run.members.find((item) => item.agentId === node.agentId);
+  return (
+    <View style={styles.card}>
+      <View style={styles.row}>
+        <Text style={styles.section}>{node.label}</Text>
+        <Text style={styles.muted}>{workflowStatuses[node.status]}</Text>
+        {node.attempt && node.attempt > 1 ? (
+          <Text style={styles.muted}>Attempt {node.attempt}</Text>
+        ) : null}
+        {node.iteration !== undefined && (
+          <Text style={styles.muted}>Iteration {node.iteration}</Text>
+        )}
+        {node.agentId && (
+          <Action label="Open Agent" styles={styles} value={node.agentId} onPress={openAgent} />
+        )}
+      </View>
+      {member && (
+        <Text style={styles.muted}>
+          {[member.provider, member.model, member.thinking].filter(Boolean).join(" · ")}
+        </Text>
+      )}
+      {node.question && <Text style={styles.text}>{node.question}</Text>}
+      {run.status === "running" && node.status === "waiting" && node.answer === undefined && (
+        <>
+          <TextInput
+            accessibilityLabel="Workflow answer"
+            value={value}
+            onChangeText={setValue}
+            multiline
+            style={styles.input}
+          />
+          <View style={styles.row}>
+            <Action
+              label="Submit answer"
+              onPress={answer}
+              styles={styles}
+              primary
+              disabled={busy}
+            />
+          </View>
+        </>
+      )}
+      {node.answer !== undefined && (
+        <Text selectable style={styles.code}>
+          {node.answer}
+        </Text>
+      )}
+      {node.result !== undefined && (
+        <Text selectable style={styles.code}>
+          {typeof node.result === "string" ? node.result : JSON.stringify(node.result)}
+        </Text>
+      )}
+      {Boolean(node.error || error) && (
+        <Text accessibilityRole="alert" style={styles.danger}>
+          {node.error ?? error}
+        </Text>
+      )}
+    </View>
+  );
+}
+
+function SharedArtifacts({ agentId, run, styles }: { agentId: string; run: Run; styles: Styles }) {
+  const list = useRpc(listArtifacts);
+  const read = useRpc(readArtifact);
+  const write = useRpc(writeArtifact);
+  const [files, setFiles] = useState<string[]>([]);
+  const [file, setFile] = useState("");
+  const [contents, setContents] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const refresh = useCallback(async () => {
+    setFiles((await list({ agentId, runId: run.id })).files);
+  }, [list, agentId, run.id]);
+  const act = useCallback((action: () => Promise<void>) => {
+    setError("");
+    setBusy(true);
+    void action()
+      .catch((failure: unknown) => {
+        setError(failure instanceof Error ? failure.message : String(failure));
+      })
+      .finally(() => setBusy(false));
+  }, []);
+  useEffect(() => {
+    void refresh().catch((failure: unknown) => setError(String(failure)));
+  }, [refresh, run.status, run.execution?.length]);
+  const open = useCallback(
+    (path?: string) => {
+      if (!path) return;
+      act(async () => {
+        const result = await read({ agentId, runId: run.id, path });
+        setFile(path);
+        setContents(result.contents);
+      });
+    },
+    [act, read, agentId, run.id],
+  );
+  const saveFile = useCallback(
+    () =>
+      act(async () => {
+        await write({ agentId, runId: run.id, path: file.trim(), contents });
+        await refresh();
+      }),
+    [act, write, agentId, run.id, file, contents, refresh],
+  );
+  const refreshFiles = useCallback(() => act(refresh), [act, refresh]);
+  return (
+    <View style={styles.card}>
+      <Text style={styles.section}>Shared directory</Text>
+      <Text selectable style={styles.muted}>
+        {run.sharedDirectory}
+      </Text>
+      <View style={styles.row}>
+        <Action label="Refresh files" styles={styles} disabled={busy} onPress={refreshFiles} />
+        {files.map((name) => (
+          <Action
+            key={name}
+            label={name}
+            value={name}
+            onPress={open}
+            styles={styles}
+            disabled={busy}
+          />
+        ))}
+      </View>
+      <TextInput
+        accessibilityLabel="Artifact path"
+        placeholder="Artifact path"
+        value={file}
+        placeholderTextColor={styles.muted.color}
+        onChangeText={setFile}
+        style={styles.input}
+      />
+      <TextInput
+        accessibilityLabel="Artifact contents"
+        placeholder="Artifact contents"
+        placeholderTextColor={styles.muted.color}
+        value={contents}
+        onChangeText={setContents}
+        multiline
+        style={styles.input}
+      />
+      <View style={styles.row}>
+        <Action
+          label="Save artifact"
+          styles={styles}
+          onPress={saveFile}
+          disabled={busy || !file.trim()}
+        />
+      </View>
+      {Boolean(error) && (
+        <Text accessibilityRole="alert" style={styles.danger}>
+          {error}
+        </Text>
+      )}
+    </View>
   );
 }
 
@@ -219,22 +531,31 @@ function ScriptPreview({
 }) {
   const saveRun = useRpc(save);
   const [filename, setFilename] = useState("");
+  const [folder, setFolder] = useState("");
   const [saved, setSaved] = useState("");
   const onSave = useCallback(
     () =>
       void act(async () => {
         if (!run.digest) return;
-        await saveRun({ agentId, runId: run.id, digest: run.digest, path: filename.trim() });
-        setSaved(filename.trim());
+        const result = await saveRun({
+          agentId,
+          runId: run.id,
+          digest: run.digest,
+          path: filename.trim(),
+          destinationDirectory: folder.trim() || undefined,
+        });
+        setSaved(result.path ?? filename.trim());
       }),
-    [act, agentId, run.id, run.digest, saveRun, filename],
+    [act, agentId, run.id, run.digest, saveRun, filename, folder],
   );
   return (
     <View style={styles.card}>
       <Text style={styles.section}>{run.path ?? "Workflow script"}</Text>
-      <Text selectable style={styles.code}>
-        {run.script}
-      </Text>
+      {run.status !== "approval" && (
+        <Text selectable style={styles.code}>
+          {run.script}
+        </Text>
+      )}
       {run.args && (
         <Text selectable style={styles.code}>
           Arguments · {JSON.stringify(run.args)}
@@ -264,7 +585,17 @@ function ScriptPreview({
       )}
       <View style={styles.group}>
         <TextInput
-          accessibilityLabel="Project script path"
+          accessibilityLabel="Save folder on Paseo host"
+          placeholder="Save folder on Paseo host (optional)"
+          placeholderTextColor={styles.muted.color}
+          value={folder}
+          onChangeText={setFolder}
+          autoCapitalize="none"
+          autoCorrect={false}
+          style={styles.input}
+        />
+        <TextInput
+          accessibilityLabel="Workflow script path"
           placeholder="scripts/review.py"
           placeholderTextColor={styles.muted.color}
           value={filename}

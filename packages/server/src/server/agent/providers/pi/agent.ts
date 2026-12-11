@@ -5,6 +5,7 @@ import {
 } from "../message-content-stream.js";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { access } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { basename, join, resolve as resolvePath } from "node:path";
 import type { Logger } from "pino";
@@ -234,6 +235,7 @@ interface PiModelReference {
 }
 
 interface PiPersistenceMetadata {
+  unusedSession?: boolean;
   cwd?: string;
   model?: string;
   thinkingOptionId?: string;
@@ -269,6 +271,7 @@ function isPiMissingClearQueueRpc(error: unknown): boolean {
 }
 
 interface PiRpcAgentSessionOptions {
+  unusedSession?: boolean;
   runtimeSession: PiRuntimeSession;
   config: AgentSessionConfig;
   initialState: PiSessionState;
@@ -449,11 +452,22 @@ function parseModelReference(modelId: string | null): PiModelReference | null {
   return { id: modelId };
 }
 
+async function isPiSessionFileMissing(path: string) {
+  try {
+    await access(path);
+    return false;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
+    throw error;
+  }
+}
+
 function parsePersistenceMetadata(metadata: AgentMetadata | undefined): PiPersistenceMetadata {
   if (!metadata) {
     return {};
   }
   return {
+    ...(metadata.unusedSession === true ? { unusedSession: true } : {}),
     ...(typeof metadata.cwd === "string" ? { cwd: metadata.cwd } : {}),
     ...(typeof metadata.model === "string" ? { model: metadata.model } : {}),
     ...(typeof metadata.thinkingOptionId === "string"
@@ -1217,6 +1231,7 @@ export class PiRpcAgentSession implements AgentSession {
   private outOfBandCompactionCompleted = false;
   private commandCache: AgentSlashCommand[] | null = null;
   private state: PiSessionState;
+  private unusedSession: boolean;
   private readonly currentModeId: string | null;
   private readonly logger: Logger;
   private readonly usagePoller: PiUsagePoller;
@@ -1252,6 +1267,7 @@ export class PiRpcAgentSession implements AgentSession {
     this.runtimeSession = options.runtimeSession;
     this.config = options.config;
     this.state = options.initialState;
+    this.unusedSession = options.unusedSession === true;
     this.config.thinkingOptionId = this.state.thinkingLevel;
     this.capabilities = options.capabilities;
     this.provider = PI_PROVIDER;
@@ -1336,6 +1352,7 @@ export class PiRpcAgentSession implements AgentSession {
     if (this.closed) throw new Error("Pi session is closed");
     if (this.activeTurnId !== turnId) return { turnId };
     this.activeNoTurnPromptText = payload.text;
+    this.unusedSession = false;
     const shouldProbeForNoTurnPrompt = this.parseSlashCommandInput(payload.text) !== null;
 
     void (async () => {
@@ -1553,6 +1570,7 @@ export class PiRpcAgentSession implements AgentSession {
       nativeHandle: this.persistedSessionFile ?? this.state.sessionFile,
       metadata: {
         cwd: this.config.cwd,
+        ...(this.unusedSession ? { unusedSession: true } : {}),
         ...(this.config.model ? { model: this.config.model } : {}),
         ...(this.config.thinkingOptionId ? { thinkingOptionId: this.config.thinkingOptionId } : {}),
         ...(this.currentModeId ? { modeId: this.currentModeId } : {}),
@@ -1676,10 +1694,13 @@ export class PiRpcAgentSession implements AgentSession {
     return !state.isStreaming && !state.isCompacting && state.pendingMessageCount === 0;
   }
 
-  async close(): Promise<void> {
-    if (this.closed) {
-      return;
-    }
+  private closing?: Promise<void>;
+
+  close(): Promise<void> {
+    return (this.closing ??= this.closeRuntime());
+  }
+
+  private async closeRuntime(): Promise<void> {
     this.closed = true;
     this.closeController.abort();
     this.extensionHost.close();
@@ -2271,6 +2292,7 @@ export class PiRpcAgentSession implements AgentSession {
         });
         return;
       case "agent_start":
+        this.unusedSession = false;
         this.activeTurnStarted = true;
         this.claimAutonomousTurnId();
         this.clearNoTurnBuffers();
@@ -2750,6 +2772,7 @@ export class PiRpcAgentClient implements AgentClient {
         runtimeSession,
         config,
         initialState: await runtimeSession.getState(),
+        unusedSession: true,
         capabilities: capabilitiesForSession(mcp !== null),
         cleanup: combineCleanup([mcpConfigFile?.cleanup, paseoExtension?.cleanup]),
         extensionTimeoutMs: providerOptions.extensionTimeoutMs,
@@ -2777,6 +2800,17 @@ export class PiRpcAgentClient implements AgentClient {
 
     const persistenceMetadata = parsePersistenceMetadata(handle.metadata);
     const resumeConfig = buildResumeConfig(persistenceMetadata, overrides, this.provider);
+    if (persistenceMetadata.unusedSession && (await isPiSessionFileMissing(sessionFile)))
+      return this.createSession(resumeConfig.config, launchContext);
+    return this.resumeExistingSession(sessionFile, resumeConfig, launchContext, options);
+  }
+
+  private async resumeExistingSession(
+    sessionFile: string,
+    resumeConfig: PiResumeConfig,
+    launchContext?: AgentLaunchContext,
+    options?: AgentResumeSessionOptions,
+  ): Promise<AgentSession> {
     const processCwd = await resolveResumeProcessCwd(resumeConfig.cwd, options?.purpose);
 
     const providerOptions = PiProviderOptionsSchema.parse(

@@ -77,7 +77,7 @@ export class PiCliRuntime implements PiRuntime {
       defaultRequestTimeoutMs: this.options.requestTimeoutMs,
       ...(spawn ? { spawn: () => spawn(launch) } : {}),
     };
-    const process = new JsonlRpcProcess(processOptions);
+    const process = await JsonlRpcProcess.start(processOptions);
     if (input.signal?.aborted) {
       await process.close(input.signal.reason);
       input.signal.throwIfAborted();

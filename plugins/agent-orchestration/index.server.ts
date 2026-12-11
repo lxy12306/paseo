@@ -1,8 +1,17 @@
 import { defineAgentTool, type PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import {
+  answerInput,
   approve,
   cancel,
+  listArtifacts,
+  listWorkflowFiles,
+  listWorkflowHistory,
+  openWorkflow,
+  readArtifact,
+  reviseWorkflow,
+  requestWorkflowEdit,
+  writeArtifact,
   inspect,
   launch,
   observeRun,
@@ -13,9 +22,12 @@ import {
   swarmMember,
 } from "./shared/contracts.js";
 import { Orchestration, workflowInstructions } from "./server/runner.js";
+import { canonicalWorkspace, piWorkspaceSandbox } from "./server/execution.js";
+import { artifactPath, workflowDefinition, workflowSource } from "./shared/workflow-definition.js";
 
 export default function contribute(server: PluginServerContext) {
-  const orchestration = new Orchestration();
+  const orchestration = new Orchestration(server.dataDirectory);
+  server.onReady?.((paseo) => orchestration.restore(paseo));
 
   const readBoard = defineAgentTool({
     name: "swarm_read_board",
@@ -96,31 +108,44 @@ export default function contribute(server: PluginServerContext) {
       return { text: "Report the outcome to the user in this conversation." };
     },
   });
+  const draft = defineAgentTool({
+    name: "workflow_get_draft",
+    description:
+      "Read the latest workflow in this conversation, including manual edits, the Python source and the base version required when proposing a revision.",
+    input: z.object({}),
+    async execute(_input, { agent, paseo }) {
+      await orchestration.restore(paseo);
+      return { text: JSON.stringify(orchestration.workflowDraft(agent.id)) };
+    },
+  });
   const propose = defineAgentTool({
     name: "workflow_propose",
     description:
-      "Submit Python source for the user to inspect and approve in the Orchestration panel. " +
+      "Create or edit a workflow draft for user review. Supply a structured definition or free-form Python source. " +
       workflowInstructions,
     input: z.object({
       task: z.string().min(1),
-      script: z.string().min(1).max(256000),
+      definition: z
+        .object({
+          version: z.literal(1),
+          nodes: z.array(z.record(z.string(), z.json())),
+        })
+        .optional(),
+      script: z.string().min(1).max(256000).optional(),
+      base: z.object({ runId: z.string(), digest: z.string() }).optional(),
       args: z.record(z.string(), z.json()).optional(),
     }),
-    async execute({ task, script, args }, { agent, paseo }) {
-      const current = orchestration.inspect(agent.id);
-      if (
-        current?.mode === "workflow" &&
-        (current.status === "planning" || current.status === "approval")
-      )
-        await orchestration.propose(agent.id, script, args);
-      else
-        await orchestration.launch(
-          agent.id,
-          { mode: "workflow", request: task, script, args },
-          paseo,
-          true,
-        );
-      return { text: "Script ready. Ask the user to review and approve it in Orchestration." };
+    async execute({ task, script, definition, base, args }, { agent, paseo }) {
+      if (Boolean(script) === Boolean(definition))
+        throw new Error("Provide either a workflow definition or Python source.");
+      const source = definition ? workflowSource(workflowDefinition.parse(definition)) : script!;
+      await orchestration.restore(paseo);
+      await orchestration.submitAgentWorkflow(
+        agent.id,
+        { task, script: source, args, base },
+        paseo,
+      );
+      return { text: "Draft saved for review in Orchestration." };
     },
   });
   const runFile = defineAgentTool({
@@ -143,22 +168,56 @@ export default function contribute(server: PluginServerContext) {
     description:
       "Submit this turn's JSON result against the schema supplied by the workflow. Correct validation errors and resubmit.",
     input: z.object({ value: z.json() }),
-    execute({ value }, { agent }) {
-      orchestration.workflowResult(agent.id, value);
+    async execute({ value }, { agent }) {
+      await orchestration.workflowResult(agent.id, value);
       return { text: "Result accepted. End this turn." };
+    },
+  });
+  const readShared = defineAgentTool({
+    name: "workflow_read_artifact",
+    description: "Read a metadata artifact in this workflow's shared directory.",
+    input: z.object({ path: artifactPath }),
+    async execute({ path }, { agent }) {
+      return { text: await orchestration.readArtifact(agent.id, path) };
+    },
+  });
+  const writeShared = defineAgentTool({
+    name: "workflow_write_artifact",
+    description: "Publish metadata to this workflow's shared directory. Use relative paths.",
+    input: z.object({ path: artifactPath, contents: z.string().max(1_000_000) }),
+    async execute({ path, contents }, { agent }) {
+      await orchestration.writeArtifact(agent.id, path, contents);
+      return { text: "Artifact saved." };
     },
   });
   server.addHook("agent.open.before", async ({ request }) => {
     if (request.reason === "import" || request.purpose === "history") return request;
     const child = request.labels["agent-orchestration/role"];
     if (child === "planner") return request;
-    let tools = [startSwarm, readBoard, post, add, remove, model, finish, propose, runFile];
+    let tools = [startSwarm, readBoard, post, add, remove, model, finish, draft, propose, runFile];
     if (child === "worker")
       tools =
         request.labels["agent-orchestration/mode"] === "swarm"
           ? [readBoard, post, review]
-          : [result];
-    return { ...request, tools: [...request.tools, ...tools] };
+          : [result, readShared, writeShared];
+    let env = request.env;
+    let wrap = request.wrap;
+    if (request.labels["agent-orchestration/structured"] === "true" && request.provider === "pi") {
+      env = {
+        ...env,
+        PASEO_WORKFLOW_PROCESS_FILE: await orchestration.agentProcessFile(request.agentId),
+      };
+      if (request.labels["agent-orchestration/access"] === "read-only" && piWorkspaceSandbox) {
+        if (wrap) throw new Error("This Pi Agent already has a launch wrapper.");
+        const workspace = await canonicalWorkspace(request.cwd);
+        const profile =
+          "(version 1) (allow default) (deny file-write* (subpath " +
+          JSON.stringify(workspace) +
+          "))";
+        wrap = ["/usr/bin/sandbox-exec", "-p", profile];
+      }
+    }
+    return { ...request, env, wrap, tools: [...request.tools, ...tools] };
   });
   server.addHook("agent.archive.after", async ({ agent }) => orchestration.stopParent(agent.id));
   server.addHook("agent.turn.after", async ({ agent, outcome, turnId }) => {
@@ -174,11 +233,45 @@ export default function contribute(server: PluginServerContext) {
     await orchestration.launch(agentId, input, paseo);
     return {};
   });
-  server.handle(inspect, ({ agentId }) => ({ run: orchestration.inspect(agentId) }));
-  server.handle(save, async ({ agentId, runId, digest, path }) => {
-    await orchestration.save(agentId, runId, digest, path);
+  server.handle(inspect, async ({ agentId }, { paseo }) => {
+    await orchestration.restore(paseo);
+    return { run: orchestration.inspect(agentId) };
+  });
+  server.handle(reviseWorkflow, async ({ agentId, runId, digest, script }) => {
+    await orchestration.revise(agentId, runId, digest, script);
     return {};
   });
+  server.handle(requestWorkflowEdit, async ({ agentId, ...request }) => {
+    await orchestration.requestEdit(agentId, request);
+    return {};
+  });
+  server.handle(answerInput, async ({ agentId, runId, node, answer }) => {
+    await orchestration.answer(agentId, runId, node, answer);
+    return {};
+  });
+  server.handle(listWorkflowFiles, ({ agentId, directory, sourceDirectory }, { paseo }) =>
+    orchestration.workflowFiles(agentId, directory, paseo, sourceDirectory),
+  );
+  server.handle(listWorkflowHistory, async ({ agentId }) => ({
+    workflows: await orchestration.workflowHistory(agentId),
+  }));
+  server.handle(openWorkflow, async ({ agentId, source, review: pendingReview }, { paseo }) => {
+    await orchestration.openWorkflow(agentId, source, pendingReview, paseo);
+    return {};
+  });
+  server.handle(listArtifacts, async ({ agentId, runId }) => ({
+    files: await orchestration.artifacts(agentId, runId),
+  }));
+  server.handle(readArtifact, async ({ agentId, runId, path }) => ({
+    contents: await orchestration.readArtifact(agentId, path, runId),
+  }));
+  server.handle(writeArtifact, async ({ agentId, runId, path, contents }) => {
+    await orchestration.writeArtifact(agentId, path, contents, runId);
+    return {};
+  });
+  server.handle(save, async ({ agentId, runId, digest, path, destinationDirectory }) => ({
+    path: await orchestration.save(agentId, runId, digest, path, destinationDirectory),
+  }));
   server.handle(prepare, async ({ agentId, mode, request }, { paseo }) => {
     await orchestration.prepare(agentId, mode, request, paseo);
     return {};
@@ -195,7 +288,10 @@ export default function contribute(server: PluginServerContext) {
     orchestration.postAsUser(agentId, runId, message);
     return {};
   });
-  server.handle(observeRun, ({ agentId }, { push, signal }) => {
+  server.handle(observeRun, ({ agentId }, { push, signal, paseo }) => {
+    void orchestration.restore(paseo).catch((error) => {
+      console.error("Could not restore workflow observations", error);
+    });
     orchestration.observe(
       agentId,
       (run) => {

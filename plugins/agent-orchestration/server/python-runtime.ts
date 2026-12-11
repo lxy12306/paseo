@@ -151,6 +151,7 @@ async def execute():
     namespace = dict(phase=phase, log=log, agent=agent, parallel=parallel, pipeline=pipeline,
                      trajectory=trajectory, args=initial["args"], WORKSPACES=initial["workspaces"],
                      CONVERSATION_ID=initial["conversation"], STEP_INDEX=initial["step"],
+                     WORKFLOW_SHARED_DIR=initial.get("shared_directory"),
                      __name__="__main__", __file__=initial["filename"])
     program = compile(initial["source"], initial["filename"], "exec",
                       flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT, dont_inherit=True)

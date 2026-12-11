@@ -1,5 +1,6 @@
 import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
+import { artifactPath, executionNode, workflowDefinition } from "./workflow-definition.js";
 
 export const maxParallel = 6;
 export const maxTasks = 18;
@@ -66,6 +67,7 @@ export const member = z.object({
   group: z.string().optional(),
   model: z.string().optional(),
   provider: z.string().optional(),
+  thinking: z.string().optional(),
   directory: z.string().optional(),
   brief: z.string().optional(),
   result: result.optional(),
@@ -83,6 +85,10 @@ export const post = postInput.extend({
 });
 export const run = z.object({
   id: z.string(),
+  startedAt: z.number().optional(),
+  sharedDirectory: z.string().optional(),
+  definition: workflowDefinition.optional(),
+  execution: z.array(executionNode).optional(),
   mode,
   request: z.string(),
   plannerId: z.string().optional(),
@@ -150,8 +156,12 @@ export const launch = defineRpc({
 });
 export const save = defineRpc({
   name: "orchestration.save",
-  input: runRef.extend({ digest: z.string(), path: z.string().min(1) }),
-  output: z.object({}),
+  input: runRef.extend({
+    digest: z.string(),
+    path: z.string().min(1),
+    destinationDirectory: z.string().trim().min(1).max(4096).optional(),
+  }),
+  output: z.object({ path: z.string().optional() }),
 });
 export const inspect = defineRpc({
   name: "orchestration.inspect",
@@ -172,4 +182,93 @@ export const observeRun = defineSubscription({
   name: "orchestration.observe",
   input: agent,
   event: z.object({ run: run.nullable() }),
+});
+
+export const answerInput = defineRpc({
+  name: "orchestration.input.answer",
+  input: runRef.extend({ node: z.string(), answer: z.string().max(100_000) }),
+  output: z.object({}),
+});
+export const reviseWorkflow = defineRpc({
+  name: "orchestration.workflow.revise",
+  input: runRef.extend({ digest: z.string(), script: z.string().min(1).max(256_000) }),
+  output: z.object({}),
+});
+export const requestWorkflowEdit = defineRpc({
+  name: "orchestration.workflow.request_edit",
+  input: reviseWorkflow.input.partial({ script: true }).extend({
+    instruction: z.string().trim().min(1).max(6000),
+  }),
+  output: z.object({}),
+});
+const workflowSourceDirectory = z.string().trim().min(1).max(4096).optional();
+
+export const listWorkflowFiles = defineRpc({
+  name: "orchestration.workflow.files",
+  input: agent.extend({
+    directory: z.string().max(4096).default(""),
+    sourceDirectory: workflowSourceDirectory,
+  }),
+  output: z.object({
+    directory: z.string(),
+    sourceDirectory: workflowSourceDirectory,
+    parent: z.string().optional(),
+    rootParent: workflowSourceDirectory,
+    entries: z.array(
+      z.object({ kind: z.enum(["folder", "file"]), name: z.string(), path: z.string() }),
+    ),
+  }),
+});
+export const listWorkflowHistory = defineRpc({
+  name: "orchestration.workflow.history",
+  input: agent,
+  output: z.object({
+    workflows: z.array(
+      z.object({
+        runId: z.string(),
+        request: z.string(),
+        path: z.string().optional(),
+        startedAt: z.number().optional(),
+        status: run.shape.status,
+      }),
+    ),
+  }),
+});
+
+const workflowOpenSource = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("file"),
+    path: z.string().trim().min(1).max(4096),
+    sourceDirectory: workflowSourceDirectory,
+  }),
+  z.object({ kind: z.literal("history"), runId: z.uuid() }),
+]);
+const replaceReview = z.object({
+  runId: z.string().min(1),
+  digest: z.string().min(1),
+  script: z.string().min(1).max(256_000).optional(),
+});
+export type WorkflowOpenSource = z.infer<typeof workflowOpenSource>;
+export type ReplaceWorkflowReview = z.infer<typeof replaceReview>;
+
+export const openWorkflow = defineRpc({
+  name: "orchestration.workflow.open",
+  input: agent.extend({ source: workflowOpenSource, review: replaceReview.optional() }),
+  output: z.object({}),
+});
+
+export const listArtifacts = defineRpc({
+  name: "orchestration.artifacts.list",
+  input: runRef,
+  output: z.object({ files: z.array(z.string()) }),
+});
+export const readArtifact = defineRpc({
+  name: "orchestration.artifacts.read",
+  input: runRef.extend({ path: artifactPath }),
+  output: z.object({ contents: z.string() }),
+});
+export const writeArtifact = defineRpc({
+  name: "orchestration.artifacts.write",
+  input: runRef.extend({ path: artifactPath, contents: z.string().max(1_000_000) }),
+  output: z.object({}),
 });
