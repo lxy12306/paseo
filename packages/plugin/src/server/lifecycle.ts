@@ -113,6 +113,8 @@ export interface PluginCommandRunRequest {
 
 export interface PluginHookAgent {
   id: string;
+  /** Active turn captured when an Agent tool was called. */
+  turnId?: string | null;
   workspaceId: string | null;
   parentAgentId: string | null;
   provider: string;

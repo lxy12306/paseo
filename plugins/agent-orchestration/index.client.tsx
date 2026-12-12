@@ -1,5 +1,6 @@
-import type { PluginClientContext } from "@getpaseo/plugin/client";
-import { OrchestrationPanel } from "./client/panel.js";
+import { useCallback } from "react";
+import type { PluginClientContext, PluginAgentPanelProps } from "@getpaseo/plugin/client";
+import { OrchestrationPanel, WorkflowLibraryPanel } from "./client/panel.js";
 import { launch } from "./shared/contracts.js";
 
 export default function contribute(client: PluginClientContext) {
@@ -16,6 +17,36 @@ export default function contribute(client: PluginClientContext) {
     icon: "Network",
     context: "agent",
     onSelect: ({ openPanel }) => openPanel(panel),
+  });
+  function OpenWorkflowPanel(props: PluginAgentPanelProps) {
+    const openRun = useCallback(
+      (workspaceId: string, agentId: string) => client.openPanel(panel, { workspaceId, agentId }),
+      [],
+    );
+
+    return <WorkflowLibraryPanel key={props.params.agentId} {...props} openRun={openRun} />;
+  }
+  const library = "workflow-library";
+  const removeLibrary = client.addAgentPanel({
+    id: library,
+    title: "Workflow library",
+    icon: "FolderOpen",
+    Component: OpenWorkflowPanel,
+  });
+  const removeOpenWorkflow = client.addCommandCenterItem({
+    id: "open-workflow",
+    title: "Open workflow",
+    icon: "FolderOpen",
+    keywords: ["recent", "python"],
+    context: "agent",
+    onSelect: ({ openPanel }) => openPanel(library),
+  });
+  const removeOpenCommand = client.addSlashCommand({
+    name: "open-workflow",
+    argumentHint: "",
+    description: "Open a recent workflow or browse for a Python workflow",
+    context: "agent",
+    onSubmit: ({ openPanel }) => openPanel(library),
   });
   const removeCommands = (["swarm", "run-workflow", "paseo-swarm", "paseo-workflow"] as const).map(
     (name) =>
@@ -37,6 +68,9 @@ export default function contribute(client: PluginClientContext) {
   );
   return () => {
     for (const remove of removeCommands) remove();
+    removeOpenCommand();
+    removeOpenWorkflow();
+    removeLibrary();
     removeCenter();
     removePanel();
   };

@@ -83,12 +83,26 @@ export const post = postInput.extend({
   at: z.number().optional(),
   recipients: z.array(z.string()).optional(),
 });
+const workflowRecovery = z.object({
+  id: z.string().min(1),
+  node: z.string(),
+  status: z.enum(["diagnosing", "retrying", "done", "failed"]),
+  diagnosisTurnId: z.string().optional(),
+  diagnosisAdmissionPending: z.literal(true).optional(),
+  previousError: z.string(),
+  cause: z.string().optional(),
+  guidance: z.string().optional(),
+  error: z.string().optional(),
+});
+export type WorkflowRecovery = z.infer<typeof workflowRecovery>;
+
 export const run = z.object({
   id: z.string(),
   startedAt: z.number().optional(),
   sharedDirectory: z.string().optional(),
   definition: workflowDefinition.optional(),
   execution: z.array(executionNode).optional(),
+  recovery: workflowRecovery.optional(),
   mode,
   request: z.string(),
   plannerId: z.string().optional(),
@@ -126,6 +140,12 @@ export type Result = z.infer<typeof result>;
 export type Member = z.infer<typeof member>;
 export type BoardPost = z.infer<typeof post>;
 export type Run = z.infer<typeof run>;
+
+export function findFailedAgentStep(workflow: Run) {
+  return workflow.execution?.find(
+    (step) => step.kind === "agent-turn" && step.status === "failed" && step.agentId,
+  );
+}
 
 const agent = z.object({ agentId: z.string().min(1) });
 const runRef = agent.extend({ runId: z.string().min(1) });
@@ -201,6 +221,18 @@ export const requestWorkflowEdit = defineRpc({
   }),
   output: z.object({}),
 });
+export const diagnoseWorkflow = defineRpc({
+  name: "orchestration.workflow.diagnose",
+  input: agent.extend({ runId: z.string().min(1) }),
+  output: z.object({}),
+});
+
+export const retryWorkflowWithAi = defineRpc({
+  name: "orchestration.workflow.retry_with_ai",
+  input: diagnoseWorkflow.input,
+  output: z.object({}),
+});
+
 const workflowSourceDirectory = z.string().trim().min(1).max(4096).optional();
 
 export const listWorkflowFiles = defineRpc({
@@ -240,6 +272,7 @@ const workflowOpenSource = z.discriminatedUnion("kind", [
     kind: z.literal("file"),
     path: z.string().trim().min(1).max(4096),
     sourceDirectory: workflowSourceDirectory,
+    directory: z.string().max(4096).optional(),
   }),
   z.object({ kind: z.literal("history"), runId: z.uuid() }),
 ]);

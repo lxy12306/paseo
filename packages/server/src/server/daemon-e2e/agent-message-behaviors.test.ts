@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import path from "node:path";
 import { createPaseoApi } from "@getpaseo/client";
@@ -201,6 +202,87 @@ test("paseo.agents.ref().send with activeTurnBehavior queue works while running 
     expect(Date.now() - startedAt).toBeLessThan(1_500);
     expect(runtime.prompts[2]).toBe("Immediate while idle");
   } finally {
+    await close();
+  }
+});
+
+test("turn guards reject prompts and session closure that would interrupt a separate turn", async () => {
+  const { client, runtime, recipient, close } = await createWorkingRecipient();
+  const paseo = createPaseoApi(client);
+  try {
+    const agent = paseo.agents.ref(recipient.id);
+    const active = (await agent.refresh())?.agent.activeTurn?.turnId;
+    expect(active).toEqual(expect.any(String));
+
+    await expect(agent.send("Workflow retry", { idleOnly: true })).rejects.toThrow(
+      /running|active run/i,
+    );
+    await expect(agent.closeSession(null)).rejects.toThrow("active Agent turn changed");
+    await expect(agent.closeSession("older-turn")).rejects.toThrow("active Agent turn changed");
+    expect(runtime.prompts).toEqual(["Long work"]);
+    expect(runtime.active).toBe(true);
+    expect((await agent.refresh())?.agent.activeTurn?.turnId).toBe(active);
+
+    await agent.closeSession(active!);
+    expect((await agent.refresh())?.agent.status).toBe("closed");
+  } finally {
+    await paseo.dispose();
+    await close();
+  }
+});
+
+function publishAnswer(runtime: V2Harness, id: string, text: string) {
+  const data = { sessionID: runtime.info.id, assistantMessageID: id, ordinal: 0 };
+  runtime.push({ id: id + "-start", created: Date.now(), type: "session.text.started", data });
+  runtime.push({
+    id: id + "-delta",
+    created: Date.now(),
+    type: "session.text.delta",
+    data: { ...data, delta: text },
+  });
+}
+
+test("an admitted turn can be waited on after an unrelated foreground turn starts", async () => {
+  const { client, runtime, recipient, close } = await createWorkingRecipient();
+  const paseo = createPaseoApi(client);
+  try {
+    const agent = paseo.agents.ref(recipient.id);
+    runtime.prompt = async ({ text }) => {
+      runtime.prompts.push(text);
+      runtime.startExecution();
+    };
+    runtime.finishExecution();
+    await client.waitForAgentUpsert(agent.id, (item) => item.status === "idle");
+
+    const messageId = randomUUID();
+    const workflowTurn = await agent.startTurn("Workflow step", { messageId });
+    expect(await agent.startTurn("Workflow step", { messageId })).toBe(workflowTurn);
+    publishAnswer(runtime, "workflow-answer", "Workflow answer");
+    runtime.finishExecution();
+    await client.waitForAgentUpsert(agent.id, (item) => item.status === "idle");
+
+    const manualTurn = await agent.startTurn("Manual work");
+    expect(manualTurn).not.toBe(workflowTurn);
+    publishAnswer(runtime, "manual-answer", "Unrelated answer");
+    await expect(agent.waitForFinish(1_500, workflowTurn)).resolves.toMatchObject({
+      status: "idle",
+      lastMessage: "Workflow answer",
+    });
+    await expect(agent.waitForFinish(1_500, "unknown-turn")).resolves.toMatchObject({
+      status: "error",
+      lastMessage: null,
+    });
+    expect(runtime.prompts).toEqual(["Long work", "Workflow step", "Manual work"]);
+    expect((await agent.refresh())?.agent.activeTurn?.turnId).toBe(manualTurn);
+
+    runtime.finishExecution("interrupted");
+    await expect(agent.waitForFinish(1_500, manualTurn)).resolves.toMatchObject({
+      status: "error",
+      lastMessage: null,
+      error: expect.stringContaining("canceled"),
+    });
+  } finally {
+    await paseo.dispose();
     await close();
   }
 });

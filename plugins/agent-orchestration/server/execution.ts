@@ -28,10 +28,39 @@ export interface Execution {
     prompt: string | null,
     member: Member,
     hasSubmittedResult?: () => boolean,
+    expectedTurnId?: string,
   ): Promise<string>;
   notify(text: string, sender?: string): Promise<void>;
   history(): Promise<unknown[]>;
+  runIsExecuting?(id: string): boolean;
 }
+
+type TimelineEntry = Awaited<
+  ReturnType<PaseoAgentHandle["timeline"]["refetch"]>
+>["entries"][number];
+type AgentPromptItem = Extract<TimelineEntry["item"], { type: "user_message" }>;
+
+export async function findAgentTurn(
+  agent: PaseoAgentHandle,
+  matches: (item: AgentPromptItem) => boolean,
+) {
+  let page = await agent.timeline.refetch({ direction: "tail", limit: 100, wholeTurns: true });
+  for (;;) {
+    const prompt = page.entries.findLast(
+      ({ turnId, item }) => turnId && item.type === "user_message" && matches(item),
+    );
+    if (prompt) return prompt.turnId;
+    if (!page.hasOlder || !page.startCursor) return undefined;
+    page = await agent.timeline.refetch({
+      direction: "before",
+      cursor: page.startCursor,
+      limit: 100,
+      wholeTurns: true,
+    });
+  }
+}
+
+export class TurnUnavailableError extends Error {}
 
 export function errorText(error: unknown) {
   return (error instanceof Error ? error.message : String(error)).slice(0, 3000);

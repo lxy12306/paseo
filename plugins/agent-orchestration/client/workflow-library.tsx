@@ -21,31 +21,58 @@ interface LibraryProps {
   colors: Colors;
   disabled?: boolean;
   review?: ReplaceWorkflowReview;
+  alwaysOpen?: boolean;
+  onOpened?(): void;
+  onOpeningChange?(opening: boolean): void;
 }
 
-export function WorkflowLibrary({ agentId, colors, disabled, review }: LibraryProps) {
+export function WorkflowLibrary({
+  agentId,
+  colors,
+  disabled,
+  review,
+  alwaysOpen,
+  onOpened,
+  onOpeningChange,
+}: LibraryProps) {
   const [expanded, setExpanded] = useState(false);
+  const [opening, setOpening] = useState(false);
   const styles = useMemo(() => makeStyles(colors), [colors]);
   const toggle = useCallback(() => setExpanded((current) => !current), []);
-  const close = useCallback(() => setExpanded(false), []);
+  const close = useCallback(() => {
+    setExpanded(false);
+    onOpened?.();
+  }, [onOpened]);
+
+  const changeOpening = useCallback(
+    (pending: boolean) => {
+      setOpening(pending);
+      onOpeningChange?.(pending);
+    },
+    [onOpeningChange],
+  );
 
   return (
     <View style={styles.section}>
-      <View style={styles.row}>
-        <LibraryButton
-          styles={styles}
-          label={expanded ? "Close workflow browser" : "Open workflow"}
-          disabled={disabled && !expanded}
-          action={toggle}
-        />
-      </View>
-      {expanded && (
+      {!alwaysOpen && (
+        <View style={styles.row}>
+          <LibraryButton
+            styles={styles}
+            label={expanded ? "Close workflow browser" : "Open workflow"}
+            disabled={opening || (disabled && !expanded)}
+            action={toggle}
+          />
+        </View>
+      )}
+      {(alwaysOpen || expanded) && (
         <Browser
           agentId={agentId}
           styles={styles}
           disabled={disabled}
           review={review}
           close={close}
+          opening={opening}
+          changeOpening={changeOpening}
         />
       )}
     </View>
@@ -58,21 +85,24 @@ function Browser({
   disabled,
   review,
   close,
-}: Omit<LibraryProps, "colors"> & {
+  opening,
+  changeOpening,
+}: Pick<LibraryProps, "agentId" | "disabled" | "review"> & {
   styles: Styles;
   close(): void;
+  opening: boolean;
+  changeOpening(opening: boolean): void;
 }) {
   const filesRpc = useRpc(listWorkflowFiles);
   const historyRpc = useRpc(listWorkflowHistory);
   const openRpc = useRpc(openWorkflow);
-  const [tab, setTab] = useState<"files" | "recent">("files");
+  const [tab, setTab] = useState<"files" | "recent">("recent");
   const [directory, setDirectory] = useState("");
   const [sourceDirectory, setSourceDirectory] = useState<string>();
   const [folder, setFolder] = useState("");
   const [files, setFiles] = useState<Files>();
   const [history, setHistory] = useState<History>();
   const [manual, setManual] = useState("");
-  const [opening, setOpening] = useState(false);
   const [error, setError] = useState("");
   const showFiles = useCallback(() => setTab("files"), []);
   const showRecent = useCallback(() => setTab("recent"), []);
@@ -109,16 +139,16 @@ function Browser({
 
   const open = useCallback(
     (source: WorkflowOpenSource) => {
-      setOpening(true);
+      changeOpening(true);
       setError("");
       void openRpc({ agentId, source, review })
         .then(close)
         .catch((failure: unknown) => {
           setError(failure instanceof Error ? failure.message : String(failure));
         })
-        .finally(() => setOpening(false));
+        .finally(() => changeOpening(false));
     },
-    [agentId, close, openRpc, review],
+    [agentId, changeOpening, close, openRpc, review],
   );
   const canonicalRoot = files?.sourceDirectory ?? sourceDirectory;
   const openFile = useCallback(
@@ -126,7 +156,14 @@ function Browser({
     [canonicalRoot, open],
   );
   const openRecent = useCallback((runId: string) => open({ kind: "history", runId }), [open]);
-  const openManual = useCallback(() => openFile(manual.trim()), [manual, openFile]);
+  const openManual = useCallback(
+    () => open({ kind: "file", path: manual.trim(), sourceDirectory, directory }),
+    [directory, manual, open, sourceDirectory],
+  );
+  const changeDirectory = useCallback((next: string) => {
+    setDirectory(next);
+    setManual("");
+  }, []);
   const browse = useCallback((nextFolder?: string) => {
     setSourceDirectory(nextFolder);
     setFolder(nextFolder ?? "");
@@ -136,9 +173,9 @@ function Browser({
   const browseFolder = useCallback(() => browse(folder.trim()), [browse, folder]);
   const browseWorkspace = useCallback(() => browse(), [browse]);
   const moveUp = useCallback(() => {
-    if (files?.parent !== undefined) setDirectory(files.parent);
+    if (files?.parent !== undefined) changeDirectory(files.parent);
     else if (files?.rootParent) browse(files.rootParent);
-  }, [browse, files]);
+  }, [browse, changeDirectory, files]);
   const currentFolder = [canonicalRoot ?? "Workspace", files?.directory]
     .filter(Boolean)
     .join(" / ");
@@ -205,7 +242,7 @@ function Browser({
             styles={styles}
             files={files}
             disabled={blocked}
-            loadFolder={setDirectory}
+            loadFolder={changeDirectory}
             openFile={openFile}
           />
           <View style={styles.row}>

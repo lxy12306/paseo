@@ -442,9 +442,14 @@ export interface PaseoAgentHandle {
    * Interrupts a running turn and returns the refreshed snapshot.
    */
   reload(options?: { requestId?: string }): Promise<PaseoAgentRefetchResult | null>;
-  /** Closes the provider runtime while retaining the conversation and its Paseo identity. */
-  closeSession(): Promise<void>;
+  /**
+   * Closes the provider runtime while retaining the conversation and its Paseo identity.
+   * Pass a turn ID to require that turn, or null to require no active turn.
+   */
+  closeSession(expectedTurnId?: string | null): Promise<void>;
   send(text: string, options?: PaseoAgentSendOptions): Promise<void>;
+  /** Starts a foreground turn if idle and returns that turn's identity. */
+  startTurn(text: string, options?: { messageId?: string }): Promise<string>;
   respondToPermission(options: PaseoAgentRespondToPermissionOptions): Promise<void>;
   /**
    * Changes the agent's own options: top-level keys replace, `null` removes the key so the
@@ -459,7 +464,8 @@ export interface PaseoAgentHandle {
   /** Sends a prompt and resolves when that turn finishes or needs attention. */
   run(text: string, options?: PaseoAgentRunOptions): Promise<PaseoAgentRunResult>;
   /** Waits for the current turn, including one started with `prompt`. */
-  waitForFinish(timeoutMs?: number): Promise<PaseoAgentRunResult>;
+  /** Wait for the agent or, when specified, only this foreground turn. */
+  waitForFinish(timeoutMs?: number, expectedTurnId?: string): Promise<PaseoAgentRunResult>;
   /**
    * Asks the running session for the slash commands and skills it actually
    * loaded. Providers answer from the live session, so this sees built-in and
@@ -1153,12 +1159,13 @@ function createAgentHandleFactory(
         current = result?.agent ?? null;
         return result;
       },
-      closeSession: async () => {
-        await daemonClient.closeAgentSession(id);
+      closeSession: async (expectedTurnId) => {
+        await daemonClient.closeAgentSession(id, expectedTurnId);
       },
       send: async (text, options) => {
         await daemonClient.sendAgentMessage(id, text, options);
       },
+      startTurn: (text, options) => daemonClient.startAgentTurn(id, text, options?.messageId),
       setOptions: async (patch) => {
         await daemonClient.setAgentOptions(id, patch);
       },
@@ -1182,10 +1189,11 @@ function createAgentHandleFactory(
         }
         return result;
       },
-      waitForFinish: async (timeoutMs) => {
+      waitForFinish: async (timeoutMs, expectedTurnId) => {
         const result = await daemonClient.waitForFinish(
           id,
           timeoutMs ?? DEFAULT_WAIT_FOR_FINISH_MS,
+          expectedTurnId,
         );
         if (result.final) {
           current = result.final;

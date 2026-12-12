@@ -35,7 +35,31 @@ async function atomic(file: string, contents: string) {
   }
 }
 
+async function serialize<Result>(
+  pending: Map<string, Promise<unknown>>,
+  key: string,
+  action: () => Promise<Result>,
+) {
+  const previous = pending.get(key);
+  const next = (previous?.catch(() => undefined) ?? Promise.resolve()).then(action);
+  pending.set(key, next);
+  try {
+    return await next;
+  } finally {
+    if (pending.get(key) === next) pending.delete(key);
+  }
+}
+
+async function readOwner(file: string) {
+  return readFile(file, "utf8").catch((error: unknown) => {
+    if (!missing(error)) throw error;
+  });
+}
+
 export class WorkflowStore {
+  private static readonly writerChanges = new Map<string, Promise<unknown>>();
+  private readonly writes = new Map<string, Promise<unknown>>();
+
   constructor(private readonly root: string) {}
 
   private directory(runId: string) {
@@ -45,8 +69,10 @@ export class WorkflowStore {
   async save(owner: string, run: Run) {
     const directory = this.directory(run.id);
     const contents = JSON.stringify({ owner, run });
-    await mkdir(directory, { recursive: true, mode: 0o700 });
-    await atomic(path.join(directory, "run.json"), contents);
+    await serialize(this.writes, directory, async () => {
+      await mkdir(directory, { recursive: true, mode: 0o700 });
+      return atomic(path.join(directory, "run.json"), contents);
+    });
   }
 
   async load(runId: string) {
@@ -171,8 +197,24 @@ export class WorkflowStore {
     return path.join(directory, createHash("sha256").update(workspace).digest("hex"));
   }
 
-  async acquire(workspace: string, owner: string) {
+  async acquire(
+    workspace: string,
+    owner: string,
+    reclaim?: (previous: string) => Promise<boolean>,
+  ) {
     const file = await this.lockFile(workspace);
+    return serialize(WorkflowStore.writerChanges, file, async () => {
+      const previous = await readOwner(file);
+      if (previous === owner) return true;
+      if (previous !== undefined) {
+        if (!reclaim || !(await reclaim(previous))) return false;
+        await rm(file);
+      }
+      return this.linkWriter(file, owner);
+    });
+  }
+
+  private async linkWriter(file: string, owner: string) {
     const scratch = file + "." + randomUUID();
     try {
       await writeFile(scratch, owner, { flag: "wx", mode: 0o600 });
@@ -181,11 +223,7 @@ export class WorkflowStore {
         return true;
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-        return (
-          (await readFile(file, "utf8").catch((failure) => {
-            if (!missing(failure)) throw failure;
-          })) === owner
-        );
+        return (await readOwner(file)) === owner;
       }
     } finally {
       await rm(scratch, { force: true });
@@ -193,14 +231,13 @@ export class WorkflowStore {
   }
 
   async owns(workspace: string, owner: string) {
-    return (
-      (await readFile(await this.lockFile(workspace), "utf8").catch((error) => {
-        if (!missing(error)) throw error;
-      })) === owner
-    );
+    return (await readOwner(await this.lockFile(workspace))) === owner;
   }
 
   async release(workspace: string, owner: string) {
-    if (await this.owns(workspace, owner)) await rm(await this.lockFile(workspace));
+    const file = await this.lockFile(workspace);
+    await serialize(WorkflowStore.writerChanges, file, async () => {
+      if ((await readOwner(file)) === owner) await rm(file);
+    });
   }
 }

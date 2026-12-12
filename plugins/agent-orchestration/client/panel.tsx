@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { useRpc, useSubscription, type PluginAgentPanelProps } from "@getpaseo/plugin/client";
 import { ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
@@ -6,9 +6,13 @@ import {
   answerInput,
   approve,
   cancel,
+  diagnoseWorkflow,
+  findFailedAgentStep,
+  retryWorkflowWithAi,
   launch,
   listArtifacts,
   observeRun,
+  openWorkflow,
   readArtifact,
   reviseWorkflow,
   requestWorkflowEdit,
@@ -18,6 +22,7 @@ import {
   type Run,
 } from "../shared/contracts.js";
 import { workflowSource, type ExecutionNode } from "../shared/workflow-definition.js";
+import { stepStatus, WorkflowCanvas } from "./workflow-canvas.js";
 import { WorkflowEditor } from "./workflow-editor.js";
 import { WorkflowLibrary } from "./workflow-library.js";
 import { BoardGraph } from "./board-graph.js";
@@ -70,11 +75,57 @@ export function OrchestrationPanel(props: PluginAgentPanelProps) {
   return <RunPanel key={props.params.agentId} {...props} />;
 }
 
+export function WorkflowLibraryPanel({
+  params: { agentId },
+  workspaceId,
+  theme: { colors },
+  layout,
+  openRun,
+}: PluginAgentPanelProps & { openRun(workspaceId: string, agentId: string): void }) {
+  const [run, setRun] = useState<Run | null>(null);
+  const subscription = useSubscription(observeRun, { agentId }, (event) => setRun(event.run));
+  const styles = useMemo(() => createStyles(colors, layout.compact), [colors, layout.compact]);
+  const showRun = useCallback(() => openRun(workspaceId, agentId), [agentId, openRun, workspaceId]);
+  const active =
+    run &&
+    (["planning", "approval", "running"].includes(run.status) ||
+      run.recovery?.status === "diagnosing");
+  return (
+    <ScrollView
+      style={styles.surface}
+      contentContainerStyle={styles.wrapper}
+      keyboardShouldPersistTaps="handled"
+    >
+      {subscription.status === "error" && (
+        <Text accessibilityRole="alert" style={styles.danger}>
+          {subscription.error.message}
+        </Text>
+      )}
+      {active && (
+        <View style={styles.group}>
+          <Text style={styles.muted}>
+            Open the current workflow to continue editing or stop the run.
+          </Text>
+          <Action styles={styles} label="Open current workflow" onPress={showRun} />
+        </View>
+      )}
+      <WorkflowLibrary
+        agentId={agentId}
+        colors={colors}
+        disabled={subscription.status !== "live" || Boolean(active)}
+        alwaysOpen
+        onOpened={showRun}
+      />
+    </ScrollView>
+  );
+}
+
 function RunPanel({
   params: { agentId },
   theme: { colors },
   layout,
   navigation,
+  tab,
 }: PluginAgentPanelProps) {
   const [run, setRun] = useState<Run | null>(null);
   const subscription = useSubscription(observeRun, { agentId }, (event) => setRun(event.run));
@@ -121,9 +172,13 @@ function RunPanel({
             styles={styles}
             primary
             onPress={createWorkflow}
-            disabled={creating}
+            disabled={creating || run?.recovery?.status === "diagnosing"}
           />
-          <WorkflowLibrary agentId={agentId} colors={colors} disabled={creating} />
+          <WorkflowLibrary
+            agentId={agentId}
+            colors={colors}
+            disabled={creating || run?.recovery?.status === "diagnosing"}
+          />
         </View>
       )}
       {run ? (
@@ -135,6 +190,7 @@ function RunPanel({
           styles={styles}
           colors={colors}
           navigation={navigation}
+          markModified={tab.setModified}
         />
       ) : (
         <Text style={styles.muted}>
@@ -152,8 +208,31 @@ interface RunDetailsProps {
   styles: Styles;
   colors: PluginAgentPanelProps["theme"]["colors"];
   navigation: Navigation;
+  markModified: PluginAgentPanelProps["tab"]["setModified"];
 }
-function RunDetails({ agentId, run, live, styles, colors, navigation }: RunDetailsProps) {
+function getStopLabel(run: Run) {
+  if (
+    ["planning", "approval", "running"].includes(run.status) ||
+    run.recovery?.status === "diagnosing"
+  )
+    return "Stop run";
+  if (
+    (run.status === "canceled" && run.error) ||
+    run.recovery?.diagnosisTurnId ||
+    run.recovery?.diagnosisAdmissionPending
+  )
+    return "Retry stopping";
+}
+
+function RunDetails({
+  agentId,
+  run,
+  live,
+  styles,
+  colors,
+  navigation,
+  markModified,
+}: RunDetailsProps) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const approveRun = useRpc(approve);
@@ -161,11 +240,19 @@ function RunDetails({ agentId, run, live, styles, colors, navigation }: RunDetai
   const revise = useRpc(reviseWorkflow);
   const requestEdit = useRpc(requestWorkflowEdit);
   const [dirty, setDirty] = useState(false);
+  const [opening, setOpening] = useState(false);
+  const [confirmingStop, setConfirmingStop] = useState(false);
   const [remember, setRemember] = useState<"conversation" | "workspace">();
   const plannerId = run.plannerId;
-  const active = ["planning", "approval", "running"].includes(run.status);
-  const retryStop = run.status === "canceled" && Boolean(run.error);
-  const disabled = busy || !live;
+  const stopLabel = getStopLabel(run);
+  const disabled = busy || opening || !live;
+  const hasDraftChanges = run.status === "approval" && dirty;
+
+  useEffect(() => {
+    markModified(hasDraftChanges);
+    if (!hasDraftChanges) setConfirmingStop(false);
+    if (run.status !== "approval") setDirty(false);
+  }, [hasDraftChanges, markModified, run.status]);
 
   const act = useCallback(async (action: () => Promise<unknown>) => {
     setBusy(true);
@@ -190,6 +277,11 @@ function RunDetails({ agentId, run, live, styles, colors, navigation }: RunDetai
     () => void act(() => stopRun({ agentId, runId: run.id })),
     [act, stopRun, agentId, run.id],
   );
+  const requestStop = useCallback(() => {
+    if (hasDraftChanges) setConfirmingStop(true);
+    else onStop();
+  }, [hasDraftChanges, onStop]);
+  const keepEditing = useCallback(() => setConfirmingStop(false), []);
   const applySource = useCallback(
     (script: string, digest: string) =>
       void act(() => revise({ agentId, runId: run.id, digest, script })),
@@ -221,6 +313,46 @@ function RunDetails({ agentId, run, live, styles, colors, navigation }: RunDetai
             {error || run.error}
           </Text>
         )}
+        <WorkflowRecovery
+          agentId={agentId}
+          run={run}
+          styles={styles}
+          act={act}
+          disabled={disabled}
+        />
+        <View style={styles.row}>
+          {run.status === "approval" && (
+            <Action
+              styles={styles}
+              label="Approve and run"
+              primary
+              disabled={disabled || hasDraftChanges}
+              onPress={onApprove}
+            />
+          )}
+          {stopLabel && (
+            <Action styles={styles} label={stopLabel} disabled={disabled} onPress={requestStop} />
+          )}
+          {plannerId && navigation && (
+            <Action styles={styles} label="Open planner" onPress={openAgent} value={plannerId} />
+          )}
+        </View>
+        {confirmingStop && hasDraftChanges && (
+          <View style={styles.group}>
+            <Text accessibilityRole="alert" style={styles.danger}>
+              Stopping the workflow will discard your unapplied changes.
+            </Text>
+            <View style={styles.row}>
+              <Action styles={styles} label="Keep editing" onPress={keepEditing} />
+              <Action
+                styles={styles}
+                label="Discard changes and stop"
+                disabled={disabled}
+                onPress={onStop}
+              />
+            </View>
+          </View>
+        )}
         {run.script && run.status === "approval" && run.digest && (
           <WorkflowEditor
             agentId={agentId}
@@ -232,6 +364,7 @@ function RunDetails({ agentId, run, live, styles, colors, navigation }: RunDetai
             askAi={askAi}
             theme={colors}
             dirty={setDirty}
+            onOpeningChange={setOpening}
             save={applySource}
           />
         )}
@@ -240,34 +373,12 @@ function RunDetails({ agentId, run, live, styles, colors, navigation }: RunDetai
             agentId={agentId}
             run={run}
             styles={styles}
-            disabled={disabled || dirty}
+            disabled={disabled || hasDraftChanges}
             act={act}
             remember={remember}
             chooseApproval={chooseApproval}
           />
         )}
-        <View style={styles.row}>
-          {run.status === "approval" && (
-            <Action
-              styles={styles}
-              label="Approve and run"
-              primary
-              disabled={disabled || dirty}
-              onPress={onApprove}
-            />
-          )}
-          {(active || retryStop) && (
-            <Action
-              styles={styles}
-              label={retryStop ? "Retry stopping" : "Stop run"}
-              disabled={disabled}
-              onPress={onStop}
-            />
-          )}
-          {plannerId && navigation && (
-            <Action styles={styles} label="Open planner" onPress={openAgent} value={plannerId} />
-          )}
-        </View>
       </View>
       <RunOutput
         run={run}
@@ -276,8 +387,158 @@ function RunDetails({ agentId, run, live, styles, colors, navigation }: RunDetai
         navigation={navigation}
         openAgent={openAgent}
         disabled={disabled}
+        colors={colors}
       />
     </>
+  );
+}
+
+function WorkflowRecovery({
+  agentId,
+  run,
+  styles,
+  act,
+  disabled,
+}: Pick<RunDetailsProps, "agentId" | "run" | "styles"> & {
+  act: (action: () => Promise<unknown>) => Promise<void>;
+  disabled: boolean;
+}) {
+  const diagnose = useRpc(diagnoseWorkflow);
+  const reopen = useRpc(openWorkflow);
+  const recovery = run.recovery;
+  const recovering = recovery?.status === "diagnosing" || recovery?.status === "retrying";
+  const [diagnosisRequested, setDiagnosisRequested] = useState(false);
+  const onDiagnose = useCallback(
+    () =>
+      void act(async () => {
+        await diagnose({ agentId, runId: run.id });
+        setDiagnosisRequested(true);
+      }),
+    [act, agentId, diagnose, run.id],
+  );
+  const onRerun = useCallback(
+    () => void act(() => reopen({ agentId, source: { kind: "history", runId: run.id } })),
+    [act, agentId, reopen, run.id],
+  );
+  const canResume = run.definition && findFailedAgentStep(run);
+  const failed = run.mode === "workflow" && run.status === "failed";
+  return (
+    <>
+      {failed && (
+        <View style={styles.row}>
+          {canResume && (
+            <RetryWorkflowAction
+              run={run}
+              agentId={agentId}
+              styles={styles}
+              disabled={disabled || recovering}
+              primary
+            />
+          )}
+          <Action
+            styles={styles}
+            label={diagnosisRequested ? "Diagnose again with AI" : "Diagnose with AI"}
+            onPress={onDiagnose}
+            disabled={disabled || recovering}
+          />
+          {run.script && (
+            <Action
+              styles={styles}
+              label="Review and rerun"
+              onPress={onRerun}
+              disabled={disabled || recovering}
+            />
+          )}
+        </View>
+      )}
+      {recovery && <RecoveryDetails run={run} styles={styles} />}
+      {failed && !recovery && diagnosisRequested && (
+        <Text style={styles.muted} accessibilityLiveRegion="polite">
+          Diagnosis requested in this conversation.
+        </Text>
+      )}
+    </>
+  );
+}
+
+function RetryWorkflowAction({
+  run,
+  agentId,
+  styles,
+  disabled,
+  primary,
+}: Pick<RunDetailsProps, "run" | "agentId" | "styles"> & {
+  disabled: boolean;
+  primary?: boolean;
+}) {
+  const retry = useRpc(retryWorkflowWithAi);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const onRetry = useCallback(() => {
+    setBusy(true);
+    setError("");
+    void retry({ agentId, runId: run.id })
+      .catch((failure: unknown) =>
+        setError(failure instanceof Error ? failure.message : String(failure)),
+      )
+      .finally(() => setBusy(false));
+  }, [agentId, retry, run.id]);
+  return (
+    <View style={styles.group}>
+      <Action
+        styles={styles}
+        label="Diagnose and retry with AI"
+        primary={primary}
+        onPress={onRetry}
+        disabled={disabled || busy}
+      />
+      {Boolean(error) && (
+        <Text accessibilityRole="alert" style={styles.danger}>
+          {error}
+        </Text>
+      )}
+    </View>
+  );
+}
+
+const recoveryLabels = {
+  diagnosing: "AI is diagnosing",
+  retrying: "Retrying",
+  done: "Retried successfully",
+  failed: "Recovery stopped",
+} as const;
+
+function RecoveryDetails({ run, styles }: Pick<RunDetailsProps, "run" | "styles">) {
+  const recovery = run.recovery!;
+  const step = run.execution?.find(({ key }) => key === recovery.node);
+  return (
+    <View style={styles.card}>
+      <Text style={styles.section} accessibilityLiveRegion="polite">
+        {recoveryLabels[recovery.status]}
+        {step ? " · " + step.label : ""}
+      </Text>
+      {recovery.cause && (
+        <Disclosure
+          styles={styles}
+          label="AI diagnosis"
+          defaultExpanded={recovery.status === "failed"}
+        >
+          <Text selectable style={styles.text}>
+            {recovery.cause}
+          </Text>
+        </Disclosure>
+      )}
+      {recovery.error && (
+        <Text accessibilityRole="alert" style={styles.danger}>
+          {recovery.error}
+        </Text>
+      )}
+      <Disclosure styles={styles} label="Original step error">
+        <Text selectable style={styles.danger}>
+          {recovery.previousError}
+        </Text>
+      </Disclosure>
+    </View>
   );
 }
 
@@ -288,6 +549,7 @@ function RunOutput({
   navigation,
   openAgent,
   disabled,
+  colors,
 }: {
   run: Run;
   agentId: string;
@@ -295,20 +557,26 @@ function RunOutput({
   navigation: Navigation;
   openAgent: ActionProps["onPress"];
   disabled: boolean;
+  colors: RunDetailsProps["colors"];
 }) {
   return (
     <>
-      {run.sharedDirectory && <SharedArtifacts agentId={agentId} run={run} styles={styles} />}
-      {run.execution?.map((node) => (
-        <WorkflowExecution
-          key={node.key}
-          node={node}
-          run={run}
-          agentId={agentId}
-          styles={styles}
-          openAgent={openAgent}
+      {run.definition && run.status !== "approval" && (
+        <WorkflowCanvas
+          nodes={run.definition.nodes}
+          colors={colors}
+          execution={run.execution}
+          runStatus={run.status}
         />
-      ))}
+      )}
+      <WorkflowSteps
+        run={run}
+        agentId={agentId}
+        styles={styles}
+        openAgent={openAgent}
+        disabled={disabled}
+      />
+      {run.sharedDirectory && <SharedArtifacts agentId={agentId} run={run} styles={styles} />}
       <Stages run={run} styles={styles} openAgent={navigation ? openAgent : undefined} />
       <LiveResults run={run} styles={styles} navigation={navigation} openAgent={openAgent} />
       {run.mode === "swarm" && (run.posts.length > 0 || run.status === "running") && (
@@ -323,13 +591,89 @@ function RunOutput({
   );
 }
 
-const workflowStatuses: Record<ExecutionNode["status"], string> = {
-  queued: "Waiting for workspace",
-  waiting: "Waiting for input",
-  running: "Working",
-  done: "Completed",
-  failed: "Failed",
-};
+function WorkflowSteps({
+  run,
+  agentId,
+  styles,
+  openAgent,
+  disabled,
+}: Pick<RunDetailsProps, "run" | "agentId" | "styles"> & {
+  openAgent: ActionProps["onPress"];
+  disabled: boolean;
+}) {
+  const completed: ExecutionNode[] = [];
+  const remaining: ExecutionNode[] = [];
+  for (const node of run.execution ?? []) {
+    (node.status === "done" ? completed : remaining).push(node);
+  }
+  const retryStep =
+    run.status === "failed" && run.definition ? findFailedAgentStep(run) : undefined;
+  const recovering = run.recovery?.status === "diagnosing" || run.recovery?.status === "retrying";
+  const retryAction = (
+    <RetryWorkflowAction
+      run={run}
+      agentId={agentId}
+      styles={styles}
+      disabled={disabled || recovering}
+    />
+  );
+  const renderStep = (node: ExecutionNode) => (
+    <WorkflowExecution
+      key={node.key}
+      node={node}
+      run={run}
+      agentId={agentId}
+      styles={styles}
+      openAgent={openAgent}
+      retryAction={retryStep?.key === node.key ? retryAction : undefined}
+    />
+  );
+  return (
+    <>
+      {remaining.map(renderStep)}
+      {completed.length > 0 && (
+        <View style={styles.card}>
+          <Disclosure styles={styles} label={`Completed steps (${completed.length})`}>
+            {completed.map(renderStep)}
+          </Disclosure>
+        </View>
+      )}
+    </>
+  );
+}
+
+function Disclosure({
+  styles,
+  label,
+  defaultExpanded = false,
+  children,
+}: {
+  styles: Styles;
+  label: string;
+  defaultExpanded?: boolean;
+  children: ReactNode;
+}) {
+  const [choice, setChoice] = useState<boolean>();
+  const expanded = choice ?? defaultExpanded;
+  const toggle = useCallback(() => setChoice(!expanded), [expanded]);
+  const accessibilityState = useMemo(() => ({ expanded }), [expanded]);
+  return (
+    <>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={label}
+        aria-expanded={expanded}
+        accessibilityState={accessibilityState}
+        onPress={toggle}
+        style={styles.row}
+      >
+        <Text style={styles.muted}>{expanded ? "▾" : "▸"}</Text>
+        <Text style={styles.section}>{label}</Text>
+      </Pressable>
+      {expanded && children}
+    </>
+  );
+}
 
 function WorkflowExecution({
   node,
@@ -337,12 +681,14 @@ function WorkflowExecution({
   agentId,
   openAgent,
   styles,
+  retryAction,
 }: {
   node: ExecutionNode;
   run: Run;
   agentId: string;
   openAgent: ActionProps["onPress"];
   styles: Styles;
+  retryAction?: ReactNode;
 }) {
   const submit = useRpc(answerInput);
   const [value, setValue] = useState("");
@@ -358,11 +704,14 @@ function WorkflowExecution({
       .finally(() => setBusy(false));
   }, [submit, agentId, run.id, node.key, value]);
   const member = run.members.find((item) => item.agentId === node.agentId);
+  const hasDetails = [member, node.question, node.answer, node.result, error].some(
+    (detail) => detail !== undefined && detail !== "",
+  );
   return (
-    <View style={styles.card}>
+    <View style={styles.card} testID={"workflow-step-" + node.key}>
       <View style={styles.row}>
         <Text style={styles.section}>{node.label}</Text>
-        <Text style={styles.muted}>{workflowStatuses[node.status]}</Text>
+        <Text style={styles.muted}>{stepStatus(node.status, run.status)}</Text>
         {node.attempt && node.attempt > 1 ? (
           <Text style={styles.muted}>Attempt {node.attempt}</Text>
         ) : null}
@@ -373,46 +722,60 @@ function WorkflowExecution({
           <Action label="Open Agent" styles={styles} value={node.agentId} onPress={openAgent} />
         )}
       </View>
-      {member && (
-        <Text style={styles.muted}>
-          {[member.provider, member.model, member.thinking].filter(Boolean).join(" · ")}
+      {node.error && (
+        <Text selectable accessibilityRole="alert" style={styles.danger}>
+          {node.error}
         </Text>
       )}
-      {node.question && <Text style={styles.text}>{node.question}</Text>}
-      {run.status === "running" && node.status === "waiting" && node.answer === undefined && (
-        <>
-          <TextInput
-            accessibilityLabel="Workflow answer"
-            value={value}
-            onChangeText={setValue}
-            multiline
-            style={styles.input}
-          />
-          <View style={styles.row}>
-            <Action
-              label="Submit answer"
-              onPress={answer}
-              styles={styles}
-              primary
-              disabled={busy}
-            />
-          </View>
-        </>
-      )}
-      {node.answer !== undefined && (
-        <Text selectable style={styles.code}>
-          {node.answer}
-        </Text>
-      )}
-      {node.result !== undefined && (
-        <Text selectable style={styles.code}>
-          {typeof node.result === "string" ? node.result : JSON.stringify(node.result)}
-        </Text>
-      )}
-      {Boolean(node.error || error) && (
-        <Text accessibilityRole="alert" style={styles.danger}>
-          {node.error ?? error}
-        </Text>
+      {retryAction}
+      {hasDetails && (
+        <Disclosure
+          styles={styles}
+          label="Step details"
+          defaultExpanded={run.status === "running" && node.status === "waiting"}
+        >
+          {member && (
+            <Text style={styles.muted}>
+              {[member.provider, member.model, member.thinking].filter(Boolean).join(" · ")}
+            </Text>
+          )}
+          {node.question && <Text style={styles.text}>{node.question}</Text>}
+          {run.status === "running" && node.status === "waiting" && node.answer === undefined && (
+            <>
+              <TextInput
+                accessibilityLabel="Workflow answer"
+                value={value}
+                onChangeText={setValue}
+                multiline
+                style={styles.input}
+              />
+              <View style={styles.row}>
+                <Action
+                  label="Submit answer"
+                  onPress={answer}
+                  styles={styles}
+                  primary
+                  disabled={busy}
+                />
+              </View>
+            </>
+          )}
+          {node.answer !== undefined && (
+            <Text selectable style={styles.code}>
+              {node.answer}
+            </Text>
+          )}
+          {node.result !== undefined && (
+            <Text selectable style={styles.code}>
+              {typeof node.result === "string" ? node.result : JSON.stringify(node.result)}
+            </Text>
+          )}
+          {Boolean(error) && (
+            <Text accessibilityRole="alert" style={styles.danger}>
+              {error}
+            </Text>
+          )}
+        </Disclosure>
       )}
     </View>
   );
@@ -550,72 +913,77 @@ function ScriptPreview({
   );
   return (
     <View style={styles.card}>
-      <Text style={styles.section}>{run.path ?? "Workflow script"}</Text>
-      {run.status !== "approval" && (
-        <Text selectable style={styles.code}>
-          {run.script}
-        </Text>
-      )}
-      {run.args && (
-        <Text selectable style={styles.code}>
-          Arguments · {JSON.stringify(run.args)}
-        </Text>
-      )}
-      {run.status === "approval" && (
-        <View style={styles.group}>
-          <Text style={styles.muted}>Approval for this exact script</Text>
-          <View style={styles.row}>
-            <Action label="Once" styles={styles} primary={!remember} onPress={chooseApproval} />
-            <Action
-              label="This conversation"
-              styles={styles}
-              primary={remember === "conversation"}
-              onPress={chooseApproval}
-              value="conversation"
-            />
-            <Action
-              label="This workspace"
-              styles={styles}
-              primary={remember === "workspace"}
-              onPress={chooseApproval}
-              value="workspace"
-            />
-          </View>
-        </View>
-      )}
-      <View style={styles.group}>
-        <TextInput
-          accessibilityLabel="Save folder on Paseo host"
-          placeholder="Save folder on Paseo host (optional)"
-          placeholderTextColor={styles.muted.color}
-          value={folder}
-          onChangeText={setFolder}
-          autoCapitalize="none"
-          autoCorrect={false}
-          style={styles.input}
-        />
-        <TextInput
-          accessibilityLabel="Workflow script path"
-          placeholder="scripts/review.py"
-          placeholderTextColor={styles.muted.color}
-          value={filename}
-          onChangeText={setFilename}
-          style={styles.input}
-        />
-        <View style={styles.row}>
-          <Action
-            label="Save a copy"
-            styles={styles}
-            onPress={onSave}
-            disabled={disabled || !filename.trim()}
-          />
-        </View>
-        {Boolean(saved) && (
-          <Text accessibilityLiveRegion="polite" style={styles.muted}>
-            Saved {saved}
+      <Disclosure
+        styles={styles}
+        label={run.path ?? "Workflow script"}
+        defaultExpanded={run.status === "approval"}
+      >
+        {run.status !== "approval" && (
+          <Text selectable style={styles.code}>
+            {run.script}
           </Text>
         )}
-      </View>
+        {run.args && (
+          <Text selectable style={styles.code}>
+            Arguments · {JSON.stringify(run.args)}
+          </Text>
+        )}
+        {run.status === "approval" && (
+          <View style={styles.group}>
+            <Text style={styles.muted}>Approval for this exact script</Text>
+            <View style={styles.row}>
+              <Action label="Once" styles={styles} primary={!remember} onPress={chooseApproval} />
+              <Action
+                label="This conversation"
+                styles={styles}
+                primary={remember === "conversation"}
+                onPress={chooseApproval}
+                value="conversation"
+              />
+              <Action
+                label="This workspace"
+                styles={styles}
+                primary={remember === "workspace"}
+                onPress={chooseApproval}
+                value="workspace"
+              />
+            </View>
+          </View>
+        )}
+        <View style={styles.group}>
+          <TextInput
+            accessibilityLabel="Save folder on Paseo host"
+            placeholder="Save folder on Paseo host (optional)"
+            placeholderTextColor={styles.muted.color}
+            value={folder}
+            onChangeText={setFolder}
+            autoCapitalize="none"
+            autoCorrect={false}
+            style={styles.input}
+          />
+          <TextInput
+            accessibilityLabel="Workflow script path"
+            placeholder="scripts/review.py"
+            placeholderTextColor={styles.muted.color}
+            value={filename}
+            onChangeText={setFilename}
+            style={styles.input}
+          />
+          <View style={styles.row}>
+            <Action
+              label="Save a copy"
+              styles={styles}
+              onPress={onSave}
+              disabled={disabled || !filename.trim()}
+            />
+          </View>
+          {Boolean(saved) && (
+            <Text accessibilityLiveRegion="polite" style={styles.muted}>
+              Saved {saved}
+            </Text>
+          )}
+        </View>
+      </Disclosure>
     </View>
   );
 }
@@ -640,41 +1008,44 @@ function LiveResults({
           if (index === -1 && !logs.length && !turns.length) return null;
           return (
             <View key={index} style={styles.card}>
-              <Text style={styles.section}>{name}</Text>
-              {turns.map((turn) => (
-                <View key={turn.key} style={styles.entry}>
-                  <View style={styles.row}>
-                    <Text style={styles.text}>
-                      {turn.role} ·{" "}
-                      {
-                        memberStatuses[
-                          run.members.find(
-                            (m) => m.agentId === turn.agentId && m.status === "permission",
-                          )?.status ?? turn.status
-                        ]
-                      }
-                    </Text>
-                    {navigation && turn.agentId && (
-                      <Action
-                        label="Open"
-                        styles={styles}
-                        value={turn.agentId}
-                        onPress={openAgent}
-                      />
+              <Disclosure styles={styles} label={name}>
+                {turns.map((turn) => (
+                  <View key={turn.key} style={styles.entry}>
+                    <View style={styles.row}>
+                      <Text style={styles.text}>
+                        {turn.role} ·{" "}
+                        {
+                          memberStatuses[
+                            run.members.find(
+                              (m) => m.agentId === turn.agentId && m.status === "permission",
+                            )?.status ?? turn.status
+                          ]
+                        }
+                      </Text>
+                      {navigation && turn.agentId && (
+                        <Action
+                          label="Open"
+                          styles={styles}
+                          value={turn.agentId}
+                          onPress={openAgent}
+                        />
+                      )}
+                    </View>
+                    {turn.summary && (
+                      <Disclosure styles={styles} label="Step summary">
+                        <Text selectable style={styles.muted}>
+                          {turn.summary}
+                        </Text>
+                      </Disclosure>
                     )}
                   </View>
-                  {turn.summary && (
-                    <Text selectable style={styles.muted}>
-                      {turn.summary}
-                    </Text>
-                  )}
-                </View>
-              ))}
-              {logs.length > 0 && (
-                <Text selectable style={styles.code}>
-                  {logs.map((entry) => entry.text).join("\n")}
-                </Text>
-              )}
+                ))}
+                {logs.length > 0 && (
+                  <Text selectable style={styles.code}>
+                    {logs.map((entry) => entry.text).join("\n")}
+                  </Text>
+                )}
+              </Disclosure>
             </View>
           );
         })}

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import type { PaseoAgent, PaseoAgentHandle } from "@getpaseo/client";
@@ -7,7 +8,9 @@ import type { ExecutionNode, WorkflowNode } from "../shared/workflow-definition.
 import {
   canonicalWorkspace,
   errorText,
+  findAgentTurn,
   type Execution,
+  TurnUnavailableError,
   piWorkspaceSandbox,
   untilAbort,
 } from "./execution.js";
@@ -17,14 +20,18 @@ type CreateAgent = Extract<WorkflowNode, { kind: "create-agent" }>;
 type AgentTurn = Extract<WorkflowNode, { kind: "agent-turn" }>;
 type Condition = Extract<WorkflowNode, { kind: "condition" }>["condition"];
 
+class WriterStillActive extends Error {}
+
 export class StructuredWorkflow {
   private readonly active = new Map<string, ExecutionNode>();
   private readonly wake = new Map<string, () => void>();
   private readonly answerWrites = new Map<string, Promise<void>>();
   private readonly nodes = new Map<string, ExecutionNode>();
+  private readonly branchTasks = new Set<Promise<unknown>>();
   private readonly agents = new Map<string, Promise<PaseoAgentHandle>>();
   private readonly workspace: Promise<string>;
   private writes = Promise.resolve();
+  private execution?: Promise<void>;
 
   constructor(
     private readonly ctx: Execution,
@@ -36,8 +43,7 @@ export class StructuredWorkflow {
   }
 
   checkpoint() {
-    const snapshot = structuredClone(this.ctx.run);
-    const write = this.writes.then(() => this.store.save(this.ctx.parent.id, snapshot));
+    const write = this.store.save(this.ctx.parent.id, this.ctx.run);
     this.writes = write.catch(() => {});
     return write.then(() => this.ctx.publish());
   }
@@ -61,9 +67,17 @@ export class StructuredWorkflow {
     return current;
   }
 
-  async finish(agentId: string, value: unknown) {
+  async finish(agentId: string, value: unknown, turnId?: string | null) {
     const entry = this.active.get(agentId);
-    if (!entry) throw new Error("No workflow turn is waiting for this agent.");
+    if (!entry || !turnId || !(await this.ownsTurn(entry, this.ctx.ref(agentId), turnId))) {
+      throw new Error("No workflow result is expected from this Agent turn.");
+    }
+    this.ctx.signal.throwIfAborted();
+    if (
+      this.active.get(agentId) !== entry ||
+      (entry.turnId !== undefined && entry.turnId !== turnId)
+    )
+      throw new Error("The workflow is waiting for another Agent turn.");
     entry.result = z.json().parse(value);
     await this.checkpoint();
   }
@@ -91,7 +105,11 @@ export class StructuredWorkflow {
     }
   }
 
-  async execute() {
+  execute() {
+    return (this.execution ??= this.executeDefinition());
+  }
+
+  private async executeDefinition() {
     const { run } = this.ctx;
     const entry = this.entry("shared-directory", {
       id: "shared-directory",
@@ -114,22 +132,30 @@ export class StructuredWorkflow {
     await this.sequence(run.definition!.nodes, "");
   }
 
+  async settle() {
+    await this.execution?.catch(() => undefined);
+    await Promise.all(this.branchTasks);
+    await this.writes;
+  }
+
   async stop() {
+    await this.settle();
     const workspace = await this.workspace;
     const { run } = this.ctx;
+    const errors: string[] = [];
     for (const entry of this.nodes.values()) {
       if (entry.kind !== "agent-turn" || entry.status === "done" || !entry.agentId) continue;
-      const owner = run.id + ":" + entry.key;
-      const owns = await this.store.owns(workspace, owner);
-      if (!owns && !entry.attempt) continue;
-      const agent = this.ctx.ref(entry.agentId);
-      await agent.closeSession();
-      if (owns) {
-        if (await this.store.agentProcessAlive(entry.agentId))
-          throw new Error("A previous Agent process is still holding the workspace writer lock.");
-        await this.store.release(workspace, owner);
+      try {
+        const owner = run.id + ":" + entry.key;
+        const owns = await this.store.owns(workspace, owner);
+        if (!owns && !entry.attempt) continue;
+        await this.closeTurn(entry, this.ctx.ref(entry.agentId), owns);
+        if (owns) await this.store.release(workspace, owner);
+      } catch (error) {
+        errors.push(errorText(error));
       }
     }
+    if (errors.length) throw new Error([...new Set(errors)].join("\n"));
   }
 
   private async sequence(nodes: WorkflowNode[], scope: string) {
@@ -139,10 +165,19 @@ export class StructuredWorkflow {
     }
   }
 
+  private async parallel(branches: WorkflowNode[][], scope: string) {
+    const tasks = branches.map((branch) => this.sequence(branch, scope));
+    const settled = Promise.allSettled(tasks);
+    this.branchTasks.add(settled);
+    void settled.then(() => this.branchTasks.delete(settled));
+    await Promise.all(tasks);
+  }
+
   private async executeNode(node: WorkflowNode, scope: string) {
     const entry = this.entry(scope + node.id, node);
     if (entry.status === "done") return;
     const wasRunning = Boolean(entry.attempt);
+    entry.error = undefined;
     try {
       if (node.kind !== "user-input") {
         entry.status = "running";
@@ -159,7 +194,7 @@ export class StructuredWorkflow {
           await this.userInput(entry, node);
           break;
         case "parallel":
-          await Promise.all(node.branches.map((branch) => this.sequence(branch, scope)));
+          await this.parallel(node.branches, scope);
           break;
         case "condition":
           if (entry.decision === undefined) {
@@ -179,6 +214,11 @@ export class StructuredWorkflow {
       if (!this.ctx.signal.aborted) {
         entry.status = "failed";
         entry.error = errorText(error);
+        const member = this.ctx.run.members.find((item) => item.agentId === entry.agentId);
+        if (node.kind === "agent-turn" && member) {
+          member.status = "failed";
+          member.error = entry.error;
+        }
         await this.checkpoint();
       }
       throw error;
@@ -287,14 +327,17 @@ export class StructuredWorkflow {
     throw new Error("Create the configured Agent before this turn: " + id);
   }
 
-  private async hasOutputs(node: AgentTurn) {
-    try {
-      for (const output of node.outputs ?? []) await this.store.read(this.ctx.run.id, output);
-      return true;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
-      throw error;
+  private async missingOutputs(node: AgentTurn) {
+    const missing: string[] = [];
+    for (const output of node.outputs ?? []) {
+      try {
+        await this.store.read(this.ctx.run.id, output);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        missing.push(output);
+      }
     }
+    return missing;
   }
 
   private isReadOnly(agent: PaseoAgent) {
@@ -309,8 +352,29 @@ export class StructuredWorkflow {
     );
   }
 
+  private async recoverWriter(owner: string) {
+    const separator = owner.indexOf(":");
+    if (separator === -1) return false;
+    const runId = owner.slice(0, separator);
+    const key = owner.slice(separator + 1);
+    if (this.ctx.runIsExecuting?.(runId)) return false;
+    const previous = await this.store.load(runId);
+    if (!previous || !["canceled", "failed"].includes(previous.run.status)) return false;
+    const entry = previous.run.execution?.find((node) => node.key === key);
+    if (entry?.kind !== "agent-turn" || !entry.agentId || this.ctx.runIsExecuting?.(runId))
+      return false;
+    try {
+      await this.closeTurn(entry, this.ctx.ref(entry.agentId), true, runId);
+      return true;
+    } catch (error) {
+      if (error instanceof WriterStillActive) return false;
+      throw error;
+    }
+  }
+
   private async acquireWriter(entry: ExecutionNode, workspace: string, owner: string) {
-    while (!(await this.store.acquire(workspace, owner))) {
+    await this.checkpoint();
+    while (!(await this.store.acquire(workspace, owner, (old) => this.recoverWriter(old)))) {
       if (entry.status !== "queued") {
         entry.status = "queued";
         await this.checkpoint();
@@ -319,10 +383,99 @@ export class StructuredWorkflow {
     }
   }
 
-  private async closeWriter(agent: PaseoAgentHandle) {
-    await untilAbort(agent.closeSession(), this.ctx.signal);
-    if (await this.store.agentProcessAlive(agent.id))
-      throw new Error("A previous Agent process is still holding the workspace writer lock.");
+  private turnHeader(entry: ExecutionNode, runId = this.ctx.run.id) {
+    return "Workflow run " + runId + ", node " + entry.key + ".";
+  }
+
+  private async recordedTurn(
+    entry: ExecutionNode,
+    agent: PaseoAgentHandle,
+    runId = this.ctx.run.id,
+  ) {
+    if (entry.turnId !== undefined) return entry.turnId;
+    if (!entry.attempt) return undefined;
+    return findAgentTurn(agent, (item) => {
+      if (entry.messageId)
+        return item.clientMessageId === entry.messageId || item.messageId === entry.messageId;
+      return item.text.startsWith(this.turnHeader(entry, runId) + "\n\n");
+    });
+  }
+
+  private async ownsTurn(
+    entry: ExecutionNode,
+    agent: PaseoAgentHandle,
+    turnId: string,
+    runId?: string,
+  ) {
+    return (await this.recordedTurn(entry, agent, runId)) === turnId;
+  }
+
+  private async closeTurn(
+    entry: ExecutionNode,
+    agent: PaseoAgentHandle,
+    ownsWriter: boolean,
+    runId = this.ctx.run.id,
+  ) {
+    const snapshot = (await agent.refresh())?.agent;
+    const turnId = snapshot?.activeTurn?.turnId;
+    if (turnId) {
+      if (await this.ownsTurn(entry, agent, turnId, runId)) await agent.closeSession(turnId);
+      else if (ownsWriter)
+        throw new WriterStillActive("The Agent has another active turn. Let it finish and retry.");
+    } else if (ownsWriter && snapshot?.status !== "closed") {
+      await agent.closeSession(null);
+    }
+    if (ownsWriter && (await this.store.agentProcessAlive(agent.id)))
+      throw new WriterStillActive(
+        "A previous Agent process is still holding the workspace writer lock.",
+      );
+  }
+
+  private turnPrompt(entry: ExecutionNode, node: AgentTurn, recovering: boolean) {
+    const { ctx } = this;
+    const recovery = ctx.run.recovery;
+    return [
+      this.turnHeader(entry),
+      "Read and publish metadata in this run with workflow_read_artifact and workflow_write_artifact.",
+      "The run's shared directory is " +
+        ctx.run.sharedDirectory +
+        ". Project code belongs in your existing workspace.",
+      node.inputs?.length ? "Inputs: " + node.inputs.join(", ") : "",
+      node.outputs?.length ? "Required output files: " + node.outputs.join(", ") : "",
+      recovering
+        ? "Resume the interrupted task in this same conversation. Check its history, the workspace diff and existing artifacts, then complete the remaining work."
+        : "",
+      "Call workflow_finish with your result, or end with a short summary.",
+      node.prompt,
+      recovery?.status === "retrying" && recovery.node === entry.key
+        ? "Recovery guidance from AI. Follow the original task and artifact contract.\nCause: " +
+          recovery.cause +
+          "\nRetry guidance: " +
+          recovery.guidance
+        : "",
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+  }
+
+  private async waitForRecordedTurn(entry: ExecutionNode, agent: PaseoAgentHandle, member: Member) {
+    const turnId = await this.recordedTurn(entry, agent);
+    if (!turnId) return false;
+    entry.turnId = turnId;
+    try {
+      const reply = await this.ctx.turn(
+        agent,
+        null,
+        member,
+        () => entry.result !== undefined,
+        turnId,
+      );
+      entry.result ??= reply;
+      return true;
+    } catch (error) {
+      if (error instanceof TurnUnavailableError) return false;
+      throw error;
+    }
   }
 
   private async runAttempt(
@@ -337,42 +490,34 @@ export class StructuredWorkflow {
     entry.status = "running";
     const snapshot = (await agent.refresh())?.agent;
     if (!snapshot) throw new Error("Could not inspect the original Agent.");
-    const outstanding = snapshot.status === "running" || snapshot.status === "initializing";
-    const instruction = [
-      "Workflow run " + ctx.run.id + ", node " + entry.key + ".",
-      "Read and publish metadata in this run with workflow_read_artifact and workflow_write_artifact.",
-      "The run's shared directory is " +
-        ctx.run.sharedDirectory +
-        ". Project code belongs in your existing workspace.",
-      node.inputs?.length ? "Inputs: " + node.inputs.join(", ") : "",
-      node.outputs?.length ? "Required output files: " + node.outputs.join(", ") : "",
-      recovering
-        ? "Resume the interrupted task in this same conversation. Check its history, the workspace diff and existing artifacts, then complete the remaining work."
-        : "",
-      "Call workflow_finish with your result, or end with a short summary.",
-      node.prompt,
-    ]
-      .filter(Boolean)
-      .join("\n\n");
-    let reply: string | undefined;
-    if (outstanding) {
-      if (!recovering) throw new Error("The Agent already has another active turn.");
-      reply = await ctx.turn(agent, null, member, () => entry.result !== undefined);
-    } else if (entry.result === undefined || !(await this.hasOutputs(node))) {
-      entry.result = undefined;
-      if (snapshot.status === "closed") {
-        while (await this.store.agentProcessAlive(agent.id)) {
-          entry.status = "queued";
-          await this.checkpoint();
-          await delay(500, undefined, { signal: ctx.signal });
-        }
-        entry.status = "running";
-      }
-      entry.attempt = (entry.attempt ?? 0) + 1;
+    if (recovering && (await this.waitForRecordedTurn(entry, agent, member))) {
       await this.checkpoint();
-      reply = await ctx.turn(agent, instruction, member, () => entry.result !== undefined);
+      return;
     }
-    entry.result ??= reply ?? "";
+
+    if (snapshot.activeTurn || snapshot.status === "running" || snapshot.status === "initializing")
+      throw new Error("The Agent has another active turn. Let it finish and retry.");
+    if (entry.result !== undefined && (await this.missingOutputs(node)).length === 0) return;
+    entry.result = undefined;
+    if (snapshot.status === "closed") {
+      while (await this.store.agentProcessAlive(agent.id)) {
+        entry.status = "queued";
+        await this.checkpoint();
+        await delay(500, undefined, { signal: ctx.signal });
+      }
+      entry.status = "running";
+    }
+    entry.attempt = (entry.attempt ?? 0) + 1;
+    const messageId = (entry.messageId = randomUUID());
+    entry.turnId = undefined;
+    await this.checkpoint();
+    ctx.signal.throwIfAborted();
+    // Let admission settle before cleanup, even if the workflow is stopped meanwhile.
+    const turnId = await agent.startTurn(this.turnPrompt(entry, node, recovering), { messageId });
+    entry.turnId = turnId;
+    await this.checkpoint();
+    const reply = await ctx.turn(agent, null, member, () => entry.result !== undefined, turnId);
+    entry.result ??= reply;
     await this.checkpoint();
   }
 
@@ -381,9 +526,9 @@ export class StructuredWorkflow {
     // Bind recovery and artifacts to the original Paseo Agent.
     const agentId = this.agentEntry(node.agent, scope).agentId!;
     const agent = await (this.agents.get(agentId) ?? Promise.resolve(ctx.ref(agentId)));
+    entry.agentId = agentId;
     const before = (await agent.refresh())?.agent;
     if (!before || before.archivedAt) throw new Error("The original Agent session is unavailable.");
-    entry.agentId = agentId;
     for (const input of node.inputs ?? []) await this.store.read(ctx.run.id, input);
     const readOnly = this.isReadOnly(before);
     const workspace = await this.workspace;
@@ -392,15 +537,21 @@ export class StructuredWorkflow {
     if (!readOnly) await this.acquireWriter(entry, workspace, owner);
     let safeToRelease = false;
     while (this.active.has(agentId)) await delay(100, undefined, { signal: ctx.signal });
+    ctx.signal.throwIfAborted();
     this.active.set(agentId, entry);
+    member.status = "running";
+    member.error = undefined;
     try {
       await this.runAttempt(entry, node, agent, member, recovering);
       if (!readOnly) {
-        await this.closeWriter(agent);
+        await untilAbort(this.closeTurn(entry, agent, true), ctx.signal);
         safeToRelease = true;
       }
-      if (!(await this.hasOutputs(node)))
-        throw new Error("The Agent did not publish its required workflow artifacts.");
+      const missing = await this.missingOutputs(node);
+      if (missing.length)
+        throw new Error(
+          "The Agent did not publish its required workflow artifacts: " + missing.join(", "),
+        );
       member.status = "done";
       member.result = {
         summary: typeof entry.result === "string" ? entry.result : JSON.stringify(entry.result),
@@ -408,7 +559,7 @@ export class StructuredWorkflow {
       await this.checkpoint();
     } catch (error) {
       if (!readOnly && !ctx.signal.aborted && !safeToRelease) {
-        safeToRelease = await this.closeWriter(agent).then(
+        safeToRelease = await untilAbort(this.closeTurn(entry, agent, true), ctx.signal).then(
           () => true,
           () => false,
         );

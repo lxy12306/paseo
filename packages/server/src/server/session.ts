@@ -387,6 +387,11 @@ function beginAgentDeleteIfSupported(agentStorage: AgentStorage, agentId: string
 
 const FETCH_AGENTS_SORT_KEYS = ["status_priority", "created_at", "updated_at", "title"] as const;
 
+function waitForFinishStatus(status: string | undefined, permission: boolean) {
+  if (permission) return "permission";
+  return status === "error" ? "error" : "idle";
+}
+
 export function resolveWaitForFinishError(options: {
   status: "permission" | "error" | "idle";
   final: AgentSnapshotPayload | null;
@@ -3399,7 +3404,12 @@ export class Session {
       case "send_agent_message_request":
         return this.handleSendAgentMessageRequest(msg);
       case "wait_for_finish_request":
-        return this.handleWaitForFinish(msg.agentId, msg.requestId, msg.timeoutMs);
+        return this.handleWaitForFinish(
+          msg.agentId,
+          msg.requestId,
+          msg.timeoutMs,
+          msg.expectedTurnId,
+        );
       case "create_agent_request":
         return this.handleCreateAgentRequest(msg);
       case "resume_agent_request":
@@ -5419,10 +5429,10 @@ export class Session {
   private async handleAgentSessionClose(
     msg: Extract<SessionInboundMessage, { type: "agent.session.close.request" }>,
   ) {
-    const { agentId, requestId } = msg;
+    const { agentId, requestId, expectedTurnId } = msg;
     let error: string | null = null;
     try {
-      await closeAgentCommand({ agentManager: this.agentManager }, agentId);
+      await closeAgentCommand({ agentManager: this.agentManager }, agentId, expectedTurnId);
     } catch (cause) {
       error = getErrorMessage(cause);
     }
@@ -9548,6 +9558,8 @@ export class Session {
         queued = acceptAdmission;
       });
       const requested = msg.activeTurnBehavior;
+      if (msg.idleOnly && (msg.sourceAgentId || requested === "queue"))
+        throw new Error("Idle-only messages must be sent directly to the Agent.");
       let deliveryStatus: "queued" | undefined;
       let queuedReceipt: { activeTurnBehavior: AgentMessageBehavior; guidance: string } | undefined;
       const send = async (beforeDispatch: () => Promise<void>) => {
@@ -9588,18 +9600,20 @@ export class Session {
           prompt,
           messageId: msg.messageId,
           activeTurnBehavior: requested === "steer" ? "steer" : "interrupt",
+          idleOnly: msg.idleOnly,
           sessionMode: msg.sessionMode,
           clearPendingPermissions: true,
           beforeDispatch,
           logger: this.sessionLogger,
         });
         if (result.disposition === "turn_started") {
-          await waitForAgentRunStartWithTimeout(
+          const turnId = await waitForAgentRunStartWithTimeout(
             this.agentManager,
             agentId,
             result.started,
             this.delivery.requestSignal,
           );
+          if (msg.idleOnly) return turnId;
         }
       };
       const sent = msg.messageId
@@ -9611,6 +9625,7 @@ export class Session {
               sourceAgentId: msg.sourceAgentId,
               sourceAgentServerId: msg.sourceAgentServerId,
               sessionMode: msg.sessionMode,
+              idleOnly: msg.idleOnly || undefined,
               activeTurnBehavior:
                 msg.activeTurnBehavior ?? (msg.sourceAgentId ? "steer" : "interrupt"),
             },
@@ -9622,7 +9637,7 @@ export class Session {
           this.handleAgentRunError(agentId, error, "Failed to dispatch queued agent message");
         }
       });
-      await Promise.race([sent, admitted]);
+      const turnId = await Promise.race([sent, admitted]);
 
       this.emit({
         type: "send_agent_message_response",
@@ -9630,6 +9645,7 @@ export class Session {
           requestId: msg.requestId,
           agentId,
           accepted: true,
+          turnId: turnId || undefined,
           ...(deliveryStatus ? { deliveryStatus } : {}),
           ...(queuedReceipt
             ? {
@@ -9659,6 +9675,7 @@ export class Session {
     agentIdOrIdentifier: string,
     requestId: string,
     timeoutMs?: number,
+    expectedTurnId?: string,
   ): Promise<void> {
     const sourceSignal = this.delivery.requestSignal;
     sourceSignal.throwIfAborted();
@@ -9687,13 +9704,11 @@ export class Session {
       : null;
 
     try {
-      await this.agentMessages.waitForDispatch(
-        agentId,
-        AbortSignal.any([abortController.signal, sourceSignal]),
-      );
+      const signal = AbortSignal.any([abortController.signal, sourceSignal]);
+      if (!expectedTurnId) await this.agentMessages.waitForDispatch(agentId, signal);
 
       const live = this.agentManager.getAgent(agentId);
-      if (!live) {
+      if (!live && !expectedTurnId) {
         const settled = await this.readSettledAgent(agentId);
         if (!settled) {
           this.emit({
@@ -9710,14 +9725,10 @@ export class Session {
         }
         const { record, lastMessage } = settled;
         const final = this.buildStoredAgentPayload(record);
-        let status: "permission" | "error" | "idle";
-        if (record.attentionReason === "permission") {
-          status = "permission";
-        } else if (record.lastStatus === "error") {
-          status = "error";
-        } else {
-          status = "idle";
-        }
+        const status = waitForFinishStatus(
+          record.lastStatus,
+          record.attentionReason === "permission",
+        );
         const error = resolveWaitForFinishError({ status, final });
         this.emit({
           type: "wait_for_finish_response",
@@ -9727,27 +9738,28 @@ export class Session {
       }
 
       let result = await this.agentManager.waitForAgentEvent(agentId, {
-        signal: AbortSignal.any([abortController.signal, sourceSignal]),
+        signal,
         waitForActive: true,
+        expectedTurnId,
       });
       let final = await this.getAgentPayloadById(agentId);
       if (!final) {
         throw new Error(`Agent ${agentId} disappeared while waiting`);
       }
 
-      let status: "permission" | "error" | "idle";
-      if (result.permission) {
-        status = "permission";
-      } else if (result.status === "error") {
-        status = "error";
-      } else {
-        status = "idle";
-      }
-      const error = resolveWaitForFinishError({ status, final });
+      const status = waitForFinishStatus(result.status, Boolean(result.permission));
+      const error = result.error ?? resolveWaitForFinishError({ status, final });
 
       this.emit({
         type: "wait_for_finish_response",
-        payload: { requestId, status, final, error, lastMessage: result.lastMessage },
+        payload: {
+          requestId,
+          status,
+          final,
+          error,
+          lastMessage: result.lastMessage,
+          turnUnavailable: result.turnUnavailable,
+        },
       });
     } catch (error) {
       if (sourceSignal.aborted) return;

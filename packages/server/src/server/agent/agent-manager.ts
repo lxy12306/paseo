@@ -472,12 +472,15 @@ function stripSteerOptions(options?: AgentSteerOptions): AgentRunOptions | undef
 export interface WaitForAgentOptions {
   signal?: AbortSignal;
   waitForActive?: boolean;
+  expectedTurnId?: string;
 }
 
 export interface WaitForAgentResult {
+  turnUnavailable?: true;
   status: AgentLifecycleStatus;
   permission: AgentPermissionRequest | null;
   lastMessage: string | null;
+  error?: string;
 }
 
 export interface WaitForAgentStartOptions {
@@ -769,7 +772,12 @@ function isAgentBusy(status: AgentLifecycleStatus): boolean {
   return BUSY_STATUSES.has(status);
 }
 
-function isTurnTerminalEvent(event: AgentStreamEvent): boolean {
+type TurnTerminalEvent = Extract<
+  AgentStreamEvent,
+  { type: "turn_completed" | "turn_failed" | "turn_canceled" }
+>;
+
+function isTurnTerminalEvent(event: AgentStreamEvent): event is TurnTerminalEvent {
   return (
     event.type === "turn_completed" ||
     event.type === "turn_failed" ||
@@ -971,7 +979,11 @@ export class AgentManager {
   private readonly previousStatuses = new Map<string, AgentLifecycleStatus>();
   private readonly backgroundTasks = new Set<Promise<void>>();
   private readonly agentRegistrationTasks = new Set<Promise<void>>();
-  private readonly inFlightAgentCloses = new Map<string, Promise<void>>();
+  private readonly turnOutcomes = new WeakMap<ManagedAgent, Map<string, string | null>>();
+  private readonly inFlightAgentCloses = new Map<
+    string,
+    { promise: Promise<void>; expectedTurnId: string | null | undefined }
+  >();
   private readonly historySessions = new WeakSet<AgentSession>();
   private readonly reloadedSessionCloses = new WeakMap<AgentSession, Promise<void>>();
   private readonly runtimeCleanupIdentities = new WeakMap<
@@ -1178,7 +1190,10 @@ export class AgentManager {
     return this.pluginSessions.callTool(
       tool.pluginId,
       tool.pluginInstanceId,
-      describeHookAgent({ ...agent, title: record?.title ?? agent.config.title }),
+      {
+        ...describeHookAgent({ ...agent, title: record?.title ?? agent.config.title }),
+        turnId: agent.activeForegroundTurnId ?? agent.activeTurnId,
+      },
       tool.name,
       input,
       signal,
@@ -1570,7 +1585,7 @@ export class AgentManager {
   async waitForAgentClose(agentId: string): Promise<void> {
     // Loading during reload must wait for the replacement, not resume another writer.
     await this.lifecycleMutationTails.get(agentId);
-    await this.inFlightAgentCloses?.get(agentId)?.catch(() => undefined);
+    await this.inFlightAgentCloses?.get(agentId)?.promise.catch(() => undefined);
   }
 
   getTimeline(id: string): AgentTimelineItem[] {
@@ -2413,19 +2428,31 @@ export class AgentManager {
     );
   }
 
-  closeAgent(agentId: string): Promise<void> {
+  closeAgent(agentId: string, expectedTurnId?: string | null): Promise<void> {
     const existing = this.inFlightAgentCloses.get(agentId);
     if (existing) {
-      return existing;
+      if (existing.expectedTurnId === expectedTurnId) return existing.promise;
+      const afterClose = () => this.closeAgent(agentId, expectedTurnId);
+      return existing.promise.then(afterClose, afterClose);
     }
 
     const close = this.runLifecycleMutation(agentId, async () => {
-      // A preceding reload or archive may already have closed the durable agent.
-      if (this.agents.has(agentId)) await this.closeAgentRuntime(agentId);
+      const agent = this.agents.get(agentId);
+      if (!agent) return;
+      if (expectedTurnId === undefined) {
+        await this.closeAgentRuntime(agentId);
+        return;
+      }
+      const closed = await this.closeAgentRuntime(agentId, () =>
+        expectedTurnId === null
+          ? !this.hasInFlightRun(agentId) && !agent.activeTurnId
+          : (agent.activeForegroundTurnId ?? agent.activeTurnId) === expectedTurnId,
+      );
+      if (!closed) throw new Error("The active Agent turn changed before the session could close.");
     });
-    this.inFlightAgentCloses.set(agentId, close);
+    this.inFlightAgentCloses.set(agentId, { promise: close, expectedTurnId });
     const clearClose = () => {
-      if (this.inFlightAgentCloses.get(agentId) === close) {
+      if (this.inFlightAgentCloses.get(agentId)?.promise === close) {
         this.inFlightAgentCloses.delete(agentId);
       }
     };
@@ -3648,7 +3675,13 @@ export class AgentManager {
     options?: AgentRunOptions,
     promptStart?: ForegroundPromptStart,
   ): AsyncGenerator<AgentStreamEvent> {
-    if (this.collectingRuntimes.has(agentId) || (!this.agents.has(agentId) && this.registry))
+    // Keep prompts that cleared loading just before a guarded close out of that runtime.
+    const guardingClose = this.inFlightAgentCloses.get(agentId)?.expectedTurnId !== undefined;
+    if (
+      guardingClose ||
+      this.collectingRuntimes.has(agentId) ||
+      (!this.agents.has(agentId) && this.registry)
+    )
       return this.streamAfterRuntimeCollection(agentId, prompt, options, promptStart);
     const existingAgent = this.requireSessionAgent(agentId);
     if (this.historySessions.has(existingAgent.session))
@@ -4579,10 +4612,78 @@ export class AgentManager {
     return lastLiveItem ?? (await this.durableTimelineStore?.getLastItem(agentId)) ?? null;
   }
 
+  private rememberTurnOutcome(agent: ManagedAgent, turnId: string, event: TurnTerminalEvent) {
+    let turns = this.turnOutcomes.get(agent);
+    if (!turns) {
+      turns = new Map();
+      this.turnOutcomes.set(agent, turns);
+    }
+    let error: string | null = null;
+    if (event.type === "turn_failed") error = event.error;
+    if (event.type === "turn_canceled") error = "The requested Agent turn was canceled.";
+    turns.set(turnId, error);
+    if (turns.size > 50) turns.delete(turns.keys().next().value!);
+  }
+
+  private readTurnOutcome(agentId: string, turnId: string): WaitForAgentResult | null {
+    const agent = this.agents.get(agentId);
+    const error = agent && this.turnOutcomes.get(agent)?.get(turnId);
+    if (error !== undefined) {
+      const lastMessage =
+        error === null
+          ? (this.getLastAssistantMessageSegmentFromTimeline(
+              this.timelineStore.getRows(agentId).filter((row) => row.turnId === turnId),
+            )?.text ?? null)
+          : null;
+      return {
+        status: error === null ? "idle" : "error",
+        permission: null,
+        lastMessage,
+        error: error ?? undefined,
+      };
+    }
+    if (!agent || (agent.activeForegroundTurnId ?? agent.activeTurnId) !== turnId) {
+      return {
+        status: "error",
+        permission: null,
+        lastMessage: null,
+        error: "The requested Agent turn is no longer available.",
+        turnUnavailable: true,
+      };
+    }
+    const permission = this.peekPendingPermission(agent);
+    return permission && { status: agent.lifecycle, permission, lastMessage: null };
+  }
+
+  private async waitForTurn(agentId: string, turnId: string, signal?: AbortSignal) {
+    if (signal?.aborted) throw createAbortError(signal, "wait_for_agent aborted");
+    const immediate = this.readTurnOutcome(agentId, turnId);
+    if (immediate) return immediate;
+    return await new Promise<WaitForAgentResult>((resolveOutcome, reject) => {
+      const unsubscribe = this.subscribe(
+        () => {
+          const outcome = this.readTurnOutcome(agentId, turnId);
+          if (!outcome) return;
+          unsubscribe();
+          signal?.removeEventListener("abort", abort);
+          resolveOutcome(outcome);
+        },
+        { agentId, replayState: false },
+      );
+      const abort = () => {
+        unsubscribe();
+        reject(createAbortError(signal!, "wait_for_agent aborted"));
+      };
+      signal?.addEventListener("abort", abort, { once: true });
+    });
+  }
+
   async waitForAgentEvent(
     agentId: string,
     options?: WaitForAgentOptions,
   ): Promise<WaitForAgentResult> {
+    if (options?.expectedTurnId)
+      return this.waitForTurn(agentId, options.expectedTurnId, options.signal);
     const snapshot = this.getAgent(agentId);
     if (!snapshot) {
       throw new Error(`Agent ${agentId} not found`);
@@ -5612,15 +5713,8 @@ export class AgentManager {
     }
 
     if (!options?.fromHistory) {
-      if (isTurnTerminalEvent(event)) {
-        this.runs.settleTerminalRun(agent.id, eventTurnId);
-        if (isForegroundEvent) {
-          this.finalizeForegroundTurn(agent, eventTurnId);
-        } else if (terminalDisposition !== "stale" && !agent.activeForegroundTurnId) {
-          // Publish autonomous readiness only after the tracked run has settled.
-          this.emitState(agent);
-        }
-      }
+      if (isTurnTerminalEvent(event))
+        this.settleStreamTurn(agent, event, eventTurnId, isForegroundEvent, terminalDisposition);
 
       if (flags.shouldDispatchEvent) {
         this.dispatchStream(agent.id, event, { timestamp: new Date().toISOString() });
@@ -5630,6 +5724,23 @@ export class AgentManager {
     this.traceHandleStreamEventEnd(agent, event, eventTurnId, flags);
 
     return flags.shouldNotifyWaiters;
+  }
+
+  private settleStreamTurn(
+    agent: ActiveManagedAgent,
+    event: TurnTerminalEvent,
+    turnId: string | undefined,
+    foreground: boolean,
+    disposition: ActiveTurnTerminalDisposition,
+  ) {
+    if (turnId && disposition !== "stale") this.rememberTurnOutcome(agent, turnId, event);
+    this.runs.settleTerminalRun(agent.id, turnId);
+    if (foreground) {
+      this.finalizeForegroundTurn(agent, turnId);
+    } else if (disposition !== "stale" && !agent.activeForegroundTurnId) {
+      // Publish autonomous readiness only after the tracked run has settled.
+      this.emitState(agent);
+    }
   }
 
   private traceHandleStreamEventStart(

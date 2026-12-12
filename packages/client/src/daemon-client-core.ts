@@ -504,9 +504,21 @@ export interface DaemonClientTrace {
 
 /** A queued agent message carries the applied behavior and what happens next. */
 export interface AgentMessageReceipt {
+  /** Foreground turn admitted by an idle-only send. */
+  turnId?: string;
   deliveryStatus?: "queued";
   activeTurnBehavior?: AgentActiveTurnBehavior;
   guidance?: string;
+}
+
+function agentMessageReceipt(payload: AgentMessageReceipt): AgentMessageReceipt {
+  const { turnId, deliveryStatus, activeTurnBehavior, guidance } = payload;
+  return {
+    ...(turnId ? { turnId } : {}),
+    ...(deliveryStatus ? { deliveryStatus } : {}),
+    ...(activeTurnBehavior ? { activeTurnBehavior } : {}),
+    ...(guidance ? { guidance } : {}),
+  };
 }
 
 export interface SendMessageOptions {
@@ -519,6 +531,8 @@ export interface SendMessageOptions {
    * interrupt and may also pass steer or queue.
    */
   activeTurnBehavior?: AgentActiveTurnBehavior;
+  /** Reject a direct prompt if another turn is in progress. */
+  idleOnly?: boolean;
   images?: Array<{ data: string; mimeType: string }>;
   attachments?: SendAgentMessageRequest["attachments"];
 }
@@ -1042,6 +1056,7 @@ export interface FetchAgentResult {
 }
 
 export interface WaitForFinishResult {
+  turnUnavailable?: true;
   status: "idle" | "error" | "permission" | "timeout";
   final: AgentSnapshotPayload | null;
   error: string | null;
@@ -4003,13 +4018,18 @@ export class DaemonClientCore {
     return status.agent;
   }
 
-  async closeAgentSession(agentId: string): Promise<void> {
+  async closeAgentSession(agentId: string, expectedTurnId?: string | null): Promise<void> {
     // COMPAT(agentSessionClose): added in v0.18.1, remove after 2027-06-10.
     if (this.lastServerInfoMessage?.features?.agentSessionClose !== true)
       throw new Error("Update the Paseo daemon to close and resume Agent sessions.");
+    if (
+      expectedTurnId !== undefined &&
+      this.lastServerInfoMessage?.features?.agentTurnGuards !== true
+    )
+      throw new Error("Update the Paseo daemon to close only the expected Agent turn.");
     const response =
       await this.sendNamespacedCorrelatedSessionRequest<"agent.session.close.response">({
-        message: { type: "agent.session.close.request", agentId },
+        message: { type: "agent.session.close.request", agentId, expectedTurnId },
         timeout: 30_000,
       });
     if (response.error) throw new Error(response.error);
@@ -4356,6 +4376,7 @@ export class DaemonClientCore {
       sessionMode: options.sessionMode,
       ...(messageId ? { messageId } : {}),
       activeTurnBehavior,
+      idleOnly: options.idleOnly,
       images: options.images,
       attachments: options.attachments,
     });
@@ -4376,17 +4397,24 @@ export class DaemonClientCore {
     if (!payload.accepted) {
       throw new Error(payload.error ?? "sendAgentMessage rejected");
     }
-    return {
-      ...(payload.deliveryStatus ? { deliveryStatus: payload.deliveryStatus } : {}),
-      ...(payload.activeTurnBehavior ? { activeTurnBehavior: payload.activeTurnBehavior } : {}),
-      ...(payload.guidance ? { guidance: payload.guidance } : {}),
-    };
+    return agentMessageReceipt(payload);
+  }
+
+  async startAgentTurn(agentId: string, text: string, messageId?: string): Promise<string> {
+    if (this.lastServerInfoMessage?.features?.agentTurnResult !== true)
+      throw new Error("Update the Paseo daemon to start an identifiable Agent turn.");
+    const receipt = await this.sendAgentMessage(agentId, text, { idleOnly: true, messageId });
+    if (!receipt.turnId)
+      throw new Error("The Paseo daemon did not identify the accepted Agent turn.");
+    return receipt.turnId;
   }
 
   /** The behavior to put on the wire for this host. */
   private activeTurnBehaviorForHost(
     options: SendMessageOptions,
   ): AgentActiveTurnBehavior | undefined {
+    if (options.idleOnly && this.lastServerInfoMessage?.features?.agentTurnGuards !== true)
+      throw new Error("Update the Paseo daemon to send messages only to an idle Agent.");
     const requested = options.activeTurnBehavior;
     if (!options.sourceAgentId) {
       // COMPAT(nonAgentMessageQueue): added in v0.18.2, remove after 2027-06-01 once daemon
@@ -7204,13 +7232,20 @@ export class DaemonClientCore {
     });
   }
 
-  async waitForFinish(agentId: string, timeout = 60000): Promise<WaitForFinishResult> {
+  async waitForFinish(
+    agentId: string,
+    timeout = 60000,
+    expectedTurnId?: string,
+  ): Promise<WaitForFinishResult> {
+    if (expectedTurnId && this.lastServerInfoMessage?.features?.agentTurnResult !== true)
+      throw new Error("Update the Paseo daemon to wait for a specific Agent turn.");
     const requestId = this.createRequestId();
     const hasTimeout = Number.isFinite(timeout) && timeout > 0;
     const message = this.codec.parseInbound({
       type: "wait_for_finish_request",
       requestId,
       agentId,
+      expectedTurnId,
       ...(hasTimeout ? { timeoutMs: timeout } : {}),
     });
     const payload = await this.sendCorrelatedRequest({
@@ -7225,6 +7260,7 @@ export class DaemonClientCore {
       final: payload.final,
       error: payload.error,
       lastMessage: payload.lastMessage,
+      ...(payload.turnUnavailable ? { turnUnavailable: true } : {}),
     };
   }
 

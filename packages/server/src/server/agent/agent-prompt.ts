@@ -49,7 +49,7 @@ export type PromptDispatchDisposition = "out_of_band" | "steered" | "turn_starte
 
 /** A dispatched prompt. A started turn carries its sender's start outcome. */
 export type PromptDispatchResult =
-  | { disposition: "turn_started"; started: Promise<void> }
+  | { disposition: "turn_started"; started: Promise<string | void> }
   | { disposition: Exclude<PromptDispatchDisposition, "turn_started"> };
 
 async function steerOrReplaceActiveRun(
@@ -314,12 +314,12 @@ export interface StartCreatedAgentInitialPromptParams {
  */
 const AGENT_RUN_START_TIMEOUT_MS = 60_000;
 
-export async function waitForAgentRunStartWithTimeout(
+export async function waitForAgentRunStartWithTimeout<Result>(
   agentManager: Pick<AgentManager, "getAgent">,
   agentId: string,
-  started: Promise<void>,
+  started: Promise<Result>,
   signal?: AbortSignal,
-): Promise<void> {
+): Promise<Result> {
   const provider = agentManager.getAgent(agentId)?.provider ?? "provider";
   const startAbort = new AbortController();
   const startTimeout = setTimeout(
@@ -340,7 +340,7 @@ export async function waitForAgentRunStartWithTimeout(
     else abortSignal.addEventListener("abort", onAbort, { once: true });
   });
   try {
-    await Promise.race([started, aborted]);
+    return await Promise.race([started, aborted]);
   } finally {
     clearTimeout(startTimeout);
     if (onAbort) abortSignal.removeEventListener("abort", onAbort);

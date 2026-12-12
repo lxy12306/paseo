@@ -4,6 +4,8 @@ import {
   answerInput,
   approve,
   cancel,
+  diagnoseWorkflow,
+  retryWorkflowWithAi,
   listArtifacts,
   listWorkflowFiles,
   listWorkflowHistory,
@@ -169,7 +171,7 @@ export default function contribute(server: PluginServerContext) {
       "Submit this turn's JSON result against the schema supplied by the workflow. Correct validation errors and resubmit.",
     input: z.object({ value: z.json() }),
     async execute({ value }, { agent }) {
-      await orchestration.workflowResult(agent.id, value);
+      await orchestration.workflowResult(agent.id, value, agent.turnId);
       return { text: "Result accepted. End this turn." };
     },
   });
@@ -221,7 +223,7 @@ export default function contribute(server: PluginServerContext) {
   });
   server.addHook("agent.archive.after", async ({ agent }) => orchestration.stopParent(agent.id));
   server.addHook("agent.turn.after", async ({ agent, outcome, turnId }) => {
-    if (outcome.kind === "canceled") await orchestration.stopParent(agent.id);
+    if (outcome.kind === "canceled") await orchestration.stopParent(agent.id, turnId);
     else
       await orchestration.parentTurnEnded(
         agent.id,
@@ -243,6 +245,16 @@ export default function contribute(server: PluginServerContext) {
   });
   server.handle(requestWorkflowEdit, async ({ agentId, ...request }) => {
     await orchestration.requestEdit(agentId, request);
+    return {};
+  });
+  server.handle(diagnoseWorkflow, async ({ agentId, runId }, { paseo }) => {
+    await orchestration.restore(paseo);
+    await orchestration.diagnoseFailure(agentId, runId);
+    return {};
+  });
+  server.handle(retryWorkflowWithAi, async ({ agentId, runId }, { paseo }) => {
+    await orchestration.restore(paseo);
+    await orchestration.retryWithAi(agentId, runId);
     return {};
   });
   server.handle(answerInput, async ({ agentId, runId, node, answer }) => {

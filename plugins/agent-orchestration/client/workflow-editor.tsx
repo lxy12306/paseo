@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { usePaseo, type PluginAgentPanelProps } from "@getpaseo/plugin/client";
 import { TextInput } from "@getpaseo/plugin/client/ui";
+import { branchLabel, nodeKinds as kinds, WorkflowCanvas } from "./workflow-canvas.js";
 import { WorkflowLibrary } from "./workflow-library.js";
 import {
   childLists,
@@ -11,15 +12,6 @@ import {
   type WorkflowDefinition,
   type WorkflowNode,
 } from "../shared/workflow-definition.js";
-
-const kinds = {
-  "create-agent": "Create Agent",
-  "agent-turn": "Run Agent",
-  "user-input": "Wait for input",
-  parallel: "Parallel",
-  condition: "Condition",
-  loop: "Loop",
-} as const;
 
 type Kind = keyof typeof kinds;
 type Theme = PluginAgentPanelProps["theme"]["colors"];
@@ -83,18 +75,21 @@ function Field({
   onChange,
   styles,
   multiline,
+  disabled,
 }: {
   label: string;
   value: string;
   onChange(value: string): void;
   styles: Styles;
   multiline?: boolean;
+  disabled?: boolean;
 }) {
   return (
     <View style={styles.field}>
       <Text style={styles.muted}>{label}</Text>
       <TextInput
         accessibilityLabel={label}
+        editable={!disabled}
         value={value}
         onChangeText={onChange}
         multiline={multiline}
@@ -108,10 +103,12 @@ function AgentSettings({
   node,
   change,
   styles,
+  disabled,
 }: {
   node: AgentNode;
   change(node: AgentNode): void;
   styles: Styles;
+  disabled: boolean;
 }) {
   const paseo = usePaseo();
   const [catalog, setCatalog] = useState<{
@@ -173,6 +170,7 @@ function AgentSettings({
       <Text style={styles.muted}>Provider</Text>
       <View style={styles.buttons}>
         <Button
+          disabled={disabled}
           label="Inherit"
           selected={!node.provider && !node.profile}
           onPress={() =>
@@ -188,6 +186,7 @@ function AgentSettings({
         />
         {catalog.providers.map((item) => (
           <Button
+            disabled={disabled}
             key={item.id}
             label={item.label}
             selected={node.provider === item.id}
@@ -208,6 +207,7 @@ function AgentSettings({
         <View style={styles.buttons}>
           {catalog.profiles.map((profile) => (
             <Button
+              disabled={disabled}
               key={profile.id}
               label={profile.label}
               selected={node.profile === profile.id}
@@ -226,6 +226,7 @@ function AgentSettings({
         </View>
       )}
       <Field
+        disabled={disabled}
         label="Model ID"
         value={node.model ?? ""}
         onChange={(model) => change({ ...node, model: model || undefined, thinking: undefined })}
@@ -235,6 +236,7 @@ function AgentSettings({
         <View style={styles.buttons}>
           {models.map((model) => (
             <Button
+              disabled={disabled}
               key={model.id}
               label={model.label}
               selected={selected?.id === model.id}
@@ -245,6 +247,7 @@ function AgentSettings({
         </View>
       )}
       <Field
+        disabled={disabled}
         label="Thinking level"
         value={node.thinking ?? ""}
         onChange={(thinking) => change({ ...node, thinking: thinking || undefined })}
@@ -253,6 +256,7 @@ function AgentSettings({
       <View style={styles.buttons}>
         {selected?.thinkingOptions?.map((option) => (
           <Button
+            disabled={disabled}
             key={option.id}
             label={option.label}
             selected={node.thinking === option.id}
@@ -262,6 +266,7 @@ function AgentSettings({
         ))}
         {(["write", "read-only"] as const).map((access) => (
           <Button
+            disabled={disabled}
             key={access}
             label={access === "write" ? "Workspace write" : "Request read-only"}
             selected={node.access === access}
@@ -280,11 +285,13 @@ function NodeSettings({
   change,
   agents,
   styles,
+  disabled,
 }: {
   node: WorkflowNode;
   change(node: WorkflowNode): void;
   agents: AgentNode[];
   styles: Styles;
+  disabled: boolean;
 }) {
   const field = (
     label: string,
@@ -292,7 +299,14 @@ function NodeSettings({
     onChange: (value: string) => void,
     multiline = false,
   ) => (
-    <Field label={label} value={value} onChange={onChange} styles={styles} multiline={multiline} />
+    <Field
+      label={label}
+      value={value}
+      onChange={onChange}
+      styles={styles}
+      multiline={multiline}
+      disabled={disabled}
+    />
   );
   let condition: Extract<WorkflowNode, { kind: "condition" }>["condition"] | undefined;
   if (node.kind === "condition") condition = node.condition;
@@ -305,13 +319,14 @@ function NodeSettings({
     <>
       {field("Name", node.label, (label) => change({ ...node, label }))}
       {node.kind === "create-agent" && (
-        <AgentSettings node={node} change={change} styles={styles} />
+        <AgentSettings node={node} change={change} styles={styles} disabled={disabled} />
       )}
       {node.kind === "agent-turn" && (
         <>
           <View style={styles.buttons}>
             {agents.map((agent) => (
               <Button
+                disabled={disabled}
                 key={agent.id}
                 label={agent.label}
                 selected={node.agent === agent.id}
@@ -322,6 +337,7 @@ function NodeSettings({
           </View>
           {field("Prompt", node.prompt, (prompt) => change({ ...node, prompt }), true)}
           <ArtifactNames
+            disabled={disabled}
             key={node.id + "-inputs"}
             label="Input paths, one per line"
             values={node.inputs}
@@ -329,6 +345,7 @@ function NodeSettings({
             styles={styles}
           />
           <ArtifactNames
+            disabled={disabled}
             key={node.id + "-outputs"}
             label="Output paths, one per line"
             values={node.outputs}
@@ -356,6 +373,7 @@ function NodeSettings({
             changeCondition({ ...condition, key: key || undefined }),
           )}
           <ConditionValue
+            disabled={disabled}
             key={node.id}
             value={condition.equals}
             onChange={(equals) => changeCondition({ ...condition, equals })}
@@ -372,15 +390,18 @@ function ArtifactNames({
   values,
   onChange,
   styles,
+  disabled,
 }: {
   label: string;
   values?: string[];
   onChange(values: string[]): void;
   styles: Styles;
+  disabled: boolean;
 }) {
   const [text, setText] = useState(values?.join("\n") ?? "");
   return (
     <Field
+      disabled={disabled}
       label={label}
       value={text}
       styles={styles}
@@ -402,16 +423,19 @@ function ConditionValue({
   value,
   onChange,
   styles,
+  disabled,
 }: {
   value: unknown;
   onChange(
     value: NonNullable<Extract<WorkflowNode, { kind: "loop" }>["until"]["equals"]> | null,
   ): void;
   styles: Styles;
+  disabled: boolean;
 }) {
   const [text, setText] = useState(JSON.stringify(value));
   return (
     <Field
+      disabled={disabled}
       label="Equals (JSON)"
       value={text}
       styles={styles}
@@ -427,122 +451,182 @@ function ConditionValue({
   );
 }
 
-function Lane({
+function replaceBranch(node: WorkflowNode, index: number, nodes: WorkflowNode[]): WorkflowNode {
+  switch (node.kind) {
+    case "parallel":
+      return {
+        ...node,
+        branches: node.branches.map((branch, i) => (i === index ? nodes : branch)),
+      };
+    case "condition":
+      return index === 0 ? { ...node, whenTrue: nodes } : { ...node, otherwise: nodes };
+    case "loop":
+      return index === 0 ? { ...node, body: nodes } : { ...node, onLimit: nodes };
+    default:
+      return node;
+  }
+}
+
+interface NodeLocation {
+  nodes: WorkflowNode[];
+  index: number;
+  update(nodes: WorkflowNode[]): void;
+}
+
+function locate(
+  nodes: WorkflowNode[],
+  id: string | null,
+  update: NodeLocation["update"],
+): NodeLocation | undefined {
+  for (const [index, node] of nodes.entries()) {
+    if (node.id === id) return { nodes, index, update };
+    for (const [slot, branch] of childLists(node).entries()) {
+      const found = locate(branch, id, (next) =>
+        update(nodes.map((item, i) => (i === index ? replaceBranch(item, slot, next) : item))),
+      );
+      if (found) return found;
+    }
+  }
+}
+
+function CanvasEditor({
   nodes,
   update,
-  styles,
-  agents,
   selected,
+  revision,
   select,
+  theme,
+  styles,
+  disabled,
 }: {
   nodes: WorkflowNode[];
   update(nodes: WorkflowNode[]): void;
-  styles: Styles;
-  agents: AgentNode[];
   selected: string | null;
+  revision: string;
   select(id: string | null): void;
+  theme: Theme;
+  styles: Styles;
+  disabled: boolean;
 }) {
+  const [branch, setBranch] = useState<number>();
+  const location = locate(nodes, selected, update);
+  const node = location?.nodes[location.index];
+  const branches = node ? childLists(node) : [];
+  const target = branch === undefined ? undefined : branches[branch];
+  function selectNode(id: string | null) {
+    select(id);
+    setBranch(undefined);
+  }
+  function change(next: WorkflowNode) {
+    if (!location) return;
+    location.update(location.nodes.map((item, i) => (i === location.index ? next : item)));
+  }
+  function move(direction: number) {
+    if (!location || !node) return;
+    const copy = [...location.nodes];
+    copy.splice(location.index, 1);
+    copy.splice(location.index + direction, 0, node);
+    location.update(copy);
+  }
+  function insert(kind: Kind) {
+    const next = emptyNode(kind);
+    if (node && target && branch !== undefined) {
+      change(replaceBranch(node, branch, [...target, next]));
+    } else if (location) {
+      const copy = [...location.nodes];
+      copy.splice(location.index + 1, 0, next);
+      location.update(copy);
+    } else {
+      update(selected === "shared-directory" ? [next, ...nodes] : [...nodes, next]);
+    }
+    selectNode(next.id);
+  }
+  let insertLabel = "Add node";
+  if (node && target && branch !== undefined) insertLabel += " to " + branchLabel(node, branch);
+  else if (node) insertLabel += " after " + node.label;
   return (
-    <View style={styles.lane}>
-      {nodes.map((node, index) => {
-        const setNode = (next: WorkflowNode) =>
-          update(nodes.map((item, i) => (i === index ? next : item)));
-        const shift = (direction: number) => {
-          const copy = [...nodes];
-          copy.splice(index, 1);
-          copy.splice(index + direction, 0, node);
-          update(copy);
-        };
-        const branchLabels = { condition: ["If true", "Otherwise"], loop: ["Repeat", "On limit"] };
-        const slots =
-          node.kind === "condition" || node.kind === "loop" ? branchLabels[node.kind] : undefined;
-        return (
-          <View key={node.id} style={styles.node}>
-            <View style={styles.buttons}>
+    <>
+      <WorkflowCanvas nodes={nodes} colors={theme} selected={selected} select={selectNode} />
+      {node && location && (
+        <View style={styles.node}>
+          <View style={styles.buttons}>
+            <Button
+              label="Move up"
+              disabled={disabled || location.index === 0}
+              onPress={() => move(-1)}
+              styles={styles}
+            />
+            <Button
+              label="Move down"
+              disabled={disabled || location.index === location.nodes.length - 1}
+              onPress={() => move(1)}
+              styles={styles}
+            />
+            <Button
+              label="Remove node"
+              disabled={disabled}
+              onPress={() => {
+                location.update(location.nodes.filter((item) => item.id !== node.id));
+                selectNode(null);
+              }}
+              styles={styles}
+            />
+          </View>
+          <NodeSettings
+            key={node.id + ":" + revision}
+            node={node}
+            change={change}
+            agents={allAgents(nodes)}
+            styles={styles}
+            disabled={disabled}
+          />
+        </View>
+      )}
+      <View style={styles.field}>
+        {node && branches.length > 0 && (
+          <View style={styles.buttons}>
+            <Button
+              label="After node"
+              selected={branch === undefined}
+              onPress={() => setBranch(undefined)}
+              styles={styles}
+            />
+            {branches.map((_, index) => (
               <Button
-                label={node.label || kinds[node.kind]}
-                selected={selected === node.id}
-                onPress={() => select(selected === node.id ? null : node.id)}
+                key={branchLabel(node, index)}
+                label={branchLabel(node, index)}
+                selected={branch === index}
+                onPress={() => setBranch(index)}
                 styles={styles}
               />
-              {selected === node.id && (
-                <>
-                  <Button
-                    label="Move up"
-                    disabled={index === 0}
-                    onPress={() => shift(-1)}
-                    styles={styles}
-                  />
-                  <Button
-                    label="Move down"
-                    disabled={index === nodes.length - 1}
-                    onPress={() => shift(1)}
-                    styles={styles}
-                  />
-                  <Button
-                    label="Remove"
-                    onPress={() => update(nodes.filter((item) => item.id !== node.id))}
-                    styles={styles}
-                  />
-                </>
-              )}
-            </View>
-            {selected === node.id && (
-              <NodeSettings node={node} change={setNode} agents={agents} styles={styles} />
-            )}
-            {childLists(node).map((branch, branchIndex) => {
-              const slot = slots?.[branchIndex] ?? "Branch " + (branchIndex + 1);
-              return (
-                <View key={slot} style={styles.field}>
-                  <Text style={styles.muted}>{slot}</Text>
-                  <Lane
-                    nodes={branch}
-                    agents={agents}
-                    select={select}
-                    selected={selected}
-                    styles={styles}
-                    update={(next) => {
-                      if (node.kind === "parallel")
-                        setNode({
-                          ...node,
-                          branches: node.branches.map((previous, i) =>
-                            i === branchIndex ? next : previous,
-                          ),
-                        });
-                      if (node.kind === "condition")
-                        setNode({ ...node, [branchIndex === 0 ? "whenTrue" : "otherwise"]: next });
-                      if (node.kind === "loop")
-                        setNode({ ...node, [branchIndex === 0 ? "body" : "onLimit"]: next });
-                    }}
-                  />
-                </View>
-              );
-            })}
-            {node.kind === "parallel" && node.branches.length < 6 && selected === node.id && (
+            ))}
+            {node.kind === "parallel" && branches.length < 6 && (
               <Button
                 label="Add branch"
-                onPress={() => setNode({ ...node, branches: [...node.branches, []] })}
+                disabled={disabled}
+                onPress={() => {
+                  change({ ...node, branches: [...branches, []] });
+                  setBranch(branches.length);
+                }}
                 styles={styles}
               />
             )}
           </View>
-        );
-      })}
-      <View style={styles.buttons}>
-        {(Object.keys(kinds) as Kind[]).map((kind) => (
-          <Button
-            key={kind}
-            label={kinds[kind]}
-            styles={styles}
-            onPress={() => {
-              const node = emptyNode(kind);
-              update([...nodes, node]);
-              select(node.id);
-            }}
-          />
-        ))}
+        )}
+        <Text style={styles.muted}>{insertLabel}</Text>
+        <View style={styles.buttons}>
+          {(Object.keys(kinds) as Kind[]).map((kind) => (
+            <Button
+              key={kind}
+              label={kinds[kind]}
+              disabled={disabled}
+              styles={styles}
+              onPress={() => insert(kind)}
+            />
+          ))}
+        </View>
       </View>
-    </View>
+    </>
   );
 }
 
@@ -557,6 +641,7 @@ export function WorkflowEditor({
   disabled,
   theme,
   dirty,
+  onOpeningChange,
 }: {
   agentId: string;
   runId: string;
@@ -568,6 +653,7 @@ export function WorkflowEditor({
   disabled: boolean;
   theme: Theme;
   dirty(dirty: boolean): void;
+  onOpeningChange(opening: boolean): void;
 }) {
   const [view, setView] = useState<"canvas" | "python">(definition ? "canvas" : "python");
   const [source, setSource] = useState(initialSource);
@@ -600,6 +686,7 @@ export function WorkflowEditor({
   }
 
   function canvas() {
+    if (view === "canvas") return;
     try {
       const next = parseWorkflowSource(source);
       if (!next) throw new Error("This Python source uses the free-form runtime.");
@@ -648,6 +735,7 @@ export function WorkflowEditor({
         colors={theme}
         disabled={disabled || requesting || conflict}
         review={{ runId, digest: base.digest, script: changed ? source : undefined }}
+        onOpeningChange={onOpeningChange}
       />
       {conflict && (
         <View style={styles.field}>
@@ -678,6 +766,7 @@ export function WorkflowEditor({
       {view === "python" ? (
         <TextInput
           accessibilityLabel="Python source"
+          editable={!disabled}
           value={source}
           onChangeText={changeSource}
           multiline
@@ -687,25 +776,25 @@ export function WorkflowEditor({
         />
       ) : (
         graph && (
-          <>
-            <Text style={styles.text}>Create shared directory</Text>
-            <Lane
-              nodes={graph.nodes}
-              agents={allAgents(graph.nodes)}
-              selected={selected}
-              select={select}
-              styles={styles}
-              update={(nodes) => {
-                const next = { ...graph, nodes };
-                setGraph(next);
-                changeSource(workflowSource(next));
-              }}
-            />
-          </>
+          <CanvasEditor
+            nodes={graph.nodes}
+            selected={selected}
+            revision={base.digest}
+            select={select}
+            styles={styles}
+            theme={theme}
+            disabled={disabled || requesting || conflict}
+            update={(nodes) => {
+              const next = { ...graph, nodes };
+              setGraph(next);
+              changeSource(workflowSource(next));
+            }}
+          />
         )
       )}
       <Field
         label="Changes for AI"
+        disabled={disabled}
         value={instruction}
         onChange={setInstruction}
         styles={styles}
@@ -730,7 +819,6 @@ export function WorkflowEditor({
 
 function stylesFor(colors: Theme) {
   return StyleSheet.create({
-    lane: { borderLeftWidth: 2, borderColor: colors.border, paddingLeft: 10, gap: 12 },
     node: {
       gap: 10,
       borderWidth: 1,

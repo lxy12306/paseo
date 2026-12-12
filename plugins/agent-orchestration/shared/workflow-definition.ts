@@ -167,6 +167,8 @@ export const executionNode = z.object({
   kind: z.string(),
   status: z.enum(["waiting", "queued", "running", "done", "failed"]),
   attempt: z.number().int().optional(),
+  messageId: z.string().optional(),
+  turnId: z.string().optional(),
   agentId: z.string().optional(),
   question: z.string().optional(),
   answer: z.string().optional(),

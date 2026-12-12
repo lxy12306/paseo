@@ -1591,6 +1591,7 @@ export const SendAgentMessageRequestSchema = z.object({
   messageId: z.string().optional(), // Client-provided ID for deduplication
   /** Non-agent senders default to interrupt; agent senders default to queue. */
   activeTurnBehavior: AgentActiveTurnBehaviorSchema.optional(),
+  idleOnly: z.boolean().optional(),
   images: z.array(ImageAttachmentSchema).optional(),
   attachments: AgentAttachmentsSchema,
 });
@@ -1601,6 +1602,7 @@ export const WaitForFinishRequestSchema = z.object({
   /** Accepts full ID, unique prefix, or exact full title (server resolves). */
   agentId: z.string(),
   timeoutMs: z.number().int().positive().optional(),
+  expectedTurnId: z.string().min(1).optional(),
 });
 
 export const DaemonTailscaleSetRequestSchema = z.object({
@@ -2126,6 +2128,7 @@ export const AgentSessionCloseRequestSchema = z.object({
   type: z.literal("agent.session.close.request"),
   agentId: z.string(),
   requestId: z.string(),
+  expectedTurnId: z.string().nullable().optional(),
 });
 
 export const CancelAgentRequestMessageSchema = z.object({
@@ -4249,6 +4252,8 @@ export const ServerInfoStatusPayloadSchema = z
         // COMPAT(agentBackgroundWorkStop): added after v0.15.0, remove after 2027-05-03.
         agentBackgroundWorkStop: z.boolean().optional(),
         agentSessionClose: z.boolean().optional(),
+        agentTurnGuards: z.boolean().optional(),
+        agentTurnResult: z.boolean().optional(),
         // COMPAT(projectedSubagentTimeline): added after v0.8.0, remove gates after 2027-03-14; retain wire field.
         projectedSubagentTimeline: z.boolean().optional(),
         wholeTurnTimeline: z.boolean().optional(),
@@ -5666,6 +5671,7 @@ export const SendAgentMessageResponseMessageSchema = z.object({
     requestId: z.string(),
     agentId: z.string(),
     accepted: z.boolean(),
+    turnId: z.string().optional(),
     deliveryStatus: z.literal("queued").optional(),
     /** The behavior applied to a queued agent message. */
     activeTurnBehavior: AgentActiveTurnBehaviorSchema.optional(),
@@ -5683,6 +5689,7 @@ export const WaitForFinishResponseMessageSchema = z.object({
     final: AgentSnapshotPayloadSchema.nullable(),
     error: z.string().nullable(),
     lastMessage: z.string().nullable(),
+    turnUnavailable: z.literal(true).optional(),
   }),
 });
 

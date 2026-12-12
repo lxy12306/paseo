@@ -350,8 +350,8 @@ function settleTrackedRun(run: TrackedAgentRun): void {
  * sender's prompt and never for another run the agent tracks.
  */
 export class ForegroundPromptStart {
-  readonly started: Promise<void>;
-  private resolveStarted!: () => void;
+  readonly started: Promise<string>;
+  private resolveStarted!: (turnId: string) => void;
   private rejectStarted!: (error: Error) => void;
   private run: PendingForegroundRun | null = null;
   private done = false;
@@ -360,7 +360,7 @@ export class ForegroundPromptStart {
     private readonly agentId: string,
     readonly admit?: () => boolean,
   ) {
-    this.started = new Promise<void>((resolve, reject) => {
+    this.started = new Promise<string>((resolve, reject) => {
       this.resolveStarted = resolve;
       this.rejectStarted = reject;
     });
@@ -385,7 +385,7 @@ export class ForegroundPromptStart {
     if (this.done || run !== this.run) return;
     if (run?.start.status === "started") {
       this.done = true;
-      this.resolveStarted();
+      this.resolveStarted(run.start.turnId);
       return;
     }
     // A stale-session failure is retried with a new run; wait for it unless dispatch ended.

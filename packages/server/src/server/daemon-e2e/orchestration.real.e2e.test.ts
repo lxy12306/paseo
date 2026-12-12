@@ -10,6 +10,7 @@ import { expect, test } from "vitest";
 import {
   answerInput,
   approve,
+  diagnoseWorkflow,
   inspect,
   readArtifact,
   openWorkflow,
@@ -19,10 +20,8 @@ import {
   launch,
   type Run,
 } from "../../../../../plugins/agent-orchestration/shared/contracts.js";
-import {
-  workflowSource,
-  type WorkflowNode,
-} from "../../../../../plugins/agent-orchestration/shared/workflow-definition.js";
+import { workflowSource } from "../../../../../plugins/agent-orchestration/shared/workflow-definition.js";
+import { ledgerWorkflow } from "./orchestration-ledger-fixture.js";
 import { PiRpcAgentClient } from "../agent/providers/pi/agent.js";
 import { CodexAppServerAgentClient } from "../agent/providers/codex-app-server-agent.js";
 import { resolveDaemonVersion } from "../daemon-version.js";
@@ -711,6 +710,83 @@ test("Pi creates an editable workflow draft and revises the user's manual versio
   }
 }, 180_000);
 
+test("Pi diagnoses a failed workflow and prepares a corrected run for approval", async () => {
+  const daemon = await createTestPaseoDaemon({
+    pluginsEnabled: true,
+    mcpEnabled: true,
+    agentClients: { pi: new PiRpcAgentClient(pino({ level: "silent" })) },
+  });
+  const client = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws` });
+  const api = createPaseoApi(client);
+  try {
+    await client.connect();
+    await client.installDirectoryPlugin(directory);
+    const workspace = await api.workspaces.create({
+      source: { kind: "directory", path: daemon.staticDir },
+    });
+    const { models } = await api.providers.listModels("pi", { cwd: daemon.staticDir });
+    const model = models.find((item) => item.isDefault) ?? models[0];
+    const { id: agentId } = await workspace.agents.create({
+      config: { provider: "pi/" + model!.id, thinkingOptionId: "off" },
+    });
+    const script = 'raise RuntimeError("diagnostic fixture")';
+    await client.invokePluginRpc(plugin, launch.name, {
+      agentId,
+      mode: "workflow",
+      request:
+        'Test failure recovery. If this fails with "diagnostic fixture", propose the exact Python source log("recovered") as the replacement draft.',
+      script,
+      args: { fixture: true },
+    });
+    const first = await waitForRun(client, agentId, "approval");
+    await expect(
+      client.invokePluginRpc(plugin, diagnoseWorkflow.name, { agentId, runId: first.id }),
+    ).rejects.toThrow("failed workflow");
+    const runDraft = (draft: Run) =>
+      client.invokePluginRpc(plugin, approve.name, {
+        agentId,
+        runId: draft.id,
+        digest: draft.digest,
+      });
+    await runDraft(first);
+    const failed = await waitForRun(client, agentId, "failed");
+    expect(failed.error).toContain("diagnostic fixture");
+
+    await client.invokePluginRpc(plugin, openWorkflow.name, {
+      agentId,
+      source: { kind: "history", runId: failed.id },
+    });
+    const rerun = await waitForRun(client, agentId, "approval");
+    expect(rerun).toMatchObject({ script, args: { fixture: true } });
+    expect(rerun.id).not.toBe(failed.id);
+    expect(rerun.sharedDirectory).toBeUndefined();
+
+    await runDraft(rerun);
+    const second = await waitForRun(client, agentId, "failed");
+    await client.invokePluginRpc(plugin, diagnoseWorkflow.name, { agentId, runId: second.id });
+    const current = async () =>
+      inspect.output.parse(await client.invokePluginRpc(plugin, inspect.name, { agentId })).run;
+    await expect
+      .poll(
+        async () => {
+          await allowFixtureTools(client, agentId);
+          return (await current())?.status;
+        },
+        { timeout: 90_000 },
+      )
+      .toBe("approval");
+    const corrected = (await current())!;
+    expect(corrected.script?.trim()).toBe('log("recovered")');
+    expect(corrected.sharedDirectory).toBeUndefined();
+    await runDraft(corrected);
+    expect((await waitForRun(client, agentId, "done")).summary).toContain("recovered");
+  } finally {
+    await api.dispose();
+    await client.close();
+    await daemon.close();
+  }
+}, 150_000);
+
 test("four Pi agents exchange artifacts, arbitrate a repair, and reopen the external workflow", async () => {
   const logger = pino({ level: "silent" });
   const daemon = await createTestPaseoDaemon({
@@ -740,150 +816,7 @@ test("four Pi agents exchange artifacts, arbitrate a repair, and reopen the exte
     const parent = await workspace.agents.create({
       config: { provider: "pi/" + model!.id, thinkingOptionId: thinking },
     });
-    const worker = (id: string, label: string): WorkflowNode => ({
-      kind: "create-agent",
-      id,
-      label,
-      provider: "pi",
-      access: "read-only",
-    });
-    const turn = (
-      id: string,
-      label: string,
-      agent: string,
-      inputs: string[],
-      output: string,
-      prompt: string,
-    ): WorkflowNode => ({
-      kind: "agent-turn",
-      id,
-      label,
-      agent,
-      inputs,
-      outputs: [output],
-      prompt,
-    });
-
-    const script = workflowSource({
-      version: 1,
-      nodes: [
-        worker("proxy", "Proxy and adjudicator"),
-        worker("preparer", "Ledger preparer"),
-        worker("reviewer", "Ledger reviewer"),
-        worker("tester", "Independent tester"),
-        turn(
-          "brief",
-          "Publish ledger brief",
-          "proxy",
-          [],
-          "ledger.json",
-          'Publish ledger.json containing exactly this fixture: {"case":"PI-LEDGER-327","amounts":[12,-5,8]}. Use workflow_write_artifact.',
-        ),
-        {
-          kind: "parallel",
-          id: "preflight",
-          label: "Independent review preparation",
-          branches: [
-            [
-              turn(
-                "policy",
-                "Define the review rule",
-                "reviewer",
-                ["ledger.json"],
-                "policy.json",
-                'Read ledger.json. Publish policy.json with {"case": <case from ledger>, "expected_count": <number of amounts>, "rule":"include-all"}.',
-              ),
-            ],
-            [
-              turn(
-                "expectations",
-                "Calculate the independent expectation",
-                "tester",
-                ["ledger.json"],
-                "expected.json",
-                'Read ledger.json. Independently sum every amount including negatives. Publish expected.json as {"case": <case from ledger>, "total": <independent sum>}.',
-              ),
-            ],
-          ],
-        },
-        turn(
-          "draft",
-          "Publish the deliberately incomplete first draft",
-          "preparer",
-          ["ledger.json", "policy.json", "expected.json"],
-          "candidate.json",
-          "Read all three inputs. This is a fault-injection demo. In this first draft only, omit the last ledger amount. Publish candidate.json with keys case, amounts (the included amounts) and total (sum of included amounts). Do not fix the deliberate omission yet.",
-        ),
-        {
-          kind: "loop",
-          id: "review-loop",
-          label: "Review, test and repair",
-          maxIterations: 2,
-          until: { file: "verdict.json", key: "approved", equals: true },
-          body: [
-            turn(
-              "review",
-              "Review the current candidate",
-              "reviewer",
-              ["ledger.json", "policy.json", "candidate.json"],
-              "review.json",
-              "Read all inputs anew. Check whether the candidate has every amount in order and the exact total. Publish review.json with case, observed (the candidate total), expected (the complete ledger sum), and approved (JSON boolean).",
-            ),
-            turn(
-              "verify",
-              "Cross-check the reviewer with independent cases",
-              "tester",
-              ["candidate.json", "expected.json", "review.json"],
-              "tests.json",
-              "Read all inputs anew, including the reviewer result. Publish tests.json with case, observed (the candidate total), expected (independent total), reviewApproved (the reviewer boolean read from review.json), and passed (true only if the observed total is correct and the reviewer approved).",
-            ),
-            turn(
-              "arbitrate",
-              "Decide from both agents’ reports",
-              "proxy",
-              ["review.json", "tests.json"],
-              "verdict.json",
-              "Read both input files and arbitrate. Publish verdict.json with case, observed, expected and approved. approved must be a JSON boolean and true only when review.json approved and tests.json passed are both true.",
-            ),
-            {
-              kind: "condition",
-              id: "needs-repair",
-              label: "Route rejected work to the preparer",
-              condition: { file: "verdict.json", key: "approved", equals: false },
-              whenTrue: [
-                turn(
-                  "diagnose",
-                  "Record the reviewer and tester feedback",
-                  "preparer",
-                  ["review.json", "tests.json", "ledger.json"],
-                  "repair.json",
-                  "Read both feedback files. Publish repair.json with case, reviewObserved (review.json observed), testObserved (tests.json observed), fixedTotal (the sum of all ledger.json amounts). Preserve these first-pass facts for follow-up.",
-                ),
-                turn(
-                  "repair",
-                  "Repair the candidate from both reports",
-                  "preparer",
-                  ["ledger.json", "review.json", "tests.json", "repair.json"],
-                  "candidate.json",
-                  "Read all inputs. Based on the feedback, replace candidate.json with case, amounts (all amounts from ledger.json in order), and total (sum of those amounts).",
-                ),
-              ],
-              otherwise: [],
-            },
-          ],
-          onLimit: [
-            turn(
-              "limit",
-              "Report unresolved discrepancies",
-              "proxy",
-              ["verdict.json"],
-              "unresolved.json",
-              "Publish unresolved.json with the last verdict and state that the review limit was reached.",
-            ),
-          ],
-        },
-      ],
-    });
+    const script = ledgerWorkflow();
     const current = async () =>
       inspect.output.parse(
         await client.invokePluginRpc(plugin, inspect.name, { agentId: parent.id }),

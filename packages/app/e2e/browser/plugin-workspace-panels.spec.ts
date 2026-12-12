@@ -1,5 +1,5 @@
 import { pluginRequirements } from "../support/helpers/plugin-fixture";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { TestInfo } from "@playwright/test";
@@ -7,17 +7,21 @@ import { expect, test, type Page } from "../support/fixtures";
 import { gotoAppShell } from "../support/helpers/app";
 import { openCommandCenter } from "../support/helpers/command-center";
 import { submitMessage } from "../support/helpers/composer";
+import { installDaemonWebSocketGate } from "../support/helpers/daemon-websocket-gate";
 import { addConnectedHostAndReload } from "../support/helpers/hosts";
 import { startIsolatedHostDaemon } from "../support/helpers/isolated-host-daemon";
 import { buildAgentRoute } from "../support/helpers/mock-agent";
 import { connectNewWorkspaceDaemonClient } from "../support/helpers/new-workspace";
-import { seedWorkspace } from "../support/helpers/seed-client";
+import { seedWorkspace, type SeededWorkspace } from "../support/helpers/seed-client";
 import { getServerId } from "../support/helpers/server-id";
 import { expectMobileAgentSidebarHidden } from "../support/helpers/sidebar";
 import {
   switchWorkspaceViaSidebar,
   waitForWorkspaceInSidebar,
 } from "../support/helpers/workspace-ui";
+
+import { workflowSource } from "../../../../plugins/agent-orchestration/shared/workflow-definition";
+import { inspect, reviseWorkflow } from "../../../../plugins/agent-orchestration/shared/contracts";
 
 const PLUGIN_ID = "workspace-panel-e2e";
 const WIDE_VIEWPORT = { width: 1280, height: 900 };
@@ -257,9 +261,21 @@ async function capture(page: Page, testInfo: TestInfo, name: string): Promise<vo
   await testInfo.attach(name, { path: screenshot, contentType: "image/png" });
 }
 
+async function dismissUnsavedClose(page: Page) {
+  const dialog = page.waitForEvent("dialog").then(async (prompt) => {
+    const message = prompt.message();
+    await prompt.dismiss();
+    return message;
+  });
+  await page.getByRole("menuitem", { name: "Close", exact: true }).click();
+  expect(await dialog).toContain("Closing it will discard the draft.");
+}
+
 async function withOrchestrationPanel(
   page: Page,
-  check: (fixture: { repoPath: string; agentId: string }) => Promise<void>,
+  check: (
+    fixture: Pick<SeededWorkspace, "repoPath" | "client"> & { agentId: string },
+  ) => Promise<void>,
 ) {
   const workspace = await seedWorkspace({ repoPrefix: "orchestration-panel-" });
   const { client, workspaceId, repoPath } = workspace;
@@ -280,11 +296,49 @@ async function withOrchestrationPanel(
     await gotoAppShell(page);
     await page.goto(buildAgentRoute(workspaceId, agent.id));
     await expectCommandAvailable(page, "Open orchestration");
-    await check({ repoPath, agentId: agent.id });
+    await check({ repoPath, client, agentId: agent.id });
   } finally {
     await client.removePlugin(plugin).catch(() => undefined);
     await client.patchDaemonConfig({ pluginsEnabled: prior.config.pluginsEnabled ?? false });
     await workspace.cleanup();
+  }
+}
+
+async function swipeFittedCanvas(page: Page) {
+  const canvas = page.getByTestId("workflow-canvas");
+  const scroller = await canvas.evaluateHandle((element) => {
+    for (let parent = element.parentElement; parent; parent = parent.parentElement) {
+      if (
+        getComputedStyle(parent).overflowY === "auto" &&
+        parent.scrollHeight > parent.clientHeight
+      )
+        return parent;
+    }
+    throw new Error("The workflow panel has no scrollable ancestor");
+  });
+  await scroller.evaluate((element) => {
+    element.scrollTop = 0;
+  });
+  const box = (await canvas.boundingBox())!;
+  const x = box.x + 24;
+  const y = Math.min(box.y + 265, 550);
+  const input = await page.context().newCDPSession(page);
+  try {
+    await input.send("Input.dispatchTouchEvent", {
+      type: "touchStart",
+      touchPoints: [{ x, y }],
+    });
+    for (let step = 1; step <= 8; step++) {
+      await input.send("Input.dispatchTouchEvent", {
+        type: "touchMove",
+        touchPoints: [{ x, y: y - 18 * step }],
+      });
+    }
+    await input.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    await expect.poll(() => scroller.evaluate((element) => element.scrollTop)).toBeGreaterThan(40);
+  } finally {
+    await input.detach();
+    await scroller.dispose();
   }
 }
 
@@ -298,14 +352,15 @@ test.describe("plugin workspace panels and Command Center", () => {
       const script = 'phase("Check")\nprint("Workflow check passed")';
       await writeFile(path.join(repoPath, "review.py"), script);
       await submitMessage(page, "/run-workflow review.py");
-      await expect(page.getByText(script, { exact: true })).toBeVisible();
-      await page.getByLabel("Project script path").fill("review.py");
+      await expect(page.getByLabel("Python source")).toHaveValue(script);
+      await page.getByLabel("Workflow script path").fill("review.py");
       await page.getByRole("button", { name: "Save a copy" }).click();
       await expect(page.getByRole("alert").filter({ hasText: /exist/i })).toBeVisible();
-      await page.getByLabel("Project script path").fill("saved.py");
+      await page.getByLabel("Workflow script path").fill("saved.py");
       await page.getByRole("button", { name: "Save a copy" }).click();
       await expect(page.getByText("Saved saved.py")).toBeVisible();
       await page.getByRole("button", { name: "Approve and run" }).click();
+      await page.getByRole("button", { name: "Check", exact: true }).click();
       await expect(page.getByText("Workflow check passed", { exact: true })).toBeVisible();
       await capture(page, testInfo, "workflow-wide");
       await expect(page.getByText("Completed", { exact: true }).first()).toBeVisible();
@@ -331,35 +386,326 @@ test.describe("plugin workspace panels and Command Center", () => {
     });
   });
 
-  test("shows a failed workflow and runs a corrected project script after a new approval", async ({
-    page,
-  }) => {
-    await withOrchestrationPanel(page, async ({ repoPath, agentId }) => {
+  test("shows a failed workflow and reruns a reviewed correction", async ({ page }) => {
+    await withOrchestrationPanel(page, async ({ repoPath }) => {
       const file = path.join(repoPath, "measure.py");
       const original = 'raise ValueError("fixture measurement missing")';
       await writeFile(file, original);
       await submitMessage(page, "/run-workflow measure.py");
-      await expect(page.getByText(original, { exact: true })).toBeVisible();
+      await expect(page.getByLabel("Python source")).toHaveValue(original);
       await page.getByRole("button", { name: "Approve and run" }).click();
       await expect(page.getByText("Failed", { exact: true }).first()).toBeVisible();
-      const failure = page.getByText(/ValueError: fixture measurement missing/);
+      const failure = page.getByRole("alert").filter({ hasText: /fixture measurement missing/ });
       await expect(failure).toBeVisible();
-      await expect(page.getByRole("button", { name: "Approve and run" })).toHaveCount(0);
-
-      await page
-        .getByTestId(`workspace-tab-agent_${agentId}`)
-        .filter({ visible: true })
-        .first()
-        .click();
-      const corrected = 'log("measurement 23")';
-      await writeFile(file, corrected);
-      await submitMessage(page, "/run-workflow measure.py");
-      await expect(page.getByText(corrected, { exact: true })).toBeVisible();
+      await expect(page.getByRole("button", { name: "Diagnose with AI" })).toBeVisible();
+      await page.getByRole("button", { name: "Review and rerun" }).click();
+      const source = page.getByLabel("Python source");
+      await expect(source).toHaveValue(original);
       await expect(failure).toHaveCount(0);
-      await expect(page.getByText("measurement 23", { exact: true })).toHaveCount(0);
+      await source.fill('log("measurement 23")');
+      await page.getByRole("button", { name: "Apply changes" }).click();
       await page.getByRole("button", { name: "Approve and run" }).click();
+      await page.getByRole("button", { name: "Workflow", exact: true }).click();
       await expect(page.getByText("measurement 23", { exact: true })).toBeVisible();
       await expect(page.getByText("Completed", { exact: true }).first()).toBeVisible();
+    });
+  });
+
+  test("opens a workflow from Command Center, edits a canvas node, and folds step details", async ({
+    page,
+  }, testInfo) => {
+    await withOrchestrationPanel(page, async ({ repoPath }) => {
+      await writeFile(
+        path.join(repoPath, "input.py"),
+        workflowSource({
+          version: 1,
+          nodes: [
+            {
+              kind: "user-input",
+              id: "prompt",
+              label: "Ask for code",
+              question: "Enter the code",
+              output: "answer.txt",
+            },
+            {
+              kind: "condition",
+              id: "check",
+              label: "Check answer",
+              condition: { file: "answer.txt", equals: "fixture answer" },
+              whenTrue: [],
+              otherwise: [],
+            },
+          ],
+        }),
+      );
+      await runCommand(page, "Open workflow");
+      await expect(page.getByRole("button", { name: "Recent workflows" })).toBeVisible();
+      await page.getByRole("button", { name: "Workflow files" }).click();
+      await page.getByRole("button", { name: "input.py" }).click();
+      await expect(page.getByRole("button", { name: "Create shared directory" })).toBeVisible();
+      await page.getByRole("button", { name: "Ask for code" }).click();
+      await page.getByLabel("Name", { exact: true }).fill("Confirm code");
+      await page.getByRole("button", { name: "Apply changes" }).click();
+      await expect(page.getByRole("button", { name: "Confirm code" })).toBeVisible();
+      const canvas = (await page.getByTestId("workflow-canvas").boundingBox())!;
+      const startNode = page.getByRole("button", { name: "Create shared directory" });
+      const startY = (await startNode.boundingBox())!.y;
+      await page.mouse.move(canvas.x + 24, canvas.y + 260);
+      await page.mouse.down();
+      await page.mouse.move(canvas.x + 24, canvas.y + 120, { steps: 8 });
+      await page.mouse.up();
+      expect((await startNode.boundingBox())!.y).toBeLessThan(startY);
+      await page.getByRole("button", { name: "Fit", exact: true }).click();
+      await expect(page.getByText("Otherwise", { exact: true })).toBeVisible();
+      await capture(page, testInfo, "workflow-canvas");
+      await page.getByRole("button", { name: "Approve and run" }).click();
+      await page.setViewportSize(COMPACT_VIEWPORT);
+      await page.emulateMedia({ colorScheme: "dark" });
+      const sharedDirectoryStep = page.getByTestId("workflow-step-shared-directory");
+      const answerStep = page.getByTestId("workflow-step-prompt");
+      const completed = page.getByRole("button", { name: /^Completed steps/ });
+      await expect(answerStep.getByLabel("Workflow answer")).toBeVisible();
+      await expect(completed).toHaveAccessibleName("Completed steps (1)");
+      await expect(completed).toHaveAttribute("aria-expanded", "false");
+      await expect(sharedDirectoryStep).toHaveCount(0);
+      await answerStep.getByLabel("Workflow answer").fill("fixture answer");
+      await answerStep.getByRole("button", { name: "Submit answer" }).click();
+      await expect(completed).toHaveAccessibleName("Completed steps (3)");
+      await expect(answerStep).toHaveCount(0);
+      await completed.click();
+      await expect(sharedDirectoryStep).toBeVisible();
+      const details = answerStep.getByRole("button", { name: "Step details" });
+      await expect(details).toHaveAttribute("aria-expanded", "false");
+      await details.click();
+      await expect(answerStep.getByText("fixture answer", { exact: true })).toBeVisible();
+      await completed.click();
+      await expect(answerStep).toHaveCount(0);
+      await capture(page, testInfo, "workflow-compact");
+      await page.setViewportSize(WIDE_VIEWPORT);
+      await runCommand(page, "Open workflow");
+      await page.getByRole("button", { name: "Recent workflows" }).click();
+      await expect(page.getByRole("button", { name: "input.py", exact: true })).toBeEnabled();
+    });
+  });
+
+  test("scrolls the compact panel through a fitted workflow canvas", async ({ page }) => {
+    test.setTimeout(45_000);
+    await withOrchestrationPanel(page, async ({ repoPath }) => {
+      await writeFile(path.join(repoPath, "fit.py"), workflowSource({ version: 1, nodes: [] }));
+      await submitMessage(page, "/run-workflow fit.py");
+      await page.setViewportSize({ width: COMPACT_VIEWPORT.width, height: 620 });
+      await page.getByRole("button", { name: "Fit", exact: true }).click();
+      await swipeFittedCanvas(page);
+    });
+  });
+
+  test("opens the manually entered filename from the folder being browsed", async ({ page }) => {
+    await withOrchestrationPanel(page, async ({ repoPath }) => {
+      const folder = path.join(repoPath, "nested");
+      await mkdir(folder);
+      await writeFile(path.join(repoPath, "review.py"), "log('from root')");
+      await writeFile(path.join(folder, "review.py"), "log('from nested')");
+      await runCommand(page, "Open workflow");
+      await page.getByRole("button", { name: "Workflow files" }).click();
+      await page.getByRole("button", { name: "nested/", exact: true }).click();
+      await page.getByLabel("Workflow file path").fill("review.py");
+      await page.getByRole("button", { name: "Open file", exact: true }).click();
+      await expect(page.getByLabel("Python source")).toHaveValue("log('from nested')");
+    });
+  });
+
+  test("confirms stopping a workflow with edits and enables saving the stopped source", async ({
+    page,
+  }) => {
+    test.setTimeout(45_000);
+    await withOrchestrationPanel(page, async ({ repoPath }) => {
+      const original = "log('saved review')";
+      await writeFile(path.join(repoPath, "review.py"), original);
+      await submitMessage(page, "/run-workflow review.py");
+      const source = page.getByLabel("Python source");
+      await source.fill("log('unapplied edit')");
+      await expect(page.getByRole("button", { name: "Apply changes" })).toBeEnabled();
+      const stop = page.getByRole("button", { name: "Stop run", exact: true });
+      const warning = page.getByRole("alert").filter({ hasText: "discard your unapplied changes" });
+      await stop.click();
+      await expect(warning).toBeVisible();
+      await page.getByRole("button", { name: "Keep editing" }).click();
+      await expect(warning).toHaveCount(0);
+      await expect(source).toHaveValue("log('unapplied edit')");
+
+      await stop.click();
+      await page.getByRole("button", { name: "Discard changes and stop" }).click();
+      await expect(page.getByText("Stopped", { exact: true }).first()).toBeVisible();
+      await expect(source).toHaveCount(0);
+      await expect(page.getByTestId(/^workspace-tab-modified-/)).toHaveCount(0);
+      await page.getByRole("button", { name: "review.py", exact: true }).click();
+      await page.getByLabel("Workflow script path").fill("stopped-review.py");
+      await page.getByRole("button", { name: "Save a copy" }).click();
+      await expect(page.getByText("Saved stopped-review.py")).toBeVisible();
+      expect(await readFile(path.join(repoPath, "stopped-review.py"), "utf8")).toBe(original);
+    });
+  });
+
+  test("locks workflow editing until a pending open finishes and keeps the draft on failure", async ({
+    page,
+  }) => {
+    test.setTimeout(45_000);
+    const gate = await installDaemonWebSocketGate(page);
+    await withOrchestrationPanel(page, async ({ repoPath, client, agentId }) => {
+      const original = workflowSource({
+        version: 1,
+        nodes: [
+          {
+            kind: "user-input",
+            id: "ask",
+            label: "Ask user",
+            question: "Proceed?",
+            output: "answer.txt",
+          },
+        ],
+      });
+      const replacement = "log('replacement')";
+      await writeFile(path.join(repoPath, "review.py"), original);
+      await writeFile(path.join(repoPath, "replacement.py"), replacement);
+      await submitMessage(page, "/run-workflow review.py");
+      await page.getByRole("button", { name: "Ask user", exact: true }).click();
+      const name = page.getByLabel("Name", { exact: true });
+      await name.fill("Local draft");
+      await page.getByRole("button", { name: "Open workflow", exact: true }).click();
+      await page.getByRole("button", { name: "Workflow files", exact: true }).click();
+      const pathInput = page.getByLabel("Workflow file path");
+      await pathInput.fill("absent.py");
+      const open = page.getByRole("button", { name: "Open file", exact: true });
+      gate.holdNextClientRequest("plugin.rpc.invoke.request");
+      await open.click();
+      await gate.waitForHeldClientRequest();
+      try {
+        await expect(name).not.toBeEditable();
+        await expect(page.getByRole("button", { name: "Apply changes" })).toBeDisabled();
+        await expect(page.getByRole("button", { name: "Stop run", exact: true })).toBeDisabled();
+      } finally {
+        gate.releaseHeldClientRequest();
+      }
+      await expect(name).toBeEditable();
+      await expect(name).toHaveValue("Local draft");
+      await page.getByRole("button", { name: "Python", exact: true }).click();
+      const source = page.getByLabel("Python source");
+      const local = await source.inputValue();
+      expect(local).toContain("Local draft");
+
+      await pathInput.fill("replacement.py");
+      gate.holdNextClientRequest("plugin.rpc.invoke.request");
+      await open.click();
+      await gate.waitForHeldClientRequest();
+      try {
+        await expect(source).not.toBeEditable();
+      } finally {
+        gate.releaseHeldClientRequest();
+      }
+      await expect(source).toHaveValue(replacement);
+      const current = inspect.output.parse(
+        await client.invokePluginRpc("agent-orchestration", inspect.name, { agentId }),
+      ).run;
+      expect(current?.script).toBe(replacement);
+      await page.getByRole("button", { name: "Open workflow", exact: true }).click();
+      await page.getByRole("button", { name: "review.py", exact: true }).click();
+      await expect(page.getByRole("button", { name: "Local draft", exact: true })).toBeVisible();
+    });
+  });
+
+  test("refreshes a remotely edited draft and protects unsaved canvas edits", async ({ page }) => {
+    await withOrchestrationPanel(page, async ({ agentId, client, repoPath }) => {
+      const source = (equals: string) =>
+        workflowSource({
+          version: 1,
+          nodes: [
+            {
+              kind: "condition",
+              id: "check",
+              label: "Check verdict",
+              condition: { file: "result.json", equals },
+              whenTrue: [],
+              otherwise: [],
+            },
+          ],
+        });
+      await writeFile(path.join(repoPath, "condition.py"), source("old value"));
+      await submitMessage(page, "/run-workflow condition.py");
+      await page.getByRole("button", { name: "Check verdict", exact: true }).click();
+      const condition = page.getByLabel("Equals (JSON)");
+      await expect(condition).toHaveValue('"old value"');
+      const current = inspect.output.parse(
+        await client.invokePluginRpc("agent-orchestration", inspect.name, { agentId }),
+      ).run!;
+      await client.invokePluginRpc("agent-orchestration", reviseWorkflow.name, {
+        agentId,
+        runId: current.id,
+        digest: current.digest,
+        script: source("new value"),
+      });
+      await expect(condition).toHaveValue('"new value"');
+      await condition.fill('"local draft"');
+      const tab = page
+        .getByTestId(/^workspace-tab-plugin_agent_.*_orchestration_/)
+        .filter({ visible: true })
+        .first();
+      const unsaved = tab.getByTestId(/^workspace-tab-modified-/);
+      await expect(unsaved).toBeVisible();
+      await tab.click({ button: "right" });
+      await dismissUnsavedClose(page);
+      await expect(condition).toHaveValue('"local draft"');
+      await page.getByRole("button", { name: "Apply changes", exact: true }).click();
+      await expect(unsaved).toHaveCount(0);
+    });
+  });
+
+  test("shows a parallel step as interrupted when its sibling fails", async ({ page }) => {
+    await withOrchestrationPanel(page, async ({ repoPath }) => {
+      await writeFile(
+        path.join(repoPath, "interrupted.py"),
+        workflowSource({
+          version: 1,
+          nodes: [
+            {
+              kind: "parallel",
+              id: "parallel",
+              label: "Parallel checks",
+              branches: [
+                [
+                  {
+                    kind: "user-input",
+                    id: "waiting",
+                    label: "Wait for a reply",
+                    question: "What is the code?",
+                    output: "answer.txt",
+                  },
+                ],
+                [
+                  {
+                    kind: "condition",
+                    id: "check",
+                    label: "Check required artifact",
+                    condition: { file: "missing.json", equals: true },
+                    whenTrue: [],
+                    otherwise: [],
+                  },
+                ],
+              ],
+            },
+          ],
+        }),
+      );
+      await submitMessage(page, "/run-workflow interrupted.py");
+      await page.getByRole("button", { name: "Approve and run" }).click();
+      const stopped = page.getByTestId("workflow-step-waiting");
+      await expect(stopped.getByText("Interrupted", { exact: true })).toBeVisible();
+      await expect(stopped.getByLabel("Workflow answer")).toHaveCount(0);
+      await expect(page.getByTestId("workflow-step-check").getByRole("alert")).toContainText(
+        "missing.json",
+      );
+      await expect(
+        page.getByTestId("workflow-canvas").getByLabel("Wait for a reply, Interrupted"),
+      ).toBeVisible();
     });
   });
 

@@ -114,7 +114,7 @@ interface Dependencies {
   /** Hand a batch to the recipient. Resolves once the provider admitted it. */
   dispatch(request: DispatchRequest): Promise<PromptDispatchDisposition>;
   /** Bound the wait for the provider to admit a direct prompt. Unbounded when absent. */
-  awaitStart?(recipientId: string, started: Promise<void>): Promise<void>;
+  awaitStart?(recipientId: string, started: Promise<string | void>): Promise<unknown>;
   onError(error: unknown, request: DispatchRequest): void;
   /** Return a cancellation function. Production uses the daemon's event loop. */
   schedule?: (delayMs: number, callback: () => void) => () => void;

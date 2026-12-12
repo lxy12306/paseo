@@ -115,11 +115,20 @@ export async function workflowFiles(cwd: string, directory: string, sourceDirect
   };
 }
 
-export async function readWorkflowSourceFile(cwd: string, name: string, sourceDirectory?: string) {
-  if (sourceDirectory === undefined) return { path: name, script: await readScript(cwd, name) };
+export async function readWorkflowSourceFile(
+  cwd: string,
+  name: string,
+  sourceDirectory?: string,
+  directory?: string,
+) {
   const root = await workflowFolder(cwd, sourceDirectory);
-  const file = await projectFile(root, name, false, "the selected folder");
-  return { path: file, script: await readPythonFile(file) };
+  const requested = directory && !path.isAbsolute(name) ? path.join(directory, name) : name;
+  const location = sourceDirectory === undefined ? "this workspace" : "the selected folder";
+  const file = await projectFile(root, requested, false, location);
+  return {
+    path: sourceDirectory === undefined ? requested : file,
+    script: await readPythonFile(file),
+  };
 }
 
 export async function readScript(cwd: string, name: string) {
