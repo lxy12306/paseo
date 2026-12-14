@@ -1,5 +1,16 @@
 import { randomUUID } from "node:crypto";
-import { mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { readFileSync, renameSync, writeFileSync } from "node:fs";
+import {
+  link,
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { PaseoAgent, PaseoAgentHandle, PaseoApi } from "@getpaseo/client";
@@ -18,6 +29,7 @@ import { WorkflowStore } from "./workflow-store.js";
 import { scriptDigest } from "./workflow.js";
 
 vi.mock("node:fs/promises", { spy: true });
+vi.mock("node:fs", { spy: true });
 
 const roots: string[] = [];
 
@@ -123,7 +135,236 @@ test("shared artifact operations stay inside the run directory", async () => {
   await store.write(id, "notes/result.json", '{"done":true}');
   expect(await store.list(id)).toEqual(["notes/result.json"]);
   expect(await store.read(id, "notes/result.json")).toBe('{"done":true}');
+  await store.deleteSharedDirectory(id);
+  await store.deleteSharedDirectory(id);
+  expect(await store.list(id)).toBeUndefined();
+  await expect(store.write(id, "notes/result.json", "late write")).rejects.toMatchObject({
+    code: "ENOENT",
+  });
   expect(await readFile(outside, "utf8")).toBe("preserved");
+});
+
+test("shared directory cleanup rejects a redirected run directory", async () => {
+  const root = await directory();
+  const store = new WorkflowStore(root);
+  const id = randomUUID();
+  const other = randomUUID();
+  await store.createSharedDirectory(id);
+  await store.createSharedDirectory(other);
+  await store.write(other, "results.txt", "other run");
+  const runDir = path.join(root, "runs", id);
+  await rename(runDir, runDir + ".backup");
+  await symlink(path.join(root, "runs", other), runDir, "junction");
+  await expect(store.deleteSharedDirectory(id)).rejects.toThrow(
+    "Invalid workflow shared directory",
+  );
+  expect(await store.read(other, "results.txt")).toBe("other run");
+});
+
+test("an interrupted shared directory cleanup can resume from staging", async () => {
+  const root = await directory();
+  const store = new WorkflowStore(root);
+  const id = randomUUID();
+  await store.createSharedDirectory(id);
+  await store.write(id, "results.txt", "completed work");
+  const { rm: original } =
+    await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+  const remove = vi.mocked(rm).mockImplementation(async (target, options) => {
+    if (options?.recursive && String(target).includes(id)) throw new Error("Test interruption");
+    return original(target, options);
+  });
+  try {
+    await expect(store.deleteSharedDirectory(id)).rejects.toThrow("Test interruption");
+  } finally {
+    remove.mockRestore();
+  }
+
+  const restarted = new WorkflowStore(root);
+  expect(await restarted.sharedDirectoryStatus(id)).toBe("deleting");
+  await restarted.deleteSharedDirectory(id);
+  expect(await restarted.sharedDirectoryStatus(id)).toBe("missing");
+});
+
+test("cleanup preserves staged files when the moved directory has a different identity", async () => {
+  const root = await directory();
+  const store = new WorkflowStore(root);
+  const id = randomUUID();
+  const shared = await store.createSharedDirectory(id);
+  await store.write(id, "result.txt", "requested run");
+  const replacement = await mkdtemp(path.join(root, "replacement-"));
+  await writeFile(path.join(replacement, "result.txt"), "different directory");
+  const { rename: original } =
+    await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+  let staged = "";
+  const move = vi.mocked(rename).mockImplementation(async (from, to) => {
+    if (String(from) === shared) {
+      staged = String(to);
+      await original(replacement, to);
+      return;
+    }
+    await original(from, to);
+  });
+  try {
+    await expect(store.deleteSharedDirectory(id)).rejects.toThrow("Files are preserved");
+  } finally {
+    move.mockRestore();
+  }
+
+  await expect(store.deleteSharedDirectory(id)).rejects.toThrow("Files are preserved");
+  expect(await store.read(id, "result.txt")).toBe("requested run");
+  expect(await readFile(path.join(staged, "result.txt"), "utf8")).toBe("different directory");
+});
+
+test("creating and editing an artifact never silently replaces a different version", async () => {
+  const store = new WorkflowStore(await directory());
+  const id = randomUUID();
+  await store.createSharedDirectory(id);
+  await store.write(id, "note.md", "original", null);
+  const { revision } = await store.readVersioned(id, "note.md");
+  await expect(store.write(id, "note.md", "duplicate draft", null)).rejects.toThrow(
+    "already exists",
+  );
+  const edits = await Promise.allSettled([
+    store.write(id, "note.md", "first edit", revision),
+    store.write(id, "note.md", "second edit", revision),
+  ]);
+  expect(edits[0]?.status).toBe("fulfilled");
+  expect(edits[1]).toMatchObject({
+    status: "rejected",
+    reason: { message: expect.stringContaining("changed") },
+  });
+  expect(await store.read(id, "note.md")).toBe("first edit");
+  await expect(store.write(id, "removed.md", "stale draft", revision)).rejects.toThrow("changed");
+  expect(await store.list(id)).toEqual(["note.md"]);
+});
+
+test("an out-of-band update made while preparing an edit is restored on conflict", async () => {
+  const store = new WorkflowStore(await directory());
+  const id = randomUUID();
+  const file = path.join(await store.createSharedDirectory(id), "note.md");
+  await writeFile(file, "original");
+  const { revision } = await store.readVersioned(id, "note.md");
+  const { link: original } =
+    await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+  const snapshot = vi.mocked(link).mockImplementation(async (from, to) => {
+    if (String(from) === file) await writeFile(file, "worker update before commit");
+    await original(from, to);
+  });
+  try {
+    await expect(store.write(id, "note.md", "viewer draft", revision)).rejects.toThrow("changed");
+  } finally {
+    snapshot.mockRestore();
+  }
+  expect(await readFile(file, "utf8")).toBe("worker update before commit");
+});
+
+test("artifact listing preserves an interrupted edit when its parent becomes a file", async () => {
+  const root = await directory();
+  const store = new WorkflowStore(root);
+  const id = randomUUID();
+  const shared = await store.createSharedDirectory(id);
+  const folder = path.join(shared, "notes");
+  await mkdir(folder);
+  const file = path.join(folder, "note.md");
+  await writeFile(file, "original");
+  const { revision } = await store.readVersioned(id, "notes/note.md");
+  const journal = path.join(path.dirname(shared), "artifact-edits", randomUUID());
+  await mkdir(journal, { recursive: true });
+  await writeFile(
+    path.join(journal, "target.json"),
+    JSON.stringify({ name: "notes/note.md", revision }),
+  );
+  await writeFile(path.join(journal, "draft"), "unfinished draft");
+  await link(file, path.join(journal, "previous"));
+  await rename(folder, path.join(root, "relocated"));
+  await writeFile(folder, "replacement directory entry");
+  const restarted = new WorkflowStore(root);
+  const recovered = `recovered-${path.basename(journal)}.txt`;
+  expect(await restarted.list(id)).toEqual(["notes", recovered]);
+  expect(await readFile(path.join(shared, recovered), "utf8")).toBe("original");
+});
+
+test("edits keep the public path readable and preserve a direct write at publication", async () => {
+  const store = new WorkflowStore(await directory());
+  const id = randomUUID();
+  const shared = await store.createSharedDirectory(id);
+  const file = path.join(shared, "note.md");
+  await writeFile(file, "original");
+  const { revision } = await store.readVersioned(id, "note.md");
+  const { renameSync: original } = await vi.importActual<typeof import("node:fs")>("node:fs");
+  const commit = vi.mocked(renameSync).mockImplementation((from, to) => {
+    if (String(to) === file) {
+      expect(readFileSync(file, "utf8")).toBe("original");
+      writeFileSync(file, "direct update during publication");
+    }
+    original(from, to);
+  });
+  try {
+    await expect(store.write(id, "note.md", "editor version", revision)).rejects.toThrow(
+      "other version was preserved",
+    );
+  } finally {
+    commit.mockRestore();
+  }
+  expect(await readFile(file, "utf8")).toBe("editor version");
+  const recovered = (await store.list(id))?.find((name) => name.startsWith("recovered-"));
+  expect(recovered).toMatch(/^recovered-/);
+  expect(await readFile(path.join(shared, recovered!), "utf8")).toBe(
+    "direct update during publication",
+  );
+});
+
+test("a partially removed retired edit does not block artifact operations", async () => {
+  const store = new WorkflowStore(await directory());
+  const id = randomUUID();
+  const shared = await store.createSharedDirectory(id);
+  const retired = path.join(path.dirname(shared), "artifact-edits", `retired-${randomUUID()}`);
+  await mkdir(retired, { recursive: true });
+  await writeFile(path.join(retired, "previous"), "already superseded");
+  await store.write(id, "note.md", "current");
+  expect(await store.list(id)).toEqual(["note.md"]);
+  await expect(readFile(path.join(retired, "previous"))).rejects.toMatchObject({ code: "ENOENT" });
+  await mkdir(retired, { recursive: true });
+  await writeFile(path.join(retired, "previous"), "superseded bytes left on disk");
+  await store.deleteSharedDirectory(id);
+  await expect(readFile(path.join(retired, "previous"))).rejects.toMatchObject({ code: "ENOENT" });
+  expect(await store.sharedDirectoryStatus(id)).toBe("missing");
+});
+
+test("an owned historical failed run remains editable without becoming deletable", async () => {
+  const root = await directory();
+  const store = new WorkflowStore(root);
+  const owner = randomUUID();
+  const id = randomUUID();
+  const sharedDirectory = await store.createSharedDirectory(id);
+  await store.save(owner, {
+    id,
+    sharedDirectory,
+    mode: "workflow",
+    status: "failed",
+    request: "Interrupted work",
+    members: [],
+    posts: [],
+  });
+  await store.write(id, "note.md", "original");
+  const runner = new Orchestration(root);
+  const { revision } = await runner.readVersionedArtifact(owner, "note.md", id);
+  await runner.writeVersionedArtifact(owner, "note.md", "recovered draft", id, revision);
+  expect(await store.read(id, "note.md")).toBe("recovered draft");
+  await expect(runner.deleteSharedDirectory(owner, id)).rejects.toThrow(
+    "after the workflow completes",
+  );
+});
+
+test("the editor refuses to decode a non-UTF-8 artifact", async () => {
+  const store = new WorkflowStore(await directory());
+  const id = randomUUID();
+  const shared = await store.createSharedDirectory(id);
+  const file = path.join(shared, "image.png");
+  const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
+  await writeFile(file, bytes);
+  await expect(store.readVersioned(id, "image.png")).rejects.toThrow("Only UTF-8 text artifacts");
+  expect(await readFile(file)).toEqual(bytes);
 });
 
 test("resumes the same pending input and preserves the bounded loop cursor", async () => {

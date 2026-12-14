@@ -4,6 +4,7 @@ import {
   answerInput,
   approve,
   cancel,
+  deleteSharedDirectory,
   diagnoseWorkflow,
   retryWorkflowWithAi,
   listArtifacts,
@@ -271,16 +272,19 @@ export default function contribute(server: PluginServerContext) {
     await orchestration.openWorkflow(agentId, source, pendingReview, paseo);
     return {};
   });
-  server.handle(listArtifacts, async ({ agentId, runId }) => ({
-    files: await orchestration.artifacts(agentId, runId),
-  }));
-  server.handle(readArtifact, async ({ agentId, runId, path }) => ({
-    contents: await orchestration.readArtifact(agentId, path, runId),
-  }));
-  server.handle(writeArtifact, async ({ agentId, runId, path, contents }) => {
-    await orchestration.writeArtifact(agentId, path, contents, runId);
+  server.handle(listArtifacts, async ({ agentId, runId }) =>
+    orchestration.artifacts(agentId, runId),
+  );
+  server.handle(deleteSharedDirectory, async ({ agentId, runId }) => {
+    await orchestration.deleteSharedDirectory(agentId, runId);
     return {};
   });
+  server.handle(readArtifact, ({ agentId, runId, path }) =>
+    orchestration.readVersionedArtifact(agentId, path, runId),
+  );
+  server.handle(writeArtifact, ({ agentId, runId, path, contents, expectedRevision }) =>
+    orchestration.writeVersionedArtifact(agentId, path, contents, runId, expectedRevision),
+  );
   server.handle(save, async ({ agentId, runId, digest, path, destinationDirectory }) => ({
     path: await orchestration.save(agentId, runId, digest, path, destinationDirectory),
   }));

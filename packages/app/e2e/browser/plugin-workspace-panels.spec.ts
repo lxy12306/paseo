@@ -1,5 +1,5 @@
 import { pluginRequirements } from "../support/helpers/plugin-fixture";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { TestInfo } from "@playwright/test";
@@ -21,7 +21,13 @@ import {
 } from "../support/helpers/workspace-ui";
 
 import { workflowSource } from "../../../../plugins/agent-orchestration/shared/workflow-definition";
-import { inspect, reviseWorkflow } from "../../../../plugins/agent-orchestration/shared/contracts";
+import {
+  deleteSharedDirectory,
+  inspect,
+  launch,
+  listArtifacts,
+  reviseWorkflow,
+} from "../../../../plugins/agent-orchestration/shared/contracts";
 
 const PLUGIN_ID = "workspace-panel-e2e";
 const WIDE_VIEWPORT = { width: 1280, height: 900 };
@@ -496,6 +502,232 @@ test.describe("plugin workspace panels and Command Center", () => {
       await page.setViewportSize({ width: COMPACT_VIEWPORT.width, height: 620 });
       await page.getByRole("button", { name: "Fit", exact: true }).click();
       await swipeFittedCanvas(page);
+    });
+  });
+
+  test("opens shared workflow files fullscreen and deletes the directory only after completion", async ({
+    page,
+  }, testInfo) => {
+    await withOrchestrationPanel(page, async ({ repoPath, client, agentId }) => {
+      const plugin = "agent-orchestration";
+      const source = workflowSource({
+        version: 1,
+        nodes: [
+          {
+            kind: "user-input",
+            id: "confirm",
+            label: "Confirm",
+            question: "Continue?",
+            output: "answer.txt",
+          },
+        ],
+      });
+      const scriptPath = path.join(repoPath, "shared.py");
+      await writeFile(scriptPath, source);
+      await submitMessage(page, "/run-workflow shared.py");
+      await page.getByRole("button", { name: "Approve and run" }).click();
+
+      const card = page.getByTestId("workflow-shared-directory");
+      const deleteButton = card.getByRole("button", {
+        name: "Delete shared directory",
+        exact: true,
+      });
+      const answer = page.getByRole("button", { name: "Submit answer", exact: true });
+      const inspectRun = async () =>
+        inspect.output.parse(await client.invokePluginRpc(plugin, inspect.name, { agentId })).run!;
+      await expect(answer).toBeVisible();
+      const run = await inspectRun();
+      const ref = { agentId, runId: run.id };
+      const shared = run.sharedDirectory!;
+      await expect(deleteButton).toHaveCount(0);
+      await expect(client.invokePluginRpc(plugin, deleteSharedDirectory.name, ref)).rejects.toThrow(
+        "after the workflow completes",
+      );
+
+      await card.getByRole("button", { name: "New artifact", exact: true }).click();
+      const viewer = page.getByTestId("workflow-artifact-fullscreen");
+      const artifactPath = viewer.getByLabel("Artifact path");
+      await artifactPath.fill("../review.md");
+      await viewer
+        .getByLabel("Artifact contents")
+        .fill("# Review notes\n\n" + "Review details.\n\n".repeat(60) + "End of the review.");
+      await viewer.getByRole("button", { name: "Save artifact" }).click();
+      await expect(viewer.getByRole("alert")).toBeVisible();
+      await artifactPath.fill("notes/review.md");
+      await viewer.getByRole("button", { name: "Save artifact" }).click();
+      await expect(viewer).toHaveCount(0);
+
+      const file = card.getByRole("button", { name: "notes/review.md", exact: true });
+      const storedFile = path.join(shared, "notes/review.md");
+      await expect(file).toBeVisible();
+      await card.getByRole("button", { name: "New artifact", exact: true }).click();
+      await artifactPath.fill("notes/review.md");
+      await viewer.getByLabel("Artifact contents").fill("Duplicate draft");
+      await viewer.getByRole("button", { name: "Save artifact" }).click();
+      await expect(viewer.getByRole("alert")).toContainText("already exists");
+      expect(await readFile(storedFile, "utf8")).toContain("Review notes");
+      await page.keyboard.press("Escape");
+      await expect(viewer.getByText("This artifact has unsaved changes.")).toBeVisible();
+      await expect(viewer.getByRole("button", { name: "Save artifact" })).toBeDisabled();
+      await viewer.getByRole("button", { name: "Keep editing" }).click();
+      await expect(viewer.getByLabel("Artifact contents")).toHaveValue("Duplicate draft");
+      await viewer.getByRole("button", { name: "Close artifact" }).click();
+      await viewer.getByRole("button", { name: "Discard draft" }).click();
+      await expect(viewer).toHaveCount(0);
+
+      await rename(storedFile, storedFile + ".test-backup");
+      try {
+        await file.click();
+        await expect(viewer.getByRole("alert")).toContainText("ENOENT");
+      } finally {
+        await rename(storedFile + ".test-backup", storedFile);
+      }
+      await viewer.getByRole("button", { name: "Retry opening file" }).click();
+      await expect(viewer.getByRole("heading", { name: "Review notes" })).toBeVisible();
+      expect(await viewer.boundingBox()).toEqual({ x: 0, y: 0, ...WIDE_VIEWPORT });
+      await viewer.getByText("End of the review.").scrollIntoViewIfNeeded();
+      await expect(viewer.getByText("End of the review.")).toBeInViewport();
+      await viewer.getByRole("button", { name: "Edit artifact" }).click();
+      await viewer.getByLabel("Artifact contents").fill("# My draft");
+      const workerUpdate = "# Worker update\n\nNew details.";
+      await writeFile(storedFile, workerUpdate);
+      await viewer.getByRole("button", { name: "Save artifact" }).click();
+      await expect(viewer.getByRole("alert")).toContainText("changed after you opened it");
+      await expect(viewer.getByLabel("Artifact contents")).toHaveValue("# My draft");
+      expect(await readFile(storedFile, "utf8")).toBe(workerUpdate);
+      await viewer.getByRole("button", { name: "Cancel edit" }).click();
+      await viewer.getByRole("button", { name: "Discard draft" }).click();
+      await expect(viewer.getByRole("heading", { name: "Worker update" })).toBeVisible();
+      await viewer.getByRole("button", { name: "Edit artifact" }).click();
+      await viewer.getByLabel("Artifact contents").fill("# Updated review\n\nReady to publish.");
+      await viewer.getByRole("button", { name: "Save artifact" }).click();
+      await expect(viewer.getByRole("heading", { name: "Updated review" })).toBeVisible();
+      await capture(page, testInfo, "shared-artifact-wide");
+      await page.keyboard.press("Escape");
+      await expect(viewer).toHaveCount(0);
+
+      await rename(storedFile, storedFile + ".test-backup");
+      try {
+        await file.click();
+        await expect(viewer.getByRole("alert")).toContainText("ENOENT");
+        await expect(viewer.getByRole("heading", { name: "Updated review" })).toHaveCount(0);
+        await expect(viewer.getByRole("button", { name: "Edit artifact" })).toHaveCount(0);
+      } finally {
+        await rename(storedFile + ".test-backup", storedFile);
+      }
+      await viewer.getByRole("button", { name: "Close artifact" }).click();
+
+      await page.getByLabel("Workflow answer").fill("yes");
+      await answer.click();
+      await expect(deleteButton).toBeVisible();
+      await page.setViewportSize(COMPACT_VIEWPORT);
+      await page.emulateMedia({ colorScheme: "dark" });
+      await file.click();
+      await expect(viewer.getByRole("heading", { name: "Updated review" })).toBeVisible();
+      expect(await viewer.boundingBox()).toEqual({ x: 0, y: 0, ...COMPACT_VIEWPORT });
+      await capture(page, testInfo, "shared-artifact-compact");
+      await viewer.getByRole("button", { name: "Close artifact" }).click();
+
+      await deleteButton.click();
+      const confirm = page.getByRole("button", { name: "Delete directory", exact: true });
+      await expect(confirm).toBeVisible();
+      await page.getByRole("button", { name: "Cancel", exact: true }).click();
+      await expect(confirm).toHaveCount(0);
+      expect(await readFile(path.join(shared, "notes/review.md"), "utf8")).toContain(
+        "Updated review",
+      );
+
+      const backup = shared + ".test-backup";
+      await rename(shared, backup);
+      try {
+        await writeFile(shared, "unexpected file in place of shared directory");
+        await deleteButton.click();
+        await confirm.click();
+        await expect(
+          page.getByRole("alert").filter({ hasText: "Invalid workflow shared directory." }).last(),
+        ).toBeVisible();
+        await expect(confirm).toBeEnabled();
+      } finally {
+        await rm(shared, { force: true });
+        await rename(backup, shared);
+      }
+      await confirm.click();
+      await expect(card.getByText("Shared directory deleted.")).toBeVisible();
+      await expect(file).toHaveCount(0);
+      await expect(lstat(shared)).rejects.toMatchObject({ code: "ENOENT" });
+      expect(await inspectRun()).toMatchObject({ id: run.id, status: "done" });
+      expect(await readFile(scriptPath, "utf8")).toBe(source);
+      expect(await client.invokePluginRpc(plugin, listArtifacts.name, ref)).toEqual({
+        files: [],
+        directoryDeleted: true,
+      });
+    });
+  });
+
+  test("cleans a previous run’s directory from recent workflows after starting another run", async ({
+    page,
+  }) => {
+    await withOrchestrationPanel(page, async ({ repoPath, client, agentId }) => {
+      const plugin = "agent-orchestration";
+      const source = workflowSource({ version: 1, nodes: [] });
+      await writeFile(path.join(repoPath, "historical.py"), source);
+      await submitMessage(page, "/run-workflow historical.py");
+      await page.getByRole("button", { name: "Approve and run" }).click();
+      const card = page.getByTestId("workflow-shared-directory");
+      await expect(
+        card.getByRole("button", { name: "Delete shared directory", exact: true }),
+      ).toBeVisible();
+      const inspectRun = async () =>
+        inspect.output.parse(await client.invokePluginRpc(plugin, inspect.name, { agentId })).run!;
+      const first = await inspectRun();
+      const shared = first.sharedDirectory!;
+      const result = path.join(shared, "result.txt");
+      await writeFile(result, "previous run");
+      await card.getByRole("button", { name: "Refresh files" }).click();
+      await card.getByRole("button", { name: "result.txt", exact: true }).click();
+      const viewer = page.getByTestId("workflow-artifact-fullscreen");
+      await viewer.getByRole("button", { name: "Edit artifact" }).click();
+      await viewer.getByLabel("Artifact contents").fill("Draft for the previous run");
+      await expect(page.getByTestId(/^workspace-tab-modified-/)).toBeVisible();
+      await client.invokePluginRpc(plugin, launch.name, {
+        agentId,
+        mode: "workflow",
+        request: "Next workflow",
+        script: source,
+      });
+      const second = await inspectRun();
+      expect(second.id).not.toBe(first.id);
+      await expect(viewer.getByLabel("Artifact contents")).toHaveValue(
+        "Draft for the previous run",
+      );
+      await page.reload();
+      await expect(viewer.getByLabel("Artifact contents")).toHaveValue(
+        "Draft for the previous run",
+      );
+      await viewer.getByRole("button", { name: "Save artifact" }).click();
+      await expect(viewer.getByText("Draft for the previous run", { exact: true })).toBeVisible();
+      expect(await readFile(result, "utf8")).toBe("Draft for the previous run");
+      await viewer.getByRole("button", { name: "Close artifact" }).click();
+      await expect(page.getByRole("button", { name: "Approve and run" })).toBeVisible();
+      await expect(
+        client.invokePluginRpc(plugin, deleteSharedDirectory.name, {
+          agentId: crypto.randomUUID(),
+          runId: first.id,
+        }),
+      ).rejects.toThrow("unavailable in this conversation");
+      await runCommand(page, "Open workflow");
+      await page.getByRole("button", { name: "Recent workflows" }).click();
+      const historicalDelete = page.getByRole("button", {
+        name: "Delete shared directory for historical.py",
+        exact: true,
+      });
+      await historicalDelete.click();
+      await page.getByRole("button", { name: "Delete directory", exact: true }).click();
+      await expect(page.getByText("Shared directory deleted.")).toBeVisible();
+      await expect(historicalDelete).toHaveCount(0);
+      await expect(lstat(shared)).rejects.toMatchObject({ code: "ENOENT" });
+      expect(await inspectRun()).toMatchObject({ id: second.id, status: "approval" });
+      expect(await readFile(path.join(repoPath, "historical.py"), "utf8")).toBe(source);
     });
   });
 

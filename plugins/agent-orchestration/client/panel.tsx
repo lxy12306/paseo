@@ -1,6 +1,11 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
-import { useRpc, useSubscription, type PluginAgentPanelProps } from "@getpaseo/plugin/client";
+import {
+  useRpc,
+  useSubscription,
+  useTabState,
+  type PluginAgentPanelProps,
+} from "@getpaseo/plugin/client";
 import { ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import {
   answerInput,
@@ -10,15 +15,12 @@ import {
   findFailedAgentStep,
   retryWorkflowWithAi,
   launch,
-  listArtifacts,
   observeRun,
   openWorkflow,
-  readArtifact,
   reviseWorkflow,
   requestWorkflowEdit,
   save,
   sendPost,
-  writeArtifact,
   type Run,
 } from "../shared/contracts.js";
 import { workflowSource, type ExecutionNode } from "../shared/workflow-definition.js";
@@ -26,6 +28,13 @@ import { stepStatus, WorkflowCanvas } from "./workflow-canvas.js";
 import { WorkflowEditor } from "./workflow-editor.js";
 import { WorkflowLibrary } from "./workflow-library.js";
 import { BoardGraph } from "./board-graph.js";
+import {
+  ArtifactViewer,
+  SharedArtifacts,
+  artifactTabState,
+  type ArtifactSelection,
+  type SavedArtifactDraft,
+} from "./shared-artifacts.js";
 
 const statuses: Record<Run["status"], string> = {
   planning: "Planning",
@@ -128,6 +137,29 @@ function RunPanel({
   tab,
 }: PluginAgentPanelProps) {
   const [run, setRun] = useState<Run | null>(null);
+  const [artifactState, setArtifactState] = useTabState(tab, artifactTabState, { draft: null });
+  const [artifact, setArtifact] = useState<ArtifactSelection | null>(() => artifactState.draft);
+  const [modifiedWorkflowId, setModifiedWorkflowId] = useState<string | null>(null);
+  const runId = run?.id;
+  const markWorkflowModified = useCallback(
+    (modified: boolean) => {
+      setModifiedWorkflowId(modified ? (runId ?? null) : null);
+    },
+    [runId],
+  );
+  const trackArtifactDraft = useCallback(
+    (draft: SavedArtifactDraft | null) => {
+      setArtifactState({ draft });
+    },
+    [setArtifactState],
+  );
+  const closeArtifact = useCallback(() => setArtifact(null), []);
+  const { setModified } = tab;
+  useEffect(() => {
+    setModified(
+      Boolean(artifactState.draft) || (modifiedWorkflowId !== null && modifiedWorkflowId === runId),
+    );
+  }, [artifactState.draft, modifiedWorkflowId, runId, setModified]);
   const subscription = useSubscription(observeRun, { agentId }, (event) => setRun(event.run));
   const styles = useMemo(() => createStyles(colors, layout.compact), [colors, layout.compact]);
   const live = subscription.status === "live";
@@ -150,54 +182,66 @@ function RunPanel({
   }, [agentId, create]);
 
   return (
-    <ScrollView
-      style={styles.surface}
-      contentContainerStyle={styles.wrapper}
-      keyboardShouldPersistTaps="handled"
-    >
-      {subscription.status === "error" && (
-        <Text accessibilityRole="alert" style={styles.danger}>
-          {subscription.error.message}
-        </Text>
-      )}
-      {Boolean(createError) && (
-        <Text accessibilityRole="alert" style={styles.danger}>
-          {createError}
-        </Text>
-      )}
-      {live && (!run || ["done", "failed", "canceled"].includes(run.status)) && (
-        <View style={styles.row}>
-          <Action
-            label="New workflow"
+    <>
+      <ScrollView
+        style={styles.surface}
+        contentContainerStyle={styles.wrapper}
+        keyboardShouldPersistTaps="handled"
+      >
+        {subscription.status === "error" && (
+          <Text accessibilityRole="alert" style={styles.danger}>
+            {subscription.error.message}
+          </Text>
+        )}
+        {Boolean(createError) && (
+          <Text accessibilityRole="alert" style={styles.danger}>
+            {createError}
+          </Text>
+        )}
+        {live && (!run || ["done", "failed", "canceled"].includes(run.status)) && (
+          <View style={styles.row}>
+            <Action
+              label="New workflow"
+              styles={styles}
+              primary
+              onPress={createWorkflow}
+              disabled={creating || run?.recovery?.status === "diagnosing"}
+            />
+            <WorkflowLibrary
+              agentId={agentId}
+              colors={colors}
+              disabled={creating || run?.recovery?.status === "diagnosing"}
+            />
+          </View>
+        )}
+        {run ? (
+          <RunDetails
+            key={run.id}
+            agentId={run.coordinator ?? agentId}
+            run={run}
+            live={live}
             styles={styles}
-            primary
-            onPress={createWorkflow}
-            disabled={creating || run?.recovery?.status === "diagnosing"}
-          />
-          <WorkflowLibrary
-            agentId={agentId}
             colors={colors}
-            disabled={creating || run?.recovery?.status === "diagnosing"}
+            navigation={navigation}
+            markModified={markWorkflowModified}
+            openArtifact={setArtifact}
           />
-        </View>
-      )}
-      {run ? (
-        <RunDetails
-          key={run.id}
-          agentId={run.coordinator ?? agentId}
-          run={run}
-          live={live}
-          styles={styles}
+        ) : (
+          <Text style={styles.muted}>
+            {live ? "Start with /swarm or /run-workflow, followed by your task." : "Connecting…"}
+          </Text>
+        )}
+      </ScrollView>
+      {artifact && (
+        <ArtifactViewer
+          selection={artifact}
+          savedDraft={artifactState.draft}
           colors={colors}
-          navigation={navigation}
-          markModified={tab.setModified}
+          onClose={closeArtifact}
+          onDraftChange={trackArtifactDraft}
         />
-      ) : (
-        <Text style={styles.muted}>
-          {live ? "Start with /swarm or /run-workflow, followed by your task." : "Connecting…"}
-        </Text>
       )}
-    </ScrollView>
+    </>
   );
 }
 
@@ -209,6 +253,7 @@ interface RunDetailsProps {
   colors: PluginAgentPanelProps["theme"]["colors"];
   navigation: Navigation;
   markModified: PluginAgentPanelProps["tab"]["setModified"];
+  openArtifact(selection: ArtifactSelection): void;
 }
 function getStopLabel(run: Run) {
   if (
@@ -232,6 +277,7 @@ function RunDetails({
   colors,
   navigation,
   markModified,
+  openArtifact,
 }: RunDetailsProps) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -388,6 +434,7 @@ function RunDetails({
         openAgent={openAgent}
         disabled={disabled}
         colors={colors}
+        openArtifact={openArtifact}
       />
     </>
   );
@@ -550,6 +597,7 @@ function RunOutput({
   openAgent,
   disabled,
   colors,
+  openArtifact,
 }: {
   run: Run;
   agentId: string;
@@ -558,6 +606,7 @@ function RunOutput({
   openAgent: ActionProps["onPress"];
   disabled: boolean;
   colors: RunDetailsProps["colors"];
+  openArtifact(selection: ArtifactSelection): void;
 }) {
   return (
     <>
@@ -576,7 +625,9 @@ function RunOutput({
         openAgent={openAgent}
         disabled={disabled}
       />
-      {run.sharedDirectory && <SharedArtifacts agentId={agentId} run={run} styles={styles} />}
+      {run.sharedDirectory && (
+        <SharedArtifacts agentId={agentId} run={run} colors={colors} openArtifact={openArtifact} />
+      )}
       <Stages run={run} styles={styles} openAgent={navigation ? openAgent : undefined} />
       <LiveResults run={run} styles={styles} navigation={navigation} openAgent={openAgent} />
       {run.mode === "swarm" && (run.posts.length > 0 || run.status === "running") && (
@@ -776,103 +827,6 @@ function WorkflowExecution({
             </Text>
           )}
         </Disclosure>
-      )}
-    </View>
-  );
-}
-
-function SharedArtifacts({ agentId, run, styles }: { agentId: string; run: Run; styles: Styles }) {
-  const list = useRpc(listArtifacts);
-  const read = useRpc(readArtifact);
-  const write = useRpc(writeArtifact);
-  const [files, setFiles] = useState<string[]>([]);
-  const [file, setFile] = useState("");
-  const [contents, setContents] = useState("");
-  const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
-  const refresh = useCallback(async () => {
-    setFiles((await list({ agentId, runId: run.id })).files);
-  }, [list, agentId, run.id]);
-  const act = useCallback((action: () => Promise<void>) => {
-    setError("");
-    setBusy(true);
-    void action()
-      .catch((failure: unknown) => {
-        setError(failure instanceof Error ? failure.message : String(failure));
-      })
-      .finally(() => setBusy(false));
-  }, []);
-  useEffect(() => {
-    void refresh().catch((failure: unknown) => setError(String(failure)));
-  }, [refresh, run.status, run.execution?.length]);
-  const open = useCallback(
-    (path?: string) => {
-      if (!path) return;
-      act(async () => {
-        const result = await read({ agentId, runId: run.id, path });
-        setFile(path);
-        setContents(result.contents);
-      });
-    },
-    [act, read, agentId, run.id],
-  );
-  const saveFile = useCallback(
-    () =>
-      act(async () => {
-        await write({ agentId, runId: run.id, path: file.trim(), contents });
-        await refresh();
-      }),
-    [act, write, agentId, run.id, file, contents, refresh],
-  );
-  const refreshFiles = useCallback(() => act(refresh), [act, refresh]);
-  return (
-    <View style={styles.card}>
-      <Text style={styles.section}>Shared directory</Text>
-      <Text selectable style={styles.muted}>
-        {run.sharedDirectory}
-      </Text>
-      <View style={styles.row}>
-        <Action label="Refresh files" styles={styles} disabled={busy} onPress={refreshFiles} />
-        {files.map((name) => (
-          <Action
-            key={name}
-            label={name}
-            value={name}
-            onPress={open}
-            styles={styles}
-            disabled={busy}
-          />
-        ))}
-      </View>
-      <TextInput
-        accessibilityLabel="Artifact path"
-        placeholder="Artifact path"
-        value={file}
-        placeholderTextColor={styles.muted.color}
-        onChangeText={setFile}
-        style={styles.input}
-      />
-      <TextInput
-        accessibilityLabel="Artifact contents"
-        placeholder="Artifact contents"
-        placeholderTextColor={styles.muted.color}
-        value={contents}
-        onChangeText={setContents}
-        multiline
-        style={styles.input}
-      />
-      <View style={styles.row}>
-        <Action
-          label="Save artifact"
-          styles={styles}
-          onPress={saveFile}
-          disabled={busy || !file.trim()}
-        />
-      </View>
-      {Boolean(error) && (
-        <Text accessibilityRole="alert" style={styles.danger}>
-          {error}
-        </Text>
       )}
     </View>
   );

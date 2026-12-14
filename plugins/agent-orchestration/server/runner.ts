@@ -465,17 +465,27 @@ ${JSON.stringify(evidence, null, 2)}`,
 
   async workflowHistory(agentId: string) {
     const records = await this.store.records();
-    return records
+    const recent = records
       .filter(({ owner, run }) => owner === agentId && run.mode === "workflow" && run.script)
       .slice(-20)
-      .toReversed()
-      .map(({ run }) => ({
-        runId: run.id,
-        request: run.request,
-        path: run.path,
-        status: run.status,
-        startedAt: run.startedAt,
-      }));
+      .toReversed();
+    return Promise.all(
+      recent.map(async ({ run }) => {
+        let sharedDirectory: string | undefined;
+        if (run.status === "done" && run.sharedDirectory) {
+          const status = await this.store.sharedDirectoryStatus(run.id).catch(() => "unavailable");
+          if (status !== "missing") sharedDirectory = run.sharedDirectory;
+        }
+        return {
+          runId: run.id,
+          request: run.request,
+          path: run.path,
+          sharedDirectory,
+          status: run.status,
+          startedAt: run.startedAt,
+        };
+      }),
+    );
   }
 
   private async readWorkflow(agentId: string, source: WorkflowOpenSource, paseo: PaseoApi) {
@@ -542,23 +552,75 @@ ${JSON.stringify(evidence, null, 2)}`,
           )?.run
         : this.get(agentId, runId).run;
     if (!run?.sharedDirectory) throw new Error("No shared directory is available for this run.");
-    return run.id;
+    return run;
   }
 
   agentProcessFile(agentId: string) {
     return this.store.agentProcessFile(agentId);
   }
 
-  artifacts(agentId: string, runId?: string) {
-    return this.store.list(this.artifactRun(agentId, runId));
+  private async savedWorkflow(agentId: string, runId: string) {
+    const saved = await this.store.load(runId);
+    if (saved?.owner !== agentId || saved.run.id !== runId || saved.run.mode !== "workflow")
+      throw new Error("This workflow is unavailable in this conversation.");
+    return saved.run;
+  }
+
+  private async clientArtifactRun(agentId: string, runId: string) {
+    if (this.states.get(agentId)?.run.id === runId) return this.artifactRun(agentId, runId);
+    const run = await this.savedWorkflow(agentId, runId);
+    if (activeStatuses.has(run.status) || !run.sharedDirectory)
+      throw new Error("This workflow’s shared directory is unavailable.");
+    return run;
+  }
+
+  async artifacts(agentId: string, runId: string) {
+    const run = await this.clientArtifactRun(agentId, runId);
+    const files = await this.store.list(run.id);
+    if (files) return { files };
+    if (run.status !== "done") throw new Error("The workflow shared directory is missing.");
+    if ((await this.store.sharedDirectoryStatus(runId)) === "deleting")
+      return { files: [], directoryDeletionPending: true as const };
+    return { files: [], directoryDeleted: true as const };
+  }
+
+  async deleteSharedDirectory(agentId: string, runId: string) {
+    const state = this.states.get(agentId);
+    let run: Run;
+    if (state?.run.id === runId) {
+      if (state.run.status === "done") await state.job;
+      run = state.run;
+    } else {
+      run = await this.savedWorkflow(agentId, runId);
+    }
+    if (run.mode !== "workflow" || run.status !== "done")
+      throw new Error("The shared directory can be deleted after the workflow completes.");
+    if (!run.sharedDirectory) throw new Error("No shared directory is available for this run.");
+    await this.store.deleteSharedDirectory(run.id);
   }
 
   readArtifact(agentId: string, name: string, runId?: string) {
-    return this.store.read(this.artifactRun(agentId, runId), name);
+    return this.store.read(this.artifactRun(agentId, runId).id, name);
+  }
+
+  async readVersionedArtifact(agentId: string, name: string, runId: string) {
+    const run = await this.clientArtifactRun(agentId, runId);
+    return this.store.readVersioned(run.id, name);
+  }
+
+  async writeVersionedArtifact(
+    agentId: string,
+    name: string,
+    content: string,
+    runId: string,
+    expectedRevision: string | null,
+  ) {
+    const run = await this.clientArtifactRun(agentId, runId);
+    return this.store.write(run.id, name, content, expectedRevision);
   }
 
   writeArtifact(agentId: string, name: string, content: string, runId?: string) {
-    return this.store.write(this.artifactRun(agentId, runId), name, content);
+    return this.store.write(this.artifactRun(agentId, runId).id, name, content);
   }
 
   observe(agentId: string, emit: (run: Run | null) => void, signal: AbortSignal) {

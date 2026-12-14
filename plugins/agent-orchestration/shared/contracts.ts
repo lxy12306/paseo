@@ -260,6 +260,7 @@ export const listWorkflowHistory = defineRpc({
         runId: z.string(),
         request: z.string(),
         path: z.string().optional(),
+        sharedDirectory: z.string().optional(),
         startedAt: z.number().optional(),
         status: run.shape.status,
       }),
@@ -293,15 +294,30 @@ export const openWorkflow = defineRpc({
 export const listArtifacts = defineRpc({
   name: "orchestration.artifacts.list",
   input: runRef,
-  output: z.object({ files: z.array(z.string()) }),
+  output: z.object({
+    files: z.array(z.string()),
+    directoryDeleted: z.literal(true).optional(),
+    directoryDeletionPending: z.literal(true).optional(),
+  }),
 });
+export const deleteSharedDirectory = defineRpc({
+  name: "orchestration.artifacts.delete-directory",
+  input: runRef,
+  output: z.object({}),
+});
+const artifactRevision = z.string().regex(/^[0-9a-f]{64}$/);
+
 export const readArtifact = defineRpc({
   name: "orchestration.artifacts.read",
   input: runRef.extend({ path: artifactPath }),
-  output: z.object({ contents: z.string() }),
+  output: z.object({ contents: z.string(), revision: artifactRevision }),
 });
 export const writeArtifact = defineRpc({
   name: "orchestration.artifacts.write",
-  input: runRef.extend({ path: artifactPath, contents: z.string().max(1_000_000) }),
-  output: z.object({}),
+  input: runRef.extend({
+    path: artifactPath,
+    contents: z.string().max(1_000_000),
+    expectedRevision: artifactRevision.nullable(),
+  }),
+  output: z.object({ revision: artifactRevision }),
 });

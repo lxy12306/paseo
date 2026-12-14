@@ -10,6 +10,7 @@ import {
   type ReplaceWorkflowReview,
   type WorkflowOpenSource,
 } from "../shared/contracts.js";
+import { SharedDirectoryDeleteDialog } from "./shared-artifacts.js";
 
 type Colors = PluginAgentPanelProps["theme"]["colors"];
 type Styles = ReturnType<typeof makeStyles>;
@@ -68,6 +69,7 @@ export function WorkflowLibrary({
         <Browser
           agentId={agentId}
           styles={styles}
+          colors={colors}
           disabled={disabled}
           review={review}
           close={close}
@@ -82,6 +84,7 @@ export function WorkflowLibrary({
 function Browser({
   agentId,
   styles,
+  colors,
   disabled,
   review,
   close,
@@ -89,6 +92,7 @@ function Browser({
   changeOpening,
 }: Pick<LibraryProps, "agentId" | "disabled" | "review"> & {
   styles: Styles;
+  colors: Colors;
   close(): void;
   opening: boolean;
   changeOpening(opening: boolean): void;
@@ -266,7 +270,9 @@ function Browser({
         </>
       ) : (
         <HistoryEntries
+          agentId={agentId}
           styles={styles}
+          colors={colors}
           history={history}
           disabled={blocked}
           currentRunId={review?.runId}
@@ -320,13 +326,17 @@ function FileEntries({
 }
 
 function HistoryEntries({
+  agentId,
   styles,
+  colors,
   history,
   disabled,
   currentRunId,
   openRecent,
 }: {
+  agentId: string;
   styles: Styles;
+  colors: Colors;
   history?: History;
   disabled?: boolean;
   currentRunId?: string;
@@ -337,19 +347,76 @@ function HistoryEntries({
   if (previous.length === 0) return <Text style={styles.muted}>No previous workflows</Text>;
   return (
     <View style={styles.entries}>
-      {previous.map(({ runId, request, path, startedAt, status }) => (
-        <LibraryRow
-          key={runId}
+      {previous.map((entry) => (
+        <HistoricalWorkflowRow
+          key={entry.runId}
+          agentId={agentId}
           styles={styles}
-          title={path ?? request}
-          value={runId}
-          detail={[status, startedAt && new Date(startedAt).toLocaleString()]
-            .filter(Boolean)
-            .join(" · ")}
+          colors={colors}
+          entry={entry}
           disabled={disabled}
           select={openRecent}
         />
       ))}
+    </View>
+  );
+}
+
+function HistoricalWorkflowRow({
+  agentId,
+  styles,
+  colors,
+  entry,
+  disabled,
+  select,
+}: {
+  agentId: string;
+  styles: Styles;
+  colors: Colors;
+  entry: History["workflows"][number];
+  disabled?: boolean;
+  select(runId: string): void;
+}) {
+  const [confirm, setConfirm] = useState(false);
+  const [deleted, setDeleted] = useState(false);
+  const showDelete = useCallback(() => setConfirm(true), []);
+  const closeDelete = useCallback(() => setConfirm(false), []);
+  const markDeleted = useCallback(() => setDeleted(true), []);
+  const { runId, request, path, sharedDirectory, startedAt, status } = entry;
+  const title = path ?? request;
+  return (
+    <View style={styles.historyEntry}>
+      <LibraryRow
+        styles={styles}
+        title={title}
+        value={runId}
+        detail={[status, startedAt && new Date(startedAt).toLocaleString()]
+          .filter(Boolean)
+          .join(" · ")}
+        disabled={disabled}
+        select={select}
+      />
+      {sharedDirectory && !deleted && (
+        <View style={styles.row}>
+          <LibraryButton
+            styles={styles}
+            label="Delete shared directory"
+            accessibilityLabel={"Delete shared directory for " + title}
+            action={showDelete}
+          />
+        </View>
+      )}
+      {deleted && <Text style={styles.muted}>Shared directory deleted.</Text>}
+      {confirm && sharedDirectory && (
+        <SharedDirectoryDeleteDialog
+          agentId={agentId}
+          runId={runId}
+          path={sharedDirectory}
+          colors={colors}
+          onClose={closeDelete}
+          onDeleted={markDeleted}
+        />
+      )}
     </View>
   );
 }
@@ -389,12 +456,14 @@ function LibraryRow({
 function LibraryButton({
   styles,
   label,
+  accessibilityLabel,
   selected,
   disabled,
   action,
 }: {
   styles: Styles;
   label: string;
+  accessibilityLabel?: string;
   selected?: boolean;
   disabled?: boolean;
   action(): void;
@@ -404,7 +473,13 @@ function LibraryButton({
     [styles, selected, disabled],
   );
   return (
-    <Pressable accessibilityRole="button" disabled={disabled} onPress={action} style={surface}>
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel}
+      disabled={disabled}
+      onPress={action}
+      style={surface}
+    >
       <Text style={styles.text}>{label}</Text>
     </Pressable>
   );
@@ -423,6 +498,7 @@ function makeStyles(colors: Colors) {
     },
     row: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 },
     entries: { gap: 4 },
+    historyEntry: { gap: 6 },
     entry: {
       borderColor: colors.border,
       backgroundColor: colors.surface0,

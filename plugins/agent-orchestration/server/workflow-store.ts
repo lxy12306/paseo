@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { constants } from "node:fs";
+import { constants, lstatSync, renameSync } from "node:fs";
 import {
   link,
   lstat,
@@ -19,17 +19,59 @@ import { artifactPath } from "../shared/workflow-definition.js";
 
 const uuid = z.uuid();
 const record = z.object({ owner: uuid, run: runSchema });
+const artifactEdit = z.object({ name: artifactPath, revision: z.string().regex(/^[\da-f]{64}$/) });
+const artifactLimit = 1_000_000;
+const staleArtifact =
+  "This artifact changed after you opened it. Reopen it to read the latest version.";
 export type WorkflowRecord = z.infer<typeof record>;
 
 function missing(error: unknown) {
   return (error as NodeJS.ErrnoException)?.code === "ENOENT";
 }
 
-async function atomic(file: string, contents: string) {
+class ArtifactParentUnavailable extends Error {}
+
+function artifactRevision(contents: Buffer | string) {
+  return createHash("sha256").update(contents).digest("hex");
+}
+
+function artifactText(contents: Buffer) {
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(contents);
+  } catch {
+    throw new Error("Only UTF-8 text artifacts can be opened in the editor.");
+  }
+}
+
+function exists(error: unknown) {
+  return (error as NodeJS.ErrnoException)?.code === "EEXIST";
+}
+
+function statIfPresent(file: string) {
+  return lstat(file, { bigint: true }).catch((error: unknown) => {
+    if (!missing(error)) throw error;
+  });
+}
+
+async function directoryInfo(file: string) {
+  const stat = await statIfPresent(file);
+  if (stat && !stat.isDirectory()) throw new Error("Invalid workflow shared directory.");
+  return stat;
+}
+
+async function atomic(file: string, contents: string, createOnly = false) {
   const scratch = file + "." + randomUUID();
   try {
     await writeFile(scratch, contents, { flag: "wx", mode: 0o600 });
-    await rename(scratch, file);
+    if (createOnly) {
+      await link(scratch, file).catch((error: unknown) => {
+        if ((error as NodeJS.ErrnoException).code === "EEXIST")
+          throw new Error("An artifact already exists at that path. Choose a different path.");
+        throw error;
+      });
+    } else {
+      await rename(scratch, file);
+    }
   } finally {
     await rm(scratch, { force: true });
   }
@@ -64,6 +106,42 @@ export class WorkflowStore {
 
   private directory(runId: string) {
     return path.join(this.root, "runs", uuid.parse(runId));
+  }
+
+  private sharedDirectory(runId: string) {
+    return path.join(this.directory(runId), "shared");
+  }
+
+  private async sharedLocation(runId: string) {
+    const data = await realpath(this.root);
+    const runs = path.join(data, "runs");
+    const run = path.join(runs, uuid.parse(runId));
+    await directoryInfo(runs);
+    await directoryInfo(run);
+    return {
+      shared: path.join(run, "shared"),
+      edits: path.join(run, "artifact-edits"),
+      staging: path.join(data, "shared-removals"),
+    };
+  }
+
+  private async stagedRemovals(staging: string, runId: string) {
+    if (!(await directoryInfo(staging))) return [];
+    const prefix = uuid.parse(runId) + ".";
+    return (await readdir(staging)).filter(
+      (name) => name.startsWith(prefix) && /^\d+\.\d+$/.test(name.slice(prefix.length)),
+    );
+  }
+
+  private async removeStaged(staging: string, name: string, runId: string) {
+    const directory = path.join(staging, name);
+    const stat = await directoryInfo(directory);
+    if (!stat) return;
+    if (name !== `${runId}.${stat.dev}.${stat.ino}`)
+      throw new Error(
+        `The shared directory changed during removal. Files are preserved at ${directory}.`,
+      );
+    await rm(directory, { recursive: true, force: true });
   }
 
   async save(owner: string, run: Run) {
@@ -107,30 +185,63 @@ export class WorkflowStore {
   }
 
   async createSharedDirectory(runId: string) {
-    const directory = path.join(this.directory(runId), "shared");
+    const directory = this.sharedDirectory(runId);
     await mkdir(directory, { recursive: true, mode: 0o700 });
     if (!(await lstat(directory)).isDirectory())
       throw new Error("Invalid workflow shared directory.");
     return realpath(directory);
   }
 
-  async list(runId: string): Promise<string[]> {
-    const root = path.join(this.directory(runId), "shared");
-    if (!(await lstat(root)).isDirectory()) throw new Error("Invalid workflow shared directory.");
-    const paths = await readdir(root, { recursive: true, withFileTypes: true });
-    return paths
-      .filter((entry) => entry.isFile())
-      .map((entry) =>
-        path.relative(root, path.join(entry.parentPath, entry.name)).split(path.sep).join("/"),
-      )
-      .filter((name) => artifactPath.safeParse(name).success)
-      .sort();
+  async list(runId: string): Promise<string[] | undefined> {
+    return serialize(this.writes, this.sharedDirectory(runId), async () => {
+      const { shared: root } = await this.sharedLocation(runId);
+      if (!(await directoryInfo(root))) return undefined;
+      await this.recoverArtifactEdits(runId);
+      const paths = await readdir(root, { recursive: true, withFileTypes: true });
+      return paths
+        .filter((entry) => entry.isFile())
+        .map((entry) =>
+          path.relative(root, path.join(entry.parentPath, entry.name)).split(path.sep).join("/"),
+        )
+        .filter((name) => artifactPath.safeParse(name).success)
+        .sort();
+    });
+  }
+
+  async sharedDirectoryStatus(runId: string) {
+    return serialize(this.writes, this.sharedDirectory(runId), async () => {
+      const { shared, edits, staging } = await this.sharedLocation(runId);
+      if (await directoryInfo(shared)) return "available";
+      if (await directoryInfo(edits)) return "deleting";
+      return (await this.stagedRemovals(staging, runId)).length ? "deleting" : "missing";
+    });
+  }
+
+  async deleteSharedDirectory(runId: string) {
+    await serialize(this.writes, this.sharedDirectory(runId), async () => {
+      const { shared, edits, staging } = await this.sharedLocation(runId);
+      for (const name of await this.stagedRemovals(staging, runId)) {
+        await this.removeStaged(staging, name, runId);
+      }
+      for (const source of [edits, shared]) {
+        const stat = await directoryInfo(source);
+        if (!stat) continue;
+        if (path.relative(source, await realpath(source)))
+          throw new Error("Invalid workflow shared directory.");
+        await mkdir(staging, { recursive: true, mode: 0o700 });
+        await directoryInfo(staging);
+        const name = `${runId}.${stat.dev}.${stat.ino}`;
+        // Move the directory out of the run before recursively deleting its verified inode.
+        await rename(source, path.join(staging, name));
+        await this.removeStaged(staging, name, runId);
+      }
+    });
   }
 
   private async file(runId: string, name: string, create: boolean) {
     const parts = artifactPath.parse(name).split("/");
     const basename = parts.pop()!;
-    let directory = path.join(this.directory(runId), "shared");
+    let { shared: directory } = await this.sharedLocation(runId);
     if (!(await lstat(directory)).isDirectory())
       throw new Error("Invalid workflow shared directory.");
     for (const part of parts) {
@@ -140,30 +251,167 @@ export class WorkflowStore {
           if (error.code !== "EEXIST") throw error;
         });
       if (!(await lstat(directory)).isDirectory())
-        throw new Error("Artifact paths must use regular directories.");
+        throw new ArtifactParentUnavailable("Artifact paths must use regular directories.");
     }
     return path.join(directory, basename);
   }
 
-  async read(runId: string, name: string) {
-    const file = await this.file(runId, name, false);
+  private async readBytes(file: string) {
     const handle = await open(
       file,
       constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
     );
     try {
       const stat = await handle.stat();
-      if (!stat.isFile() || stat.size > 1_000_000)
+      if (!stat.isFile() || stat.size > artifactLimit)
         throw new Error("Choose a regular artifact under 1 MB.");
-      return await handle.readFile("utf8");
+      const buffer = Buffer.alloc(artifactLimit + 1);
+      let length = 0;
+      while (length < buffer.byteLength) {
+        const { bytesRead } = await handle.read(buffer, length, buffer.byteLength - length, length);
+        if (!bytesRead) return buffer.subarray(0, length);
+        length += bytesRead;
+      }
+      throw new Error("Choose a regular artifact under 1 MB.");
     } finally {
       await handle.close();
     }
   }
 
-  async write(runId: string, name: string, contents: string) {
-    if (Buffer.byteLength(contents) > 1_000_000) throw new Error("Choose an artifact under 1 MB.");
-    await atomic(await this.file(runId, name, true), contents);
+  async read(runId: string, name: string) {
+    return serialize(this.writes, this.sharedDirectory(runId), async () => {
+      await this.recoverArtifactEdits(runId);
+      return (await this.readBytes(await this.file(runId, name, false))).toString("utf8");
+    });
+  }
+
+  async readVersioned(runId: string, name: string) {
+    return serialize(this.writes, this.sharedDirectory(runId), async () => {
+      await this.recoverArtifactEdits(runId);
+      const bytes = await this.readBytes(await this.file(runId, name, false));
+      return { contents: artifactText(bytes), revision: artifactRevision(bytes) };
+    });
+  }
+
+  async write(runId: string, name: string, contents: string, expectedRevision?: string | null) {
+    if (Buffer.byteLength(contents) > artifactLimit)
+      throw new Error("Choose an artifact under 1 MB.");
+    return serialize(this.writes, this.sharedDirectory(runId), async () => {
+      await this.recoverArtifactEdits(runId);
+      if (typeof expectedRevision === "string") {
+        await this.replaceArtifact(runId, name, contents, expectedRevision);
+      } else {
+        await atomic(await this.file(runId, name, true), contents, expectedRevision === null);
+      }
+      return { revision: artifactRevision(contents) };
+    });
+  }
+
+  private async recoverArtifactEdits(runId: string) {
+    const { edits: root } = await this.sharedLocation(runId);
+    if (!(await directoryInfo(root))) return;
+    for (const name of await readdir(root)) {
+      if (uuid.safeParse(name).success) await this.finishArtifactEdit(runId, path.join(root, name));
+      else if (name.startsWith("retired-") && uuid.safeParse(name.slice(8)).success)
+        await this.reapArtifactEdit(path.join(root, name));
+    }
+  }
+
+  private async reapArtifactEdit(retired: string) {
+    await rm(retired, { recursive: true, force: true }).catch((error: unknown) => {
+      console.error("Could not remove retired artifact edit", retired, error);
+    });
+  }
+
+  private async replaceArtifact(runId: string, name: string, contents: string, revision: string) {
+    const file = await this.file(runId, name, false).catch((error: unknown) => {
+      if (!missing(error)) throw error;
+      throw new Error(staleArtifact);
+    });
+    const current = await this.readBytes(file).catch((error: unknown) => {
+      if (!missing(error)) throw error;
+    });
+    if (!current || artifactRevision(current) !== revision) throw new Error(staleArtifact);
+    artifactText(current);
+
+    const { edits: root } = await this.sharedLocation(runId);
+    await mkdir(root, { recursive: true, mode: 0o700 });
+    await directoryInfo(root);
+    const edit = path.join(root, randomUUID());
+    await mkdir(edit, { mode: 0o700 });
+    const previous = path.join(edit, "previous");
+    const draft = path.join(edit, "draft");
+    let failure: { cause: unknown } | undefined;
+    try {
+      await writeFile(path.join(edit, "target.json"), JSON.stringify({ name, revision }), {
+        mode: 0o600,
+      });
+      await writeFile(draft, contents, { mode: 0o600 });
+      // Keep a link to the previous version so readers always have an artifact to open.
+      await link(file, previous).catch((error: unknown) => {
+        if (!missing(error)) throw error;
+        throw new Error(staleArtifact);
+      });
+      const original = await lstat(previous, { bigint: true });
+      if (artifactRevision(await this.readBytes(previous)) !== revision)
+        throw new Error(staleArtifact);
+      try {
+        const live = lstatSync(file, { bigint: true });
+        if (!live.isFile() || live.dev !== original.dev || live.ino !== original.ino)
+          throw new Error(staleArtifact);
+        renameSync(draft, file);
+      } catch (error) {
+        if (!missing(error)) throw error;
+        throw new Error(staleArtifact, { cause: error });
+      }
+    } catch (cause) {
+      failure = { cause };
+    }
+    const recovered = await this.finishArtifactEdit(runId, edit);
+    if (recovered)
+      throw new Error(`${staleArtifact} The other version was preserved as ${recovered}.`, failure);
+    if (failure) throw failure.cause;
+  }
+
+  private async finishArtifactEdit(runId: string, edit: string) {
+    if (!(await directoryInfo(edit))) return;
+    const previous = path.join(edit, "previous");
+    const original = await statIfPresent(previous);
+    let recovered: string | undefined;
+    if (original) {
+      if (!original.isFile()) throw new Error(`The displaced entry was preserved at ${previous}.`);
+      const { name, revision } = artifactEdit.parse(
+        JSON.parse(await readFile(path.join(edit, "target.json"), "utf8")),
+      );
+      const file = await this.file(runId, name, false).catch((error: unknown) => {
+        if (
+          !missing(error) &&
+          !(error instanceof ArtifactParentUnavailable) &&
+          (error as NodeJS.ErrnoException)?.code !== "ENOTDIR"
+        )
+          throw error;
+      });
+      const current = file ? await statIfPresent(file) : undefined;
+      const linked = current?.dev === original.dev && current.ino === original.ino;
+      if (
+        !file ||
+        (!linked &&
+          (original.size > BigInt(artifactLimit) ||
+            artifactRevision(await this.readBytes(previous)) !== revision))
+      ) {
+        recovered = `recovered-${path.basename(edit)}.txt`;
+        const target = await this.file(runId, recovered, false);
+        await link(previous, target).catch(async (error: unknown) => {
+          if (!exists(error)) throw error;
+          const existing = await statIfPresent(target);
+          if (existing?.dev !== original.dev || existing.ino !== original.ino) throw error;
+        });
+      }
+    }
+    const retired = path.join(path.dirname(edit), `retired-${path.basename(edit)}`);
+    await rename(edit, retired);
+    await this.reapArtifactEdit(retired);
+    return recovered;
   }
 
   async agentProcessFile(agentId: string) {
