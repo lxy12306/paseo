@@ -27,6 +27,7 @@ import {
   inspect,
   launch,
   listArtifacts,
+  rerunWorkflow,
   reviseWorkflow,
 } from "../../../../plugins/agent-orchestration/shared/contracts";
 
@@ -744,6 +745,73 @@ test.describe("plugin workspace panels and Command Center", () => {
         files: [],
         directoryDeleted: true,
       });
+    });
+  });
+
+  test("runs a completed workflow from the start with a new shared directory", async ({ page }) => {
+    const gate = await installDaemonWebSocketGate(page);
+    await withOrchestrationPanel(page, async ({ repoPath, client, agentId }) => {
+      const plugin = "agent-orchestration";
+      const source = workflowSource({
+        version: 1,
+        nodes: [
+          {
+            kind: "user-input",
+            id: "ask",
+            label: "Ask for an answer",
+            question: "What is your answer?",
+            output: "answer.txt",
+          },
+        ],
+      });
+      const inspectRun = async () =>
+        inspect.output.parse(await client.invokePluginRpc(plugin, inspect.name, { agentId })).run!;
+      const file = path.join(repoPath, "repeat.py");
+      await writeFile(file, source);
+      await submitMessage(page, "/run-workflow repeat.py");
+      await page.getByRole("button", { name: "Approve and run" }).click();
+      const answer = page.getByLabel("Workflow answer");
+      const submit = page.getByRole("button", { name: "Submit answer" });
+      await expect(answer).toBeVisible();
+      const first = await inspectRun();
+      const rerun = page.getByRole("button", { name: "Run from start", exact: true });
+      await expect(rerun).toHaveCount(0);
+      await expect(
+        client.invokePluginRpc(plugin, rerunWorkflow.name, { agentId, runId: first.id }),
+      ).rejects.toThrow("Only completed workflows");
+
+      await answer.fill("first answer");
+      await submit.click();
+      await expect(rerun).toBeEnabled();
+      await writeFile(file, "log('changed on disk')");
+      gate.holdNextClientRequest("plugin.rpc.invoke.request");
+      await rerun.click();
+      await gate.waitForHeldClientRequest();
+      try {
+        await expect(page.getByRole("button", { name: "Starting workflow…" })).toBeDisabled();
+        expect((await inspectRun()).id).toBe(first.id);
+      } finally {
+        gate.releaseHeldClientRequest();
+      }
+
+      await expect(answer).toHaveValue("");
+      const second = await inspectRun();
+      expect(second.id).not.toBe(first.id);
+      expect(second.script).toBe(source);
+      expect(second.sharedDirectory).not.toBe(first.sharedDirectory);
+      expect(second.execution?.[0]).toMatchObject({ kind: "shared-directory", status: "done" });
+      await expect(
+        client.invokePluginRpc(plugin, rerunWorkflow.name, { agentId, runId: first.id }),
+      ).rejects.toThrow("This run is no longer current");
+      const previousAnswer = path.join(first.sharedDirectory!, "answer.txt");
+      const nextAnswer = path.join(second.sharedDirectory!, "answer.txt");
+      expect(await readFile(previousAnswer, "utf8")).toBe("first answer");
+      await expect(lstat(nextAnswer)).rejects.toMatchObject({ code: "ENOENT" });
+      await answer.fill("second answer");
+      await submit.click();
+      await expect(rerun).toBeEnabled();
+      expect(await readFile(nextAnswer, "utf8")).toBe("second answer");
+      expect(await readFile(previousAnswer, "utf8")).toBe("first answer");
     });
   });
 

@@ -141,6 +141,16 @@ export type Member = z.infer<typeof member>;
 export type BoardPost = z.infer<typeof post>;
 export type Run = z.infer<typeof run>;
 
+export function canRerunWorkflow(
+  workflow: Run,
+): workflow is Run & { script: string; digest: string } {
+  return (
+    workflow.mode === "workflow" &&
+    workflow.status === "done" &&
+    Boolean(workflow.script && workflow.digest)
+  );
+}
+
 export function findFailedAgentStep(workflow: Run) {
   return workflow.execution?.find(
     (step) => step.kind === "agent-turn" && step.status === "failed" && step.agentId,
@@ -288,6 +298,12 @@ export type ReplaceWorkflowReview = z.infer<typeof replaceReview>;
 export const openWorkflow = defineRpc({
   name: "orchestration.workflow.open",
   input: agent.extend({ source: workflowOpenSource, review: replaceReview.optional() }),
+  output: z.object({}),
+});
+
+export const rerunWorkflow = defineRpc({
+  name: "orchestration.workflow.rerun",
+  input: runRef,
   output: z.object({}),
 });
 

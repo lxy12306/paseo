@@ -12,12 +12,14 @@ import {
   answerInput,
   approve,
   cancel,
+  canRerunWorkflow,
   diagnoseWorkflow,
   findFailedAgentStep,
   retryWorkflowWithAi,
   launch,
   observeRun,
   openWorkflow,
+  rerunWorkflow,
   reviseWorkflow,
   requestWorkflowEdit,
   save,
@@ -383,12 +385,13 @@ function RunDetails({
             {error || run.error}
           </Text>
         )}
-        <WorkflowRecovery
+        <WorkflowRunActions
           agentId={agentId}
           run={run}
           styles={styles}
           act={act}
           disabled={disabled}
+          busy={busy}
         />
         <View style={styles.row}>
           {run.status === "approval" && (
@@ -464,18 +467,21 @@ function RunDetails({
   );
 }
 
-function WorkflowRecovery({
+function WorkflowRunActions({
   agentId,
   run,
   styles,
   act,
   disabled,
+  busy,
 }: Pick<RunDetailsProps, "agentId" | "run" | "styles"> & {
   act: (action: () => Promise<unknown>) => Promise<void>;
   disabled: boolean;
+  busy: boolean;
 }) {
   const diagnose = useRpc(diagnoseWorkflow);
   const reopen = useRpc(openWorkflow);
+  const rerun = useRpc(rerunWorkflow);
   const recovery = run.recovery;
   const recovering = recovery?.status === "diagnosing" || recovery?.status === "retrying";
   const [diagnosisRequested, setDiagnosisRequested] = useState(false);
@@ -487,14 +493,29 @@ function WorkflowRecovery({
       }),
     [act, agentId, diagnose, run.id],
   );
-  const onRerun = useCallback(
+  const onReview = useCallback(
     () => void act(() => reopen({ agentId, source: { kind: "history", runId: run.id } })),
     [act, agentId, reopen, run.id],
+  );
+  const onRerun = useCallback(
+    () => void act(() => rerun({ agentId, runId: run.id })),
+    [act, agentId, rerun, run.id],
   );
   const canResume = run.definition && findFailedAgentStep(run);
   const failed = run.mode === "workflow" && run.status === "failed";
   return (
     <>
+      {canRerunWorkflow(run) && (
+        <View style={styles.row}>
+          <Action
+            styles={styles}
+            label={busy ? "Starting workflow…" : "Run from start"}
+            primary
+            disabled={disabled}
+            onPress={onRerun}
+          />
+        </View>
+      )}
       {failed && (
         <View style={styles.row}>
           {canResume && (
@@ -516,7 +537,7 @@ function WorkflowRecovery({
             <Action
               styles={styles}
               label="Review and rerun"
-              onPress={onRerun}
+              onPress={onReview}
               disabled={disabled || recovering}
             />
           )}

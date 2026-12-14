@@ -26,7 +26,7 @@ import {
   TurnUnavailableError,
   untilAbort,
 } from "./execution.js";
-import { findFailedAgentStep } from "../shared/contracts.js";
+import { canRerunWorkflow, findFailedAgentStep } from "../shared/contracts.js";
 import type {
   BoardPost,
   Member,
@@ -540,6 +540,39 @@ ${JSON.stringify(evidence, null, 2)}`,
     );
   }
 
+  async rerunWorkflow(agentId: string, runId: string, paseo: PaseoApi) {
+    await this.restore(paseo);
+    const previous = this.get(agentId, runId);
+    if (!canRerunWorkflow(previous.run))
+      throw new Error("Only completed workflows with saved source can run from the start.");
+    const { request, script, digest, args, path } = previous.run;
+    const definition = parseWorkflowSource(script);
+    if (definition && !this.dataDirectory)
+      throw new Error("Update the Paseo daemon to run structured workflows.");
+    const state = await this.initialize(agentId, "workflow", request, paseo, undefined, runId);
+    Object.assign(state.run, {
+      coordinator: agentId,
+      script,
+      digest,
+      args,
+      path,
+      definition,
+      logs: [],
+      phases: [],
+    });
+    const workflow = new PythonWorkflow(this.execution(state), args);
+    state.workflow = workflow;
+    try {
+      await this.startWorkflow(state, workflow);
+    } catch (error) {
+      if (this.states.get(agentId) === state && !state.abort.signal.aborted) {
+        this.states.set(agentId, previous);
+        this.publish(previous);
+      }
+      throw error;
+    }
+  }
+
   answer(agentId: string, runId: string, node: string, answer: string) {
     const { structured } = this.get(agentId, runId);
     if (!structured) throw new Error("This is not a structured workflow.");
@@ -650,6 +683,7 @@ ${JSON.stringify(evidence, null, 2)}`,
     request: string,
     paseo: PaseoApi,
     replacement?: Pick<ReplaceWorkflowReview, "runId" | "digest">,
+    completedRunId?: string,
   ) {
     await this.restore(paseo);
     const previous = this.states.get(agentId);
@@ -666,6 +700,8 @@ ${JSON.stringify(evidence, null, 2)}`,
       throw new Error("Open an available parent agent before starting orchestration.");
     }
     this.assertAvailable(agentId, replacement);
+    if (completedRunId && this.get(agentId, completedRunId).run.status !== "done")
+      throw new Error("Only completed workflows can run from the start.");
     const state: State = {
       run: {
         id: randomUUID(),
@@ -992,6 +1028,66 @@ ${JSON.stringify(evidence, null, 2)}`,
     };
   }
 
+  private async startWorkflow(state: State, workflow: PythonWorkflow) {
+    const agentId = state.parent.id;
+    const previousStatus = state.run.status;
+    state.run.status = "running";
+    try {
+      await this.store.save(agentId, state.run);
+    } catch (error) {
+      if (!state.abort.signal.aborted) state.run.status = previousStatus;
+      throw error;
+    }
+    if (state.abort.signal.aborted || this.states.get(agentId) !== state) return;
+    this.publish(state);
+    if (state.run.definition) {
+      state.structured = new StructuredWorkflow(this.execution(state), this.store);
+      this.start(state, () => this.runStructured(state));
+      return;
+    }
+    this.start(state, async () => {
+      const directory: ExecutionNode = {
+        key: "shared-directory",
+        nodeId: "shared-directory",
+        kind: "shared-directory",
+        label: "Create shared directory",
+        status: "running",
+      };
+      state.run.execution = [directory];
+      this.publish(state);
+      try {
+        state.run.sharedDirectory = await this.store.createSharedDirectory(state.run.id);
+        directory.status = "done";
+        await this.store.save(agentId, state.run);
+        this.publish(state);
+        await workflow.execute();
+      } catch (error) {
+        if (!state.abort.signal.aborted) {
+          state.run.status = "failed";
+          state.run.error = errorText(error);
+          if (directory.status !== "done") {
+            directory.status = "failed";
+            directory.error = state.run.error;
+          }
+          await this.store.save(agentId, state.run);
+        }
+        throw error;
+      }
+      state.abort.signal.throwIfAborted();
+      state.run.summary = [
+        ...state.run.logs!.map((entry) => entry.text),
+        ...state.run.members.map((m) => m.id + ": " + (m.result?.summary ?? m.status)),
+      ].join("\n");
+      await this.execution(state).notify(
+        "The approved workflow finished. Summarize these results for the user:\n" +
+          (state.run.summary || "Completed successfully."),
+      );
+      state.run.status = "done";
+      this.publish(state);
+      await this.store.save(agentId, state.run);
+    });
+  }
+
   async approve(
     agentId: string,
     runId: string,
@@ -1013,62 +1109,7 @@ ${JSON.stringify(evidence, null, 2)}`,
         await owner.setMetadata({ ["agent-orchestration/allow-" + digest]: true });
         this.currentReview(agentId, runId, digest);
       }
-      state.run.status = "running";
-      try {
-        await this.store.save(agentId, state.run);
-      } catch (error) {
-        if (!state.abort.signal.aborted) state.run.status = "approval";
-        throw error;
-      }
-      if (state.abort.signal.aborted || this.states.get(agentId) !== state) return;
-      this.publish(state);
-      if (state.run.definition) {
-        state.structured = new StructuredWorkflow(this.execution(state), this.store);
-        this.start(state, () => this.runStructured(state));
-        return;
-      }
-      this.start(state, async () => {
-        const directory: ExecutionNode = {
-          key: "shared-directory",
-          nodeId: "shared-directory",
-          kind: "shared-directory",
-          label: "Create shared directory",
-          status: "running",
-        };
-        state.run.execution = [directory];
-        this.publish(state);
-        try {
-          state.run.sharedDirectory = await this.store.createSharedDirectory(state.run.id);
-          directory.status = "done";
-          await this.store.save(agentId, state.run);
-          this.publish(state);
-          await workflow.execute();
-        } catch (error) {
-          if (!state.abort.signal.aborted) {
-            state.run.status = "failed";
-            state.run.error = errorText(error);
-            if (directory.status !== "done") {
-              directory.status = "failed";
-              directory.error = state.run.error;
-            }
-            await this.store.save(agentId, state.run);
-          }
-          throw error;
-        }
-        state.abort.signal.throwIfAborted();
-        state.run.summary = [
-          ...state.run.logs!.map((entry) => entry.text),
-          ...state.run.members.map((m) => m.id + ": " + (m.result?.summary ?? m.status)),
-        ].join("\n");
-        await this.execution(state).notify(
-          "The approved workflow finished. Summarize these results for the user:\n" +
-            (state.run.summary || "Completed successfully."),
-        );
-        state.run.status = "done";
-        this.publish(state);
-        await this.store.save(agentId, state.run);
-      });
-      return;
+      return this.startWorkflow(state, workflow);
     }
     const { plan } = state.run;
     if (state.run.status !== "approval" || !plan)
@@ -1356,7 +1397,12 @@ ${JSON.stringify(evidence, null, 2)}`,
       parent: parent.id,
       title: `${run.mode === "swarm" ? "Swarm" : "Workflow"} · ${title}`,
       idempotencyKey: `orchestration:${run.id}:${role}:${config?.key ?? title}`,
-      config: await workerConfig(paseo, parent, config),
+      config: await workerConfig(
+        paseo,
+        parent,
+        config,
+        run.mode === "workflow" && role === "worker",
+      ),
       labels: {
         "agent-orchestration/mode": run.mode,
         "agent-orchestration/run": run.id,

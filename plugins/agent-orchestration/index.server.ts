@@ -12,6 +12,7 @@ import {
   listWorkflowHistory,
   openWorkflow,
   readArtifact,
+  rerunWorkflow,
   reviseWorkflow,
   requestWorkflowEdit,
   writeArtifact,
@@ -270,6 +271,10 @@ export default function contribute(server: PluginServerContext) {
   }));
   server.handle(openWorkflow, async ({ agentId, source, review: pendingReview }, { paseo }) => {
     await orchestration.openWorkflow(agentId, source, pendingReview, paseo);
+    return {};
+  });
+  server.handle(rerunWorkflow, async ({ agentId, runId }, { paseo }) => {
+    await orchestration.rerunWorkflow(agentId, runId, paseo);
     return {};
   });
   server.handle(listArtifacts, async ({ agentId, runId }) =>

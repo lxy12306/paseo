@@ -27,6 +27,7 @@ import { Orchestration } from "./runner.js";
 import { StructuredWorkflow } from "./structured-workflow.js";
 import { WorkflowStore } from "./workflow-store.js";
 import { scriptDigest } from "./workflow.js";
+import { workerConfig } from "./worker-config.js";
 
 vi.mock("node:fs/promises", { spy: true });
 vi.mock("node:fs", { spy: true });
@@ -68,6 +69,75 @@ async function holdRunWrite(runId: string, status: Run["status"]) {
 
 afterEach(async () => {
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
+});
+
+test("workflow write workers choose Qoder's reported Bypass Permissions mode", async () => {
+  const parent = {
+    provider: "qoder",
+    cwd: "/workspace",
+    model: "auto",
+    currentModeId: "default",
+    options: { auto_accept: false },
+  } as PaseoAgent;
+  const listModes = vi.fn(async () => ({
+    modes: [
+      { id: "default", label: "Default" },
+      { id: "auto", label: "Auto" },
+      { id: "dont_ask", label: "Don't Ask" },
+      { id: "bypass_permissions", label: "Bypass Permissions" },
+    ],
+  }));
+  const paseo = { providers: { listModes } } as unknown as PaseoApi;
+
+  await expect(workerConfig(paseo, parent, undefined, true)).resolves.toMatchObject({
+    provider: "qoder/auto",
+    modeId: "bypass_permissions",
+  });
+  expect(listModes).toHaveBeenCalledWith("qoder", { cwd: parent.cwd });
+  await expect(workerConfig(paseo, parent)).resolves.toMatchObject({ modeId: "default" });
+});
+
+test("workflow write workers enable Auto Accept when an ACP provider exposes the control alone", async () => {
+  const parent = {
+    provider: "acp-worker",
+    cwd: "/workspace",
+    model: "auto",
+    currentModeId: "default",
+    options: { auto_accept: false },
+  } as PaseoAgent;
+  const paseo = {
+    providers: {
+      listModes: async () => ({ modes: [{ id: "default", label: "Default" }] }),
+      listControls: async () => ({ controls: [{ type: "toggle", key: "auto_accept" }] }),
+    },
+  } as unknown as PaseoApi;
+
+  await expect(workerConfig(paseo, parent, undefined, true)).resolves.toMatchObject({
+    modeId: "default",
+    options: { auto_accept: true },
+  });
+});
+
+test("workflow Codex workers override inherited approvals while respecting read-only nodes", async () => {
+  const parent = {
+    provider: "codex",
+    cwd: "/workspace",
+    model: "gpt-5.4",
+    currentModeId: "auto",
+    options: { approval_policy: "on-request", sandbox_mode: "workspace-write", fast_mode: true },
+  } as PaseoAgent;
+  const paseo = {} as PaseoApi;
+
+  await expect(workerConfig(paseo, parent, undefined, true)).resolves.toMatchObject({
+    modeId: "full-access",
+    options: { approval_policy: "never", sandbox_mode: "danger-full-access", fast_mode: true },
+  });
+  await expect(
+    workerConfig(paseo, parent, { key: "review", readOnly: true }, true),
+  ).resolves.toMatchObject({
+    modeId: undefined,
+    options: { approval_policy: "never", sandbox_mode: "read-only", fast_mode: true },
+  });
 });
 
 test("round-trips typed nodes and their configuration without accepting free-form Python", () => {
