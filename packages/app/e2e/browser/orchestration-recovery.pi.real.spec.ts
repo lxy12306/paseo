@@ -4,6 +4,7 @@ import { expect, test } from "../support/fixtures";
 import { gotoAppShell } from "../support/helpers/app";
 import { submitMessage } from "../support/helpers/composer";
 import { buildAgentRoute } from "../support/helpers/mock-agent";
+import { approveClientPluginsInUi } from "../support/helpers/plugin-execution-approval";
 import { seedWorkspace } from "../support/helpers/seed-client";
 import { ledgerWorkflow } from "../../../server/src/server/daemon-e2e/orchestration-ledger-fixture";
 import { inspect, readArtifact } from "../../../../plugins/agent-orchestration/shared/contracts";
@@ -76,6 +77,7 @@ test("one click diagnoses and retries a failed Pi worker in a four-worker workfl
     await writeFile(path.join(repoPath, "ledger.py"), ledgerWorkflow());
     await page.setViewportSize({ width: 1280, height: 900 });
     await gotoAppShell(page);
+    await approveClientPluginsInUi(page, [plugin]);
     await page.goto(buildAgentRoute(workspaceId, coordinator.id));
     await submitMessage(page, "/run-workflow ledger.py");
     const approve = page.getByRole("button", { name: "Approve and run", exact: true });
@@ -108,9 +110,18 @@ test("one click diagnoses and retries a failed Pi worker in a four-worker workfl
     const completedBeforeFailure = failed.execution!.filter(({ status }) => status === "done");
 
     await retry.click();
-    await expect(page.getByText(/Retried successfully · Cross-check/)).toBeVisible({
-      timeout: 180_000,
-    });
+    await expect
+      .poll(
+        async () => {
+          const recovery = (await run())?.recovery;
+          if (recovery?.status === "failed")
+            throw new Error(recovery.error ?? "Pi recovery failed.");
+          return recovery?.status;
+        },
+        { timeout: 180_000 },
+      )
+      .toBe("done");
+    await expect(page.getByText(/Retried successfully · Cross-check/)).toBeVisible();
     await expect(step).toHaveCount(0);
     await completed.click();
     await expect(step.getByText("Completed", { exact: true })).toBeVisible();
@@ -165,6 +176,20 @@ test("one click diagnoses and retries a failed Pi worker in a four-worker workfl
     await diagnosis.click();
     await page.getByRole("button", { name: "Original step error" }).click();
     await page.screenshot({ path: testInfo.outputPath("recovered-pi-workflow.png") });
+
+    const workspaceUrl = page.url();
+    const shared = page.getByTestId("workflow-shared-directory");
+    await shared.getByRole("button", { name: "verdict.json", exact: true }).click();
+    const pane = page.getByTestId("workflow-artifact-pane").filter({ visible: true });
+    await expect(pane.getByText(/"approved"\s*:\s*true/)).toBeVisible();
+    const artifactTab = page
+      .getByTestId(/^workspace-tab-plugin_key_workspace_.*_workflow-artifact_/)
+      .filter({ hasText: "verdict.json" });
+    await expect(artifactTab).toHaveAttribute("aria-selected", "true");
+    await expect(page).toHaveURL(workspaceUrl);
+    await page.screenshot({ path: testInfo.outputPath("pi-workflow-artifact-tab.png") });
+    await pane.getByRole("button", { name: "Close artifact", exact: true }).click();
+    await expect(shared).toBeVisible();
     expect(unexpectedTextNodes).toEqual([]);
   } finally {
     if (coordinatorId) console.log("Recovery fixture coordinator:", coordinatorId);

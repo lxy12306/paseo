@@ -560,7 +560,7 @@ test.describe("plugin workspace panels and Command Center", () => {
     });
   });
 
-  test("opens shared workflow files fullscreen and deletes the directory only after completion", async ({
+  test("opens shared workflow files in workspace tabs and deletes the directory only after completion", async ({
     page,
   }, testInfo) => {
     await withOrchestrationPanel(page, async ({ repoPath, client, agentId }) => {
@@ -594,13 +594,19 @@ test.describe("plugin workspace panels and Command Center", () => {
       const run = await inspectRun();
       const ref = { agentId, runId: run.id };
       const shared = run.sharedDirectory!;
+      const workspaceUrl = page.url();
+      const orchestrationTab = page.getByTestId(/^workspace-tab-plugin_agent_.*_orchestration_/);
+      const artifactTabs = page.getByTestId(
+        /^workspace-tab-plugin_key_workspace_.*_workflow-artifact_/,
+      );
+      const reviewTab = artifactTabs.filter({ hasText: "review.md" });
       await expect(deleteButton).toHaveCount(0);
       await expect(client.invokePluginRpc(plugin, deleteSharedDirectory.name, ref)).rejects.toThrow(
         "after the workflow completes",
       );
 
       await card.getByRole("button", { name: "New artifact", exact: true }).click();
-      const viewer = page.getByTestId("workflow-artifact-fullscreen");
+      const viewer = page.getByTestId("workflow-artifact-pane").filter({ visible: true });
       const artifactPath = viewer.getByLabel("Artifact path");
       await artifactPath.fill("../review.md");
       await viewer
@@ -621,7 +627,7 @@ test.describe("plugin workspace panels and Command Center", () => {
       await viewer.getByRole("button", { name: "Save artifact" }).click();
       await expect(viewer.getByRole("alert")).toContainText("already exists");
       expect(await readFile(storedFile, "utf8")).toContain("Review notes");
-      await page.keyboard.press("Escape");
+      await viewer.getByRole("button", { name: "Close artifact" }).click();
       await expect(viewer.getByText("This artifact has unsaved changes.")).toBeVisible();
       await expect(viewer.getByRole("button", { name: "Save artifact" })).toBeDisabled();
       await viewer.getByRole("button", { name: "Keep editing" }).click();
@@ -639,7 +645,17 @@ test.describe("plugin workspace panels and Command Center", () => {
       }
       await viewer.getByRole("button", { name: "Retry opening file" }).click();
       await expect(viewer.getByRole("heading", { name: "Review notes" })).toBeVisible();
-      expect(await viewer.boundingBox()).toEqual({ x: 0, y: 0, ...WIDE_VIEWPORT });
+      await expect(reviewTab).toHaveAttribute("aria-selected", "true");
+      await expect(orchestrationTab).toBeVisible();
+      await expect(page).toHaveURL(workspaceUrl);
+      expect((await viewer.boundingBox())!.y).toBeGreaterThan(0);
+      await orchestrationTab.click();
+      const initialReview = await readFile(storedFile, "utf8");
+      await writeFile(storedFile, initialReview + "\n\nUpdated by the workflow.");
+      await file.click();
+      await expect(reviewTab).toHaveCount(1);
+      await expect(reviewTab).toHaveAttribute("aria-selected", "true");
+      await expect(viewer.getByText("Updated by the workflow.", { exact: true })).toBeAttached();
       await viewer.getByText("End of the review.").scrollIntoViewIfNeeded();
       await expect(viewer.getByText("End of the review.")).toBeInViewport();
       await viewer.getByRole("button", { name: "Edit artifact" }).click();
@@ -658,7 +674,7 @@ test.describe("plugin workspace panels and Command Center", () => {
       await viewer.getByRole("button", { name: "Save artifact" }).click();
       await expect(viewer.getByRole("heading", { name: "Updated review" })).toBeVisible();
       await capture(page, testInfo, "shared-artifact-wide");
-      await page.keyboard.press("Escape");
+      await viewer.getByRole("button", { name: "Close artifact" }).click();
       await expect(viewer).toHaveCount(0);
 
       await rename(storedFile, storedFile + ".test-backup");
@@ -675,11 +691,23 @@ test.describe("plugin workspace panels and Command Center", () => {
       await page.getByLabel("Workflow answer").fill("yes");
       await answer.click();
       await expect(deleteButton).toBeVisible();
+      await file.click();
+      await orchestrationTab.click();
+      await card.getByRole("button", { name: "answer.txt", exact: true }).click();
+      await expect(viewer.getByText("yes", { exact: true })).toBeVisible();
+      await expect(artifactTabs).toHaveCount(2);
+      await reviewTab.click();
+      await expect(viewer.getByRole("heading", { name: "Updated review" })).toBeVisible();
+      await viewer.getByRole("button", { name: "Close artifact" }).click();
+      await artifactTabs.filter({ hasText: "answer.txt" }).click();
+      await viewer.getByRole("button", { name: "Close artifact" }).click();
+      await orchestrationTab.click();
       await page.setViewportSize(COMPACT_VIEWPORT);
       await page.emulateMedia({ colorScheme: "dark" });
       await file.click();
       await expect(viewer.getByRole("heading", { name: "Updated review" })).toBeVisible();
-      expect(await viewer.boundingBox()).toEqual({ x: 0, y: 0, ...COMPACT_VIEWPORT });
+      await expect(page).toHaveURL(workspaceUrl);
+      expect((await viewer.boundingBox())!.y).toBeGreaterThan(0);
       await capture(page, testInfo, "shared-artifact-compact");
       await viewer.getByRole("button", { name: "Close artifact" }).click();
 
@@ -740,7 +768,7 @@ test.describe("plugin workspace panels and Command Center", () => {
       await writeFile(result, "previous run");
       await card.getByRole("button", { name: "Refresh files" }).click();
       await card.getByRole("button", { name: "result.txt", exact: true }).click();
-      const viewer = page.getByTestId("workflow-artifact-fullscreen");
+      const viewer = page.getByTestId("workflow-artifact-pane").filter({ visible: true });
       await viewer.getByRole("button", { name: "Edit artifact" }).click();
       await viewer.getByLabel("Artifact contents").fill("Draft for the previous run");
       await expect(page.getByTestId(/^workspace-tab-modified-/)).toBeVisible();

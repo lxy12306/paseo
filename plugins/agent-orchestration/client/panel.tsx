@@ -4,6 +4,7 @@ import {
   useRpc,
   useSubscription,
   useTabState,
+  useWorkspaceLayout,
   type PluginAgentPanelProps,
 } from "@getpaseo/plugin/client";
 import { ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
@@ -31,6 +32,7 @@ import { BoardGraph } from "./board-graph.js";
 import {
   ArtifactViewer,
   SharedArtifacts,
+  WORKFLOW_ARTIFACT_PANEL,
   artifactTabState,
   type ArtifactSelection,
   type SavedArtifactDraft,
@@ -131,6 +133,7 @@ export function WorkflowLibraryPanel({
 
 function RunPanel({
   params: { agentId },
+  workspaceId,
   theme: { colors },
   layout,
   navigation,
@@ -138,7 +141,8 @@ function RunPanel({
 }: PluginAgentPanelProps) {
   const [run, setRun] = useState<Run | null>(null);
   const [artifactState, setArtifactState] = useTabState(tab, artifactTabState, { draft: null });
-  const [artifact, setArtifact] = useState<ArtifactSelection | null>(() => artifactState.draft);
+  const [recoveringDraft, setRecoveringDraft] = useState(false);
+  const workspaceLayout = useWorkspaceLayout(workspaceId);
   const [modifiedWorkflowId, setModifiedWorkflowId] = useState<string | null>(null);
   const runId = run?.id;
   const markWorkflowModified = useCallback(
@@ -153,7 +157,8 @@ function RunPanel({
     },
     [setArtifactState],
   );
-  const closeArtifact = useCallback(() => setArtifact(null), []);
+  const resumeDraft = useCallback(() => setRecoveringDraft(true), []);
+  const closeRecoveredDraft = useCallback(() => setRecoveringDraft(false), []);
   const { setModified } = tab;
   useEffect(() => {
     setModified(
@@ -164,10 +169,24 @@ function RunPanel({
   const styles = useMemo(() => createStyles(colors, layout.compact), [colors, layout.compact]);
   const live = subscription.status === "live";
   const create = useRpc(launch);
-  const [createError, setCreateError] = useState("");
+  const [error, setError] = useState("");
   const [creating, setCreating] = useState(false);
+  const openArtifact = useCallback(
+    ({ agentId: owner, runId: artifactRunId, path }: ArtifactSelection) => {
+      setError("");
+      try {
+        workspaceLayout.open({
+          panelId: WORKFLOW_ARTIFACT_PANEL,
+          params: { agentId: owner, runId: artifactRunId, ...(path !== null ? { path } : {}) },
+        });
+      } catch (cause) {
+        setError(cause instanceof Error ? cause.message : String(cause));
+      }
+    },
+    [workspaceLayout],
+  );
   const createWorkflow = useCallback(() => {
-    setCreateError("");
+    setError("");
     setCreating(true);
     void create({
       agentId,
@@ -175,73 +194,78 @@ function RunPanel({
       request: "New workflow",
       script: workflowSource({ version: 1, nodes: [] }),
     })
-      .catch((error: unknown) => {
-        setCreateError(error instanceof Error ? error.message : String(error));
+      .catch((cause: unknown) => {
+        setError(cause instanceof Error ? cause.message : String(cause));
       })
       .finally(() => setCreating(false));
   }, [agentId, create]);
 
+  // Drafts from before artifact tabs were introduced are saved on the orchestration tab.
+  if (recoveringDraft && artifactState.draft) {
+    return (
+      <ArtifactViewer
+        selection={artifactState.draft}
+        savedDraft={artifactState.draft}
+        colors={colors}
+        onClose={closeRecoveredDraft}
+        onDraftChange={trackArtifactDraft}
+      />
+    );
+  }
+
   return (
-    <>
-      <ScrollView
-        style={styles.surface}
-        contentContainerStyle={styles.wrapper}
-        keyboardShouldPersistTaps="handled"
-      >
-        {subscription.status === "error" && (
-          <Text accessibilityRole="alert" style={styles.danger}>
-            {subscription.error.message}
-          </Text>
-        )}
-        {Boolean(createError) && (
-          <Text accessibilityRole="alert" style={styles.danger}>
-            {createError}
-          </Text>
-        )}
-        {live && (!run || ["done", "failed", "canceled"].includes(run.status)) && (
-          <View style={styles.row}>
-            <Action
-              label="New workflow"
-              styles={styles}
-              primary
-              onPress={createWorkflow}
-              disabled={creating || run?.recovery?.status === "diagnosing"}
-            />
-            <WorkflowLibrary
-              agentId={agentId}
-              colors={colors}
-              disabled={creating || run?.recovery?.status === "diagnosing"}
-            />
-          </View>
-        )}
-        {run ? (
-          <RunDetails
-            key={run.id}
-            agentId={run.coordinator ?? agentId}
-            run={run}
-            live={live}
-            styles={styles}
-            colors={colors}
-            navigation={navigation}
-            markModified={markWorkflowModified}
-            openArtifact={setArtifact}
-          />
-        ) : (
-          <Text style={styles.muted}>
-            {live ? "Start with /swarm or /run-workflow, followed by your task." : "Connecting…"}
-          </Text>
-        )}
-      </ScrollView>
-      {artifact && (
-        <ArtifactViewer
-          selection={artifact}
-          savedDraft={artifactState.draft}
-          colors={colors}
-          onClose={closeArtifact}
-          onDraftChange={trackArtifactDraft}
-        />
+    <ScrollView
+      style={styles.surface}
+      contentContainerStyle={styles.wrapper}
+      keyboardShouldPersistTaps="handled"
+    >
+      {subscription.status === "error" && (
+        <Text accessibilityRole="alert" style={styles.danger}>
+          {subscription.error.message}
+        </Text>
       )}
-    </>
+      {Boolean(error) && (
+        <Text accessibilityRole="alert" style={styles.danger}>
+          {error}
+        </Text>
+      )}
+      {artifactState.draft && (
+        <Action styles={styles} label="Resume saved artifact draft" onPress={resumeDraft} />
+      )}
+      {live && (!run || ["done", "failed", "canceled"].includes(run.status)) && (
+        <View style={styles.row}>
+          <Action
+            label="New workflow"
+            styles={styles}
+            primary
+            onPress={createWorkflow}
+            disabled={creating || run?.recovery?.status === "diagnosing"}
+          />
+          <WorkflowLibrary
+            agentId={agentId}
+            colors={colors}
+            disabled={creating || run?.recovery?.status === "diagnosing"}
+          />
+        </View>
+      )}
+      {run ? (
+        <RunDetails
+          key={run.id}
+          agentId={run.coordinator ?? agentId}
+          run={run}
+          live={live}
+          styles={styles}
+          colors={colors}
+          navigation={navigation}
+          markModified={markWorkflowModified}
+          openArtifact={openArtifact}
+        />
+      ) : (
+        <Text style={styles.muted}>
+          {live ? "Start with /swarm or /run-workflow, followed by your task." : "Connecting…"}
+        </Text>
+      )}
+    </ScrollView>
   );
 }
 

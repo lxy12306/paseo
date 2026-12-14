@@ -60,7 +60,12 @@ const recoveryPlan = z.object({
 
 function readRecoveryPlan(text: string, id: string) {
   try {
-    const parsed = recoveryPlan.parse(readJson(text));
+    // Some providers preface their response with prose. Accept one explicit JSON block
+    // and keep the schema and exact diagnosis ID checks for that block.
+    const blocks = [
+      ...text.matchAll(/^ {0,3}(`{3,})json[ \t]*\r?\n([\s\S]*?)\r?\n {0,3}\1[ \t]*\r?$/gim),
+    ];
+    const parsed = recoveryPlan.parse(readJson(blocks.length === 1 ? blocks[0]![2]! : text));
     if (parsed.id === id) return parsed;
   } catch {}
   throw new Error(

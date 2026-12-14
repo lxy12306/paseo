@@ -1,13 +1,11 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Pressable, StyleSheet, Text, View } from "react-native";
 import {
-  Modal as FullScreenModal,
-  Pressable,
-  SafeAreaView,
-  StyleSheet,
-  Text,
-  View,
-} from "react-native";
-import { useRpc, type PluginAgentPanelProps } from "@getpaseo/plugin/client";
+  useRpc,
+  useTabState,
+  useWorkspaceLayout,
+  type PluginWorkspacePanelProps,
+} from "@getpaseo/plugin/client";
 import { Markdown, Modal, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import { skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { z } from "zod";
@@ -18,9 +16,17 @@ import {
   writeArtifact,
   type Run,
 } from "../shared/contracts.js";
+import { artifactPath } from "../shared/workflow-definition.js";
 
-type Colors = PluginAgentPanelProps["theme"]["colors"];
+type Colors = PluginWorkspacePanelProps["theme"]["colors"];
 type Styles = ReturnType<typeof createStyles>;
+
+export const WORKFLOW_ARTIFACT_PANEL = "workflow-artifact";
+export const artifactPanelParams = z.object({
+  agentId: z.string().min(1),
+  runId: z.uuid(),
+  path: artifactPath.optional(),
+});
 
 const artifactSelection = z.object({
   agentId: z.string(),
@@ -35,6 +41,60 @@ const savedArtifactDraft = artifactSelection.extend({
 export const artifactTabState = z.object({ draft: savedArtifactDraft.nullable() });
 export type ArtifactSelection = z.infer<typeof artifactSelection>;
 export type SavedArtifactDraft = z.infer<typeof savedArtifactDraft>;
+
+export function WorkflowArtifactPanel({
+  params: { agentId, runId, path },
+  workspaceId,
+  revision,
+  tab,
+  theme: { colors },
+}: PluginWorkspacePanelProps<z.infer<typeof artifactPanelParams>>) {
+  const workspaceLayout = useWorkspaceLayout(workspaceId);
+  const [state, setState] = useTabState(tab, artifactTabState, { draft: null });
+  const [closing, setClosing] = useState(false);
+  const [closeError, setCloseError] = useState("");
+  const selection = useMemo(() => ({ agentId, runId, path: path ?? null }), [agentId, runId, path]);
+  const { id, setModified, setTitle } = tab;
+  const modified = state.draft !== null;
+
+  useEffect(() => {
+    setTitle(path?.split("/").pop() ?? "New artifact");
+  }, [path, setTitle]);
+  useEffect(() => setModified(modified), [modified, setModified]);
+  useEffect(() => {
+    if (!closing || modified) return;
+    // Let the host publish the cleared unsaved indicator before closing a saved or discarded tab.
+    const frame = requestAnimationFrame(() => {
+      try {
+        workspaceLayout.close(id);
+      } catch (error) {
+        setCloseError(error instanceof Error ? error.message : String(error));
+        setClosing(false);
+      }
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [closing, id, modified, workspaceLayout]);
+
+  const close = useCallback(() => setClosing(true), []);
+  const updateDraft = useCallback(
+    (draft: SavedArtifactDraft | null) => setState({ draft }),
+    [setState],
+  );
+
+  return (
+    <>
+      {closeError && <Text accessibilityRole="alert">{closeError}</Text>}
+      <ArtifactViewer
+        selection={selection}
+        openRevision={revision}
+        savedDraft={state.draft}
+        colors={colors}
+        onClose={close}
+        onDraftChange={updateDraft}
+      />
+    </>
+  );
+}
 
 export function SharedArtifacts({
   agentId,
@@ -234,12 +294,14 @@ function hasDraftChanges(draft: ArtifactDraft | null) {
 
 export function ArtifactViewer({
   selection,
+  openRevision,
   savedDraft,
   colors,
   onClose,
   onDraftChange,
 }: {
   selection: ArtifactSelection;
+  openRevision?: number;
   savedDraft: SavedArtifactDraft | null;
   colors: Colors;
   onClose: () => void;
@@ -288,6 +350,12 @@ export function ArtifactViewer({
   });
   const { refetch } = preview;
   const refresh = useCallback(() => void refetch(), [refetch]);
+  const lastOpenRevision = useRef(openRevision);
+  useEffect(() => {
+    if (lastOpenRevision.current === openRevision) return;
+    lastOpenRevision.current = openRevision;
+    if (path !== null) refresh();
+  }, [openRevision, path, refresh]);
   const current =
     preview.isFetchedAfterMount && !preview.isFetching && preview.isSuccess
       ? preview.data
@@ -381,76 +449,74 @@ export function ArtifactViewer({
   }, [discard, draft, saveDraft]);
 
   return (
-    <FullScreenModal visible presentationStyle="fullScreen" onRequestClose={close}>
-      <SafeAreaView style={styles.screen} testID="workflow-artifact-fullscreen">
-        <View style={styles.viewerHeader}>
-          <Text accessibilityRole="header" style={styles.viewerTitle} selectable>
-            {path ?? "New artifact"}
-          </Text>
-          <View style={styles.row}>
-            {draft && (
-              <>
-                {path !== null && (
-                  <Button
-                    styles={styles}
-                    label="Cancel edit"
-                    onPress={cancelEdit}
-                    disabled={saving || Boolean(discard)}
-                  />
-                )}
+    <View style={styles.screen} testID="workflow-artifact-pane">
+      <View style={styles.viewerHeader}>
+        <Text accessibilityRole="header" style={styles.viewerTitle} selectable>
+          {path ?? "New artifact"}
+        </Text>
+        <View style={styles.row}>
+          {draft && (
+            <>
+              {path !== null && (
                 <Button
                   styles={styles}
-                  label={saving ? "Saving…" : "Save artifact"}
-                  onPress={save}
-                  disabled={saving || Boolean(discard) || (path === null && !draft.name.trim())}
+                  label="Cancel edit"
+                  onPress={cancelEdit}
+                  disabled={saving || Boolean(discard)}
                 />
-              </>
-            )}
-            {!draft && current && <Button styles={styles} label="Edit artifact" onPress={edit} />}
-            <Button styles={styles} label="Close artifact" onPress={close} disabled={saving} />
-          </View>
-        </View>
-        {discard && (
-          <View style={styles.discardPrompt}>
-            <Text accessibilityRole="alert" style={styles.text}>
-              This artifact has unsaved changes.
-            </Text>
-            <View style={styles.row}>
-              <Button styles={styles} label="Keep editing" onPress={keepEditing} />
+              )}
               <Button
                 styles={styles}
-                label="Discard draft"
-                danger
-                onPress={confirmDiscard}
-                disabled={saving}
+                label={saving ? "Saving…" : "Save artifact"}
+                onPress={save}
+                disabled={saving || Boolean(discard) || (path === null && !draft.name.trim())}
               />
-            </View>
+            </>
+          )}
+          {!draft && current && <Button styles={styles} label="Edit artifact" onPress={edit} />}
+          <Button styles={styles} label="Close artifact" onPress={close} disabled={saving} />
+        </View>
+      </View>
+      {discard && (
+        <View style={styles.discardPrompt}>
+          <Text accessibilityRole="alert" style={styles.text}>
+            This artifact has unsaved changes.
+          </Text>
+          <View style={styles.row}>
+            <Button styles={styles} label="Keep editing" onPress={keepEditing} />
+            <Button
+              styles={styles}
+              label="Discard draft"
+              danger
+              onPress={confirmDiscard}
+              disabled={saving}
+            />
           </View>
-        )}
-        {draft ? (
-          <ArtifactForm
-            isNew={path === null}
-            newPath={draft.name}
-            contents={draft.contents}
-            saving={saving || Boolean(discard)}
-            error={saveError}
-            styles={styles}
-            colors={colors}
-            onChangePath={changeName}
-            onChangeContents={changeContents}
-          />
-        ) : (
-          <ArtifactPreview
-            path={path}
-            current={current}
-            fetching={preview.isFetching}
-            error={preview.error}
-            styles={styles}
-            refresh={refresh}
-          />
-        )}
-      </SafeAreaView>
-    </FullScreenModal>
+        </View>
+      )}
+      {draft ? (
+        <ArtifactForm
+          isNew={path === null}
+          newPath={draft.name}
+          contents={draft.contents}
+          saving={saving || Boolean(discard)}
+          error={saveError}
+          styles={styles}
+          colors={colors}
+          onChangePath={changeName}
+          onChangeContents={changeContents}
+        />
+      ) : (
+        <ArtifactPreview
+          path={path}
+          current={current}
+          fetching={preview.isFetching}
+          error={preview.error}
+          styles={styles}
+          refresh={refresh}
+        />
+      )}
+    </View>
   );
 }
 
@@ -622,7 +688,7 @@ function createStyles(colors: Colors) {
     text: { color: colors.foreground },
     muted: { color: colors.foregroundMuted },
     danger: { color: colors.statusDanger },
-    screen: { flex: 1, backgroundColor: colors.surface0 },
+    screen: { flex: 1, minHeight: 0, backgroundColor: colors.surface0 },
     viewerHeader: {
       flexDirection: "row",
       flexWrap: "wrap",

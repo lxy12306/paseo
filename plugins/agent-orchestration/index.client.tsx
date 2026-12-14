@@ -1,6 +1,11 @@
 import { useCallback } from "react";
 import type { PluginClientContext, PluginAgentPanelProps } from "@getpaseo/plugin/client";
 import { OrchestrationPanel, WorkflowLibraryPanel } from "./client/panel.js";
+import {
+  WORKFLOW_ARTIFACT_PANEL,
+  WorkflowArtifactPanel,
+  artifactPanelParams,
+} from "./client/shared-artifacts.js";
 import { launch } from "./shared/contracts.js";
 
 export default function contribute(client: PluginClientContext) {
@@ -10,6 +15,14 @@ export default function contribute(client: PluginClientContext) {
     title: "Orchestration",
     icon: "Network",
     Component: OrchestrationPanel,
+  });
+  const removeArtifactPanel = client.addWorkspacePanel({
+    id: WORKFLOW_ARTIFACT_PANEL,
+    title: "Workflow artifact",
+    icon: "FileText",
+    params: artifactPanelParams,
+    identity: ({ agentId, runId, path }) => JSON.stringify([agentId, runId, path ?? null]),
+    Component: WorkflowArtifactPanel,
   });
   const removeCenter = client.addCommandCenterItem({
     id: "open-orchestration",
@@ -72,6 +85,7 @@ export default function contribute(client: PluginClientContext) {
     removeOpenWorkflow();
     removeLibrary();
     removeCenter();
+    removeArtifactPanel();
     removePanel();
   };
 }

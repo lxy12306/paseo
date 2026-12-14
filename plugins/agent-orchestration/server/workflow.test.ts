@@ -1061,7 +1061,7 @@ test.each(["stored turn", "older timeline page"])(
   },
 );
 
-function mockDiagnosisAgent(parent: PaseoAgent) {
+function mockDiagnosisAgent(parent: PaseoAgent, wrapReply = (json: string) => json) {
   let diagnosisId: string;
   return {
     refresh: async () => ({ agent: parent }),
@@ -1071,11 +1071,13 @@ function mockDiagnosisAgent(parent: PaseoAgent) {
     }),
     waitForFinish: vi.fn(async (_timeout: number, _turnId: string) => ({
       status: "idle",
-      lastMessage: JSON.stringify({
-        id: diagnosisId,
-        cause: "Missing result",
-        guidance: "Finish the work already started.",
-      }),
+      lastMessage: wrapReply(
+        JSON.stringify({
+          id: diagnosisId,
+          cause: "Missing result",
+          guidance: "Finish the work already started.",
+        }),
+      ),
     })),
     closeSession: vi.fn(async () => {}),
   };
@@ -1121,7 +1123,10 @@ test("AI diagnosis keeps its turn through permission and starts a distinct worke
       lastMessage: turnId === "retry-workflow-turn" ? "New result" : "Old result",
     })),
   };
-  const coordinator = mockDiagnosisAgent(parent);
+  const coordinator = mockDiagnosisAgent(
+    parent,
+    (json) => `Here is the diagnosis.\n\n\`\`\`json\n${json}\n\`\`\``,
+  );
   coordinator.waitForFinish.mockResolvedValueOnce({ status: "permission", lastMessage: "" });
   const paseo = {
     agents: { ref: (id: string) => (id === worker.id ? handle : coordinator) },
