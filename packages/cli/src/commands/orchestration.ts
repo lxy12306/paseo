@@ -168,7 +168,7 @@ export function orchestrationCommand(mode: "swarm" | "workflow") {
             },
           });
           await sub.ready;
-          await waitForStop(end.signal);
+          await waitForStop({ signal: end.signal, client });
           if (failure) throw failure;
         } finally {
           await sub.release();

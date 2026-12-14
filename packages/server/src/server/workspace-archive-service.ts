@@ -22,6 +22,7 @@ import type {
   WorkspaceRegistry,
 } from "./workspace-registry.js";
 import { createRealpathAwarePathMatcher, isRealpathInsideRoot } from "../utils/path.js";
+import { resolveManagedWorkspaceScope } from "../utils/managed-workspace.js";
 import { runWithGitCommandPriority } from "../utils/run-git-command.js";
 import {
   readPaseoWorktreeMetadata,
@@ -38,6 +39,7 @@ export type ActiveWorkspaceRef = Pick<
   PersistedWorkspaceRecord,
   "workspaceId" | "cwd" | "kind" | "worktreeRoot" | "isPaseoOwnedWorktree" | "mainRepoRoot"
 > & {
+  isPaseoOwnedDirectory?: boolean;
   worktreeManagerPluginId?: string | null;
   untrustedSource?: PersistedWorkspaceRecord["untrustedSource"];
 };
@@ -89,14 +91,13 @@ export interface ArchiveResult {
   archivedAgentIds: string[];
   archivedWorkspaceIds: string[];
   removedDirectory: boolean;
-  // Set when the record archived but its worktree directory was left on
-  // disk because no ownership proof held for it. The directory is never
-  // deleted in that case; the path and reason surface here and in the log.
+  // The path and reason when archive could not safely remove the worktree.
   directoryLeftBehind?: { path: string; reason: string };
 }
 
 export interface ArchiveByScopeRequest {
   scope: ArchiveScope;
+  force?: boolean;
   requestId: string;
   // Aborting cancels the archive at its next checkpoint. Removing the worktree directory is the
   // point of no return: once it starts the archive completes.
@@ -242,7 +243,7 @@ async function archiveByScopeWithPriority(
       if (target.backing !== null) {
         const removal = await maybeRemoveDirectory(
           dependencies,
-          { requestId: request.requestId, checkpoint },
+          { requestId: request.requestId, force: request.force ?? false, checkpoint },
           target,
           archivedWorkspaceIds,
         );
@@ -430,6 +431,21 @@ async function resolveWorkspaceBackingDirectory(
 ): Promise<BackingDirectory> {
   const worktreeManagerPluginId = workspace.worktreeManagerPluginId ?? null;
   const untrustedSource = workspace.untrustedSource ?? null;
+  if (
+    workspace.isPaseoOwnedDirectory ||
+    resolveManagedWorkspaceScope(workspace.cwd, dependencies.paseoHome)
+  ) {
+    return {
+      path: resolve(workspace.cwd),
+      isPaseoOwnedWorktree: false,
+      expectsPaseoOwnership: false,
+      registryProven: false,
+      mainRepoRoot: null,
+      paseoWorktreesRoot: null,
+      worktreeManagerPluginId: null,
+      untrustedSource: null,
+    };
+  }
   if (workspace.isPaseoOwnedWorktree === false) {
     return {
       path: resolve(workspace.worktreeRoot ?? workspace.cwd),
@@ -485,6 +501,18 @@ async function resolveBackingDirectory(
   cwd: string,
   dependencies: Pick<ArchiveDependencies, "paseoHome" | "paseoWorktreesBaseRoot">,
 ): Promise<BackingDirectory> {
+  if (resolveManagedWorkspaceScope(cwd, dependencies.paseoHome)) {
+    return {
+      path: resolve(cwd),
+      isPaseoOwnedWorktree: false,
+      expectsPaseoOwnership: false,
+      registryProven: false,
+      mainRepoRoot: null,
+      paseoWorktreesRoot: null,
+      worktreeManagerPluginId: null,
+      untrustedSource: null,
+    };
+  }
   const options = {
     paseoHome: dependencies.paseoHome,
     worktreesRoot: dependencies.paseoWorktreesBaseRoot,
@@ -550,7 +578,7 @@ async function archiveTargetRecords(
 
 async function maybeRemoveDirectory(
   dependencies: ArchiveDependencies,
-  request: { requestId: string; checkpoint: () => void },
+  request: { requestId: string; force: boolean; checkpoint: () => void },
   target: ArchiveTarget,
   archivedWorkspaceIds: string[],
 ): Promise<{
@@ -642,6 +670,7 @@ async function maybeRemoveDirectory(
       worktreeManagers: dependencies.worktreeManagers,
       worktreeManagerPluginId: backing.worktreeManagerPluginId,
       removeReason: "archive",
+      force: request.force,
       untrusted: untrustedBacking,
     });
     dependencies.workspaceGitService.invalidateWorktrees();
@@ -652,7 +681,13 @@ async function maybeRemoveDirectory(
       { err: error, targetPath: backing.path, requestId: request.requestId },
       "Worktree disk removal failed during archive; workspace already archived",
     );
-    return { removedDirectory: false };
+    return {
+      removedDirectory: false,
+      directoryLeftBehind: {
+        path: backing.path,
+        reason: error instanceof Error ? error.message : String(error),
+      },
+    };
   }
 }
 

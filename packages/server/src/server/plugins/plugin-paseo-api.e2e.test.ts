@@ -76,10 +76,10 @@ test.each(["React Native", "native"])(
     const api = sdk.createPaseoApi(client);
     try {
       await client.connect();
-      const snapshot = await api.providers.waitForReady({ cwd: daemon.staticDir });
+      const snapshot = await api.providers.waitForReady({ cwd: daemon.workDir });
       expect(snapshot.entries.length).toBeGreaterThan(0);
       expect(snapshot.entries.every((entry) => entry.status !== "loading")).toBe(true);
-      const waiting = api.providers.waitForReady({ cwd: daemon.staticDir });
+      const waiting = api.providers.waitForReady({ cwd: daemon.workDir });
       const canceled = expect(waiting).rejects.toThrow(/disposed|released/);
       await api.dispose();
       await canceled;
@@ -284,7 +284,6 @@ test("password-protected config reload preserves startup auth and session constr
       listen: "127.0.0.1:0",
       mcpEnabled: false,
       agentClients: createTestAgentClients(),
-      staticDir: home,
     },
     pino({ level: "silent" }),
     {
@@ -665,7 +664,7 @@ async function setupOrchestration(options: Parameters<typeof createTestAgentClie
       status: "running",
     });
     const workspace = await api.workspaces.create({
-      source: { kind: "directory", path: daemon.staticDir },
+      source: { kind: "directory", path: daemon.workDir },
     });
     const parent = await workspace.agents.create({ config: { provider: "codex/gpt-5.4" } });
     const agentId = parent.id;
@@ -691,9 +690,12 @@ async function setupOrchestration(options: Parameters<typeof createTestAgentClie
         let mcp = tools.get(caller);
         if (!mcp) {
           mcp = new McpClient({ name: "orchestration-test", version: "1" });
+          const token = daemon.daemon.agentManager.getAgentMcpToken(caller);
+          if (!token) throw new Error("The test Agent has no MCP capability token");
           await mcp.connect(
             new StreamableHTTPClientTransport(
-              new URL(`http://127.0.0.1:${daemon.port}/mcp/agents?callerAgentId=${caller}`),
+              new URL(`http://127.0.0.1:${daemon.port}/mcp/agents`),
+              { requestInit: { headers: { Authorization: `Bearer ${token}` } } },
             ),
           );
           tools.set(caller, mcp);
@@ -723,7 +725,7 @@ test("opens saved workflows for review and keeps the previous edited draft in hi
   try {
     const script =
       'from pathlib import Path\np = Path("executions.txt")\np.write_text((p.read_text() if p.exists() else "") + "once")';
-    const dir = path.join(h.daemon.staticDir, "Workflows");
+    const dir = path.join(h.daemon.workDir, "Workflows");
     await mkdir(dir);
     await writeFile(path.join(dir, "Saved review.py"), script);
     await writeFile(path.join(dir, "notes.txt"), "not a workflow");
@@ -760,7 +762,7 @@ test("opens saved workflows for review and keeps the previous edited draft in hi
     await expect.poll(() => h.current()).toMatchObject({ script, status: "approval" });
     const second = h.current()!;
     expect(second.id).not.toBe(first.id);
-    expect(await readFile(path.join(h.daemon.staticDir, "executions.txt"), "utf8")).toBe("once");
+    expect(await readFile(path.join(h.daemon.workDir, "executions.txt"), "utf8")).toBe("once");
 
     const history = { kind: "history", runId: first.id };
     const edited = script + '\nprint("unsaved editor change")';
@@ -787,7 +789,7 @@ test("opens saved workflows for review and keeps the previous edited draft in hi
     });
     await expect.poll(() => h.current()).toMatchObject({ script: edited, status: "approval" });
     expect(await readFile(path.join(dir, "Saved review.py"), "utf8")).toBe(script);
-    expect(await readFile(path.join(h.daemon.staticDir, "executions.txt"), "utf8")).toBe("once");
+    expect(await readFile(path.join(h.daemon.workDir, "executions.txt"), "utf8")).toBe("once");
   } finally {
     await h.close();
   }
@@ -806,7 +808,7 @@ test("opens a workflow from a selected directory and executes in the original wo
     await writeFile(path.join(root, "Outside.py"), 'print("outside the selection")');
     await symlink(path.join(root, "Outside.py"), path.join(library, "Link.py"));
     const canonicalLibrary = await realpath(library);
-    const canonicalWorkspace = await realpath(h.daemon.staticDir);
+    const canonicalWorkspace = await realpath(h.daemon.workDir);
 
     const workspace = listWorkflowFiles.output.parse(await h.call(listWorkflowFiles.name, {}));
     expect(workspace.rootParent).toBe(path.dirname(canonicalWorkspace));
@@ -857,7 +859,7 @@ test("opens a workflow from a selected directory and executes in the original wo
     expect(opened.sharedDirectory).toBeUndefined();
     await h.call(approve.name, { runId: opened.id, digest: opened.digest });
     await expect.poll(() => h.current()?.status).toBe("done");
-    expect(await readFile(path.join(h.daemon.staticDir, "workflow-cwd.txt"), "utf8")).toBe(
+    expect(await readFile(path.join(h.daemon.workDir, "workflow-cwd.txt"), "utf8")).toBe(
       canonicalWorkspace,
     );
   } finally {
@@ -1107,7 +1109,7 @@ test("a swarm honors a Pi profile and reports an invalid Pi model without starti
 
 test("runs a saved workflow from the CLI with isolated parallel workers and a remembered approval", async () => {
   const h = await setupOrchestration();
-  const cwd = h.daemon.staticDir;
+  const cwd = h.daemon.workDir;
   const execute = promisify(execFile);
   const cli = fileURLToPath(new URL("../../../../cli/src/index.ts", import.meta.url));
   const command = (...args: string[]) =>
@@ -1211,7 +1213,7 @@ test("a live swarm assigns its own verifier and wakes the monitor once when revi
 test("remembered workspace approval follows the reviewed bytes even if the file changes on disk", async () => {
   const h = await setupOrchestration();
   try {
-    const file = path.join(h.daemon.staticDir, "audit.py");
+    const file = path.join(h.daemon.workDir, "audit.py");
     const original = 'log("reviewed")\n';
     const replacement = 'log("changed")\n';
     const launchFile = (agentId: string) =>
@@ -1259,7 +1261,7 @@ test("two simultaneous approvals run Python exactly once and a stale cancel cann
     const decisions = await Promise.allSettled([allow(), allow()]);
     expect(decisions.map((d) => d.status).sort()).toEqual(["fulfilled", "rejected"]);
     await expect.poll(() => h.current()?.status).toBe("done");
-    expect(await readFile(path.join(h.daemon.staticDir, "executions.txt"), "utf8")).toBe("once\n");
+    expect(await readFile(path.join(h.daemon.workDir, "executions.txt"), "utf8")).toBe("once\n");
 
     await h.call("orchestration.launch", {
       mode: "workflow",
@@ -1577,7 +1579,6 @@ test("a Paseo swarm gives workers a scoped board and reopens a peer's completed 
       if (prompt.startsWith("Continue your assignment.")) followUp.resolve(prompt);
     },
   });
-  const mcp = new McpClient({ name: "swarm-plugin-test", version: "1" });
   try {
     const phases = [
       {
@@ -1602,11 +1603,10 @@ test("a Paseo swarm gives workers a scoped board and reopens a peer's completed 
         { id: "verifier", status: "running", agentId: expect.any(String) },
       ]);
     const verifierId = h.current()?.members[1].agentId;
-    const url = new URL(`http://127.0.0.1:${h.daemon.port}/mcp/agents?callerAgentId=${verifierId}`);
-    await mcp.connect(new StreamableHTTPClientTransport(url));
-    const posted = await mcp.callTool({
-      name: "swarm_post",
-      arguments: { to: "parser", text: "Please confirm the parser check." },
+    if (!verifierId) throw new Error("The verifier has no Agent ID");
+    const posted = await h.tool(verifierId, "swarm_post", {
+      to: "parser",
+      text: "Please confirm the parser check.",
     });
     expect(posted).toMatchObject({ content: [{ type: "text", text: "Posted to the board." }] });
     await expect(followUp.promise).resolves.toContain("Please confirm the parser check.");
@@ -1621,7 +1621,6 @@ test("a Paseo swarm gives workers a scoped board and reopens a peer's completed 
     await expect.poll(() => h.current()?.status).toBe("canceled");
   } finally {
     gate.resolve();
-    await mcp.close();
     await h.close();
   }
 });

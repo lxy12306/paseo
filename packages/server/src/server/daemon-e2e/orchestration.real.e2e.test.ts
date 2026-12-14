@@ -54,9 +54,9 @@ async function withCodex(
       status: "running",
     });
     const workspace = await api.workspaces.create({
-      source: { kind: "directory", path: daemon.staticDir },
+      source: { kind: "directory", path: daemon.workDir },
     });
-    const { models } = await api.providers.listModels("codex", { cwd: daemon.staticDir });
+    const { models } = await api.providers.listModels("codex", { cwd: daemon.workDir });
     const model = models.find((m) => m.isDefault) ?? models[0];
     expect(model?.id).toEqual(expect.any(String));
     const parent = await workspace.agents.create({
@@ -67,7 +67,7 @@ async function withCodex(
       },
     });
     parentId = parent.id;
-    await testRun({ client, agentId: parent.id, cwd: daemon.staticDir });
+    await testRun({ client, agentId: parent.id, cwd: daemon.workDir });
   } finally {
     try {
       if (parentId) await api.agents.ref(parentId).archive();
@@ -272,7 +272,7 @@ test("Pi executes structured nodes and resumes its original run and interrupted 
   const start = async () => {
     const daemon = await createTestPaseoDaemon({
       paseoHomeRoot: root,
-      staticDir,
+      workDir: staticDir,
       cleanup: false,
       pluginsEnabled: true,
       plugins: { [plugin]: { source: "directory", path: directory, enabled: true } },
@@ -298,9 +298,9 @@ test("Pi executes structured nodes and resumes its original run and interrupted 
       status: "running",
     });
     const workspace = await api.workspaces.create({
-      source: { kind: "directory", path: daemon.staticDir },
+      source: { kind: "directory", path: daemon.workDir },
     });
-    const { models } = await api.providers.listModels("pi", { cwd: daemon.staticDir });
+    const { models } = await api.providers.listModels("pi", { cwd: daemon.workDir });
     const model = models?.find((item) => item.isDefault) ?? models?.[0];
     expect(model?.id).toEqual(expect.any(String));
     const thinking = model!.thinkingOptions?.find((item) => item.id === "off")?.id;
@@ -453,16 +453,16 @@ test("Pi executes structured nodes and resumes its original run and interrupted 
     expect(sawWriterQueue).toBe(true);
     const waiting = (await current())!;
     expect(waiting.execution?.[0]).toMatchObject({ kind: "shared-directory", status: "done" });
-    expect(await readFile(path.join(daemon.staticDir, "source.txt"), "utf8")).toContain(
+    expect(await readFile(path.join(daemon.workDir, "source.txt"), "utf8")).toContain(
       "PI-WORKFLOW",
     );
-    expect(await readFile(path.join(daemon.staticDir, "consumer.txt"), "utf8")).toContain(
+    expect(await readFile(path.join(daemon.workDir, "consumer.txt"), "utf8")).toContain(
       "PI-CONSUMER",
     );
     if (readOnly) {
-      await expect(access(path.join(daemon.staticDir, "readonly-probe.txt"))).rejects.toMatchObject(
-        { code: "ENOENT" },
-      );
+      await expect(access(path.join(daemon.workDir, "readonly-probe.txt"))).rejects.toMatchObject({
+        code: "ENOENT",
+      });
       expect(
         (await readFile(path.join(waiting.sharedDirectory!, "readonly.txt"), "utf8")).trim(),
       ).toBe("denied");
@@ -620,9 +620,9 @@ test("Pi creates an editable workflow draft and revises the user's manual versio
       status: "running",
     });
     const workspace = await api.workspaces.create({
-      source: { kind: "directory", path: daemon.staticDir },
+      source: { kind: "directory", path: daemon.workDir },
     });
-    const { models } = await api.providers.listModels("pi", { cwd: daemon.staticDir });
+    const { models } = await api.providers.listModels("pi", { cwd: daemon.workDir });
     const model = models?.find((item) => item.isDefault) ?? models?.[0];
     expect(model?.id).toEqual(expect.any(String));
     const parent = await workspace.agents.create({
@@ -722,9 +722,9 @@ test("Pi diagnoses a failed workflow and prepares a corrected run for approval",
     await client.connect();
     await client.installDirectoryPlugin(directory);
     const workspace = await api.workspaces.create({
-      source: { kind: "directory", path: daemon.staticDir },
+      source: { kind: "directory", path: daemon.workDir },
     });
-    const { models } = await api.providers.listModels("pi", { cwd: daemon.staticDir });
+    const { models } = await api.providers.listModels("pi", { cwd: daemon.workDir });
     const model = models.find((item) => item.isDefault) ?? models[0];
     const { id: agentId } = await workspace.agents.create({
       config: { provider: "pi/" + model!.id, thinkingOptionId: "off" },
@@ -807,9 +807,9 @@ test("four Pi agents exchange artifacts, arbitrate a repair, and reopen the exte
       status: "running",
     });
     const workspace = await api.workspaces.create({
-      source: { kind: "directory", path: daemon.staticDir },
+      source: { kind: "directory", path: daemon.workDir },
     });
-    const { models } = await api.providers.listModels("pi", { cwd: daemon.staticDir });
+    const { models } = await api.providers.listModels("pi", { cwd: daemon.workDir });
     const model = models?.find((candidate) => candidate.isDefault) ?? models?.[0];
     expect(model?.id).toEqual(expect.any(String));
     const thinking = model!.thinkingOptions?.find((option) => option.id === "off")?.id;
@@ -898,7 +898,7 @@ test("four Pi agents exchange artifacts, arbitrate a repair, and reopen the exte
     const exported = path.join(await realpath(exportDirectory), exportName);
     expect(result.path).toBe(exported);
     expect(await readFile(exported, "utf8")).toBe(script);
-    await expect(access(path.join(daemon.staticDir, exportName))).rejects.toMatchObject({
+    await expect(access(path.join(daemon.workDir, exportName))).rejects.toMatchObject({
       code: "ENOENT",
     });
     if (process.env.PASEO_PI_WORKFLOW_EXPORT_DIR) console.log("Exported workflow:", exported);
