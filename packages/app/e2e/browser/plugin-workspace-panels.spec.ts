@@ -23,6 +23,13 @@ import {
 
 import { workflowSource } from "../../../../plugins/agent-orchestration/shared/workflow-definition";
 import {
+  createAssignment,
+  createSpace,
+  enableBunny,
+  newSegment,
+  writeContext,
+} from "../../../../plugins/bunny/shared/contracts";
+import {
   deleteSharedDirectory,
   inspect,
   launch,
@@ -404,8 +411,369 @@ async function swipeFittedCanvas(page: Page) {
   }
 }
 
+async function withBunnyPanel(
+  page: Page,
+  run: (
+    input: Pick<SeededWorkspace, "client" | "workspaceId"> & { agentId: string; spaceId: string },
+  ) => Promise<void>,
+) {
+  const workspace = await seedWorkspace({ repoPrefix: "bunny-panel-" });
+  const { client, workspaceId, repoPath } = workspace;
+  const prior = await client.getDaemonConfig();
+  try {
+    await client.patchDaemonConfig({ pluginsEnabled: true });
+    const plugin = await client.installDirectoryPlugin(
+      path.resolve(__dirname, "../../../../plugins/bunny"),
+    );
+    expect(plugin).toMatchObject({ id: "bunny", status: "running" });
+    const agent = await client.createAgent({
+      provider: "mock",
+      model: "ten-second-stream",
+      cwd: repoPath,
+      workspaceId,
+    });
+    const space = createSpace.output.parse(
+      await client.invokePluginRpc("bunny", createSpace.name, {
+        workspaceId,
+        name: "Bunny Docs",
+        goal: "Publish the guide",
+      }),
+    );
+    await page.setViewportSize(WIDE_VIEWPORT);
+    await gotoAppShell(page);
+    await approveClientPluginsInUi(page, ["bunny"]);
+    await page.goto(buildAgentRoute(workspaceId, agent.id));
+    await runCommand(page, "Open Bunny");
+    await run({ client, workspaceId, agentId: agent.id, spaceId: space.id });
+  } finally {
+    await client.removePlugin("bunny").catch(() => undefined);
+    await client.patchDaemonConfig({ pluginsEnabled: prior.config.pluginsEnabled ?? false });
+    await workspace.cleanup();
+  }
+}
+
 test.describe("plugin workspace panels and Command Center", () => {
   test.describe.configure({ timeout: 240_000 });
+
+  test("Bunny enables a busy chief without interrupting the current turn", async ({ page }) => {
+    await withBunnyPanel(page, async ({ client, agentId }) => {
+      const status = async () => (await client.fetchAgent({ agentId }))?.agent.status;
+      const enable = () =>
+        client.invokePluginRpc("bunny", enableBunny.name, { agentId, enabled: true });
+      await client.sendAgentMessage(agentId, "Keep streaming while Bunny is enabled");
+      await expect.poll(status).toBe("running");
+      await enable();
+      await enable();
+      expect(await status()).toBe("running");
+      await expect.poll(status, { timeout: 20000 }).toBe("closed");
+      await client.sendAgentMessage(agentId, "Use the new chief session");
+      await expect.poll(status).toBe("running");
+      await enable();
+      expect(await status()).toBe("running");
+      await client.cancelAgent(agentId);
+    });
+  });
+
+  test("Bunny follows replacement turns and rejects turning an assigned child into a chief", async ({
+    page,
+  }) => {
+    await withBunnyPanel(page, async ({ client, workspaceId, agentId, spaceId }) => {
+      const job = createAssignment.output.parse(
+        await client.invokePluginRpc("bunny", createAssignment.name, {
+          workspaceId,
+          agentId,
+          spaceId,
+          title: "Review guide",
+          brief: "Check guide",
+          role: "explore",
+        }),
+      );
+      if (!job.agentId) throw new Error("No child");
+      const child = job.agentId;
+      await page.getByRole("button", { name: "任务", exact: true }).click();
+      await expect(page.getByText(/探查 · 进行中/)).toBeVisible();
+      await expect(
+        client.invokePluginRpc("bunny", enableBunny.name, { agentId: child, enabled: true }),
+      ).rejects.toThrow(/子代理/);
+      await client.sendAgentMessage(child, "Check index first", {
+        activeTurnBehavior: "interrupt",
+      });
+      await expect(page.getByText(/探查 · 待补总结/)).toBeVisible({ timeout: 20000 });
+      await page.goto(buildAgentRoute(workspaceId, agentId));
+      await expect(page.getByText(/Bunny · Review guide · 待补总结/)).toBeVisible();
+      await expect(page.getByText(/Bunny · Review guide · 已取消/)).toHaveCount(0);
+    });
+  });
+
+  test("Bunny separates drafts and keeps edits made while a dispatch is pending", async ({
+    page,
+  }) => {
+    const gate = await installDaemonWebSocketGate(page);
+    await withBunnyPanel(page, async ({ client }) => {
+      const button = (name: string) => page.getByRole("button", { name, exact: true });
+      const field = (name: string) => page.getByRole("textbox", { name, exact: true });
+      await button("Bunny Docs").click();
+      await button("任务").click();
+      await field("标题").fill("Check A");
+      await field("说明").fill("Check first project");
+      await button("核验").click();
+      const other = await seedWorkspace({ repoPrefix: "bunny-other-", title: "Another workspace" });
+      try {
+        await expect(button("Another workspace").last()).toBeVisible();
+        await client.setWorkspaceTitle(other.workspaceId, "Renamed workspace");
+        const otherWorkspace = button("Renamed workspace").last();
+        await otherWorkspace.click();
+        await button("事项").click();
+        await button("新建事项").click();
+        await field("名称").fill("Bunny B");
+        await field("目标").fill("Ship B");
+        await button("创建事项").click();
+        await expect(button("Bunny B")).toBeVisible();
+        await expect(button("标记事项完成")).toBeVisible();
+        await button("标记事项完成").click();
+        await button("重新打开事项").click();
+        await expect(button("标记事项完成")).toBeVisible();
+        await button("任务").click();
+        await expect(field("标题")).toHaveValue("");
+        await expect(field("说明")).toHaveValue("");
+        await field("标题").fill("Edit B");
+        await button("全部工作区").click();
+        await button("事项").click();
+        await button("Bunny Docs").click();
+        await button("任务").click();
+        await expect(field("标题")).toHaveValue("Check A");
+        await expect(field("说明")).toHaveValue("Check first project");
+        gate.holdNextClientRequest("plugin.rpc.invoke.request");
+        await button("派发任务").click();
+        await gate.waitForHeldClientRequest();
+        try {
+          await field("标题").fill("Next A");
+          await button("交付物").click();
+        } finally {
+          gate.releaseHeldClientRequest();
+        }
+        await expect(page.getByText(/还没有交付物/)).toBeVisible();
+        await button("任务").click();
+        await expect(page.getByText(/核验 · 进行中/)).toBeVisible();
+        await expect(field("标题")).toHaveValue("Next A");
+        await button("全部工作区").click();
+        await expect(field("标题")).toHaveCount(0);
+        await expect(page.getByText("Check A", { exact: true })).toBeVisible();
+        await button("事项").click();
+        await button("Bunny B").click();
+        await button("任务").click();
+        await expect(field("标题")).toHaveValue("Edit B");
+        await button("全部事项").click();
+        await expect(page.getByText("Check A", { exact: true })).toBeVisible();
+      } finally {
+        await other.cleanup();
+      }
+    });
+  });
+
+  test("Bunny isolates simultaneous brief edits and does not redirect a late creation", async ({
+    page,
+  }) => {
+    const gate = await installDaemonWebSocketGate(page);
+    await withBunnyPanel(page, async ({ client, workspaceId, spaceId }) => {
+      const button = (name: string) => page.getByRole("button", { name, exact: true });
+      const field = (name: string) => page.getByRole("textbox", { name, exact: true });
+      await button("新建事项").click();
+      await button("创建事项").click();
+      await expect(page.getByText("事项需要名称和目标。")).toBeVisible();
+      await field("名称").fill("Second brief");
+      await field("目标").fill("Review");
+      gate.holdNextClientRequest("plugin.rpc.invoke.request");
+      await button("创建事项").click();
+      await gate.waitForHeldClientRequest();
+      try {
+        await field("名称").fill("Next space");
+        await button("Bunny Docs").click();
+      } finally {
+        gate.releaseHeldClientRequest();
+      }
+      await expect(button("Second brief")).toBeVisible();
+      await expect(field("名称")).toHaveValue("Next space");
+      await expect(button("编辑简报")).toBeVisible();
+      await button("新建事项").click();
+      await button("编辑简报").click();
+      await field("事项简报").fill("Draft A");
+      gate.holdNextClientRequest("plugin.rpc.invoke.request");
+      await button("保存简报").click();
+      await gate.waitForHeldClientRequest();
+      try {
+        await button("Second brief").click();
+        await button("编辑简报").click();
+        await expect(field("事项简报")).toBeEditable();
+        await field("事项简报").fill("Draft B");
+      } finally {
+        gate.releaseHeldClientRequest();
+      }
+      await button("保存简报").click();
+      await expect(page.getByText("Draft B", { exact: true })).toBeVisible();
+      await button("Bunny Docs").click();
+      await expect(page.getByText("Draft A", { exact: true })).toBeVisible();
+      await expect(
+        client.invokePluginRpc("bunny", writeContext.name, {
+          workspaceId,
+          spaceId,
+          revision: 1,
+          context: "stale",
+        }),
+      ).resolves.toMatchObject({ status: "conflict", revision: 2, context: "Draft A" });
+    });
+  });
+
+  test("Bunny protects unsaved drafts across tabs and clears the warning after saving", async ({
+    page,
+  }) => {
+    await withBunnyPanel(page, async () => {
+      const button = (name: string) => page.getByRole("button", { name, exact: true });
+      const field = (name: string) => page.getByRole("textbox", { name, exact: true });
+      const tab = page
+        .getByTestId(/^workspace-tab-plugin_agent_.*_bunny_/)
+        .filter({ visible: true })
+        .first();
+      const unsaved = tab.getByTestId(/^workspace-tab-modified-/);
+      await expect(tab).toBeVisible();
+      await button("Bunny Docs").click();
+      await button("编辑简报").click();
+      await expect(unsaved).toHaveCount(0);
+      await field("事项简报").fill("Keep this draft");
+      await button("任务").click();
+      await expect(unsaved).toBeVisible({ timeout: 3000 });
+      await tab.click({ button: "right" });
+      await dismissUnsavedClose(page);
+      await field("标题").fill("Another draft");
+      await button("事项").click();
+      await expect(field("事项简报")).toHaveValue("Keep this draft");
+      await button("保存简报").click();
+      await expect(page.getByText("Keep this draft", { exact: true })).toBeVisible();
+      await expect(unsaved).toBeVisible();
+      await button("任务").click();
+      await field("标题").clear();
+      await expect(unsaved).toHaveCount(0);
+      await button("事项").click();
+      await button("新建事项").click();
+      await field("名称").fill("Draft space");
+      await button("新建事项").click();
+      await expect(unsaved).toBeVisible();
+      await button("新建事项").click();
+      await field("名称").clear();
+      await expect(unsaved).toHaveCount(0);
+    });
+  });
+
+  test("Bunny blocks nested dispatch and planning from a child conversation", async ({ page }) => {
+    await withBunnyPanel(page, async ({ client, workspaceId, agentId, spaceId }) => {
+      const dispatch = (parent: string) =>
+        client.invokePluginRpc("bunny", createAssignment.name, {
+          workspaceId,
+          agentId: parent,
+          spaceId,
+          title: "Review",
+          brief: "Check",
+          role: "explore",
+        });
+      const child = createAssignment.output.parse(await dispatch(agentId)).agentId;
+      if (!child) throw new Error("No child");
+      await expect(dispatch(child)).rejects.toThrow(/子代理/);
+      await expect(
+        client.invokePluginRpc("bunny", newSegment.name, { workspaceId, agentId: child }),
+      ).rejects.toThrow(/子代理/);
+      await page.goto(buildAgentRoute(workspaceId, child));
+      await runCommand(page, "Open Bunny");
+      await page.getByRole("button", { name: "Bunny Docs", exact: true }).click();
+      await page.getByRole("button", { name: "任务", exact: true }).click();
+      await expect(page.getByText("请回到主管会话派发任务。")).toBeVisible();
+      await expect(page.getByRole("button", { name: "派发任务" })).toHaveCount(0);
+      await expect(page.getByRole("button", { name: "把这段对话设为 Bunny 主管" })).toHaveCount(0);
+      await client.cancelAgent(child);
+    });
+  });
+
+  test("Bunny keeps the local draft until a conflicting brief is explicitly merged", async ({
+    page,
+  }, testInfo) => {
+    test.setTimeout(60_000);
+    await withBunnyPanel(page, async ({ client, workspaceId, spaceId }) => {
+      const button = (name: string) => page.getByRole("button", { name, exact: true });
+      await button("Bunny Docs").click();
+      await button("编辑简报").click();
+      const draft = page.getByRole("textbox", { name: "事项简报" });
+      await draft.fill("My local draft");
+      const update = (revision: number, context: string) =>
+        client.invokePluginRpc("bunny", writeContext.name, {
+          workspaceId,
+          spaceId,
+          revision,
+          context,
+        });
+      await update(1, "Another writer");
+      await button("保存简报").click();
+      await expect(page.getByText("Another writer", { exact: true })).toBeVisible();
+      await expect(draft).toHaveValue("My local draft");
+      await page.screenshot({ path: testInfo.outputPath("bunny-wide.png") });
+      await page.emulateMedia({ colorScheme: "dark" });
+      await page.setViewportSize(COMPACT_VIEWPORT);
+      await update(2, "A newer version");
+      await button("保存合并后的简报").click();
+      await expect(page.getByText("A newer version", { exact: true })).toBeVisible();
+      await expect(draft).toHaveValue("My local draft");
+      await page.screenshot({ path: testInfo.outputPath("bunny-compact.png") });
+      await draft.fill("My local draft + A newer version");
+      await button("保存合并后的简报").click();
+      await expect(draft).not.toBeVisible();
+      await expect(
+        page.getByText("My local draft + A newer version", { exact: true }),
+      ).toBeVisible();
+      await expect(update(3, "stale")).resolves.toMatchObject({
+        status: "conflict",
+        revision: 4,
+        context: "My local draft + A newer version",
+      });
+      await button("编辑简报").click();
+      await draft.fill("Discard this draft");
+      await update(4, "Last saved version");
+      await button("保存简报").click();
+      await button("放弃草稿，使用最新版本").click();
+      await expect(draft).not.toBeVisible();
+      await expect(page.getByText("Last saved version", { exact: true })).toBeVisible();
+    });
+  });
+
+  test("Bunny reports canceled and unreported turns in the panel and chief timeline", async ({
+    page,
+  }) => {
+    test.setTimeout(60_000);
+    await withBunnyPanel(page, async ({ client, workspaceId, spaceId, agentId }) => {
+      const dispatch = async (title: string) =>
+        createAssignment.output.parse(
+          await client.invokePluginRpc("bunny", createAssignment.name, {
+            workspaceId,
+            agentId,
+            spaceId,
+            title,
+            brief: "Check the guide",
+            role: "explore",
+          }),
+        );
+      await page.getByRole("button", { name: "任务", exact: true }).click();
+      const first = await dispatch("Interrupted");
+      if (!first.agentId) throw new Error("Expected Bunny to attach the child before returning");
+      await client.cancelAgent(first.agentId);
+      await expect(page.getByText(/探查 · 已取消/)).toBeVisible();
+      await dispatch("No report");
+      await expect(page.getByText(/探查 · 待补总结/)).toBeVisible({ timeout: 25_000 });
+      await page.goto(buildAgentRoute(workspaceId, agentId));
+      await expect(page.getByText(/Bunny · Interrupted · 已取消/)).toBeVisible();
+      await expect(page.getByText(/Bunny · No report · 待补总结/)).toBeVisible();
+      await runCommand(page, "Open Bunny");
+      await page.getByRole("button", { name: "任务", exact: true }).click();
+      await expect(page.getByText(/探查 · 已取消/)).toBeVisible();
+      await expect(page.getByText(/探查 · 待补总结/)).toBeVisible();
+    });
+  });
 
   test("runs a reviewed Python script in the orchestration panel and follows a swarm board on compact screens", async ({
     page,

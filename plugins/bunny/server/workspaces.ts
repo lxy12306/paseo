@@ -1,0 +1,142 @@
+import type { PaseoApi, PaseoWorkspace, PaseoWorkspaceListResult } from "@getpaseo/client";
+import type { BunnyEvent, FleetView, FleetWorkspace } from "../shared/contracts.js";
+import type { Ledger } from "./ledger.js";
+
+type Location = Pick<FleetWorkspace, "name" | "directory">;
+
+function describe(workspace: PaseoWorkspace): Location {
+  return {
+    name: workspace.title || workspace.name,
+    directory: workspace.archivingAt ? null : workspace.workspaceDirectory || null,
+  };
+}
+
+export async function fleet(
+  paseo: PaseoApi,
+  ledger: Ledger,
+  first?: PaseoWorkspaceListResult,
+): Promise<FleetView> {
+  const names = new Map<string, Location>();
+  let page = first ?? (await paseo.workspaces.list());
+  for (;;) {
+    for (const item of page.entries) names.set(item.id, describe(item));
+    const cursor = page.pageInfo.nextCursor;
+    if (!cursor) break;
+    page = await paseo.workspaces.list({ page: { cursor, limit: 200 } });
+  }
+  const ids = new Set([...names.keys(), ...(await ledger.workspaceIds())]);
+  const workspaces = [];
+  for (const id of ids) {
+    const location = names.get(id) ?? { name: id, directory: null };
+    workspaces.push({ id, ...location, ...(await ledger.view(id)) });
+  }
+  return { workspaces: workspaces.sort((a, b) => a.name.localeCompare(b.name)) };
+}
+
+export async function watchFleet(
+  paseo: PaseoApi,
+  ledger: Ledger,
+  push: (event: BunnyEvent) => Promise<void>,
+  signal: AbortSignal,
+) {
+  const listing = await paseo.workspaces.list({ subscribe: {} });
+  const dirty = new Set<string>();
+  const changes = new Map<string, Location | null>();
+  const names = new Map<string, Location>();
+  let snapshot: PaseoWorkspaceListResult | undefined = listing;
+  let updating: string | undefined;
+  let wake: (() => void) | undefined;
+  let failure: unknown;
+  const notify = () => wake?.();
+  const mark = (id: string) => {
+    dirty.add(id);
+    notify();
+  };
+  const stop = ledger.subscribeAll(mark);
+  signal.addEventListener("abort", notify);
+  try {
+    listing.subscription.subscribe({
+      snapshot(next) {
+        snapshot = next;
+        changes.clear();
+        dirty.clear();
+        notify();
+      },
+      update(event) {
+        if (event.type !== "workspace_update") return;
+        const update = event.payload;
+        if (update.kind === "remove") {
+          changes.set(update.id, null);
+          mark(update.id);
+        } else {
+          const id = update.workspace.id;
+          const next = describe(update.workspace);
+          const prior = names.get(id);
+          // Ignore activity, diff and usage updates that don't change Bunny's view.
+          if (
+            !snapshot &&
+            updating !== id &&
+            !changes.has(id) &&
+            prior?.name === next.name &&
+            prior.directory === next.directory
+          )
+            return;
+          changes.set(id, next);
+          mark(id);
+        }
+      },
+      error(error) {
+        failure = error;
+        notify();
+      },
+    });
+    // Only this loop writes to the stream. Changes that arrive during pagination or
+    // a slow push stay queued, and reconnect snapshots supersede older deltas.
+    while (!signal.aborted) {
+      if (failure) throw failure;
+      if (snapshot) {
+        const first = snapshot;
+        snapshot = undefined;
+        // The old names cannot be used to deduplicate events during pagination.
+        names.clear();
+        const { workspaces } = await fleet(paseo, ledger, first);
+        if (snapshot || signal.aborted) continue;
+        for (const { id, name, directory } of workspaces) names.set(id, { name, directory });
+        await push({ type: "snapshot", workspaces });
+        continue;
+      }
+      const id = dirty.values().next().value;
+      if (id === undefined) {
+        await new Promise<void>((resolve) => {
+          wake = resolve;
+        });
+        wake = undefined;
+        continue;
+      }
+      dirty.delete(id);
+      updating = id;
+      const change = changes.get(id);
+      changes.delete(id);
+      let meta = change === undefined ? names.get(id) : change;
+      if (meta === undefined) {
+        const workspace = await paseo.workspaces.ref(id).refresh();
+        meta = workspace ? describe(workspace) : null;
+      }
+      const view = await ledger.view(id);
+      updating = undefined;
+      if (snapshot || signal.aborted || changes.has(id)) continue;
+      if (!meta && !view.spaces.length && !view.segment) {
+        names.delete(id);
+        await push({ type: "remove", id });
+        continue;
+      }
+      const location = meta ?? { name: names.get(id)?.name ?? id, directory: null };
+      names.set(id, location);
+      await push({ type: "workspace", workspace: { id, ...location, ...view } });
+    }
+  } finally {
+    stop();
+    signal.removeEventListener("abort", notify);
+    await listing.subscription.release();
+  }
+}
