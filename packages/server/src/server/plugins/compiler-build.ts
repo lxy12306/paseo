@@ -357,7 +357,11 @@ function checkSharedDependencies(inputs: Metafile["inputs"], pluginDirectory: st
   }
 }
 
-async function compileTarget(entryPath: string, target: PluginBuildTarget): Promise<string> {
+// Desktop packaging also needs the checked CommonJS source before the runtime wrapper.
+export async function bundlePluginTarget(
+  entryPath: string,
+  target: PluginBuildTarget,
+): Promise<string> {
   const { build } = loadEsbuild();
   // Use native canonical paths throughout: TypeScript expands Windows short names
   // when resolving type references, while the JS realpath implementation retains them.
@@ -400,6 +404,11 @@ async function compileTarget(entryPath: string, target: PluginBuildTarget): Prom
   checkSharedDependencies(result.metafile.inputs, pluginDirectory);
   const output = result.outputFiles[0]?.text;
   if (!output) throw new Error(`Plugin ${target} compilation produced no output`);
+  return output;
+}
+
+async function compileTarget(entryPath: string, target: PluginBuildTarget): Promise<string> {
+  const output = await bundlePluginTarget(entryPath, target);
   const hermesSafe = fixHermesInteropLoopBinding(output);
   let prepared = hermesSafe;
   if (target === "client") prepared = await minifyClientBundle(hermesSafe);

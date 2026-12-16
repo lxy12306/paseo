@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { cp, mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import test from "node:test";
@@ -24,12 +24,10 @@ async function findEntry(directory, names) {
   return null;
 }
 
-test("built output compiles and starts every listed built-in", async () => {
-  assert.equal(resolveBuiltinPluginsRoot(), packagedRoot);
+async function createRuntime(settingsDirectory) {
   const { version } = JSON.parse(
     await readFile(path.join(repoRoot, "packages/server/package.json"), "utf8"),
   );
-  const settingsDirectory = await mkdtemp(path.join(os.tmpdir(), "builtin-dist-settings-"));
   const runtime = new PluginRuntime(pino({ level: "silent" }), version, { settingsDirectory });
   runtime.bindPaseoSessionHost({
     async attachPluginSocket(_pluginId, socket) {
@@ -57,6 +55,32 @@ test("built output compiles and starts every listed built-in", async () => {
       return { closed };
     },
   });
+  return runtime;
+}
+
+for (const id of ["bunny", "agent-orchestration"]) {
+  test(`${id} starts as a standalone directory outside the checkout`, async (t) => {
+    // Resolve dependencies exactly as a user copying one plugin out of the desktop app would.
+    const root = await mkdtemp(path.join(os.tmpdir(), "paseo-standalone-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const directory = path.join(root, id);
+    await cp(path.join(packagedRoot, id), directory, { recursive: true });
+    assert.equal((await readPluginManifest(directory)).id, id);
+    const runtime = await createRuntime(path.join(root, "settings"));
+    try {
+      await runtime.startPlugin(id, directory);
+      assert.ok(runtime.catalog().find((plugin) => plugin.id === id)?.clientBundle);
+      assert.ok(runtime.hasHook("agent.open.before"), `${id} must register its server hook`);
+    } finally {
+      await runtime.stopAll();
+    }
+  });
+}
+
+test("built output compiles and starts every listed built-in", async () => {
+  assert.equal(resolveBuiltinPluginsRoot(), packagedRoot);
+  const settingsDirectory = await mkdtemp(path.join(os.tmpdir(), "builtin-dist-settings-"));
+  const runtime = await createRuntime(settingsDirectory);
   try {
     for (const id of builtinPlugins) {
       const directory = path.join(packagedRoot, id);
