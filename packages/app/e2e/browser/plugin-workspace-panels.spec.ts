@@ -1,6 +1,6 @@
 import { approveClientPluginsInUi } from "../support/helpers/plugin-execution-approval";
 import { pluginRequirements } from "../support/helpers/plugin-fixture";
-import { lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, rename, rm, rmdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { TestInfo } from "@playwright/test";
@@ -25,6 +25,7 @@ import { workflowSource } from "../../../../plugins/agent-orchestration/shared/w
 import {
   createAssignment,
   createSpace,
+  createWorkspace as createBunnyWorkspace,
   enableBunny,
   newSegment,
   writeContext,
@@ -411,10 +412,52 @@ async function swipeFittedCanvas(page: Page) {
   }
 }
 
+async function findBunnyWorkspace(client: SeededWorkspace["client"], title: string) {
+  const { entries } = await client.fetchWorkspaces();
+  return entries.find((item) => "title" in item && item.title === title);
+}
+
+function bunnyWorkspaceRequests(gate: Awaited<ReturnType<typeof installDaemonWebSocketGate>>) {
+  return gate
+    .getClientRequests("plugin.rpc.invoke.request")
+    .filter((request) => "method" in request && request.method === createBunnyWorkspace.name)
+    .map((request) =>
+      createBunnyWorkspace.input.parse("input" in request ? request.input : undefined),
+    );
+}
+
+async function cleanBunnyWorkspace(client: SeededWorkspace["client"], title: string) {
+  const created = await findBunnyWorkspace(client, title);
+  if (!created) return;
+  await client.archiveWorkspace(created.id);
+  const base = process.env.E2E_PASEO_HOME + "-bunny-workspaces";
+  if (path.dirname(created.workspaceDirectory) === base) {
+    await rmdir(created.workspaceDirectory);
+    await rmdir(base).catch(() => undefined);
+  }
+}
+
+async function checkBunnyWorker(
+  client: SeededWorkspace["client"],
+  agentId: string,
+  workspaceId: string,
+  target: { id: string; workspaceDirectory: string },
+) {
+  const { entries } = await client.fetchAgents({ scope: "active" });
+  const worker = entries.find(({ agent }) => agent.workspaceId === target.id)?.agent;
+  if (!worker) throw new Error("Expected an assignment in the new Bunny workspace");
+  expect(worker.cwd).toBe(target.workspaceDirectory);
+  expect(entries.find(({ agent }) => agent.id === agentId)?.agent.workspaceId).toBe(workspaceId);
+  await client.cancelAgent(worker.id);
+}
+
 async function withBunnyPanel(
   page: Page,
   run: (
-    input: Pick<SeededWorkspace, "client" | "workspaceId"> & { agentId: string; spaceId: string },
+    input: Pick<SeededWorkspace, "client" | "workspaceId" | "workspaceDirectory"> & {
+      agentId: string;
+      spaceId: string;
+    },
   ) => Promise<void>,
 ) {
   const workspace = await seedWorkspace({ repoPrefix: "bunny-panel-" });
@@ -444,7 +487,15 @@ async function withBunnyPanel(
     await approveClientPluginsInUi(page, ["bunny"]);
     await page.goto(buildAgentRoute(workspaceId, agent.id));
     await runCommand(page, "Open Bunny");
-    await run({ client, workspaceId, agentId: agent.id, spaceId: space.id });
+    await run({
+      client,
+      workspaceId,
+      workspaceDirectory: workspace.workspaceDirectory,
+      agentId: agent.id,
+      spaceId: space.id,
+    });
+    // Disconnect the panel before uninstalling the plugin it subscribes to.
+    await page.goto("about:blank");
   } finally {
     await client.removePlugin("bunny").catch(() => undefined);
     await client.patchDaemonConfig({ pluginsEnabled: prior.config.pluginsEnabled ?? false });
@@ -454,6 +505,204 @@ async function withBunnyPanel(
 
 test.describe("plugin workspace panels and Command Center", () => {
   test.describe.configure({ timeout: 240_000 });
+
+  test("Bunny creates an independent workspace, selects it and dispatches there", async ({
+    page,
+  }, testInfo) => {
+    const gate = await installDaemonWebSocketGate(page);
+    await withBunnyPanel(page, async ({ client, workspaceId, agentId }) => {
+      const button = (name: string) => page.getByRole("button", { name, exact: true });
+      const field = (name: string) => page.getByRole("textbox", { name, exact: true });
+      const title = "Bunny 研究室";
+      await button("新建事项").click();
+      await button("创建事项").click();
+      await expect(page.getByText("事项需要名称和目标。")).toBeVisible();
+      await field("名称").fill("原工作区草稿");
+      await button("新建工作区").click();
+      await expect(page.getByText("事项需要名称和目标。")).toHaveCount(0);
+      await expect(button("创建工作区")).toBeDisabled();
+      await field("工作区名称").fill(title);
+      await field("项目目录（选填）").fill("relative/path");
+      await button("创建工作区").click();
+      await expect(page.getByRole("alert").filter({ hasText: "绝对路径" })).toBeVisible();
+      await expect(field("工作区名称")).toHaveValue(title);
+      await field("工作区名称").fill(title + " ");
+      await button("创建工作区").click();
+      await expect(page.getByRole("alert").filter({ hasText: "绝对路径" })).toBeVisible();
+      const requests = bunnyWorkspaceRequests(gate);
+      expect(requests).toHaveLength(2);
+      expect(requests[1]).toEqual(requests[0]);
+      await field("项目目录（选填）").fill("");
+      await capture(page, testInfo, "bunny-new-workspace");
+      await button("创建工作区").click();
+      try {
+        await expect(page.getByText("创建到 " + title, { exact: true })).toBeVisible();
+        const created = await findBunnyWorkspace(client, title);
+        if (!created) throw new Error("Expected a new Bunny workspace");
+        expect(created.id).not.toBe(workspaceId);
+        const input = bunnyWorkspaceRequests(gate).at(-1);
+        expect(input?.requestId).not.toBe(requests[0].requestId);
+        await expect(
+          client.invokePluginRpc("bunny", createBunnyWorkspace.name, input),
+        ).resolves.toMatchObject({ workspaceId: created.id });
+        expect(path.dirname(created.workspaceDirectory)).toBe(
+          process.env.E2E_PASEO_HOME + "-bunny-workspaces",
+        );
+        expect(path.basename(created.workspaceDirectory)).toMatch(/^workspace-[a-f0-9]{24}$/);
+        expect((await lstat(created.workspaceDirectory)).isDirectory()).toBe(true);
+        await expect(page.getByText(created.workspaceDirectory, { exact: true })).toBeVisible();
+        await expect(field("名称")).toHaveValue("");
+        await field("名称").fill("设计评审");
+        await field("目标").fill("整理评审意见");
+        await page.emulateMedia({ colorScheme: "dark" });
+        await page.setViewportSize(COMPACT_VIEWPORT);
+        await capture(page, testInfo, "bunny-workspace-space");
+        await button("创建事项").click();
+        await expect(button("标记事项完成")).toBeVisible();
+        await expect(button("Bunny Docs")).toHaveCount(0);
+        await button("任务").click();
+        await field("标题").fill("Collect feedback");
+        await field("说明").fill("Summarize design notes");
+        await button("派发任务").click();
+        await expect(page.getByText(/实现 · 进行中/)).toBeVisible();
+        await checkBunnyWorker(client, agentId, workspaceId, created);
+        await button("全部工作区").click();
+        await button("事项").click();
+        await button("新建事项").click();
+        await expect(field("名称")).toHaveValue("原工作区草稿");
+      } finally {
+        await cleanBunnyWorkspace(client, title);
+      }
+    });
+  });
+
+  test("Bunny keeps the chosen destination across removal, late creation and restore", async ({
+    page,
+  }) => {
+    const gate = await installDaemonWebSocketGate(page);
+    await withBunnyPanel(page, async ({ client, workspaceDirectory }) => {
+      const button = (name: string) => page.getByRole("button", { name, exact: true });
+      const title = "Bunny restore target";
+      const missing = page.getByText(/所选工作区尚未同步或已移除/);
+      await button("新建工作区").click();
+      await page.getByLabel("工作区名称").fill(title);
+      await page.getByLabel("项目目录（选填）").fill(workspaceDirectory);
+      const response = "plugin.rpc.invoke.response";
+      gate.holdNextServerMessage(response);
+      await button("创建工作区").click();
+      await gate.waitForHeldServerMessage(response);
+      try {
+        await expect(button(title).last()).toBeVisible();
+        const created = await findBunnyWorkspace(client, title);
+        if (!created) throw new Error("Missing workspace during delayed creation");
+        await client.archiveWorkspace(created.id);
+        await expect(button(title)).toHaveCount(0);
+        gate.releaseHeldServerMessage(response);
+        await expect(missing).toBeVisible();
+        await expect(button("创建事项")).toHaveCount(0);
+        await expect(button(title)).toHaveCount(0);
+        await client.undoWorkspaceArchive(created.id);
+        await expect(page.getByText("创建到 " + title, { exact: true })).toBeVisible();
+        const name = page.getByRole("textbox", { name: "名称", exact: true });
+        await name.fill("保留目标草稿");
+        await client.archiveWorkspace(created.id);
+        await expect(missing).toBeVisible();
+        await expect(button("创建事项")).toHaveCount(0);
+        await client.undoWorkspaceArchive(created.id);
+        await expect(name).toHaveValue("保留目标草稿");
+        await expect(page.getByText("创建到 " + title, { exact: true })).toBeVisible();
+      } finally {
+        const created = await findBunnyWorkspace(client, title);
+        if (created) await client.archiveWorkspace(created.id);
+      }
+    });
+  });
+
+  for (const responseFirst of [false, true]) {
+    const order = responseFirst ? "after" : "before";
+    test(`Bunny reconnects when the list closes ${order} the workspace response`, async ({
+      page,
+    }) => {
+      const gate = await installDaemonWebSocketGate(page);
+      await withBunnyPanel(page, async ({ client, workspaceDirectory, workspaceId }) => {
+        const button = (name: string) => page.getByRole("button", { name, exact: true });
+        const title = "Bunny reconnected";
+        await button("新建工作区").click();
+        await page.getByLabel("工作区名称").fill(title);
+        await page.getByLabel("项目目录（选填）").fill(workspaceDirectory);
+        const event = "plugin.rpc.event";
+        gate.holdNextServerMessage(event);
+        await client.setWorkspaceTitle(workspaceId, "Bunny original");
+        await gate.waitForHeldServerMessage(event);
+        gate.closeHeldPluginSubscription();
+        await expect(button("创建工作区")).toBeDisabled();
+        await button("重新连接").click();
+        await expect(button("创建工作区")).toBeEnabled();
+        await expect(page.getByLabel("工作区名称")).toHaveValue(title);
+        await expect(page.getByLabel("项目目录（选填）")).toHaveValue(workspaceDirectory);
+
+        const response = "plugin.rpc.invoke.response";
+        gate.holdNextServerMessage(event);
+        gate.holdNextServerMessage(response);
+        await button("创建工作区").click();
+        await gate.waitForHeldServerMessage(response);
+        try {
+          await gate.waitForHeldServerMessage(event);
+          if (responseFirst) {
+            gate.releaseHeldServerMessage(response);
+            await expect(page.getByText(/所选工作区尚未同步或已移除/)).toBeVisible();
+          }
+          gate.closeHeldPluginSubscription("Workspace stream interrupted");
+          await expect(button("重新连接")).toBeVisible();
+          if (!responseFirst) gate.releaseHeldServerMessage(response);
+          await expect(page.getByText(/已创建，重新连接后即可查看/)).toBeVisible();
+          await expect(button("创建事项")).toHaveCount(0);
+          await button("重新连接").click();
+          await expect(page.getByText("创建到 " + title, { exact: true })).toBeVisible();
+          await expect(button("创建事项")).toBeEnabled();
+          expect(bunnyWorkspaceRequests(gate)).toHaveLength(1);
+        } finally {
+          const created = await findBunnyWorkspace(client, title);
+          if (created) await client.archiveWorkspace(created.id);
+        }
+      });
+    });
+  }
+
+  test("Bunny keeps the selected view when creation from an existing directory completes late", async ({
+    page,
+  }) => {
+    const gate = await installDaemonWebSocketGate(page);
+    await withBunnyPanel(page, async ({ client, workspaceId, workspaceDirectory }) => {
+      const button = (name: string) => page.getByRole("button", { name, exact: true });
+      const title = "Bunny project folder";
+      await button("新建工作区").click();
+      await page.getByLabel("工作区名称").fill(title);
+      await page.getByLabel("项目目录（选填）").fill(workspaceDirectory);
+      gate.holdNextClientRequest("plugin.rpc.invoke.request");
+      await button("创建工作区").click();
+      await gate.waitForHeldClientRequest();
+      try {
+        await expect(button("创建工作区")).toBeDisabled();
+        await button("交付物").click();
+      } finally {
+        gate.releaseHeldClientRequest();
+      }
+      try {
+        await expect(button(title).last()).toBeVisible();
+        const created = await findBunnyWorkspace(client, title);
+        expect(created?.workspaceDirectory).toBe(workspaceDirectory);
+        expect(created?.id).not.toBe(workspaceId);
+        await expect(page.getByText(/还没有交付物/)).toBeVisible();
+        await button("事项").click();
+        await expect(button("Bunny Docs")).toBeVisible();
+        await expect(page.getByText("创建到 " + title, { exact: true })).toHaveCount(0);
+      } finally {
+        const created = await findBunnyWorkspace(client, title);
+        if (created) await client.archiveWorkspace(created.id);
+      }
+    });
+  });
 
   test("Bunny enables a busy chief without interrupting the current turn", async ({ page }) => {
     await withBunnyPanel(page, async ({ client, agentId }) => {
@@ -681,8 +930,16 @@ test.describe("plugin workspace panels and Command Center", () => {
       await expect(
         client.invokePluginRpc("bunny", newSegment.name, { workspaceId, agentId: child }),
       ).rejects.toThrow(/子代理/);
+      await expect(
+        client.invokePluginRpc("bunny", createBunnyWorkspace.name, {
+          agentId: child,
+          title: "Unexpected nested workspace",
+          requestId: "child-attempt",
+        }),
+      ).rejects.toThrow(/子代理/);
       await page.goto(buildAgentRoute(workspaceId, child));
       await runCommand(page, "Open Bunny");
+      await expect(page.getByRole("button", { name: "新建工作区", exact: true })).toHaveCount(0);
       await page.getByRole("button", { name: "Bunny Docs", exact: true }).click();
       await page.getByRole("button", { name: "任务", exact: true }).click();
       await expect(page.getByText("请回到主管会话派发任务。")).toBeVisible();

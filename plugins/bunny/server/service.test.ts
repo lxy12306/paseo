@@ -1,10 +1,17 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
+import type {
+  AgentToolContext,
+  AgentToolDefinition,
+  PluginServerContext,
+} from "@getpaseo/plugin/server";
 import { afterEach, expect, it, vi } from "vitest";
+import contribute from "../index.server.js";
 import { Ledger } from "./ledger.js";
 import { BunnyService } from "./service.js";
+import { withWorkspaceFolder } from "./workspaces.js";
 import { workerConfig } from "./worker.js";
 import {
   type BunnyEvent,
@@ -15,6 +22,7 @@ import {
 
 const roots: string[] = [];
 afterEach(async () => {
+  vi.unstubAllEnvs();
   await Promise.all(roots.splice(0).map((dir) => rm(dir, { recursive: true })));
 });
 
@@ -52,6 +60,12 @@ async function setup() {
   const workspaceRef = vi.fn((id: string) => ({
     refresh: async () => ({ id, name: "New", workspaceDirectory: "/" + id }),
   }));
+  const createWorkspace = vi.fn(async () => ({
+    id: "created",
+    name: "directory",
+    directory: "/created",
+    current: () => ({ title: "New project" }),
+  }));
   const paseo = {
     agents: {
       ref: () => ({
@@ -60,7 +74,7 @@ async function setup() {
         waitForFinish,
       }),
     },
-    workspaces: { list, ref: workspaceRef },
+    workspaces: { list, ref: workspaceRef, create: createWorkspace },
   } as unknown as PaseoApi;
   const space = await service.createSpace(paseo, "a", { name: "Docs", goal: "Publish" });
   async function dispatch(role: Role = "worker") {
@@ -74,6 +88,7 @@ async function setup() {
     return ledger.attachAgent(task.id, { id: "child", provider: "codex", model: "example" });
   }
   return {
+    root,
     service,
     paseo,
     space,
@@ -87,6 +102,7 @@ async function setup() {
     subscription,
     release,
     workspaceRef,
+    createWorkspace,
     changeWorkspace: (payload: unknown) => emit({ type: "workspace_update", payload }),
     reconnect: (entries: unknown[]) => reconnect({ entries, pageInfo: { nextCursor: null } }),
   };
@@ -425,6 +441,158 @@ it("follows every directory page, applies live names and removals, and releases 
   expect(state?.workspaces[1].spaces[0].name).toBe("Docs");
 });
 
+it("lets the chief create a workspace and use its returned ID in the space tools", async () => {
+  const { root, paseo, refresh, createWorkspace } = await setup();
+  vi.stubEnv("PASEO_HOME", path.join(root, "home"));
+  const addHook = vi.fn();
+  const dispose = contribute({
+    dataDirectory: root,
+    addHook,
+    handle: vi.fn(),
+  } as unknown as PluginServerContext);
+  try {
+    const open = addHook.mock.calls.find(([name]) => name === "agent.open.before")![1];
+    const toolsFor = async (labels: Record<string, string>): Promise<AgentToolDefinition[]> => {
+      const result = await open({
+        request: {
+          agentId: "chief",
+          labels,
+          metadata: { "bunny.enabled": true },
+          tools: [],
+          capabilities: { tools: true, appendSystemPrompt: true },
+        },
+      });
+      return result.tools;
+    };
+    const chief = await toolsFor({});
+    const child = await toolsFor({ "bunny/role": "worker" });
+    expect(child.map((tool) => tool.name)).toEqual(["bunny_assignment_summary"]);
+    const agent = { id: "chief", workspaceId: "a" };
+    refresh.mockResolvedValue({ agent });
+    const invoke = async (name: string, input: unknown, signal?: AbortSignal) => {
+      const tool = chief.find((item) => item.name === name)!;
+      const result = await tool.execute(tool.input.parse(input), {
+        agent,
+        paseo,
+        signal,
+      } as AgentToolContext);
+      return JSON.parse(result.text!);
+    };
+    const input = { title: "New project", requestId: "create-1" };
+    const controller = new AbortController();
+    refresh.mockImplementationOnce(async () => {
+      controller.abort();
+      return { agent };
+    });
+    await expect(invoke("bunny_workspace_create", input, controller.signal)).rejects.toMatchObject({
+      name: "AbortError",
+    });
+    expect(createWorkspace).not.toHaveBeenCalled();
+    expect(await readdir(root)).not.toContain("home-bunny-workspaces");
+    createWorkspace.mockRejectedValueOnce(new Error("Response lost"));
+    await expect(invoke("bunny_workspace_create", input)).rejects.toThrow("Response lost");
+    const { workspaceId } = await invoke("bunny_workspace_create", input);
+    expect(createWorkspace.mock.calls[1]).toEqual(createWorkspace.mock.calls[0]);
+    expect(createWorkspace).toHaveBeenCalledWith(
+      expect.objectContaining({
+        idempotencyKey: "bunny:workspace:chief:create-1",
+      }),
+    );
+    expect(workspaceId).toBe("created");
+    const space = await invoke("bunny_space_create", {
+      workspaceId,
+      name: "Notes",
+      goal: "Review",
+    });
+    expect(await invoke("bunny_space_get", { spaceId: space.id })).toMatchObject({
+      workspaceId,
+      name: "Notes",
+    });
+  } finally {
+    dispose();
+  }
+});
+
+it("creates a new workspace first, then places the space there without moving the chief", async () => {
+  const { root, service, paseo, refresh, createWorkspace } = await setup();
+  vi.stubEnv("PASEO_HOME", path.join(root, "home"));
+  refresh.mockResolvedValue({ agent: { workspaceId: "a" } });
+  const workspace = await service.createWorkspace(
+    paseo,
+    "chief",
+    { title: "New project" },
+    "draft-1",
+  );
+  await service.createWorkspace(paseo, "chief", { title: "New project" }, "draft-1");
+  createWorkspace.mockRejectedValueOnce(new Error("workspace_request_key_conflict"));
+  await expect(
+    service.createWorkspace(paseo, "chief", { title: "Changed" }, "draft-1"),
+  ).rejects.toThrow("workspace_request_key_conflict");
+  const base = path.join(root, "home-bunny-workspaces");
+  const folders = await readdir(base);
+  expect(folders).toEqual([expect.stringMatching(/^workspace-[0-9a-f]{24}$/)]);
+  expect(createWorkspace).toHaveBeenCalledWith({
+    source: { kind: "directory", path: path.join(base, folders[0]) },
+    title: "New project",
+    idempotencyKey: "bunny:workspace:chief:draft-1",
+  });
+  expect(workspace).toEqual({ workspaceId: "created", name: "New project", directory: "/created" });
+  expect((await service.view(workspace.workspaceId)).spaces).toHaveLength(0);
+  const item = await service.createSpace(paseo, workspace.workspaceId, {
+    name: "Notes",
+    goal: "Review",
+  });
+  expect((await service.locate(item.id)).workspaceId).toBe("created");
+  expect((await service.view("a")).spaces.map((space) => space.name)).toEqual(["Docs"]);
+  await service.createWorkspace(paseo, "chief", { title: "New project" }, "draft-2");
+  expect(await readdir(base)).toHaveLength(2);
+});
+
+it("cleans only newly allocated, unsubmitted folders and preserves uncertain retries", async () => {
+  const { root } = await setup();
+  const base = path.join(root, "home-bunny-workspaces");
+  vi.stubEnv("PASEO_HOME", path.join(root, "home"));
+  const submit = vi.fn(async () => {
+    throw new Error("Response lost");
+  });
+  const cancelDuringAllocation = async () => {
+    const controller = new AbortController();
+    const pending = withWorkspaceFolder("retry", controller.signal, submit);
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+  };
+  await cancelDuringAllocation();
+  expect(submit).not.toHaveBeenCalled();
+  expect(await readdir(base)).toEqual([]);
+  await expect(withWorkspaceFolder("retry", undefined, submit)).rejects.toThrow("Response lost");
+  const retained = await readdir(base);
+  expect(retained).toHaveLength(1);
+  await cancelDuringAllocation();
+  expect(await readdir(base)).toEqual(retained);
+  submit.mockRejectedValueOnce(new Error("workspace_request_key_conflict"));
+  await expect(withWorkspaceFolder("conflict", undefined, submit)).rejects.toThrow(
+    "workspace_request_key_conflict",
+  );
+  expect(await readdir(base)).toEqual(retained);
+});
+
+it("uses an explicit existing directory and refuses to substitute the chief's workspace on failure", async () => {
+  const { service, paseo, refresh, createWorkspace } = await setup();
+  refresh.mockResolvedValue({ agent: { workspaceId: "a" } });
+  const create = (directory: string) =>
+    service.createWorkspace(paseo, "chief", { title: "Docs", directory }, "draft-2");
+  await expect(create("relative/path")).rejects.toThrow("绝对路径");
+  expect(createWorkspace).not.toHaveBeenCalled();
+  createWorkspace.mockRejectedValueOnce(new Error("Directory not found"));
+  await expect(create("/missing")).rejects.toThrow("Directory not found");
+  expect(createWorkspace).toHaveBeenCalledWith({
+    title: "Docs",
+    source: { kind: "directory", path: "/missing" },
+    idempotencyKey: "bunny:workspace:chief:draft-2",
+  });
+  expect((await service.view("a")).spaces).toHaveLength(1);
+});
+
 it("rejects mismatched and unavailable targets before creating ledger entries", async () => {
   const { service, paseo, refresh, space, workspaceRef } = await setup();
   refresh.mockResolvedValue({ agent: { workspaceId: "a" } });
@@ -509,14 +677,17 @@ it("replaces queued events on reconnect and keeps removed spaces as read-only hi
   ]);
 });
 
-it("prevents child and archived conversations from dispatching as a chief", async () => {
-  const { service, paseo, space, refresh } = await setup();
+it("prevents child and archived conversations from creating workspaces or dispatching as a chief", async () => {
+  const { service, paseo, space, refresh, createWorkspace } = await setup();
   for (const agent of [
     { metadata: { "bunny.assignment": "job" } },
     { labels: { "bunny/role": "explore" } },
     { archivedAt: "now" },
   ]) {
     refresh.mockResolvedValue({ agent });
+    await expect(
+      service.createWorkspace(paseo, "child", { title: "Nested" }, "attempt"),
+    ).rejects.toThrow(/子代理|不可用/);
     await expect(
       service.createAssignment(paseo, {
         coordinatorAgentId: "child",
@@ -527,6 +698,7 @@ it("prevents child and archived conversations from dispatching as a chief", asyn
       }),
     ).rejects.toThrow(/子代理|不可用/);
   }
+  expect(createWorkspace).not.toHaveBeenCalled();
   expect((await service.view("a")).assignments).toHaveLength(0);
 });
 

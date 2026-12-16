@@ -86,6 +86,7 @@ export interface SeedDaemonClient {
   archiveWorkspace(
     workspaceId: string,
   ): Promise<{ archivedAt: string | null; error: string | null }>;
+  undoWorkspaceArchive(workspaceId: string): Promise<void>;
   listArchivedWorkspaces(options: {
     limit: number;
     includeBackground?: boolean;

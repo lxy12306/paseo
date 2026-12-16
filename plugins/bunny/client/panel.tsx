@@ -16,11 +16,13 @@ import {
   isBunnyChild,
   createAssignment,
   createSpace,
+  createWorkspace,
   enableBunny,
   newSegment,
   updateSpace,
   watchBunny,
   type FleetWorkspace,
+  type CreatedWorkspace,
   type Assignment,
   type Deliverable,
   type FleetView,
@@ -33,10 +35,11 @@ interface BunnyParams {
   notice?: "reopen";
 }
 type ViewName = NonNullable<BunnyParams["view"]>;
+type OnWorkspaceCreated = (workspace: CreatedWorkspace, focus: boolean) => void;
 type Colors = PluginAgentPanelProps["theme"]["colors"];
 type Placed<T> = T & { workspaceId: string; workspaceName: string };
-const watchAll = {};
 const blankSpace = { name: "", goal: "" };
+const blankWorkspace = { title: "", directory: "" };
 const blankTask: { title: string; brief: string; role: Role } = {
   title: "",
   brief: "",
@@ -58,6 +61,29 @@ function problem(error: unknown) {
   return error instanceof Error ? error.message : "请求失败";
 }
 
+function useBunnyFleet() {
+  const [snapshot, setSnapshot] = useState<FleetView | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  const [syncedAttempt, setSyncedAttempt] = useState(-1);
+  const [created, setCreated] = useState<CreatedWorkspace | null>(null);
+  const subscription = useSubscription(watchBunny, { attempt }, (event) => {
+    setSnapshot((previous) => applyBunnyEvent(previous, event));
+    if (event.type === "snapshot") setSyncedAttempt(attempt);
+  });
+  const stopped = subscription.status === "closed" || subscription.status === "error";
+  const live = subscription.status === "live" && syncedAttempt === attempt;
+  const reconnect = useCallback(() => setAttempt((current) => current + 1), []);
+  // A successful RPC and a live connection don't guarantee that the new
+  // workspace has reached this panel. Keep its receipt until the list agrees.
+  useEffect(() => {
+    if (created && snapshot?.workspaces.some((item) => item.id === created.workspaceId))
+      setCreated(null);
+  }, [created, snapshot]);
+  const notice = stopped && created ? `工作区「${created.name}」已创建，重新连接后即可查看。` : "";
+  const failure = subscription.status === "error" ? problem(subscription.error) : "";
+  return { snapshot, stopped, live, reconnect, setCreated, notice, failure };
+}
+
 export function BunnyPanel({
   theme,
   layout,
@@ -73,12 +99,9 @@ export function BunnyPanel({
   const [view, setView] = useState<ViewName>(params.view ?? "spaces");
   const [filter, setFilter] = useState("all");
   const [needsReopen, setNeedsReopen] = useState(params.notice === "reopen");
-  const [snapshot, setSnapshot] = useState<FleetView | null>(null);
+  const { snapshot, stopped, live, reconnect, setCreated, notice, failure } = useBunnyFleet();
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [error, setError] = useState("");
-  const subscription = useSubscription(watchBunny, watchAll, (event) =>
-    setSnapshot((previous) => applyBunnyEvent(previous, event)),
-  );
   const enable = useRpc(enableBunny);
   const startSegment = useRpc(newSegment);
   const compact = layout.compact;
@@ -103,6 +126,13 @@ export function BunnyPanel({
     },
     [selected],
   );
+  const onWorkspaceCreated = useCallback<OnWorkspaceCreated>(
+    (workspace, focus) => {
+      setCreated(workspace);
+      if (focus) filterWorkspace(workspace.workspaceId);
+    },
+    [filterWorkspace, setCreated],
+  );
   const fail = useCallback((reason: unknown) => setError(problem(reason)), []);
   const { mutate: enableChief, isPending: enabling } = useMutation({
     mutationFn: (value: boolean) => enable({ agentId: params.agentId, enabled: value }),
@@ -112,10 +142,6 @@ export function BunnyPanel({
     },
     onError: fail,
   });
-  useEffect(() => {
-    if (snapshot && filter !== "all" && !workspaces.some((w) => w.id === filter))
-      filterWorkspace("all");
-  }, [snapshot, workspaces, filter, filterWorkspace]);
   const { mutate: recordSegment, isPending: recording } = useMutation({
     mutationFn: (destination: string) =>
       startSegment({ workspaceId: destination, agentId: params.agentId }),
@@ -202,31 +228,42 @@ export function BunnyPanel({
           已设为主管。请等当前任务结束后重新加载会话，以启用事项工具。
         </Text>
       ) : null}
-      {subscription.status === "error" ? (
-        <Text style={styles.error}>{problem(subscription.error)}</Text>
+      {stopped ? (
+        <View style={styles.card}>
+          <Text style={styles.error}>工作区列表已停止同步。{failure}</Text>
+          {notice ? <Text style={styles.meta}>{notice}</Text> : null}
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="重新连接"
+            onPress={reconnect}
+            style={styles.secondary}
+          >
+            <Text style={styles.secondaryText}>重新连接</Text>
+          </Pressable>
+        </View>
       ) : null}
       {error ? <Text style={styles.error}>{error}</Text> : null}
       <ScrollView contentContainerStyle={styles.content}>
-        {snapshot === null && subscription.status !== "error" ? (
-          <Text style={styles.meta}>正在读取账本…</Text>
-        ) : null}
+        {!live && !stopped ? <Text style={styles.meta}>正在读取账本…</Text> : null}
         {snapshot ? (
           <PanelContent
             agentId={params.agentId}
             setModified={tab.setModified}
             child={child === true}
+            live={live}
             workspaceId={workspaceId}
             styles={styles}
             view={view}
             filter={filter}
             selection={selection}
+            onWorkspaceCreated={onWorkspaceCreated}
             setSelectedId={setSelectedId}
             openAgent={openAgent}
             openFile={openFile}
             canOpenElsewhere={Boolean(navigation?.openWorkspace)}
           />
         ) : null}
-        {enabled && !child && canCreate ? (
+        {live && enabled && !child && canCreate ? (
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={`开始新的规划片段 ${targetLabel}`}
@@ -246,11 +283,13 @@ function PanelContent({
   agentId,
   setModified,
   child,
+  live,
   workspaceId,
   styles,
   view,
   filter,
   selection,
+  onWorkspaceCreated,
   setSelectedId,
   openAgent,
   openFile,
@@ -259,11 +298,13 @@ function PanelContent({
   agentId: string;
   setModified: (modified: boolean) => void;
   child: boolean;
+  live: boolean;
   workspaceId: string;
   styles: Styles;
   view: ViewName;
   filter: string;
   selection: ReturnType<typeof useSelection>;
+  onWorkspaceCreated: OnWorkspaceCreated;
   setSelectedId: React.Dispatch<React.SetStateAction<string | null>>;
   openAgent: (agentId: string) => void;
   openFile: (file: Placed<Deliverable>) => void;
@@ -272,7 +313,8 @@ function PanelContent({
   const { spaces, selected, tasks, files, targetLabel, targetId, writable, canCreate } = selection;
   const selectedId = selected?.id ?? null;
   const drafts = useBriefDrafts(selected);
-  const [creatingSpace, setCreatingSpace] = useState(false);
+  const [creating, setCreating] = useState<"workspace" | "space" | null>(null);
+  const creatingSpace = creating === "space";
   const [error, setError] = useState("");
   const addSpace = useRpc(createSpace);
   const addAssignment = useRpc(createAssignment);
@@ -281,10 +323,11 @@ function PanelContent({
     (id: string) => setSelectedId((current) => (current === id ? null : id)),
     [setSelectedId],
   );
-  useEffect(() => setError(""), [view, filter, selectedId]);
+  useEffect(() => setError(""), [view, filter, selectedId, creating]);
   const newSpace = useFormDraft(targetId, blankSpace, (values) =>
     addSpace({ workspaceId: targetId, ...values }),
   );
+  const workspace = useWorkspaceDraft(agentId, onWorkspaceCreated, setCreating, live);
   const task = useFormDraft(selected?.id ?? "", blankTask, (values) => {
     if (!selected) throw new Error("先选择一个事项。");
     return addAssignment({
@@ -294,12 +337,16 @@ function PanelContent({
       ...values,
     });
   });
-  const modified = drafts.modified || newSpace.modified || task.modified;
+  const modified = [drafts, newSpace, workspace, task].some((draft) => draft.modified);
   useEffect(() => setModified(modified), [modified, setModified]);
   const selectCreated = useRef(false);
   useEffect(() => {
     selectCreated.current = false;
   }, [view, filter, selectedId, creatingSpace, newSpace.values]);
+  const { focusAfterCreation } = workspace;
+  useEffect(() => {
+    focusAfterCreation.current = false;
+  }, [focusAfterCreation, view, filter, selectedId, creating]);
   const submitSpace = useCallback(() => {
     if (!newSpace.values.name.trim() || !newSpace.values.goal.trim())
       return setError("事项需要名称和目标。");
@@ -307,7 +354,7 @@ function PanelContent({
     selectCreated.current = true;
     newSpace.submit((created) => {
       if (!selectCreated.current) return;
-      setCreatingSpace(false);
+      setCreating(null);
       setSelectedId(created.id);
     });
   }, [newSpace, setSelectedId]);
@@ -317,7 +364,10 @@ function PanelContent({
     setError("");
     task.submit();
   }, [task]);
-  const toggleCreate = useCallback(() => setCreatingSpace((value) => !value), []);
+  const toggleCreate = useCallback(
+    () => setCreating((mode) => (mode === "space" ? null : "space")),
+    [],
+  );
   const setName = useCallback((name: string) => newSpace.edit({ name }), [newSpace]);
   const setGoal = useCallback((goal: string) => newSpace.edit({ goal }), [newSpace]);
   const setTitle = useCallback((title: string) => task.edit({ title }), [task]);
@@ -329,12 +379,10 @@ function PanelContent({
       <SelectionInfo
         styles={styles}
         view={view}
+        live={live}
         selection={selection}
         clearSelection={clearSelection}
       />
-      {view === "spaces" && newSpace.error ? (
-        <Text style={styles.error}>{newSpace.error}</Text>
-      ) : null}
       {view === "tasks" && task.error ? <Text style={styles.error}>{task.error}</Text> : null}
       {view === "spaces" ? (
         <Spaces
@@ -342,11 +390,15 @@ function PanelContent({
           spaces={spaces}
           selectedId={selectedId}
           creating={creatingSpace}
-          canCreate={canCreate}
+          workspace={child ? undefined : workspace}
+          creatingWorkspace={creating === "workspace"}
+          canCreate={live && canCreate}
           name={newSpace.values.name}
           goal={newSpace.values.goal}
+          error={newSpace.error}
           pending={newSpace.pending}
           targetLabel={targetLabel}
+          targetDirectory={selection.targetDirectory}
           showWorkspace={filter === "all"}
           onSelect={chooseSpace}
           onToggleCreate={toggleCreate}
@@ -398,11 +450,13 @@ function PanelContent({
 function SelectionInfo({
   styles,
   view,
+  live,
   selection,
   clearSelection,
 }: {
   styles: Styles;
   view: ViewName;
+  live: boolean;
   selection: ReturnType<typeof useSelection>;
   clearSelection: () => void;
 }) {
@@ -424,8 +478,12 @@ function SelectionInfo({
           <Text style={styles.secondaryText}>{selected.name} · 显示全部事项</Text>
         </Pressable>
       ) : null}
-      {!canCreate || (selected && !writable) ? (
-        <Text style={styles.meta}>工作区不可用或已归档，历史记录仅供查看。</Text>
+      {live && (!canCreate || (selected && !writable)) ? (
+        <Text style={styles.meta}>
+          {focused === undefined
+            ? "所选工作区尚未同步或已移除。请稍候，或选择其他工作区。"
+            : "工作区不可用或已归档，历史记录仅供查看。"}
+        </Text>
       ) : null}
     </>
   );
@@ -468,6 +526,8 @@ function useSelection(
 ) {
   return useMemo(() => {
     const visible = filter === "all" ? workspaces : workspaces.filter((item) => item.id === filter);
+    // Only an explicit choice may change the destination. A reconnect snapshot
+    // can omit the target, and a late create response can follow its removal.
     const targetId = filter === "all" ? workspaceId : filter;
     const target = workspaces.find((item) => item.id === targetId);
     const spaces = visible.flatMap((ws) => ws.spaces.map((item) => placed(item, ws)));
@@ -484,6 +544,7 @@ function useSelection(
       canCreate: Boolean(target?.directory),
       writable: Boolean(selected && visible.find((w) => w.id === selected.workspaceId)?.directory),
       targetLabel: target?.name ?? "当前工作区",
+      targetDirectory: target?.directory,
       focused: filter === "all" ? null : target,
       spaces,
       selected,
@@ -556,16 +617,122 @@ function Choice<T extends string>({
   );
 }
 
+function useWorkspaceDraft(
+  agentId: string,
+  onCreated: OnWorkspaceCreated,
+  setCreating: React.Dispatch<React.SetStateAction<"workspace" | "space" | null>>,
+  live: boolean,
+) {
+  const create = useRpc(createWorkspace);
+  const focusAfterCreation = useRef(false);
+  const request = useRef<{ id: string; signature: string } | null>(null);
+  const draft = useFormDraft(agentId, blankWorkspace, async (values) => {
+    const title = values.title.trim();
+    const directory = values.directory.trim() || undefined;
+    const signature = JSON.stringify([agentId, title, directory]);
+    if (request.current?.signature !== signature) {
+      request.current = {
+        id: Date.now().toString(36) + "-" + Math.random().toString(36).slice(2),
+        signature,
+      };
+    }
+    const attempt = request.current;
+    const result = await create({ agentId, requestId: attempt.id, title, directory });
+    // A lost response keeps the key for retry. Confirmed success ends this
+    // intent even when the user has navigated away from the form.
+    if (request.current === attempt) request.current = null;
+    return result;
+  });
+  const toggle = useCallback(
+    () => setCreating((mode) => (mode === "workspace" ? null : "workspace")),
+    [setCreating],
+  );
+  const setTitle = useCallback((title: string) => draft.edit({ title }), [draft]);
+  const setDirectory = useCallback((directory: string) => draft.edit({ directory }), [draft]);
+  const submit = useCallback(() => {
+    if (!live || draft.pending || !draft.values.title.trim()) return;
+    focusAfterCreation.current = true;
+    draft.submit((created) => {
+      const focus = focusAfterCreation.current;
+      onCreated(created, focus);
+      if (focus) setCreating("space");
+    });
+  }, [live, draft, onCreated, setCreating]);
+  return {
+    ...draft,
+    live,
+    toggle,
+    submit,
+    setTitle,
+    setDirectory,
+    focusAfterCreation,
+  };
+}
+
+function WorkspaceForm({
+  styles,
+  draft,
+}: {
+  styles: Styles;
+  draft: ReturnType<typeof useWorkspaceDraft>;
+}) {
+  const disabled = !draft.live || draft.pending || !draft.values.title.trim();
+  return (
+    <View style={styles.card}>
+      <Text style={styles.title}>新建工作区</Text>
+      <Field
+        styles={styles}
+        label="工作区名称"
+        value={draft.values.title}
+        onChange={draft.setTitle}
+        maxLength={120}
+        disabled={draft.pending}
+      />
+      <Field
+        styles={styles}
+        label="项目目录（选填）"
+        value={draft.values.directory}
+        onChange={draft.setDirectory}
+        maxLength={4096}
+        disabled={draft.pending}
+      />
+      <Text style={styles.meta}>
+        留空会创建独立空目录。使用已有项目时，请填写主机上的绝对路径。
+      </Text>
+      {draft.error ? (
+        <Text accessibilityRole="alert" style={styles.error}>
+          {draft.error}
+        </Text>
+      ) : null}
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel="创建工作区"
+        disabled={disabled}
+        onPress={draft.submit}
+        style={disabled ? styles.primaryDisabled : styles.primary}
+      >
+        <Text style={styles.primaryText}>
+          {draft.pending ? "正在创建…" : "创建工作区并填写事项"}
+        </Text>
+      </Pressable>
+    </View>
+  );
+}
+
 function Spaces({
   styles,
   spaces,
   selectedId,
   creating,
+  workspace,
+  creatingWorkspace,
   canCreate,
   name,
   goal,
+  error,
   pending,
   targetLabel,
+  targetDirectory,
   showWorkspace,
   onSelect,
   onToggleCreate,
@@ -577,11 +744,15 @@ function Spaces({
   spaces: Placed<Space>[];
   selectedId: string | null;
   creating: boolean;
+  workspace?: ReturnType<typeof useWorkspaceDraft>;
+  creatingWorkspace: boolean;
   canCreate: boolean;
   name: string;
   goal: string;
+  error?: string;
   pending: boolean;
   targetLabel: string;
+  targetDirectory?: string | null;
   showWorkspace: boolean;
   onSelect: (id: string) => void;
   onToggleCreate: () => void;
@@ -591,21 +762,42 @@ function Spaces({
 }) {
   return (
     <View>
-      {canCreate ? (
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="新建事项"
-          onPress={onToggleCreate}
-          style={styles.secondary}
-        >
-          <Text style={styles.secondaryText}>{creating ? "收起" : "新事项"}</Text>
-        </Pressable>
-      ) : null}
+      <View style={styles.createActions}>
+        {canCreate ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="新建事项"
+            onPress={onToggleCreate}
+            style={styles.secondary}
+          >
+            <Text style={styles.secondaryText}>{creating ? "收起" : "新事项"}</Text>
+          </Pressable>
+        ) : null}
+        {workspace ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="新建工作区"
+            onPress={workspace.toggle}
+            style={styles.secondary}
+          >
+            <Text style={styles.secondaryText}>
+              {creatingWorkspace ? "收起工作区表单" : "新建工作区"}
+            </Text>
+          </Pressable>
+        ) : null}
+      </View>
+      {workspace && creatingWorkspace ? <WorkspaceForm styles={styles} draft={workspace} /> : null}
       {creating && canCreate ? (
         <View style={styles.card}>
           <Text style={styles.meta}>创建到 {targetLabel}</Text>
+          {targetDirectory ? (
+            <Text selectable style={styles.meta}>
+              {targetDirectory}
+            </Text>
+          ) : null}
           <Field styles={styles} label="名称" value={name} onChange={onName} />
           <Field styles={styles} label="目标" value={goal} onChange={onGoal} multiline />
+          {error ? <Text style={styles.error}>{error}</Text> : null}
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="创建事项"
@@ -895,12 +1087,16 @@ function Field({
   value,
   onChange,
   multiline,
+  disabled,
+  maxLength,
 }: {
   styles: Styles;
   label: string;
   value: string;
   onChange: (value: string) => void;
   multiline?: boolean;
+  disabled?: boolean;
+  maxLength?: number;
 }) {
   return (
     <View>
@@ -908,6 +1104,8 @@ function Field({
       <TextInput
         accessibilityLabel={label}
         value={value}
+        editable={!disabled}
+        maxLength={maxLength}
         multiline={multiline}
         onChangeText={onChange}
         placeholderTextColor={styles.placeholder.color}
@@ -928,10 +1126,20 @@ type Styles = ReturnType<typeof createStyles>;
 
 function createStyles(colors: Colors, compact: boolean) {
   const pad = compact ? 12 : 16;
+  const primary = {
+    alignSelf: "flex-start" as const,
+    marginTop: 4,
+    marginBottom: 8,
+    paddingVertical: 8,
+    paddingHorizontal: 12,
+    borderRadius: 8,
+    backgroundColor: colors.accent,
+  };
   return {
     screen: { flex: 1, backgroundColor: colors.surface0 },
     content: { padding: pad, paddingTop: 0 },
     workspaceBar: { flexGrow: 0, flexShrink: 0 },
+    createActions: { flexDirection: "row" as const, flexWrap: "wrap" as const, gap: 8 },
     tabs: { flexDirection: "row" as const, padding: pad, paddingBottom: 8 },
     tab: {
       marginRight: 8,
@@ -995,15 +1203,8 @@ function createStyles(colors: Colors, compact: boolean) {
       minHeight: 40,
     },
     placeholder: { color: colors.foregroundMuted },
-    primary: {
-      alignSelf: "flex-start" as const,
-      marginTop: 4,
-      marginBottom: 8,
-      paddingVertical: 8,
-      paddingHorizontal: 12,
-      borderRadius: 8,
-      backgroundColor: colors.accent,
-    },
+    primary,
+    primaryDisabled: { ...primary, opacity: 0.5 },
     primaryText: { color: colors.accentForeground, fontSize: 14 },
     secondary: {
       alignSelf: "flex-start" as const,

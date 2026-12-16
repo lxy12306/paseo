@@ -751,6 +751,20 @@ export async function installDaemonWebSocketGate(page: Page, options: { port?: n
         "No held server message to release",
       );
     },
+    closeHeldPluginSubscription(error?: string): void {
+      const key = serverMessageKey("plugin.rpc.event");
+      const held = heldServerMessages.find((message) => message.key === key);
+      if (!held?.text) throw new Error("Expected a held plugin subscription event");
+      const envelope = JSON.parse(held.text);
+      const event = envelope.message ?? envelope;
+      const subscriptionId = event.payload?.subscriptionId;
+      if (typeof subscriptionId !== "string") throw new Error("Missing plugin subscription ID");
+      event.type = "plugin.rpc.closed";
+      event.payload = { subscriptionId, error };
+      held.text = JSON.stringify(envelope);
+      held.frames = [held.text];
+      releaseFirstHeldMessage((message) => message === held, "Missing held plugin event");
+    },
     async waitForHeldAgentUpdate(agentId: string, status: string): Promise<void> {
       const key = agentUpdateKey(agentId, status);
       while (!heldServerMessages.some((message) => message.key === key)) {

@@ -1,8 +1,45 @@
+import { createHash } from "node:crypto";
+import { lstat, mkdir, rmdir } from "node:fs/promises";
+import { homedir } from "node:os";
+import path from "node:path";
 import type { PaseoApi, PaseoWorkspace, PaseoWorkspaceListResult } from "@getpaseo/client";
 import type { BunnyEvent, FleetView, FleetWorkspace } from "../shared/contracts.js";
 import type { Ledger } from "./ledger.js";
 
 type Location = Pick<FleetWorkspace, "name" | "directory">;
+
+// Ordinary projects must live outside daemon state. Paseo reserves its own
+// workspaces/ subtree for managed, projectless workspaces.
+export async function withWorkspaceFolder<T>(
+  key: string,
+  signal: AbortSignal | undefined,
+  submit: (directory: string) => Promise<T>,
+) {
+  signal?.throwIfAborted();
+  const defaultHome = path.join(homedir(), ".paseo");
+  const home = path.resolve(process.env.PASEO_HOME || defaultHome);
+  const root =
+    home === defaultHome ? path.join(homedir(), "Paseo", "Bunny") : home + "-bunny-workspaces";
+  // A key owns one folder even if a retry changes the title and is rejected.
+  const suffix = createHash("sha256").update(key).digest("hex").slice(0, 24);
+  const directory = path.join(root, "workspace-" + suffix);
+  const created = await mkdir(directory, { recursive: true, mode: 0o700 });
+  if (!(await lstat(directory)).isDirectory()) throw new Error("工作区目录不可用。");
+  // Never remove a reused directory or one whose submission may have succeeded.
+  const cancelled = signal?.aborted;
+  try {
+    signal?.throwIfAborted();
+    return await submit(directory);
+  } catch (error) {
+    if (
+      created &&
+      (cancelled || (error instanceof Error && error.message === "workspace_request_key_conflict"))
+    ) {
+      await rmdir(directory).catch(() => undefined);
+    }
+    throw error;
+  }
+}
 
 function describe(workspace: PaseoWorkspace): Location {
   return {

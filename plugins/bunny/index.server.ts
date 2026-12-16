@@ -12,6 +12,7 @@ import { BunnyService } from "./server/service.js";
 import {
   createAssignment,
   createSpace,
+  createWorkspace,
   enableBunny,
   isOpen,
   newSegment,
@@ -19,6 +20,7 @@ import {
   spaceStatus,
   updateSpace,
   watchBunny,
+  workspaceRequest,
   writeContext,
 } from "./shared/contracts.js";
 
@@ -66,6 +68,15 @@ export default function contribute(server: PluginServerContext) {
           openAssignments: workspace.assignments.filter(isOpen).length,
         })),
       );
+    },
+  });
+  const makeWorkspace = defineAgentTool({
+    name: "bunny_workspace_create",
+    description:
+      "Create a new Paseo workspace when the user asks for one. Generate a unique requestId for each new workspace and reuse it on retries with the same inputs. Omit directory for a fresh empty workspace, or pass an existing absolute directory on this host. Use the returned workspaceId with bunny_space_create to add a 事项 there.",
+    input: workspaceRequest,
+    async execute({ requestId, ...options }, { agent, paseo, signal }) {
+      return text(await service.createWorkspace(paseo, agent.id, options, requestId, signal));
     },
   });
   const listSpaces = defineAgentTool({
@@ -290,6 +301,7 @@ export default function contribute(server: PluginServerContext) {
 
   const chiefTools = [
     listWorkspaces,
+    makeWorkspace,
     listSpaces,
     getSpace,
     makeSpace,
@@ -343,6 +355,9 @@ export default function contribute(server: PluginServerContext) {
   );
   server.handle(enableBunny, ({ agentId, enabled }, { paseo }) =>
     service.enable(paseo, agentId, enabled),
+  );
+  server.handle(createWorkspace, ({ agentId, requestId, ...options }, { paseo }) =>
+    service.createWorkspace(paseo, agentId, options, requestId),
   );
   server.handle(createSpace, ({ workspaceId, ...input }, { paseo }) =>
     service.createSpace(paseo, workspaceId, input),

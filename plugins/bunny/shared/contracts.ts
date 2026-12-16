@@ -133,7 +133,7 @@ export function applyBunnyEvent(previous: FleetView | null, event: BunnyEvent): 
 
 export const watchBunny = defineSubscription({
   name: "bunny.watch",
-  input: z.object({}),
+  input: z.object({ attempt: z.number().int().nonnegative().optional() }),
   event: bunnyEvent,
 });
 export const enableBunny = defineRpc({
@@ -144,6 +144,27 @@ export const enableBunny = defineRpc({
     reloaded: z.boolean(),
     needsReopen: z.boolean().optional(),
   }),
+});
+const workspaceOptions = z.strictObject({
+  title: z.string().trim().min(1).max(120),
+  directory: z.string().trim().min(1).max(4096).optional(),
+});
+export const workspaceRequest = workspaceOptions.extend({
+  requestId: z.string().trim().min(1).max(128),
+});
+const createdWorkspace = z.object({
+  workspaceId,
+  name: z.string(),
+  directory: z.string().nullable(),
+});
+export type CreatedWorkspace = z.infer<typeof createdWorkspace>;
+export type WorkspaceOptions = z.infer<typeof workspaceOptions>;
+export const createWorkspace = defineRpc({
+  name: "bunny.workspace.create",
+  input: workspaceRequest.extend({
+    agentId: z.string().min(1),
+  }),
+  output: createdWorkspace,
 });
 export const createSpace = defineRpc({
   name: "bunny.space.create",

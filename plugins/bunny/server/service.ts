@@ -1,13 +1,16 @@
+import { isAbsolute } from "node:path";
 import type { PaseoAgent, PaseoAgentHandle, PaseoApi } from "@getpaseo/client";
 import type { PluginTurnOutcome } from "@getpaseo/plugin/server";
 import {
   isBunnyChild,
   type Assignment,
   type BunnyEvent,
+  type CreatedWorkspace,
   type FleetView,
   type Role,
+  type WorkspaceOptions,
 } from "../shared/contracts.js";
-import { fleet, watchFleet } from "./workspaces.js";
+import { fleet, watchFleet, withWorkspaceFolder } from "./workspaces.js";
 import { Ledger } from "./ledger.js";
 import { assignmentPrompt } from "./prompts.js";
 import { listModels, workerConfig } from "./worker.js";
@@ -66,6 +69,7 @@ async function appendResult(paseo: PaseoApi, task: Assignment) {
 export class BunnyService {
   private readonly resultWrites = new OrderedWrites();
   private readonly chiefChanges = new OrderedWrites();
+  private readonly workspaceCreates = new OrderedWrites();
   private readonly needsReopen = new Set<string>();
   private readonly recovering = new Set<string>();
   private readonly launching = new Set<string>();
@@ -187,6 +191,38 @@ export class BunnyService {
 
   async fleet(paseo: PaseoApi): Promise<FleetView> {
     return fleet(paseo, this.ledger);
+  }
+
+  async createWorkspace(
+    paseo: PaseoApi,
+    agentId: string,
+    { title, directory }: WorkspaceOptions,
+    requestId: string,
+    signal?: AbortSignal,
+  ): Promise<CreatedWorkspace> {
+    signal?.throwIfAborted();
+    await this.parent(paseo, agentId);
+    signal?.throwIfAborted();
+    if (directory && !isAbsolute(directory) && !directory.startsWith("~/"))
+      throw new Error("请填写主机上已有目录的绝对路径，或留空创建独立工作区。");
+    const idempotencyKey = `bunny:workspace:${agentId}:${requestId}`;
+    const submit = (folder: string) =>
+      paseo.workspaces.create({
+        title,
+        source: { kind: "directory", path: folder },
+        idempotencyKey,
+      });
+    // A cancelled allocation must finish cleanup before a retry can reuse it.
+    const workspace = directory
+      ? await submit(directory)
+      : await this.workspaceCreates.run(idempotencyKey, () =>
+          withWorkspaceFolder(idempotencyKey, signal, submit),
+        );
+    return {
+      workspaceId: workspace.id,
+      name: workspace.current()?.title || workspace.name || title,
+      directory: workspace.directory,
+    };
   }
 
   async workspaceDirectory(paseo: PaseoApi, workspaceId: string) {
