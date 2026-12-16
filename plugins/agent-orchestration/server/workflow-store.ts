@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { constants, lstatSync, renameSync } from "node:fs";
+import { constants, lstatSync, renameSync, unlinkSync } from "node:fs";
 import {
   link,
   lstat,
@@ -291,6 +291,96 @@ export class WorkflowStore {
       const bytes = await this.readBytes(await this.file(runId, name, false));
       return { contents: artifactText(bytes), revision: artifactRevision(bytes) };
     });
+  }
+
+  // A decision is visible to other plugin operations only after both the output
+  // and the completed step have been published. A crash before the run rename
+  // leaves the step waiting for a new decision, never an answer to replay.
+  async commitInput(input: {
+    owner: string;
+    run: Run;
+    output: string;
+    answer: string;
+    files: string[];
+    revisions?: Record<string, string>;
+    assertCurrent(): void;
+    onCommit(): void;
+  }) {
+    const { owner, run, output, answer, files, revisions, assertCurrent } = input;
+    const directory = this.directory(run.id);
+    return serialize(this.writes, this.sharedDirectory(run.id), async () => {
+      await this.recoverArtifactEdits(run.id);
+      const target = await this.file(run.id, output, true);
+      const previous = await statIfPresent(target);
+      if (previous && !previous.isFile())
+        throw new Error("Choose a regular output file: " + output);
+      const scratch = path.join(directory, "input-" + randomUUID());
+      await mkdir(scratch, { mode: 0o700 });
+      const result = path.join(scratch, "result");
+      const snapshot = path.join(scratch, "run.json");
+      const backup = path.join(scratch, "previous");
+      let preserveBackup = false;
+      try {
+        if (previous) await link(target, backup);
+        await writeFile(result, answer, { flag: "wx", mode: 0o600 });
+        await serialize(this.writes, directory, async () => {
+          await writeFile(snapshot, JSON.stringify({ owner, run }), { flag: "wx", mode: 0o600 });
+          const checkFiles = await this.checkReviewFiles(run.id, files, revisions);
+          const current = await statIfPresent(target);
+          if (current?.ino !== previous?.ino || current?.dev !== previous?.dev)
+            throw new Error("The output file changed. Try again.");
+          checkFiles();
+          assertCurrent();
+          // Keep the two renames and any rollback in one event-loop turn.
+          renameSync(result, target);
+          try {
+            renameSync(snapshot, path.join(directory, "run.json"));
+          } catch (error) {
+            preserveBackup = Boolean(previous);
+            if (previous) renameSync(backup, target);
+            else unlinkSync(target);
+            preserveBackup = false;
+            throw error;
+          }
+          input.onCommit();
+        });
+      } finally {
+        if (!preserveBackup)
+          await rm(scratch, { recursive: true, force: true }).catch((error: unknown) => {
+            console.error("Could not remove workflow input staging files", error);
+          });
+      }
+    });
+  }
+
+  private async checkReviewFiles(
+    runId: string,
+    names: string[],
+    revisions?: Record<string, string>,
+  ) {
+    const checks: Array<() => void> = [];
+    for (const name of new Set(names)) {
+      const file = await this.file(runId, name, false);
+      const changed = () =>
+        new Error(name + " changed. Refresh the review files before approving.");
+      const before = await lstat(file, { bigint: true });
+      if (artifactRevision(await this.readBytes(file)) !== revisions?.[name]) throw changed();
+      // A local editor can write directly, outside the plugin's shared-directory queue.
+      checks.push(() => {
+        const now = lstatSync(file, { bigint: true });
+        if (
+          before.dev !== now.dev ||
+          before.ino !== now.ino ||
+          before.ctimeNs !== now.ctimeNs ||
+          before.mtimeNs !== now.mtimeNs ||
+          before.size !== now.size
+        )
+          throw changed();
+      });
+    }
+    return () => {
+      for (const check of checks) check();
+    };
   }
 
   async write(runId: string, name: string, contents: string, expectedRevision?: string | null) {

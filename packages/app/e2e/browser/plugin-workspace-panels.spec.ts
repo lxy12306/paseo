@@ -894,12 +894,15 @@ test.describe("plugin workspace panels and Command Center", () => {
       const sharedDirectoryStep = page.getByTestId("workflow-step-shared-directory");
       const answerStep = page.getByTestId("workflow-step-prompt");
       const completed = page.getByRole("button", { name: /^Completed steps/ });
-      await expect(answerStep.getByLabel("Workflow answer")).toBeVisible();
+      const review = page.getByRole("button", { name: "Review · Confirm code" });
+      await expect(review).toBeVisible();
       await expect(completed).toHaveAccessibleName("Completed steps (1)");
       await expect(completed).toHaveAttribute("aria-expanded", "false");
       await expect(sharedDirectoryStep).toHaveCount(0);
-      await answerStep.getByLabel("Workflow answer").fill("fixture answer");
-      await answerStep.getByRole("button", { name: "Submit answer" }).click();
+      await review.click();
+      await page.getByLabel("Workflow answer").fill("fixture answer");
+      await page.getByRole("button", { name: "Submit answer" }).click();
+      await page.getByRole("button", { name: "Back to workflow" }).click();
       await expect(completed).toHaveAccessibleName("Completed steps (3)");
       await expect(answerStep).toHaveCount(0);
       await completed.click();
@@ -908,6 +911,10 @@ test.describe("plugin workspace panels and Command Center", () => {
       await expect(details).toHaveAttribute("aria-expanded", "false");
       await details.click();
       await expect(answerStep.getByText("fixture answer", { exact: true })).toBeVisible();
+      await answerStep.getByRole("button", { name: "View response" }).click();
+      await expect(page.getByTestId("workflow-review").getByText("fixture answer")).toBeVisible();
+      await expect(page.getByLabel("Workflow answer")).toHaveCount(0);
+      await page.getByRole("button", { name: "Back to workflow" }).click();
       await completed.click();
       await expect(answerStep).toHaveCount(0);
       await capture(page, testInfo, "workflow-compact");
@@ -915,6 +922,327 @@ test.describe("plugin workspace panels and Command Center", () => {
       await runCommand(page, "Open workflow");
       await page.getByRole("button", { name: "Recent workflows" }).click();
       await expect(page.getByRole("button", { name: "input.py", exact: true })).toBeEnabled();
+    });
+  });
+
+  test("creates an approval on the canvas and rejects without filling required fields", async ({
+    page,
+  }) => {
+    test.setTimeout(45_000);
+    await withOrchestrationPanel(page, async ({ client, agentId }) => {
+      await runCommand(page, "Open orchestration");
+      const button = (name: string) => page.getByRole("button", { name, exact: true });
+      await button("New workflow").click();
+      await button("Approval").click();
+      await page.getByLabel("Name", { exact: true }).fill("Approve rollout");
+      await page.getByLabel("Question", { exact: true }).fill("Publish the update?");
+      await button("Add field").click();
+      await page.getByLabel("Field label").fill("Region");
+      await page.getByLabel("Result key").fill("region");
+      await button("Single choice").click();
+      await page.getByLabel("Choices, one per line").fill("East\nWest\n");
+      await button("Apply changes").click();
+      await button("Approve and run").click();
+      await page
+        .getByTestId("workflow-canvas")
+        .getByRole("button", { name: /Approve rollout, Waiting/ })
+        .click();
+      await expect(button("East")).toBeVisible();
+      await expect(button("Confirm")).toBeDisabled();
+      await button("Reject").click();
+      await expect(page.getByText("Rejected", { exact: true })).toBeVisible();
+      const check = async () =>
+        inspect.output.parse(
+          await client.invokePluginRpc("agent-orchestration", inspect.name, { agentId }),
+        ).run;
+      await expect.poll(check).toMatchObject({ status: "canceled" });
+    });
+  });
+
+  test("reviews parallel approvals in separate tabs with inline files and typed decisions", async ({
+    page,
+  }, testInfo) => {
+    test.setTimeout(60_000);
+    await withOrchestrationPanel(page, async ({ repoPath, client, agentId }) => {
+      const inspectRun = async () =>
+        inspect.output.parse(
+          await client.invokePluginRpc("agent-orchestration", inspect.name, { agentId }),
+        ).run!;
+      await writeFile(
+        path.join(repoPath, "release.py"),
+        workflowSource({
+          version: 1,
+          nodes: [
+            {
+              kind: "parallel",
+              id: "reviews",
+              label: "Release checks",
+              branches: [
+                [
+                  {
+                    kind: "approval",
+                    id: "scope",
+                    label: "Release scope",
+                    question: "Which audience should receive the update?",
+                    inputs: ["release.md"],
+                    output: "scope.json",
+                    fields: [
+                      {
+                        key: "audience",
+                        label: "Audience",
+                        type: "choice",
+                        options: ["Pilot team", "Everyone"],
+                      },
+                      { key: "days", label: "Trial days", type: "number" },
+                      { key: "notify", label: "Notify the team", type: "boolean" },
+                    ],
+                  },
+                ],
+                [
+                  {
+                    kind: "approval",
+                    id: "copy",
+                    label: "Release notes",
+                    question: "Are these notes ready to publish?",
+                    inputs: ["release.md"],
+                    output: "copy.json",
+                    onReject: "continue",
+                    fields: [{ key: "owner", label: "Owner", type: "text" }],
+                  },
+                ],
+              ],
+            },
+          ],
+        }),
+      );
+      await submitMessage(page, "/run-workflow release.py");
+      await page.getByRole("button", { name: "Approve and run" }).click();
+      const pending = page.getByTestId("workflow-pending-reviews");
+      const scope = pending.getByRole("button", { name: "Review · Release scope" });
+      await expect(scope).toBeVisible();
+      const run = await inspectRun();
+      const file = path.join(run.sharedDirectory!, "release.md");
+      const notes =
+        "# Workspace update\n\nThe new review page is ready for a trial.\n\n- All changes are reversible\n- Feedback will be collected after the trial";
+      await writeFile(file, notes);
+      await scope.click();
+      const review = page.getByTestId("workflow-review").filter({ visible: true });
+      const confirm = review.getByRole("button", { name: "Confirm", exact: true });
+      await expect(review.getByRole("heading", { name: "Workspace update" })).toBeVisible();
+      await expect(confirm).toBeDisabled();
+      await review.getByRole("button", { name: "Pilot team" }).click();
+      await review.getByLabel("Trial days").fill("9007199254740993");
+      await review.getByRole("button", { name: "No", exact: true }).click();
+      await expect(confirm).toBeDisabled();
+      await review.getByLabel("Trial days").fill("7");
+      await expect(confirm).toBeEnabled();
+      const back = review.getByRole("button", { name: "Back to workflow" });
+      await back.click();
+      await pending.getByRole("button", { name: "Review · Release notes" }).click();
+      await review.getByLabel("Comment (optional)").fill("Include rollback steps.");
+      const tabs = page.getByTestId(/^workspace-tab-plugin_key_workspace_.*_workflow-review_/);
+      await expect(tabs).toHaveCount(2);
+      await back.click();
+      await scope.click();
+      await expect(tabs).toHaveCount(2);
+      await expect(review.getByLabel("Trial days")).toHaveValue("7");
+      await capture(page, testInfo, "approval-wide");
+      await writeFile(file, notes + "\n- Updated release date");
+      await confirm.click();
+      await expect(review.getByRole("alert")).toContainText("changed");
+      await review.getByRole("button", { name: "Refresh files" }).click();
+      await expect(review.getByText("Updated release date")).toBeVisible();
+      const output = path.join(run.sharedDirectory!, "scope.json");
+      await mkdir(output);
+      await confirm.click();
+      await expect(review.getByRole("alert")).toContainText("regular output file");
+      await expect(review.getByLabel("Trial days")).toHaveValue("7");
+      await rm(output, { recursive: true });
+      await confirm.click();
+      await expect(review.getByText("Approved", { exact: true })).toBeVisible();
+      await tabs.filter({ hasText: "Release notes" }).click();
+      await expect(review.getByLabel("Comment (optional)")).toHaveValue("Include rollback steps.");
+      await page.setViewportSize(COMPACT_VIEWPORT);
+      await capture(page, testInfo, "approval-compact");
+      await expect(confirm).toBeDisabled();
+      await review.getByRole("button", { name: "Reject", exact: true }).click();
+      await expect(review.getByText("Rejected", { exact: true })).toBeVisible();
+      await expect.poll(inspectRun).toMatchObject({ status: "done" });
+      expect(
+        JSON.parse(await readFile(path.join(run.sharedDirectory!, "scope.json"), "utf8")),
+      ).toEqual({
+        approved: true,
+        values: { audience: "Pilot team", days: 7, notify: false },
+      });
+      expect(
+        JSON.parse(await readFile(path.join(run.sharedDirectory!, "copy.json"), "utf8")),
+      ).toEqual({
+        approved: false,
+        values: {},
+        comment: "Include rollback steps.",
+      });
+    });
+  });
+
+  test("clears stale review errors after a sibling stops the workflow", async ({ page }) => {
+    test.setTimeout(60_000);
+    const fields = Array.from({ length: 5 }, (_, index) => ({
+      key: "text" + index,
+      label: "Notes " + index,
+      type: "text" as const,
+    }));
+    const textErrors: string[] = [];
+    page.on("console", (message) => {
+      if (message.type() === "error" && message.text().includes("Unexpected text node"))
+        textErrors.push(message.text());
+    });
+    await withOrchestrationPanel(page, async ({ repoPath, client, agentId }) => {
+      await writeFile(
+        path.join(repoPath, "stop-reviews.py"),
+        workflowSource({
+          version: 1,
+          nodes: [
+            {
+              kind: "parallel",
+              id: "reviews",
+              label: "Review",
+              branches: [
+                [
+                  {
+                    kind: "approval",
+                    id: "report",
+                    label: "Check report",
+                    question: "Ready?",
+                    inputs: ["report.txt"],
+                    output: "answer.json",
+                  },
+                ],
+                [
+                  {
+                    kind: "approval",
+                    id: "stop",
+                    label: "Check scope",
+                    question: "Proceed?",
+                    output: "scope.json",
+                    fields,
+                  },
+                ],
+              ],
+            },
+          ],
+        }),
+      );
+      const button = (name: string) => page.getByRole("button", { name, exact: true });
+      await submitMessage(page, "/run-workflow stop-reviews.py");
+      await button("Approve and run").click();
+      await button("Review · Check scope").click();
+      const review = page.getByTestId("workflow-review").filter({ visible: true });
+      await expect(review.getByText("There are no shared files yet.")).toBeVisible();
+      const { run } = inspect.output.parse(
+        await client.invokePluginRpc("agent-orchestration", inspect.name, { agentId }),
+      );
+      const file = path.join(run!.sharedDirectory!, "report.txt");
+      await writeFile(file, "First version");
+      await button("Refresh files").click();
+      await expect(review.getByText("First version")).toBeVisible();
+      for (let index = 0; index < 5; index++)
+        await review.getByLabel("Notes " + index).fill("x".repeat(20_000));
+      await expect(review.getByRole("alert")).toContainText("too long");
+      await expect(button("Confirm")).toBeDisabled();
+      await button("Back to workflow").click();
+      await button("Review · Check report").click();
+      await expect(review.getByText("First version")).toBeVisible();
+      await writeFile(file, "Second version");
+      await button("Confirm").click();
+      await expect(review.getByRole("alert")).toContainText("changed");
+      const tabs = page.getByTestId(/^workspace-tab-plugin_key_workspace_.*_workflow-review_/);
+      await tabs.filter({ hasText: "Check scope" }).click();
+      await button("Reject").click();
+      await expect(review.getByText("Rejected", { exact: true })).toBeVisible();
+      await tabs.filter({ hasText: "Check report" }).click();
+      await expect(
+        review.getByText("This step is no longer waiting for input.").first(),
+      ).toBeVisible();
+      await expect(review.getByRole("alert")).toHaveCount(0);
+      await expect(review.getByRole("button", { name: "Confirm", exact: true })).toHaveCount(0);
+      expect(textErrors).toEqual([]);
+    });
+  });
+
+  test("reviews a legacy gate with fresh files, preserves JSON and accepts an empty text answer", async ({
+    page,
+  }) => {
+    test.setTimeout(60_000);
+    await withOrchestrationPanel(page, async ({ repoPath, client, agentId }) => {
+      const inspectRun = async () =>
+        inspect.output.parse(
+          await client.invokePluginRpc("agent-orchestration", inspect.name, { agentId }),
+        ).run!;
+      await writeFile(
+        path.join(repoPath, "legacy.py"),
+        workflowSource({
+          version: 1,
+          nodes: [
+            {
+              kind: "user-input",
+              id: "gate",
+              label: "Legacy decision",
+              question: "Continue?",
+              inputs: ["batch.json"],
+              output: "result.txt",
+            },
+            {
+              kind: "condition",
+              id: "next",
+              label: "Route",
+              condition: { file: "result.txt", equals: "yes" },
+              whenTrue: [
+                {
+                  kind: "user-input",
+                  id: "blank",
+                  label: "Leave blank",
+                  question: "Comment?",
+                  output: "comment.txt",
+                },
+              ],
+              otherwise: [],
+            },
+          ],
+        }),
+      );
+      await submitMessage(page, "/run-workflow legacy.py");
+      const button = (name: string) => page.getByRole("button", { name, exact: true });
+      await button("Approve and run").click();
+      await button("Review · Legacy decision").click();
+      const review = page.getByTestId("workflow-review").filter({ visible: true });
+      const confirm = review.getByRole("button", { name: "Confirm", exact: true });
+      await expect(confirm).toBeDisabled();
+      await button("Write a custom answer").click();
+      await review.getByLabel("Workflow answer").fill("custom draft");
+      await button("Use decision buttons").click();
+      await page.reload();
+      await expect(confirm).toBeVisible();
+      await button("Write a custom answer").click();
+      await expect(review.getByLabel("Workflow answer")).toHaveValue("custom draft");
+      await button("Use decision buttons").click();
+      const root = (await inspectRun()).sharedDirectory!;
+      const file = path.join(root, "batch.json");
+      const raw = '{"id":9007199254740993,"id":2}';
+      await writeFile(file, raw);
+      await button("Refresh files").click();
+      await expect(review.getByText(raw, { exact: true })).toBeVisible();
+      await writeFile(file, '{"id":3}');
+      await confirm.click();
+      await expect(review.getByRole("alert")).toContainText("changed");
+      await button("Refresh files").click();
+      await expect(review.getByText('{"id":3}', { exact: true })).toBeVisible();
+      await confirm.click();
+      await button("Back to workflow").click();
+      await button("Review · Leave blank").click();
+      await button("Submit answer").click();
+      await expect.poll(inspectRun).toMatchObject({ status: "done" });
+      expect(await readFile(path.join(root, "result.txt"), "utf8")).toBe("yes");
+      expect(await readFile(path.join(root, "comment.txt"), "utf8")).toBe("");
     });
   });
 
@@ -956,7 +1284,7 @@ test.describe("plugin workspace panels and Command Center", () => {
         name: "Delete shared directory",
         exact: true,
       });
-      const answer = page.getByRole("button", { name: "Submit answer", exact: true });
+      const answer = page.getByRole("button", { name: "Review · Confirm", exact: true });
       const inspectRun = async () =>
         inspect.output.parse(await client.invokePluginRpc(plugin, inspect.name, { agentId })).run!;
       await expect(answer).toBeVisible();
@@ -1057,8 +1385,10 @@ test.describe("plugin workspace panels and Command Center", () => {
       }
       await viewer.getByRole("button", { name: "Close artifact" }).click();
 
-      await page.getByLabel("Workflow answer").fill("yes");
       await answer.click();
+      await page.getByLabel("Workflow answer").fill("yes");
+      await page.getByRole("button", { name: "Submit answer" }).click();
+      await page.getByRole("button", { name: "Back to workflow" }).click();
       await expect(deleteButton).toBeVisible();
       await file.click();
       await orchestrationTab.click();
@@ -1079,7 +1409,10 @@ test.describe("plugin workspace panels and Command Center", () => {
       expect((await viewer.boundingBox())!.y).toBeGreaterThan(0);
       await capture(page, testInfo, "shared-artifact-compact");
       await viewer.getByRole("button", { name: "Close artifact" }).click();
-
+      // The previous tab on compact layouts can be the submitted review.
+      const back = page.getByRole("button", { name: "Back to workflow" });
+      await expect(deleteButton.or(back)).toBeVisible();
+      if (await back.isVisible()) await back.click();
       await deleteButton.click();
       const confirm = page.getByRole("button", { name: "Delete directory", exact: true });
       await expect(confirm).toBeVisible();
@@ -1140,6 +1473,9 @@ test.describe("plugin workspace panels and Command Center", () => {
       await page.getByRole("button", { name: "Approve and run" }).click();
       const answer = page.getByLabel("Workflow answer");
       const submit = page.getByRole("button", { name: "Submit answer" });
+      const review = page.getByRole("button", { name: "Review · Ask for an answer" });
+      const back = page.getByRole("button", { name: "Back to workflow" });
+      await review.click();
       await expect(answer).toBeVisible();
       const first = await inspectRun();
       const rerun = page.getByRole("button", { name: "Run from start", exact: true });
@@ -1150,6 +1486,7 @@ test.describe("plugin workspace panels and Command Center", () => {
 
       await answer.fill("first answer");
       await submit.click();
+      await back.click();
       await expect(rerun).toBeEnabled();
       await writeFile(file, "log('changed on disk')");
       gate.holdNextClientRequest("plugin.rpc.invoke.request");
@@ -1162,6 +1499,7 @@ test.describe("plugin workspace panels and Command Center", () => {
         gate.releaseHeldClientRequest();
       }
 
+      await review.click();
       await expect(answer).toHaveValue("");
       const second = await inspectRun();
       expect(second.id).not.toBe(first.id);
@@ -1177,6 +1515,7 @@ test.describe("plugin workspace panels and Command Center", () => {
       await expect(lstat(nextAnswer)).rejects.toMatchObject({ code: "ENOENT" });
       await answer.fill("second answer");
       await submit.click();
+      await back.click();
       await expect(rerun).toBeEnabled();
       expect(await readFile(nextAnswer, "utf8")).toBe("second answer");
       expect(await readFile(previousAnswer, "utf8")).toBe("first answer");

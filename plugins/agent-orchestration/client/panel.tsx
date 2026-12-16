@@ -4,12 +4,12 @@ import {
   useRpc,
   useSubscription,
   useTabState,
+  useTranslation,
   useWorkspaceLayout,
   type PluginAgentPanelProps,
 } from "@getpaseo/plugin/client";
 import { ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import {
-  answerInput,
   approve,
   cancel,
   canRerunWorkflow,
@@ -29,6 +29,7 @@ import {
 import { workflowSource, type ExecutionNode } from "../shared/workflow-definition.js";
 import { stepStatus, WorkflowCanvas } from "./workflow-canvas.js";
 import { WorkflowEditor } from "./workflow-editor.js";
+import { REVIEW_PANEL, reviewMessages, reviewTitle } from "./workflow-review.js";
 import { WorkflowLibrary } from "./workflow-library.js";
 import { BoardGraph } from "./board-graph.js";
 import {
@@ -173,6 +174,25 @@ function RunPanel({
   const create = useRpc(launch);
   const [error, setError] = useState("");
   const [creating, setCreating] = useState(false);
+  const openReview = useCallback(
+    (step: ExecutionNode) => {
+      if (!run) return;
+      setError("");
+      try {
+        workspaceLayout.open({
+          panelId: REVIEW_PANEL,
+          params: {
+            agentId: run.coordinator ?? agentId,
+            runId: run.id,
+            node: step.key,
+          },
+        });
+      } catch (cause) {
+        setError(cause instanceof Error ? cause.message : String(cause));
+      }
+    },
+    [workspaceLayout, run, agentId],
+  );
   const openArtifact = useCallback(
     ({ agentId: owner, runId: artifactRunId, path }: ArtifactSelection) => {
       setError("");
@@ -250,6 +270,7 @@ function RunPanel({
           />
         </View>
       )}
+      <PendingReviews run={run} openReview={openReview} styles={styles} />
       {run ? (
         <RunDetails
           key={run.id}
@@ -261,6 +282,7 @@ function RunPanel({
           navigation={navigation}
           markModified={markWorkflowModified}
           openArtifact={openArtifact}
+          openReview={openReview}
         />
       ) : (
         <Text style={styles.muted}>
@@ -280,6 +302,7 @@ interface RunDetailsProps {
   navigation: Navigation;
   markModified: PluginAgentPanelProps["tab"]["setModified"];
   openArtifact(selection: ArtifactSelection): void;
+  openReview(step: ExecutionNode): void;
 }
 function getStopLabel(run: Run) {
   if (
@@ -304,6 +327,7 @@ function RunDetails({
   navigation,
   markModified,
   openArtifact,
+  openReview,
 }: RunDetailsProps) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -462,6 +486,7 @@ function RunDetails({
         disabled={disabled}
         colors={colors}
         openArtifact={openArtifact}
+        openReview={openReview}
       />
     </>
   );
@@ -643,6 +668,7 @@ function RunOutput({
   disabled,
   colors,
   openArtifact,
+  openReview,
 }: {
   run: Run;
   agentId: string;
@@ -652,6 +678,7 @@ function RunOutput({
   disabled: boolean;
   colors: RunDetailsProps["colors"];
   openArtifact(selection: ArtifactSelection): void;
+  openReview(step: ExecutionNode): void;
 }) {
   return (
     <>
@@ -661,9 +688,11 @@ function RunOutput({
           colors={colors}
           execution={run.execution}
           runStatus={run.status}
+          openReview={openReview}
         />
       )}
       <WorkflowSteps
+        openReview={openReview}
         run={run}
         agentId={agentId}
         styles={styles}
@@ -688,12 +717,13 @@ function RunOutput({
 }
 
 function WorkflowSteps({
+  openReview,
   run,
   agentId,
   styles,
   openAgent,
   disabled,
-}: Pick<RunDetailsProps, "run" | "agentId" | "styles"> & {
+}: Pick<RunDetailsProps, "run" | "agentId" | "styles" | "openReview"> & {
   openAgent: ActionProps["onPress"];
   disabled: boolean;
 }) {
@@ -716,9 +746,9 @@ function WorkflowSteps({
   const renderStep = (node: ExecutionNode) => (
     <WorkflowExecution
       key={node.key}
+      openReview={openReview}
       node={node}
       run={run}
-      agentId={agentId}
       styles={styles}
       openAgent={openAgent}
       retryAction={retryStep?.key === node.key ? retryAction : undefined}
@@ -771,43 +801,102 @@ function Disclosure({
   );
 }
 
+function PendingReviews({
+  run,
+  openReview,
+  styles,
+}: {
+  run: Run | null;
+  openReview(step: ExecutionNode): void;
+  styles: Styles;
+}) {
+  const { t } = useTranslation(reviewMessages);
+  const pending =
+    run?.status === "running"
+      ? (run.execution?.filter(
+          (step) =>
+            (step.kind === "approval" || step.kind === "user-input") &&
+            step.status === "waiting" &&
+            step.answer === undefined,
+        ) ?? [])
+      : [];
+  if (!pending.length) return null;
+  return (
+    <View style={styles.card} testID="workflow-pending-reviews">
+      <Text style={styles.section}>
+        {t("pending")} · {pending.length}
+      </Text>
+      {pending.map((step) => (
+        <PendingReview
+          key={step.key}
+          step={step}
+          title={reviewTitle(step, run?.execution)}
+          open={openReview}
+          styles={styles}
+        />
+      ))}
+    </View>
+  );
+}
+
+function PendingReview({
+  title,
+  step,
+  open,
+  styles,
+}: {
+  title: string;
+  step: ExecutionNode;
+  open(step: ExecutionNode): void;
+  styles: Styles;
+}) {
+  const { t } = useTranslation(reviewMessages);
+  const show = useCallback(() => open(step), [open, step]);
+  return (
+    <View style={styles.row}>
+      <Action label={t("review") + " · " + title} styles={styles} primary onPress={show} />
+      <Text numberOfLines={2} style={styles.muted}>
+        {step.question}
+      </Text>
+    </View>
+  );
+}
+
 function WorkflowExecution({
+  openReview,
   node,
   run,
-  agentId,
   openAgent,
   styles,
   retryAction,
 }: {
+  openReview(step: ExecutionNode): void;
   node: ExecutionNode;
   run: Run;
-  agentId: string;
   openAgent: ActionProps["onPress"];
   styles: Styles;
   retryAction?: ReactNode;
 }) {
-  const submit = useRpc(answerInput);
-  const [value, setValue] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const answer = useCallback(() => {
-    setBusy(true);
-    setError("");
-    void submit({ agentId, runId: run.id, node: node.key, answer: value })
-      .catch((failure: unknown) =>
-        setError(failure instanceof Error ? failure.message : String(failure)),
-      )
-      .finally(() => setBusy(false));
-  }, [submit, agentId, run.id, node.key, value]);
+  const { t } = useTranslation(reviewMessages);
+  const showReceipt = useCallback(() => openReview(node), [openReview, node]);
   const member = run.members.find((item) => item.agentId === node.agentId);
-  const hasDetails = [member, node.question, node.answer, node.result, error].some(
+  const hasDetails = [member, node.question, node.answer, node.result].some(
     (detail) => detail !== undefined && detail !== "",
   );
   return (
     <View style={styles.card} testID={"workflow-step-" + node.key}>
       <View style={styles.row}>
-        <Text style={styles.section}>{node.label}</Text>
-        <Text style={styles.muted}>{stepStatus(node.status, run.status)}</Text>
+        <Text style={styles.section}>{reviewTitle(node, run.execution)}</Text>
+        {node.status === "done" &&
+          node.answer !== undefined &&
+          (node.kind === "approval" || node.kind === "user-input") && (
+            <Action label={t("receipt")} styles={styles} onPress={showReceipt} />
+          )}
+        <Text style={styles.muted}>
+          {node.kind === "approval" && node.decision !== undefined
+            ? t(node.decision ? "approved" : "rejected")
+            : stepStatus(node.status, run.status)}
+        </Text>
         {node.attempt && node.attempt > 1 ? (
           <Text style={styles.muted}>Attempt {node.attempt}</Text>
         ) : null}
@@ -836,26 +925,6 @@ function WorkflowExecution({
             </Text>
           )}
           {node.question && <Text style={styles.text}>{node.question}</Text>}
-          {run.status === "running" && node.status === "waiting" && node.answer === undefined && (
-            <>
-              <TextInput
-                accessibilityLabel="Workflow answer"
-                value={value}
-                onChangeText={setValue}
-                multiline
-                style={styles.input}
-              />
-              <View style={styles.row}>
-                <Action
-                  label="Submit answer"
-                  onPress={answer}
-                  styles={styles}
-                  primary
-                  disabled={busy}
-                />
-              </View>
-            </>
-          )}
           {node.answer !== undefined && (
             <Text selectable style={styles.code}>
               {node.answer}
@@ -864,11 +933,6 @@ function WorkflowExecution({
           {node.result !== undefined && (
             <Text selectable style={styles.code}>
               {typeof node.result === "string" ? node.result : JSON.stringify(node.result)}
-            </Text>
-          )}
-          {Boolean(error) && (
-            <Text accessibilityRole="alert" style={styles.danger}>
-              {error}
             </Text>
           )}
         </Disclosure>

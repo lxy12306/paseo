@@ -12,6 +12,32 @@ const id = z
   .max(80)
   .regex(/^[a-zA-Z0-9_-]+$/);
 const fields = z.object({ id, label: z.string().trim().min(1).max(120) });
+const approvalField = z
+  .strictObject({
+    key: id.refine((key) => !["__proto__", "constructor", "prototype"].includes(key)),
+    label: fields.shape.label,
+    type: z.enum(["text", "number", "choice", "boolean"]),
+    required: z.boolean().optional(),
+    options: z.array(z.string().trim().min(1).max(240)).min(2).max(50).optional(),
+  })
+  .refine(
+    (field) =>
+      field.type === "choice"
+        ? field.options && new Set(field.options).size === field.options.length
+        : !field.options,
+    "Only choice fields take options. Provide at least two distinct choices.",
+  );
+export type ApprovalField = z.infer<typeof approvalField>;
+const question = z.string().trim().min(1).max(6000);
+const reviewFiles = z
+  .array(
+    artifactPath.refine(
+      (name) => name !== "__proto__",
+      "Rename the review file __proto__ before using it.",
+    ),
+  )
+  .max(20)
+  .optional();
 const condition = z.strictObject({
   file: artifactPath,
   key: z.string().optional(),
@@ -40,7 +66,18 @@ const action = z.discriminatedUnion("kind", [
   fields
     .extend({
       kind: z.literal("user-input"),
-      question: z.string().trim().min(1).max(6000),
+      question,
+      inputs: reviewFiles,
+      output: artifactPath,
+    })
+    .strict(),
+  fields
+    .extend({
+      kind: z.literal("approval"),
+      question,
+      inputs: reviewFiles,
+      fields: z.array(approvalField).max(30).optional(),
+      onReject: z.enum(["stop", "continue"]).optional(),
       output: artifactPath,
     })
     .strict(),
@@ -111,6 +148,78 @@ export function childLists(node: WorkflowNode): WorkflowNode[][] {
   }
 }
 
+export function findWorkflowNode(nodes: WorkflowNode[], nodeId: string): WorkflowNode | undefined {
+  for (const node of nodes) {
+    if (node.id === nodeId) return node;
+    for (const children of childLists(node)) {
+      const found = findWorkflowNode(children, nodeId);
+      if (found) return found;
+    }
+  }
+}
+
+function overlaps(left: string, right: string) {
+  const a = left.toLowerCase();
+  const b = right.toLowerCase();
+  return a === b || a.startsWith(b + "/") || b.startsWith(a + "/");
+}
+
+interface BranchFile {
+  path: string;
+  review: boolean;
+  writes: boolean;
+}
+
+function branchFiles(nodes: WorkflowNode[]): BranchFile[] {
+  return nodes.flatMap((node): BranchFile[] => {
+    if (node.kind === "approval" || node.kind === "user-input")
+      return [
+        {
+          path: node.output,
+          review: node.kind === "approval" || Boolean(node.inputs?.length),
+          writes: true,
+        },
+        ...(node.inputs ?? []).map((path) => ({ path, review: true, writes: false })),
+      ];
+    if (node.kind === "agent-turn")
+      return (node.outputs ?? []).map((path) => ({ path, review: false, writes: true }));
+    return childLists(node).flatMap(branchFiles);
+  });
+}
+
+function parallelConflict(branches: WorkflowNode[][]) {
+  const previous: BranchFile[] = [];
+  for (const branch of branches) {
+    const files = branchFiles(branch);
+    for (const file of files) {
+      if (
+        previous.some(
+          (other) =>
+            (file.review || other.review) &&
+            (file.writes || other.writes) &&
+            overlaps(file.path, other.path),
+        )
+      )
+        return file.path;
+    }
+    previous.push(...files);
+  }
+}
+
+function reviewConflict(node: WorkflowNode) {
+  if (node.kind === "parallel") {
+    const path = parallelConflict(node.branches);
+    if (path) return node.label + " has conflicting parallel review paths: " + path;
+  }
+  if (node.kind !== "approval" && node.kind !== "user-input") return;
+  if (node.inputs?.some((input) => overlaps(input, node.output)))
+    return node.label + " would overwrite a review file.";
+  if (node.kind === "approval") {
+    const keys = (node.fields ?? []).map((field) => field.key);
+    if (new Set(keys).size !== keys.length) return node.label + " has duplicate field keys.";
+  }
+}
+
 export const workflowDefinition = z
   .strictObject({ version: z.literal(1), nodes: z.array(nodeSchema) })
   .superRefine(({ nodes }, context) => {
@@ -124,6 +233,8 @@ export const workflowDefinition = z
         context.addIssue({ code: "custom", message: "Duplicate or reserved node ID: " + node.id });
       }
       visited.add(node.id);
+      const conflict = reviewConflict(node);
+      if (conflict) context.addIssue({ code: "custom", message: conflict });
       if (node.kind === "create-agent") {
         agents.add(node.id);
         if (node.provider && node.profile)

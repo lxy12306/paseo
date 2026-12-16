@@ -4,7 +4,12 @@ import { isDeepStrictEqual } from "node:util";
 import type { PaseoAgent, PaseoAgentHandle } from "@getpaseo/client";
 import type { Member } from "../shared/contracts.js";
 import { z } from "zod";
-import type { ExecutionNode, WorkflowNode } from "../shared/workflow-definition.js";
+import {
+  findWorkflowNode,
+  type ExecutionNode,
+  type WorkflowNode,
+} from "../shared/workflow-definition.js";
+import { legacyDecision, parseDecision, type InputNode } from "../shared/approval.js";
 import {
   canonicalWorkspace,
   errorText,
@@ -21,11 +26,16 @@ type AgentTurn = Extract<WorkflowNode, { kind: "agent-turn" }>;
 type Condition = Extract<WorkflowNode, { kind: "condition" }>["condition"];
 
 class WriterStillActive extends Error {}
+export class WorkflowRejected extends Error {}
+
+function rejected(node: WorkflowNode, entry: ExecutionNode) {
+  return node.kind === "approval" && entry.decision === false && node.onReject !== "continue";
+}
 
 export class StructuredWorkflow {
   private readonly active = new Map<string, ExecutionNode>();
   private readonly wake = new Map<string, () => void>();
-  private readonly answerWrites = new Map<string, Promise<void>>();
+  private stopping = false;
   private readonly nodes = new Map<string, ExecutionNode>();
   private readonly branchTasks = new Set<Promise<unknown>>();
   private readonly agents = new Map<string, Promise<PaseoAgentHandle>>();
@@ -37,15 +47,29 @@ export class StructuredWorkflow {
     private readonly ctx: Execution,
     private readonly store: WorkflowStore,
   ) {
-    for (const entry of (ctx.run.execution ??= [])) this.nodes.set(entry.key, entry);
+    for (const entry of (ctx.run.execution ??= [])) {
+      this.nodes.set(entry.key, entry);
+      if (entry.kind === "approval" && entry.decision === false && entry.status === "done") {
+        const node = findWorkflowNode(ctx.run.definition!.nodes, entry.nodeId);
+        if (node && rejected(node, entry)) this.stopping = true;
+      }
+      // An older client may have staged the answer before writing its output.
+      if (entry.kind === "approval" && entry.status === "waiting") entry.answer = undefined;
+    }
     this.workspace = canonicalWorkspace(ctx.parent.cwd);
     void this.workspace.catch(() => {});
   }
 
-  checkpoint() {
-    const write = this.store.save(this.ctx.parent.id, this.ctx.run);
+  private enqueueWrite(action: () => Promise<void>) {
+    const write = this.writes.then(action);
     this.writes = write.catch(() => {});
-    return write.then(() => this.ctx.publish());
+    return write;
+  }
+
+  checkpoint() {
+    return this.enqueueWrite(() => this.store.save(this.ctx.parent.id, this.ctx.run)).then(() =>
+      this.ctx.publish(),
+    );
   }
 
   private entry(
@@ -82,27 +106,61 @@ export class StructuredWorkflow {
     await this.checkpoint();
   }
 
-  async answer(key: string, value: string) {
-    this.ctx.signal.throwIfAborted();
+  private assertRunning() {
+    if (this.ctx.run.status !== "running" || this.stopping || this.ctx.signal.aborted)
+      throw new Error("This workflow is no longer running.");
+  }
+
+  private input(key: string) {
     const entry = this.nodes.get(key);
-    if (entry?.kind !== "user-input") throw new Error("This workflow input does not exist.");
-    if (entry.answer !== undefined) {
-      if (entry.answer === value) return this.answerWrites.get(key);
-      throw new Error("This workflow input already has an answer.");
-    }
-    if (entry.status !== "waiting") throw new Error("This workflow input is not waiting.");
-    entry.answer = value;
-    const saved = this.checkpoint();
-    this.answerWrites.set(key, saved);
-    try {
-      await saved;
+    const nodes = this.ctx.run.definition!.nodes;
+    const node = entry && findWorkflowNode(nodes, entry.nodeId);
+    if (!entry || (node?.kind !== "user-input" && node?.kind !== "approval"))
+      throw new Error("This workflow input does not exist.");
+    return { entry, node, nodes };
+  }
+
+  async answer(key: string, value: string, revisions?: Record<string, string>) {
+    await this.enqueueWrite(async () => {
+      this.assertRunning();
+      const { run, parent } = this.ctx;
+      const { entry, node, nodes } = this.input(key);
+      const decision = node.kind === "approval" ? parseDecision(node, value) : undefined;
+      const answer = decision ? JSON.stringify(decision) : value;
+      if (entry.status === "done" && entry.answer === answer) return;
+      if (entry.status !== "waiting" || (entry.answer !== undefined && entry.answer !== answer))
+        throw new Error("This workflow input is no longer waiting.");
+      const declined =
+        node.kind === "user-input"
+          ? legacyDecision(nodes, node)?.reject === answer
+          : decision?.approved === false;
+      const finished: ExecutionNode = {
+        ...entry,
+        status: "done",
+        answer,
+        decision: decision?.approved,
+      };
+      // Keep pending answers out of every other branch's checkpoint until both
+      // the result file and the completed step have been committed.
+      await this.store.commitInput({
+        owner: parent.id,
+        run: {
+          ...run,
+          execution: run.execution!.map((item) => (item === entry ? finished : item)),
+        },
+        output: node.output,
+        answer,
+        files: declined ? [] : (node.inputs ?? []),
+        revisions,
+        assertCurrent: () => this.assertRunning(),
+        onCommit: () => {
+          Object.assign(entry, finished);
+          if (rejected(node, entry)) this.stopping = true;
+        },
+      });
       this.wake.get(key)?.();
-    } catch (error) {
-      entry.answer = undefined;
-      throw error;
-    } finally {
-      this.answerWrites.delete(key);
-    }
+      this.ctx.publish();
+    });
   }
 
   execute() {
@@ -110,6 +168,7 @@ export class StructuredWorkflow {
   }
 
   private async executeDefinition() {
+    if (this.stopping) throw new WorkflowRejected();
     const { run } = this.ctx;
     const entry = this.entry("shared-directory", {
       id: "shared-directory",
@@ -175,11 +234,12 @@ export class StructuredWorkflow {
 
   private async executeNode(node: WorkflowNode, scope: string) {
     const entry = this.entry(scope + node.id, node);
+    if (rejected(node, entry)) throw new WorkflowRejected();
     if (entry.status === "done") return;
     const wasRunning = Boolean(entry.attempt);
     entry.error = undefined;
     try {
-      if (node.kind !== "user-input") {
+      if (node.kind !== "user-input" && node.kind !== "approval") {
         entry.status = "running";
         await this.checkpoint();
       }
@@ -190,9 +250,9 @@ export class StructuredWorkflow {
         case "agent-turn":
           await this.turn(entry, node, scope, wasRunning);
           break;
+        case "approval":
         case "user-input":
-          await this.userInput(entry, node);
-          break;
+          return await this.userInput(entry, node);
         case "parallel":
           await this.parallel(node.branches, scope);
           break;
@@ -211,6 +271,7 @@ export class StructuredWorkflow {
       entry.status = "done";
       await this.checkpoint();
     } catch (error) {
+      if (error instanceof WorkflowRejected) throw error;
       if (!this.ctx.signal.aborted) {
         entry.status = "failed";
         entry.error = errorText(error);
@@ -262,12 +323,14 @@ export class StructuredWorkflow {
     await this.sequence(node.onLimit, scope);
   }
 
-  private async userInput(
-    entry: ExecutionNode,
-    node: Extract<WorkflowNode, { kind: "user-input" }>,
-  ) {
+  private async userInput(entry: ExecutionNode, node: InputNode) {
+    // Only a plain text response from an older run can be resumed without
+    // checking review file versions. New submissions persist as done in one step.
     entry.status = "waiting";
     entry.question = node.question;
+    if (node.kind === "user-input" && !node.inputs?.length && entry.answer !== undefined)
+      return this.answer(entry.key, entry.answer);
+    entry.answer = undefined;
     await this.checkpoint();
     if (entry.answer === undefined) {
       const signal = this.ctx.signal;
@@ -284,9 +347,8 @@ export class StructuredWorkflow {
         this.wake.delete(entry.key);
       }
     }
-    await this.answerWrites.get(entry.key);
     this.ctx.signal.throwIfAborted();
-    await this.store.write(this.ctx.run.id, node.output, entry.answer!);
+    if (rejected(node, entry)) throw new WorkflowRejected();
   }
 
   private async createAgent(entry: ExecutionNode, node: CreateAgent) {

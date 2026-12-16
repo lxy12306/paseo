@@ -1,5 +1,6 @@
 import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
+import { answerLimit } from "./approval.js";
 import { artifactPath, executionNode, workflowDefinition } from "./workflow-definition.js";
 
 export const maxParallel = 6;
@@ -200,7 +201,7 @@ export const inspect = defineRpc({
 });
 export const cancel = defineRpc({
   name: "orchestration.cancel",
-  input: runRef,
+  input: runRef.extend({ waitingNode: z.string().min(1).optional() }),
   output: z.object({}),
 });
 export const sendPost = defineRpc({
@@ -216,7 +217,11 @@ export const observeRun = defineSubscription({
 
 export const answerInput = defineRpc({
   name: "orchestration.input.answer",
-  input: runRef.extend({ node: z.string(), answer: z.string().max(100_000) }),
+  input: runRef.extend({
+    node: z.string(),
+    answer: z.string().max(answerLimit),
+    revisions: z.record(artifactPath, z.string().regex(/^[0-9a-f]{64}$/)).optional(),
+  }),
   output: z.object({}),
 });
 export const reviseWorkflow = defineRpc({

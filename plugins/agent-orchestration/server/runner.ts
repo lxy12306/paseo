@@ -16,7 +16,7 @@ import {
 } from "./workflow.js";
 import { workerConfig } from "./worker-config.js";
 import { LiveSwarm } from "./swarm.js";
-import { StructuredWorkflow } from "./structured-workflow.js";
+import { StructuredWorkflow, WorkflowRejected } from "./structured-workflow.js";
 import { WorkflowStore } from "./workflow-store.js";
 import { parseWorkflowSource, type ExecutionNode } from "../shared/workflow-definition.js";
 import {
@@ -573,10 +573,16 @@ ${JSON.stringify(evidence, null, 2)}`,
     }
   }
 
-  answer(agentId: string, runId: string, node: string, answer: string) {
+  answer(
+    agentId: string,
+    runId: string,
+    node: string,
+    answer: string,
+    revisions?: Record<string, string>,
+  ) {
     const { structured } = this.get(agentId, runId);
     if (!structured) throw new Error("This is not a structured workflow.");
-    return structured.answer(node, answer);
+    return structured.answer(node, answer, revisions);
   }
 
   private artifactRun(agentId: string, runId?: string) {
@@ -870,7 +876,8 @@ ${JSON.stringify(evidence, null, 2)}`,
     );
     if (state.run.digest === digest) {
       state.run.path = savedPath;
-      await this.store.save(agentId, state.run);
+      if (state.structured) await state.structured.checkpoint();
+      else await this.store.save(agentId, state.run);
     }
     this.publish(state);
     return savedPath;
@@ -1158,6 +1165,19 @@ ${JSON.stringify(evidence, null, 2)}`,
     });
   }
 
+  async rejectInput(agentId: string, runId: string, waitingNode: string) {
+    const { run } = this.get(agentId, runId);
+    const step = run.execution?.find((entry) => entry.key === waitingNode);
+    if (
+      run.status !== "running" ||
+      step?.kind !== "user-input" ||
+      step.status !== "waiting" ||
+      step.answer !== undefined
+    )
+      throw new Error("This workflow input is no longer waiting.");
+    return this.cancel(agentId, runId);
+  }
+
   async cancel(agentId: string, runId: string) {
     const state = this.get(agentId, runId);
     if (state.stop) return state.stop;
@@ -1241,6 +1261,7 @@ ${JSON.stringify(evidence, null, 2)}`,
       await workflow.checkpoint();
     } catch (error) {
       if (state.abort.signal.aborted) return;
+      if (error instanceof WorkflowRejected) return this.cancel(state.parent.id, state.run.id);
       state.abort.abort();
       state.run.status = "failed";
       state.run.error = errorText(error);
@@ -1591,7 +1612,8 @@ export const workflowInstructions = [
   "The shared directory is created automatically before all nodes. Do not add a directory node.",
   'create-agent adds access ("write" or "read-only") and optional provider, profile, model, thinking. Pick provider or profile, and omit overrides you do not need.',
   "agent-turn adds agent (the ID of an earlier create-agent node), prompt, and optional inputs and outputs arrays of relative artifact paths.",
-  "user-input adds question and output. parallel adds branches (an array of ordered node arrays).",
+  "Use approval for human decisions. Add question, inputs (relative review files), output (a distinct JSON path), and optional fields [{key,label,type,required?,options?}]. Types are text, number, boolean or choice (provide at least two distinct string options). Fields default to required. Never ask the user to format JSON or read files manually.",
+  "An approval writes {approved:boolean,values:{...},comment?:string}. Rejection stops the run unless onReject is 'continue'. To handle a rejection in the workflow set onReject to 'continue' and branch on the output key approved. Use user-input with question, optional inputs and output for a plain text response. parallel adds branches (an array of ordered node arrays).",
   "condition adds condition={file,key?,equals}, whenTrue and otherwise (ordered node arrays).",
   "loop adds maxIterations, until={file,key?,equals}, body and onLimit (ordered node arrays).",
   "Tell Agents to use the workflow artifact tools for declared handoffs and work in their Workspace for code changes.",

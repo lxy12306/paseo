@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import {
   link,
+  lstat,
   mkdir,
   mkdtemp,
   readFile,
@@ -16,9 +17,12 @@ import path from "node:path";
 import type { PaseoAgent, PaseoAgentHandle, PaseoApi } from "@getpaseo/client";
 import { afterEach, expect, test, vi } from "vitest";
 import type { Run } from "../shared/contracts.js";
+import { approvalNumber, legacyDecision, convertInput, parseDecision } from "../shared/approval.js";
 import {
   parseWorkflowSource,
+  workflowDefinition,
   workflowSource,
+  type ApprovalField,
   type ExecutionNode,
   type WorkflowDefinition,
 } from "../shared/workflow-definition.js";
@@ -435,6 +439,486 @@ test("the editor refuses to decode a non-UTF-8 artifact", async () => {
   await writeFile(file, bytes);
   await expect(store.readVersioned(id, "image.png")).rejects.toThrow("Only UTF-8 text artifacts");
   expect(await readFile(file)).toEqual(bytes);
+});
+
+test("validates approval choices, keeps a waiting decision across reload and stops on rejection", async () => {
+  const root = await directory();
+  const store = new WorkflowStore(root);
+  const parent = { id: randomUUID(), cwd: root } as PaseoAgent;
+  const run: Run = {
+    id: randomUUID(),
+    mode: "workflow",
+    request: "Review release",
+    status: "running",
+    members: [],
+    posts: [],
+    definition: {
+      version: 1,
+      nodes: [
+        {
+          id: "review",
+          kind: "approval",
+          label: "Review",
+          question: "Ship?",
+          output: "gate.json",
+          inputs: ["report.md"],
+          fields: [
+            { key: "audience", label: "Audience", type: "choice", options: ["Internal", "Public"] },
+          ],
+        },
+        {
+          id: "never",
+          kind: "user-input",
+          label: "Next",
+          question: "Continue?",
+          output: "next.txt",
+        },
+      ],
+    },
+  };
+  const paseo = {
+    agents: { ref: () => ({ refresh: async () => ({ agent: parent }) }) },
+  } as unknown as PaseoApi;
+  await store.save(parent.id, run);
+  const first = new Orchestration(root);
+  try {
+    await first.restore(paseo);
+    await expect.poll(() => first.inspect(parent.id)?.execution?.at(-1)?.status).toBe("waiting");
+    await store.write(run.id, "report.md", "Version 1");
+    const { revision } = await store.readVersioned(run.id, "report.md");
+    const revisions = { "report.md": revision };
+    for (const values of [{}, { audience: "Other" }, { audience: "Public", hidden: true }]) {
+      await expect(
+        first.answer(
+          parent.id,
+          run.id,
+          "review",
+          JSON.stringify({ approved: true, values }),
+          revisions,
+        ),
+      ).rejects.toThrow();
+    }
+    await store.write(run.id, "report.md", "Version 2");
+    await expect(
+      first.answer(
+        parent.id,
+        run.id,
+        "review",
+        JSON.stringify({ approved: true, values: { audience: "Public" } }),
+        revisions,
+      ),
+    ).rejects.toThrow("changed");
+    expect(first.inspect(parent.id)?.execution?.at(-1)?.answer).toBeUndefined();
+  } finally {
+    await first.dispose();
+  }
+  const resumed = new Orchestration(root);
+  try {
+    await resumed.restore(paseo);
+    const decision = JSON.stringify({ approved: false, values: {}, comment: "Needs corrections" });
+    await resumed.answer(parent.id, run.id, "review", decision);
+    await expect.poll(async () => (await store.load(run.id))?.run.status).toBe("canceled");
+    expect(await store.read(run.id, "gate.json")).toBe(decision);
+    expect(resumed.inspect(parent.id)?.execution?.map((entry) => entry.key)).toEqual([
+      "shared-directory",
+      "review",
+    ]);
+    expect(resumed.inspect(parent.id)?.execution?.at(-1)).toMatchObject({
+      status: "done",
+      decision: false,
+    });
+  } finally {
+    await resumed.dispose();
+  }
+});
+
+test("approval fields require distinct keys, valid choices and a separate result path", () => {
+  const field = { key: "group", label: "Group", type: "choice", options: ["A", "B"] };
+  const approval = {
+    id: "review",
+    kind: "approval",
+    label: "Review",
+    question: "Ready?",
+    output: "gate.json",
+    fields: [field],
+  };
+  const accepts = (patch: Record<string, unknown>) =>
+    workflowDefinition.safeParse({ version: 1, nodes: [{ ...approval, ...patch }] }).success;
+  expect(accepts({})).toBe(true);
+  expect(accepts({ fields: [field, field] })).toBe(false);
+  expect(accepts({ fields: [{ ...field, options: ["A", "A"] }] })).toBe(false);
+  expect(accepts({ inputs: ["gate.json"] })).toBe(false);
+  expect(accepts({ inputs: ["__proto__"] })).toBe(false);
+});
+
+const legacyStep = {
+  kind: "user-input",
+  id: "ask",
+  label: "Decision",
+  question: "Ready?",
+  output: "answer.json",
+} as const;
+const approvalStep = { ...legacyStep, kind: "approval" } as const;
+const approved = JSON.stringify({ approved: true, values: {} });
+
+test("only converts unambiguous legacy tests and preserves negative conditions and loop routes", () => {
+  const gate = {
+    kind: "condition",
+    id: "gate",
+    label: "Decision",
+    condition: { file: "answer.json", key: "approved", equals: true },
+    whenTrue: [],
+    otherwise: [],
+  } as const;
+  const definition = (nodes: unknown[]) => workflowDefinition.parse({ version: 1, nodes }).nodes;
+  expect(legacyDecision(definition([legacyStep, gate]), legacyStep)).toEqual({
+    confirm: '{"approved":true}',
+    reject: '{"approved":false}',
+  });
+  expect(legacyDecision([legacyStep], legacyStep)).toBeUndefined();
+  expect(convertInput([legacyStep], legacyStep)).toMatchObject([
+    { kind: "approval", onReject: "stop" },
+  ]);
+  const negative = { ...gate, condition: { file: legacyStep.output, equals: "no" } };
+  const nodes = definition([legacyStep, negative]);
+  expect(legacyDecision(nodes, legacyStep)).toEqual({ confirm: "yes", reject: "no" });
+  expect(convertInput(nodes, legacyStep)).toMatchObject([
+    { kind: "approval", onReject: "continue" },
+    { condition: { key: "approved", equals: false } },
+  ]);
+  expect(nodes[0].kind).toBe("user-input");
+  const loop = definition([
+    {
+      kind: "loop",
+      id: "loop",
+      label: "Repeat",
+      body: [legacyStep],
+      onLimit: [],
+      maxIterations: 3,
+      until: { file: legacyStep.output, equals: true },
+    },
+  ]);
+  expect(legacyDecision(loop, legacyStep)).toEqual({ confirm: "true", reject: "false" });
+  expect(convertInput(loop, legacyStep)).toMatchObject([
+    {
+      body: [{ kind: "approval", onReject: "continue" }],
+      until: { key: "approved", equals: true },
+    },
+  ]);
+  const other = { ...legacyStep, id: "other" };
+  for (const ambiguous of [
+    [legacyStep, gate, other],
+    [gate, legacyStep],
+    [legacyStep, { ...other, output: "other.txt" }, gate],
+    [legacyStep, gate, { ...negative, id: "other" }],
+    [legacyStep, { ...gate, condition: { file: legacyStep.output, equals: "blue" } }],
+    [{ kind: "parallel", id: "p", label: "parallel", branches: [[legacyStep], [gate]] }],
+    [
+      legacyStep,
+      gate,
+      { kind: "create-agent", id: "worker", label: "Agent", access: "read-only" },
+      {
+        kind: "agent-turn",
+        id: "read",
+        label: "Read",
+        agent: "worker",
+        prompt: "Read",
+        inputs: [legacyStep.output],
+      },
+    ],
+  ]) {
+    const steps = definition(ambiguous);
+    expect(legacyDecision(steps, legacyStep)).toBeUndefined();
+    expect(convertInput(steps, legacyStep)).toBeUndefined();
+  }
+});
+
+test("rejects invalid optional values, unsafe integers and oversized approval responses", () => {
+  expect(approvalNumber("1e-400")).toBeNaN();
+  expect(approvalNumber("1.0000000000000001")).toBeNaN();
+  expect(approvalNumber(" -00.1210e+3 ")).toBe(-121);
+  const fields = [
+    { key: "n", type: "number", label: "Count", required: false },
+    { key: "ok", type: "boolean", label: "Checked", required: false },
+    { key: "s", type: "choice", label: "Group", options: ["A", "B"], required: false },
+  ] satisfies ApprovalField[];
+  expect(parseDecision({ ...approvalStep, fields }, approved).values).toEqual({});
+  for (const values of [{ n: " " }, { ok: "" }, { s: " " }, { n: Number.MAX_SAFE_INTEGER + 1 }])
+    expect(() =>
+      parseDecision({ ...approvalStep, fields }, JSON.stringify({ approved: true, values })),
+    ).toThrow();
+  const text = Array.from({ length: 5 }, (_, index) => ({
+    key: "k" + index,
+    label: "Name",
+    type: "text" as const,
+  }));
+  const values = Object.fromEntries(text.map((field) => [field.key, "x".repeat(20_000)]));
+  expect(() =>
+    parseDecision({ ...approvalStep, fields: text }, JSON.stringify({ approved: true, values })),
+  ).toThrow("too long");
+});
+
+test("prevents nested parallel approval output collisions including case and path aliases", () => {
+  const accepts = (other: unknown) =>
+    workflowDefinition.safeParse({
+      version: 1,
+      nodes: [
+        {
+          kind: "parallel",
+          id: "p",
+          label: "Branches",
+          branches: [
+            [approvalStep],
+            [
+              {
+                kind: "condition",
+                id: "if",
+                label: "Test",
+                condition: { file: "test", equals: true },
+                whenTrue: [other],
+                otherwise: [],
+              },
+            ],
+          ],
+        },
+      ],
+    }).success;
+  expect(accepts({ ...approvalStep, id: "second", output: "ANSWER.json" })).toBe(false);
+  expect(accepts({ ...legacyStep, id: "second", output: "answer.json/test" })).toBe(false);
+  expect(
+    accepts({ ...approvalStep, id: "second", output: "second.json", inputs: ["ANSWER.json"] }),
+  ).toBe(false);
+  expect(accepts({ ...approvalStep, id: "second", output: "answer2.json" })).toBe(true);
+  expect(
+    workflowDefinition.safeParse({
+      version: 1,
+      nodes: [{ ...approvalStep, inputs: ["ANSWER.json"] }],
+    }).success,
+  ).toBe(false);
+});
+
+async function reviewFixture(nodes: WorkflowDefinition["nodes"], execution?: ExecutionNode[]) {
+  const root = await directory();
+  const store = new WorkflowStore(root);
+  const parent = { id: randomUUID(), cwd: root } as PaseoAgent;
+  const run: Run = {
+    id: randomUUID(),
+    mode: "workflow",
+    request: "Approve",
+    status: "running",
+    members: [],
+    posts: [],
+    definition: { version: 1, nodes },
+    execution,
+  };
+  run.script = workflowSource(run.definition!);
+  run.digest = scriptDigest(run.script);
+  const paseo = {
+    agents: { ref: () => ({ refresh: async () => ({ agent: parent }) }) },
+  } as unknown as PaseoApi;
+  await store.save(parent.id, run);
+  const runner = new Orchestration(root);
+  await runner.restore(paseo);
+  const inspect = () => runner.inspect(parent.id)!;
+  const submit = (key: string, value = approved, revisions?: Record<string, string>) =>
+    runner.answer(parent.id, run.id, key, value, revisions);
+  return { runner, inspect, submit, root, store, run, parent, paseo };
+}
+
+function parallelReviews(): WorkflowDefinition["nodes"] {
+  return [
+    {
+      kind: "parallel",
+      id: "reviews",
+      label: "Reviews",
+      branches: [[approvalStep], [{ ...approvalStep, id: "other", output: "second.json" }]],
+    },
+  ];
+}
+
+test("restores an accepted legacy answer without publishing an empty waiting step", async () => {
+  const answer = "Previously accepted";
+  const original = WorkflowStore.prototype.save;
+  const snapshots: (string | undefined)[] = [];
+  const spy = vi
+    .spyOn(WorkflowStore.prototype, "save")
+    .mockImplementation(function (this: WorkflowStore, owner, run) {
+      snapshots.push(run.execution?.find((step) => step.key === "ask")?.answer);
+      return original.call(this, owner, run);
+    });
+  try {
+    const { runner, inspect, store, run } = await reviewFixture(
+      [legacyStep],
+      [{ key: "ask", nodeId: "ask", kind: "user-input", label: "Ask", status: "waiting", answer }],
+    );
+    try {
+      await expect.poll(() => inspect().status).toBe("done");
+      expect(await store.read(run.id, legacyStep.output)).toBe(answer);
+      expect(snapshots.length).toBeGreaterThan(1);
+      expect(snapshots.every((value) => value === answer)).toBe(true);
+    } finally {
+      await runner.dispose();
+    }
+  } finally {
+    spy.mockRestore();
+  }
+});
+
+test("saving a script while approving a parallel branch cannot overwrite the decision", async () => {
+  const { runner, inspect, submit, parent, store, run } = await reviewFixture(parallelReviews());
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const original = WorkflowStore.prototype.commitInput;
+  const spy = vi
+    .spyOn(WorkflowStore.prototype, "commitInput")
+    .mockImplementation(async function (this: WorkflowStore, input) {
+      started.resolve();
+      await release.promise;
+      return original.call(this, input);
+    });
+  try {
+    await expect
+      .poll(() => inspect().execution?.filter((step) => step.status === "waiting"))
+      .toHaveLength(2);
+    const commit = submit("ask");
+    await started.promise;
+    const copy = runner.save(parent.id, run.id, run.digest!, "copy.py");
+    try {
+      await expect.poll(() => inspect().path).toBe("copy.py");
+    } finally {
+      release.resolve();
+    }
+    await Promise.all([commit, copy]);
+    const snapshot = (await store.load(run.id))!.run;
+    expect(snapshot.path).toBe("copy.py");
+    expect(snapshot.execution?.find((step) => step.key === "ask")).toMatchObject({
+      status: "done",
+      answer: approved,
+    });
+  } finally {
+    release.resolve();
+    spy.mockRestore();
+    await runner.dispose();
+  }
+});
+
+test("a failed parallel commit preserves the old output and never leaks its answer into another snapshot", async () => {
+  const { runner, inspect, submit, store, run } = await reviewFixture(parallelReviews());
+  const { renameSync: original } = await vi.importActual<typeof import("node:fs")>("node:fs");
+  try {
+    await expect
+      .poll(() => inspect().execution?.filter((step) => step.status === "waiting"))
+      .toHaveLength(2);
+    await store.write(run.id, legacyStep.output, "previous result");
+    let fail = true;
+    const mock = vi.mocked(renameSync).mockImplementation((source, target) => {
+      if (fail && String(source).includes("input-") && String(target).endsWith("run.json")) {
+        fail = false;
+        throw new Error("Cannot publish checkpoint");
+      }
+      original(source, target);
+    });
+    try {
+      const [a, b] = await Promise.allSettled([submit("ask"), submit("other")]);
+      expect(a).toMatchObject({
+        status: "rejected",
+        reason: new Error("Cannot publish checkpoint"),
+      });
+      expect(b.status).toBe("fulfilled");
+    } finally {
+      mock.mockRestore();
+    }
+    expect(await store.read(run.id, legacyStep.output)).toBe("previous result");
+    const disk = (await store.load(run.id))!.run.execution!;
+    expect(disk.find((step) => step.key === "ask")?.answer).toBeUndefined();
+    expect(disk.find((step) => step.key === "other")).toMatchObject({
+      status: "done",
+      answer: approved,
+    });
+    expect(inspect().execution?.find((step) => step.key === "ask")?.status).toBe("waiting");
+    await submit("ask");
+    await expect.poll(() => inspect().status).toBe("done");
+    expect(await store.read(run.id, legacyStep.output)).toBe(approved);
+  } finally {
+    await runner.dispose();
+  }
+});
+
+test("a stop decision blocks queued sibling approvals and stale submissions after restoration", async () => {
+  const { runner, submit, inspect, store, run, root, paseo, parent } =
+    await reviewFixture(parallelReviews());
+  try {
+    await expect
+      .poll(() => inspect().execution?.filter((step) => step.status === "waiting"))
+      .toHaveLength(2);
+    const [first, other] = await Promise.allSettled([
+      submit("ask", '{"approved":false,"values":{}}'),
+      submit("other"),
+    ]);
+    expect(first.status).toBe("fulfilled");
+    expect(other.status).toBe("rejected");
+    await expect.poll(() => inspect().status).toBe("canceled");
+  } finally {
+    await runner.dispose();
+  }
+  for (const status of ["canceled", "failed"] as const) {
+    const snapshot = (await store.load(run.id))!;
+    await store.save(parent.id, { ...snapshot.run, status });
+    const resumed = new Orchestration(root);
+    try {
+      await resumed.restore(paseo);
+      await expect(resumed.answer(parent.id, run.id, "other", approved)).rejects.toThrow(
+        "no longer running",
+      );
+      expect(await store.list(run.id)).not.toContain("second.json");
+    } finally {
+      await resumed.dispose();
+    }
+  }
+});
+
+test("restoration drops uncommitted approvals and verifies all files through publication", async () => {
+  const inputs = ["first.txt", "second.txt"];
+  const { runner, submit, inspect, store, run } = await reviewFixture(
+    [{ ...approvalStep, inputs }],
+    [
+      {
+        key: "ask",
+        nodeId: "ask",
+        kind: "approval",
+        label: "Approval",
+        status: "waiting",
+        answer: approved,
+      },
+    ],
+  );
+  try {
+    await expect
+      .poll(() => inspect().execution?.find((step) => step.key === "ask")?.question)
+      .toBe(legacyStep.question);
+    expect(inspect().execution?.find((step) => step.key === "ask")?.answer).toBeUndefined();
+    const revisions: Record<string, string> = {};
+    for (const name of inputs)
+      revisions[name] = (await store.write(run.id, name, "Version 1")).revision;
+    const { lstat: original } =
+      await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    const mock = vi.mocked(lstat).mockImplementation(async (file, ...options) => {
+      if (String(file).endsWith("second.txt"))
+        await writeFile(path.join(inspect().sharedDirectory!, "first.txt"), "Version 2");
+      return original(file, ...options);
+    });
+    try {
+      await expect(submit("ask", approved, revisions)).rejects.toThrow("changed");
+    } finally {
+      mock.mockRestore();
+    }
+    expect(await store.list(run.id)).not.toContain(legacyStep.output);
+    revisions["first.txt"] = (await store.readVersioned(run.id, "first.txt")).revision;
+    await submit("ask", approved, revisions);
+    await expect.poll(() => inspect().status).toBe("done");
+  } finally {
+    await runner.dispose();
+  }
 });
 
 test("resumes the same pending input and preserves the bounded loop cursor", async () => {

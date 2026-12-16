@@ -5,6 +5,7 @@ import { usePaseo, type PluginAgentPanelProps } from "@getpaseo/plugin/client";
 import { TextInput } from "@getpaseo/plugin/client/ui";
 import { branchLabel, nodeKinds as kinds, WorkflowCanvas } from "./workflow-canvas.js";
 import { WorkflowLibrary } from "./workflow-library.js";
+import { convertInput, type ApprovalNode } from "../shared/approval.js";
 import {
   childLists,
   parseWorkflowSource,
@@ -28,6 +29,8 @@ function emptyNode(kind: Kind): WorkflowNode {
       return { ...fields, kind, agent: "", prompt: "" };
     case "user-input":
       return { ...fields, kind, question: "", output: "answer.txt" };
+    case "approval":
+      return { ...fields, kind, question: "", output: "approvals/" + fields.id + ".json" };
     case "parallel":
       return { ...fields, kind, branches: [[], []] };
     case "condition":
@@ -282,11 +285,15 @@ function AgentSettings({
 
 function NodeSettings({
   node,
+  nodes,
+  update,
   change,
   agents,
   styles,
   disabled,
 }: {
+  nodes: WorkflowNode[];
+  update(nodes: WorkflowNode[]): void;
   node: WorkflowNode;
   change(node: WorkflowNode): void;
   agents: AgentNode[];
@@ -308,6 +315,7 @@ function NodeSettings({
       disabled={disabled}
     />
   );
+  const conversion = node.kind === "user-input" ? convertInput(nodes, node) : undefined;
   let condition: Extract<WorkflowNode, { kind: "condition" }>["condition"] | undefined;
   if (node.kind === "condition") condition = node.condition;
   if (node.kind === "loop") condition = node.until;
@@ -336,7 +344,7 @@ function NodeSettings({
             ))}
           </View>
           {field("Prompt", node.prompt, (prompt) => change({ ...node, prompt }), true)}
-          <ArtifactNames
+          <LineList
             disabled={disabled}
             key={node.id + "-inputs"}
             label="Input paths, one per line"
@@ -344,7 +352,7 @@ function NodeSettings({
             onChange={(inputs) => change({ ...node, inputs })}
             styles={styles}
           />
-          <ArtifactNames
+          <LineList
             disabled={disabled}
             key={node.id + "-outputs"}
             label="Output paths, one per line"
@@ -354,10 +362,34 @@ function NodeSettings({
           />
         </>
       )}
-      {node.kind === "user-input" && (
+      {(node.kind === "user-input" || node.kind === "approval") && (
         <>
           {field("Question", node.question, (question) => change({ ...node, question }), true)}
+          <LineList
+            label="Review files, one path per line"
+            values={node.inputs}
+            onChange={(inputs) => change({ ...node, inputs })}
+            disabled={disabled}
+            styles={styles}
+          />
           {field("Answer path", node.output, (output) => change({ ...node, output }))}
+          {node.kind === "approval" ? (
+            <ApprovalSettings node={node} change={change} styles={styles} disabled={disabled} />
+          ) : (
+            <>
+              <Button
+                label="Convert to approval"
+                disabled={disabled || !conversion}
+                styles={styles}
+                onPress={() => conversion && update(conversion)}
+              />
+              <Text style={styles.muted}>
+                {conversion
+                  ? "Conversion writes a JSON decision and updates the matching condition or loop."
+                  : "Other steps rely on this answer. Update their file references before converting."}
+              </Text>
+            </>
+          )}
         </>
       )}
       {node.kind === "loop" &&
@@ -385,7 +417,129 @@ function NodeSettings({
   );
 }
 
-function ArtifactNames({
+function ApprovalSettings({
+  node,
+  change,
+  styles,
+  disabled,
+}: {
+  node: ApprovalNode;
+  change(node: WorkflowNode): void;
+  styles: Styles;
+  disabled: boolean;
+}) {
+  const fields = node.fields ?? [];
+  // Keys stay stable while the result key and label are being typed.
+  const [rows, setRows] = useState(() => fields.map((field) => field.key));
+  function add() {
+    let index = fields.length + 1;
+    while (fields.some((item) => item.key === "field" + index)) index++;
+    setRows([...rows, "field" + index + "-" + Math.random().toString(36).slice(2)]);
+    change({ ...node, fields: [...fields, { key: "field" + index, label: "", type: "text" }] });
+  }
+  return (
+    <>
+      <Text style={styles.muted}>
+        The result contains approved, values and an optional comment. Use approved in a condition to
+        route the decision.
+      </Text>
+      <Text style={styles.text}>On rejection</Text>
+      <View style={styles.buttons}>
+        {(["stop", "continue"] as const).map((mode) => (
+          <Button
+            key={mode}
+            label={mode === "stop" ? "Stop workflow" : "Continue to next node"}
+            styles={styles}
+            disabled={disabled}
+            selected={(node.onReject ?? "stop") === mode}
+            onPress={() => change({ ...node, onReject: mode })}
+          />
+        ))}
+      </View>
+      {fields.map((item, index) => {
+        const update = (patch: Partial<typeof item>) =>
+          change({
+            ...node,
+            fields: fields.map((field, i) => (i === index ? { ...field, ...patch } : field)),
+          });
+        return (
+          <View key={rows[index]} style={styles.node}>
+            <Field
+              label="Field label"
+              value={item.label}
+              onChange={(label) => update({ label })}
+              styles={styles}
+              disabled={disabled}
+            />
+            <Field
+              label="Result key"
+              value={item.key}
+              onChange={(key) => update({ key })}
+              styles={styles}
+              disabled={disabled}
+            />
+            <View style={styles.buttons}>
+              {(["text", "number", "choice", "boolean"] as const).map((type) => (
+                <Button
+                  key={type}
+                  label={
+                    {
+                      text: "Text",
+                      number: "Number",
+                      choice: "Single choice",
+                      boolean: "Yes / No",
+                    }[type]
+                  }
+                  selected={item.type === type}
+                  disabled={disabled}
+                  styles={styles}
+                  onPress={() =>
+                    update({ type, options: type === "choice" ? (item.options ?? []) : undefined })
+                  }
+                />
+              ))}
+            </View>
+            {item.type === "choice" && (
+              <LineList
+                label="Choices, one per line"
+                values={item.options}
+                onChange={(options) => update({ options })}
+                styles={styles}
+                disabled={disabled}
+              />
+            )}
+            <View style={styles.buttons}>
+              <Button
+                label={item.required === false ? "Optional" : "Required"}
+                selected={item.required !== false}
+                disabled={disabled}
+                styles={styles}
+                onPress={() => update({ required: item.required === false })}
+              />
+              <Button
+                label="Remove field"
+                disabled={disabled}
+                styles={styles}
+                onPress={() => {
+                  setRows(rows.filter((_, i) => i !== index));
+                  change({ ...node, fields: fields.filter((_, i) => i !== index) });
+                }}
+              />
+            </View>
+          </View>
+        );
+      })}
+      <Button
+        label="Add field"
+        disabled={disabled || fields.length >= 30}
+        styles={styles}
+        onPress={add}
+      />
+    </>
+  );
+}
+
+function LineList({
   label,
   values,
   onChange,
@@ -576,6 +730,8 @@ function CanvasEditor({
             key={node.id + ":" + revision}
             node={node}
             change={change}
+            nodes={nodes}
+            update={update}
             agents={allAgents(nodes)}
             styles={styles}
             disabled={disabled}

@@ -43,6 +43,16 @@ The first node creates a shared directory for the run. Add **Create Agent** and 
 
 Connect ordered nodes and add parallel branches, conditions based on artifacts, bounded loops, and **Wait for input** nodes. Use a separate Agent to arbitrate conflicting reviews and route the result with a condition. Code edits run in the original workspace. Write-capable nodes targeting the same workspace wait for each other across runs. Providers with enforced workspace read-only access can review while a writer runs.
 
+### Review a workflow step
+
+Choose **Approval** on the canvas for a decision. Enter the question, shared files to review and a unique result path. Add text, number, single-choice or yes/no fields as needed. Each field has a label for the reviewer and a key for downstream steps. Fields are required by default. Use **Convert to approval** to change a text prompt. The editor updates a single matching condition or loop automatically and preserves its rejection route. If other steps rely on the answer format, update their references first.
+
+During a run, select a pending step above the canvas or click its node. Each step opens a separate workspace tab with the review files and the form. Switch tabs to work on parallel decisions without losing drafts. If a declared file changes, refresh the materials and check the new version before confirming. Parallel reviewers can read the same files. Keep their results and review materials separate from files written by sibling branches. Reopen a read-only response from the canvas or **Completed steps**.
+
+**Confirm** writes a result such as `{"approved":true,"values":{"audience":"Pilot","days":7}}`. **Reject** skips the required fields, records `{"approved":false,"values":{}}` and stops the workflow by default. Either decision can include a `comment`. To route a rejection to another step, choose **Continue to next node** and add a condition on the result file with key `approved` and value `true`.
+
+**Wait for input** keeps the original answer format. Decision buttons appear when a single adjacent condition or enclosing loop compares the answer with a boolean, a boolean `approved` key or `yes`/`no` and no other step references that path. Choose **Write a custom answer** to enter a different value.
+
 Structured runs save their state on the daemon. After a restart or plugin reload, an unanswered question remains available and completed nodes retain their results. An interrupted Agent turn resumes in the original conversation, using the workspace and existing artifacts to determine what remains. The panel shows nodes that are waiting for user input or the workspace.
 
 ## Terminal

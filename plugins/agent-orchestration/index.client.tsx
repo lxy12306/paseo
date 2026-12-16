@@ -1,6 +1,7 @@
 import { useCallback } from "react";
 import type { PluginClientContext, PluginAgentPanelProps } from "@getpaseo/plugin/client";
 import { OrchestrationPanel, WorkflowLibraryPanel } from "./client/panel.js";
+import { REVIEW_PANEL, reviewParams, WorkflowReview } from "./client/workflow-review.js";
 import {
   WORKFLOW_ARTIFACT_PANEL,
   WorkflowArtifactPanel,
@@ -15,6 +16,14 @@ export default function contribute(client: PluginClientContext) {
     title: "Orchestration",
     icon: "Network",
     Component: OrchestrationPanel,
+  });
+  const removeReview = client.addWorkspacePanel({
+    id: REVIEW_PANEL,
+    title: "Workflow review",
+    icon: "FileText",
+    params: reviewParams,
+    identity: ({ agentId, runId, node }) => JSON.stringify([agentId, runId, node]),
+    Component: WorkflowReview,
   });
   const removeArtifactPanel = client.addWorkspacePanel({
     id: WORKFLOW_ARTIFACT_PANEL,
@@ -85,6 +94,7 @@ export default function contribute(client: PluginClientContext) {
     removeOpenWorkflow();
     removeLibrary();
     removeCenter();
+    removeReview();
     removeArtifactPanel();
     removePanel();
   };

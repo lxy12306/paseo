@@ -13,6 +13,7 @@ export const nodeKinds = {
   "create-agent": "Create Agent",
   "agent-turn": "Run Agent",
   "user-input": "Wait for input",
+  approval: "Approval",
   parallel: "Parallel",
   condition: "Condition",
   loop: "Loop",
@@ -138,11 +139,19 @@ function bound(offset: number, limit: number) {
   return Math.max(-limit, Math.min(limit, offset));
 }
 
+function canReview(step: ExecutionNode, waiting: boolean) {
+  return (
+    (step.kind === "approval" || step.kind === "user-input") &&
+    (waiting || (step.status === "done" && step.answer !== undefined))
+  );
+}
+
 export function WorkflowCanvas({
   nodes,
   colors,
   selected,
   select,
+  openReview,
   execution,
   runStatus,
 }: {
@@ -150,6 +159,7 @@ export function WorkflowCanvas({
   colors: Colors;
   selected?: string | null;
   select?(id: string): void;
+  openReview?(step: ExecutionNode): void;
   execution?: ExecutionNode[];
   runStatus?: Run["status"];
 }) {
@@ -262,16 +272,20 @@ export function WorkflowCanvas({
             {layout.cards.map((card) => {
               const step = steps.get(card.id);
               const status = step && stepStatus(step.status, runStatus);
+              const waiting =
+                runStatus === "running" && step?.status === "waiting" && step.answer === undefined;
+              const review = openReview && step && canReview(step, waiting);
               let color = colors.border;
               if (step?.status === "failed") color = colors.statusDanger;
+              else if (review && waiting) color = colors.statusWarning;
               else if (status === stepLabels.running || card.id === selected) color = colors.accent;
               return (
                 <Pressable
                   key={card.id}
-                  accessibilityRole={select ? "button" : undefined}
+                  accessibilityRole={select || review ? "button" : undefined}
                   accessibilityLabel={[card.label, status].filter(Boolean).join(", ")}
                   accessibilityState={{ selected: card.id === selected }}
-                  onPress={select && (() => select(card.id))}
+                  onPress={review ? () => openReview(step) : select && (() => select(card.id))}
                   style={[
                     styles.card,
                     { left: card.x - cardWidth / 2, top: card.y, borderColor: color },

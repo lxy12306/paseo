@@ -259,8 +259,8 @@ export default function contribute(server: PluginServerContext) {
     await orchestration.retryWithAi(agentId, runId);
     return {};
   });
-  server.handle(answerInput, async ({ agentId, runId, node, answer }) => {
-    await orchestration.answer(agentId, runId, node, answer);
+  server.handle(answerInput, async ({ agentId, runId, node, answer, revisions }) => {
+    await orchestration.answer(agentId, runId, node, answer, revisions);
     return {};
   });
   server.handle(listWorkflowFiles, ({ agentId, directory, sourceDirectory }, { paseo }) =>
@@ -301,8 +301,9 @@ export default function contribute(server: PluginServerContext) {
     await orchestration.approve(agentId, runId, digest, remember);
     return {};
   });
-  server.handle(cancel, async ({ agentId, runId }) => {
-    await orchestration.cancel(agentId, runId);
+  server.handle(cancel, async ({ agentId, runId, waitingNode }) => {
+    if (waitingNode) await orchestration.rejectInput(agentId, runId, waitingNode);
+    else await orchestration.cancel(agentId, runId);
     return {};
   });
   server.handle(sendPost, ({ agentId, runId, ...message }) => {
