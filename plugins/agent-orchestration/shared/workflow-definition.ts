@@ -45,6 +45,9 @@ const condition = z.strictObject({
 });
 const action = z.discriminatedUnion("kind", [
   fields
+    .extend({ kind: z.literal("end"), cleanupSharedDirectory: z.boolean().optional() })
+    .strict(),
+  fields
     .extend({
       kind: z.literal("create-agent"),
       provider: z.string().trim().min(1).optional(),
@@ -229,6 +232,13 @@ export const workflowDefinition = z
     const pending = [...nodes];
     while (pending.length) {
       const node = pending.pop()!;
+      if (node.kind === "end" && node !== nodes.at(-1)) {
+        context.addIssue({
+          code: "custom",
+          params: { rule: "endPlacement" },
+          message: "End must be the last top-level node.",
+        });
+      }
       if (visited.has(node.id)) {
         context.addIssue({ code: "custom", message: "Duplicate or reserved node ID: " + node.id });
       }

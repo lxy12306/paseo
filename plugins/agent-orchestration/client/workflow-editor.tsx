@@ -1,9 +1,11 @@
 /* eslint-disable react-perf/jsx-no-new-function-as-prop, react-perf/jsx-no-new-array-as-prop, react-perf/jsx-no-new-object-as-prop -- The recursive editor binds controls to the current local document and renders them together. */
+import { useWorkflowTranslation, type WorkflowTranslate } from "./workflow-messages.js";
 import { useEffect, useState } from "react";
+import { z } from "zod";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { usePaseo, type PluginAgentPanelProps } from "@getpaseo/plugin/client";
 import { TextInput } from "@getpaseo/plugin/client/ui";
-import { branchLabel, nodeKinds as kinds, WorkflowCanvas } from "./workflow-canvas.js";
+import { branchLabel, WorkflowCanvas } from "./workflow-canvas.js";
 import { WorkflowLibrary } from "./workflow-library.js";
 import { convertInput, type ApprovalNode } from "../shared/approval.js";
 import {
@@ -14,15 +16,27 @@ import {
   type WorkflowNode,
 } from "../shared/workflow-definition.js";
 
-type Kind = keyof typeof kinds;
+type Kind = WorkflowNode["kind"];
+const kinds: Kind[] = [
+  "create-agent",
+  "agent-turn",
+  "user-input",
+  "approval",
+  "parallel",
+  "condition",
+  "loop",
+  "end",
+];
 type Theme = PluginAgentPanelProps["theme"]["colors"];
 type Styles = ReturnType<typeof stylesFor>;
 type AgentNode = Extract<WorkflowNode, { kind: "create-agent" }>;
 
-function emptyNode(kind: Kind): WorkflowNode {
-  const fields = { id: kind + "-" + Math.random().toString(36).slice(2, 10), label: kinds[kind] };
+function emptyNode(kind: Kind, label: string): WorkflowNode {
+  const fields = { id: kind + "-" + Math.random().toString(36).slice(2, 10), label };
   const condition = { file: "review.json", key: "approved", equals: true };
   switch (kind) {
+    case "end":
+      return { ...fields, kind };
     case "create-agent":
       return { ...fields, kind, access: "write" };
     case "agent-turn":
@@ -113,6 +127,7 @@ function AgentSettings({
   styles: Styles;
   disabled: boolean;
 }) {
+  const { t } = useWorkflowTranslation();
   const paseo = usePaseo();
   const [catalog, setCatalog] = useState<{
     providers: { id: string; label: string }[];
@@ -170,11 +185,11 @@ function AgentSettings({
 
   return (
     <>
-      <Text style={styles.muted}>Provider</Text>
+      <Text style={styles.muted}>{t("provider")}</Text>
       <View style={styles.buttons}>
         <Button
           disabled={disabled}
-          label="Inherit"
+          label={t("inherit")}
           selected={!node.provider && !node.profile}
           onPress={() =>
             change({
@@ -230,7 +245,7 @@ function AgentSettings({
       )}
       <Field
         disabled={disabled}
-        label="Model ID"
+        label={t("model")}
         value={node.model ?? ""}
         onChange={(model) => change({ ...node, model: model || undefined, thinking: undefined })}
         styles={styles}
@@ -251,7 +266,7 @@ function AgentSettings({
       )}
       <Field
         disabled={disabled}
-        label="Thinking level"
+        label={t("thinking")}
         value={node.thinking ?? ""}
         onChange={(thinking) => change({ ...node, thinking: thinking || undefined })}
         styles={styles}
@@ -271,7 +286,7 @@ function AgentSettings({
           <Button
             disabled={disabled}
             key={access}
-            label={access === "write" ? "Workspace write" : "Request read-only"}
+            label={access === "write" ? t("write") : t("readOnly")}
             selected={node.access === access}
             onPress={() => change({ ...node, access })}
             styles={styles}
@@ -300,6 +315,7 @@ function NodeSettings({
   styles: Styles;
   disabled: boolean;
 }) {
+  const { t } = useWorkflowTranslation();
   const field = (
     label: string,
     value: string,
@@ -325,7 +341,29 @@ function NodeSettings({
   };
   return (
     <>
-      {field("Name", node.label, (label) => change({ ...node, label }))}
+      {field(t("name"), node.label, (label) => change({ ...node, label }))}
+      {node.kind === "end" && (
+        <>
+          <Pressable
+            accessibilityRole="checkbox"
+            accessibilityLabel={t("cleanup")}
+            aria-checked={Boolean(node.cleanupSharedDirectory)}
+            disabled={disabled}
+            style={[styles.button, node.cleanupSharedDirectory && styles.selected]}
+            onPress={() =>
+              change({ ...node, cleanupSharedDirectory: !node.cleanupSharedDirectory })
+            }
+          >
+            <Text style={styles.text}>
+              {node.cleanupSharedDirectory ? "☑ " : "☐ "}
+              {t("cleanup")}
+            </Text>
+          </Pressable>
+          <Text style={node.cleanupSharedDirectory ? styles.error : styles.muted}>
+            {t(node.cleanupSharedDirectory ? "cleanupWarning" : "cleanupOff")}
+          </Text>
+        </>
+      )}
       {node.kind === "create-agent" && (
         <AgentSettings node={node} change={change} styles={styles} disabled={disabled} />
       )}
@@ -343,11 +381,11 @@ function NodeSettings({
               />
             ))}
           </View>
-          {field("Prompt", node.prompt, (prompt) => change({ ...node, prompt }), true)}
+          {field(t("prompt"), node.prompt, (prompt) => change({ ...node, prompt }), true)}
           <LineList
             disabled={disabled}
             key={node.id + "-inputs"}
-            label="Input paths, one per line"
+            label={t("inputs")}
             values={node.inputs}
             onChange={(inputs) => change({ ...node, inputs })}
             styles={styles}
@@ -355,7 +393,7 @@ function NodeSettings({
           <LineList
             disabled={disabled}
             key={node.id + "-outputs"}
-            label="Output paths, one per line"
+            label={t("outputs")}
             values={node.outputs}
             onChange={(outputs) => change({ ...node, outputs })}
             styles={styles}
@@ -364,44 +402,42 @@ function NodeSettings({
       )}
       {(node.kind === "user-input" || node.kind === "approval") && (
         <>
-          {field("Question", node.question, (question) => change({ ...node, question }), true)}
+          {field(t("question"), node.question, (question) => change({ ...node, question }), true)}
           <LineList
-            label="Review files, one path per line"
+            label={t("reviewPaths")}
             values={node.inputs}
             onChange={(inputs) => change({ ...node, inputs })}
             disabled={disabled}
             styles={styles}
           />
-          {field("Answer path", node.output, (output) => change({ ...node, output }))}
+          {field(t("answerPath"), node.output, (output) => change({ ...node, output }))}
           {node.kind === "approval" ? (
             <ApprovalSettings node={node} change={change} styles={styles} disabled={disabled} />
           ) : (
             <>
               <Button
-                label="Convert to approval"
+                label={t("convert")}
                 disabled={disabled || !conversion}
                 styles={styles}
                 onPress={() => conversion && update(conversion)}
               />
               <Text style={styles.muted}>
-                {conversion
-                  ? "Conversion writes a JSON decision and updates the matching condition or loop."
-                  : "Other steps rely on this answer. Update their file references before converting."}
+                {conversion ? t("convertHint") : t("convertBlocked")}
               </Text>
             </>
           )}
         </>
       )}
       {node.kind === "loop" &&
-        field("Iteration limit", String(node.maxIterations), (value) =>
+        field(t("iterations"), String(node.maxIterations), (value) =>
           change({ ...node, maxIterations: Number(value) || 0 }),
         )}
       {condition && (
         <>
-          {field("Condition artifact", condition.file, (file) =>
+          {field(t("conditionFile"), condition.file, (file) =>
             changeCondition({ ...condition, file }),
           )}
-          {field("JSON key", condition.key ?? "", (key) =>
+          {field(t("jsonKey"), condition.key ?? "", (key) =>
             changeCondition({ ...condition, key: key || undefined }),
           )}
           <ConditionValue
@@ -428,6 +464,7 @@ function ApprovalSettings({
   styles: Styles;
   disabled: boolean;
 }) {
+  const { t } = useWorkflowTranslation();
   const fields = node.fields ?? [];
   // Keys stay stable while the result key and label are being typed.
   const [rows, setRows] = useState(() => fields.map((field) => field.key));
@@ -439,16 +476,13 @@ function ApprovalSettings({
   }
   return (
     <>
-      <Text style={styles.muted}>
-        The result contains approved, values and an optional comment. Use approved in a condition to
-        route the decision.
-      </Text>
-      <Text style={styles.text}>On rejection</Text>
+      <Text style={styles.muted}>{t("approvalHint")}</Text>
+      <Text style={styles.text}>{t("onReject")}</Text>
       <View style={styles.buttons}>
         {(["stop", "continue"] as const).map((mode) => (
           <Button
             key={mode}
-            label={mode === "stop" ? "Stop workflow" : "Continue to next node"}
+            label={mode === "stop" ? t("stopWorkflow") : t("continue")}
             styles={styles}
             disabled={disabled}
             selected={(node.onReject ?? "stop") === mode}
@@ -465,14 +499,14 @@ function ApprovalSettings({
         return (
           <View key={rows[index]} style={styles.node}>
             <Field
-              label="Field label"
+              label={t("fieldLabel")}
               value={item.label}
               onChange={(label) => update({ label })}
               styles={styles}
               disabled={disabled}
             />
             <Field
-              label="Result key"
+              label={t("resultKey")}
               value={item.key}
               onChange={(key) => update({ key })}
               styles={styles}
@@ -482,14 +516,7 @@ function ApprovalSettings({
               {(["text", "number", "choice", "boolean"] as const).map((type) => (
                 <Button
                   key={type}
-                  label={
-                    {
-                      text: "Text",
-                      number: "Number",
-                      choice: "Single choice",
-                      boolean: "Yes / No",
-                    }[type]
-                  }
+                  label={t(type)}
                   selected={item.type === type}
                   disabled={disabled}
                   styles={styles}
@@ -501,7 +528,7 @@ function ApprovalSettings({
             </View>
             {item.type === "choice" && (
               <LineList
-                label="Choices, one per line"
+                label={t("choices")}
                 values={item.options}
                 onChange={(options) => update({ options })}
                 styles={styles}
@@ -510,14 +537,14 @@ function ApprovalSettings({
             )}
             <View style={styles.buttons}>
               <Button
-                label={item.required === false ? "Optional" : "Required"}
+                label={item.required === false ? t("optional") : t("required")}
                 selected={item.required !== false}
                 disabled={disabled}
                 styles={styles}
                 onPress={() => update({ required: item.required === false })}
               />
               <Button
-                label="Remove field"
+                label={t("removeField")}
                 disabled={disabled}
                 styles={styles}
                 onPress={() => {
@@ -530,7 +557,7 @@ function ApprovalSettings({
         );
       })}
       <Button
-        label="Add field"
+        label={t("addField")}
         disabled={disabled || fields.length >= 30}
         styles={styles}
         onPress={add}
@@ -586,11 +613,12 @@ function ConditionValue({
   styles: Styles;
   disabled: boolean;
 }) {
+  const { t } = useWorkflowTranslation();
   const [text, setText] = useState(JSON.stringify(value));
   return (
     <Field
       disabled={disabled}
-      label="Equals (JSON)"
+      label={t("equals")}
       value={text}
       styles={styles}
       onChange={(next) => {
@@ -643,6 +671,17 @@ function locate(
   }
 }
 
+function canMove(location: NodeLocation, direction: number) {
+  const adjacent = location.nodes[location.index + direction];
+  return location.nodes[location.index].kind !== "end" && adjacent && adjacent.kind !== "end";
+}
+
+function insertionLabel(t: WorkflowTranslate, node?: WorkflowNode, branch?: number) {
+  if (!node) return t("addNode");
+  if (branch !== undefined) return t("addBranchNode", { branch: branchLabel(t, node, branch) });
+  return t(node.kind === "end" ? "addBefore" : "addAfter", { name: node.label });
+}
+
 function CanvasEditor({
   nodes,
   update,
@@ -662,6 +701,7 @@ function CanvasEditor({
   styles: Styles;
   disabled: boolean;
 }) {
+  const { t } = useWorkflowTranslation();
   const [branch, setBranch] = useState<number>();
   const location = locate(nodes, selected, update);
   const node = location?.nodes[location.index];
@@ -683,21 +723,26 @@ function CanvasEditor({
     location.update(copy);
   }
   function insert(kind: Kind) {
-    const next = emptyNode(kind);
-    if (node && target && branch !== undefined) {
+    const next = emptyNode(kind, t(`node.${kind}`));
+    if (kind === "end") {
+      update([...nodes, next]);
+    } else if (node && target && branch !== undefined) {
       change(replaceBranch(node, branch, [...target, next]));
     } else if (location) {
       const copy = [...location.nodes];
-      copy.splice(location.index + 1, 0, next);
+      copy.splice(location.index + (node?.kind === "end" ? 0 : 1), 0, next);
       location.update(copy);
     } else {
-      update(selected === "shared-directory" ? [next, ...nodes] : [...nodes, next]);
+      const copy = [...nodes];
+      const index = selected === "shared-directory" ? 0 : nodes.length - Number(hasEnd);
+      copy.splice(index, 0, next);
+      update(copy);
     }
     selectNode(next.id);
   }
-  let insertLabel = "Add node";
-  if (node && target && branch !== undefined) insertLabel += " to " + branchLabel(node, branch);
-  else if (node) insertLabel += " after " + node.label;
+  const hasEnd = nodes.at(-1)?.kind === "end";
+  const canEnd = !hasEnd && !target && (location?.nodes ?? nodes) === nodes;
+  const insertLabel = insertionLabel(t, node, target ? branch : undefined);
   return (
     <>
       <WorkflowCanvas nodes={nodes} colors={theme} selected={selected} select={selectNode} />
@@ -705,19 +750,19 @@ function CanvasEditor({
         <View style={styles.node}>
           <View style={styles.buttons}>
             <Button
-              label="Move up"
-              disabled={disabled || location.index === 0}
+              label={t("moveUp")}
+              disabled={disabled || !canMove(location, -1)}
               onPress={() => move(-1)}
               styles={styles}
             />
             <Button
-              label="Move down"
-              disabled={disabled || location.index === location.nodes.length - 1}
+              label={t("moveDown")}
+              disabled={disabled || !canMove(location, 1)}
               onPress={() => move(1)}
               styles={styles}
             />
             <Button
-              label="Remove node"
+              label={t("remove")}
               disabled={disabled}
               onPress={() => {
                 location.update(location.nodes.filter((item) => item.id !== node.id));
@@ -742,23 +787,26 @@ function CanvasEditor({
         {node && branches.length > 0 && (
           <View style={styles.buttons}>
             <Button
-              label="After node"
+              label={t("after")}
               selected={branch === undefined}
               onPress={() => setBranch(undefined)}
               styles={styles}
             />
-            {branches.map((_, index) => (
-              <Button
-                key={branchLabel(node, index)}
-                label={branchLabel(node, index)}
-                selected={branch === index}
-                onPress={() => setBranch(index)}
-                styles={styles}
-              />
-            ))}
+            {branches.map((_, index) => {
+              const label = branchLabel(t, node, index);
+              return (
+                <Button
+                  key={label}
+                  label={label}
+                  selected={branch === index}
+                  onPress={() => setBranch(index)}
+                  styles={styles}
+                />
+              );
+            })}
             {node.kind === "parallel" && branches.length < 6 && (
               <Button
-                label="Add branch"
+                label={t("addBranch")}
                 disabled={disabled}
                 onPress={() => {
                   change({ ...node, branches: [...branches, []] });
@@ -771,11 +819,11 @@ function CanvasEditor({
         )}
         <Text style={styles.muted}>{insertLabel}</Text>
         <View style={styles.buttons}>
-          {(Object.keys(kinds) as Kind[]).map((kind) => (
+          {kinds.map((kind) => (
             <Button
               key={kind}
-              label={kinds[kind]}
-              disabled={disabled}
+              label={t(`node.${kind}`)}
+              disabled={disabled || (kind === "end" && !canEnd)}
               styles={styles}
               onPress={() => insert(kind)}
             />
@@ -784,6 +832,12 @@ function CanvasEditor({
       </View>
     </>
   );
+}
+
+type EditorError = string | { key: "freeForm" | "invalidSource" | "endPlacement"; detail?: string };
+
+function editorError(t: WorkflowTranslate, error: EditorError) {
+  return typeof error === "string" ? error : [t(error.key), error.detail].filter(Boolean).join(" ");
 }
 
 export function WorkflowEditor({
@@ -811,6 +865,7 @@ export function WorkflowEditor({
   dirty(dirty: boolean): void;
   onOpeningChange(opening: boolean): void;
 }) {
+  const { t } = useWorkflowTranslation();
   const [view, setView] = useState<"canvas" | "python">(definition ? "canvas" : "python");
   const [source, setSource] = useState(initialSource);
   const [base, setBase] = useState({ digest, source: initialSource });
@@ -819,7 +874,7 @@ export function WorkflowEditor({
   const [instruction, setInstruction] = useState("");
   const [requesting, setRequesting] = useState(false);
   const [sent, setSent] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<EditorError>("");
   const styles = stylesFor(theme);
   const changed = source !== base.source;
   const conflict = base.digest !== digest && changed && source !== initialSource;
@@ -845,12 +900,21 @@ export function WorkflowEditor({
     if (view === "canvas") return;
     try {
       const next = parseWorkflowSource(source);
-      if (!next) throw new Error("This Python source uses the free-form runtime.");
+      if (!next) return setError({ key: "freeForm" });
       setGraph(next);
       setView("canvas");
       setError("");
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : String(failure));
+      setError({
+        key:
+          failure instanceof z.ZodError &&
+          failure.issues.some(
+            (issue) => issue.code === "custom" && issue.params?.rule === "endPlacement",
+          )
+            ? "endPlacement"
+            : "invalidSource",
+        detail: failure instanceof Error ? failure.message : String(failure),
+      });
     }
   }
 
@@ -872,7 +936,7 @@ export function WorkflowEditor({
   return (
     <View style={styles.node}>
       <View style={styles.buttons}>
-        <Button label="Canvas" selected={view === "canvas"} onPress={canvas} styles={styles} />
+        <Button label={t("canvas")} selected={view === "canvas"} onPress={canvas} styles={styles} />
         <Button
           label="Python"
           selected={view === "python"}
@@ -880,7 +944,7 @@ export function WorkflowEditor({
           styles={styles}
         />
         <Button
-          label="Apply changes"
+          label={t("apply")}
           disabled={!changed || conflict || disabled || requesting}
           onPress={() => save(source, base.digest)}
           styles={styles}
@@ -896,17 +960,17 @@ export function WorkflowEditor({
       {conflict && (
         <View style={styles.field}>
           <Text accessibilityRole="alert" style={styles.muted}>
-            The saved draft changed. Your local changes are still here.
+            {t("conflict")}
           </Text>
           <View style={styles.buttons}>
             <Button
-              label="Load saved draft"
+              label={t("load")}
               styles={styles}
               disabled={disabled}
               onPress={() => changeSource(initialSource)}
             />
             <Button
-              label="Apply my version"
+              label={t("useMine")}
               styles={styles}
               disabled={disabled}
               onPress={() => save(source, digest)}
@@ -916,12 +980,12 @@ export function WorkflowEditor({
       )}
       {error !== "" && (
         <Text accessibilityRole="alert" style={styles.error}>
-          {error}
+          {editorError(t, error)}
         </Text>
       )}
       {view === "python" ? (
         <TextInput
-          accessibilityLabel="Python source"
+          accessibilityLabel={t("pythonSource")}
           editable={!disabled}
           value={source}
           onChangeText={changeSource}
@@ -949,7 +1013,7 @@ export function WorkflowEditor({
         )
       )}
       <Field
-        label="Changes for AI"
+        label={t("aiChanges")}
         disabled={disabled}
         value={instruction}
         onChange={setInstruction}
@@ -958,14 +1022,14 @@ export function WorkflowEditor({
       />
       <View style={styles.buttons}>
         <Button
-          label="Ask AI to edit"
+          label={t("askAi")}
           styles={styles}
           disabled={disabled || requesting || conflict || !instruction.trim()}
           onPress={requestEdit}
         />
         {sent && (
           <Text accessibilityLiveRegion="polite" style={styles.muted}>
-            Edit requested
+            {t("sent")}
           </Text>
         )}
       </View>

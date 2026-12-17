@@ -27,6 +27,7 @@ import {
 } from "./shared/contracts.js";
 import { Orchestration, workflowInstructions } from "./server/runner.js";
 import { canonicalWorkspace, piWorkspaceSandbox } from "./server/execution.js";
+import { workflowWorkerTools } from "./server/worker-config.js";
 import { artifactPath, workflowDefinition, workflowSource } from "./shared/workflow-definition.js";
 
 export default function contribute(server: PluginServerContext) {
@@ -168,7 +169,7 @@ export default function contribute(server: PluginServerContext) {
     },
   });
   const result = defineAgentTool({
-    name: "workflow_finish",
+    name: workflowWorkerTools.finish,
     description:
       "Submit this turn's JSON result against the schema supplied by the workflow. Correct validation errors and resubmit.",
     input: z.object({ value: z.json() }),
@@ -178,7 +179,7 @@ export default function contribute(server: PluginServerContext) {
     },
   });
   const readShared = defineAgentTool({
-    name: "workflow_read_artifact",
+    name: workflowWorkerTools.read,
     description: "Read a metadata artifact in this workflow's shared directory.",
     input: z.object({ path: artifactPath }),
     async execute({ path }, { agent }) {
@@ -186,7 +187,7 @@ export default function contribute(server: PluginServerContext) {
     },
   });
   const writeShared = defineAgentTool({
-    name: "workflow_write_artifact",
+    name: workflowWorkerTools.write,
     description: "Publish metadata to this workflow's shared directory. Use relative paths.",
     input: z.object({ path: artifactPath, contents: z.string().max(1_000_000) }),
     async execute({ path, contents }, { agent }) {
@@ -280,8 +281,8 @@ export default function contribute(server: PluginServerContext) {
   server.handle(listArtifacts, async ({ agentId, runId }) =>
     orchestration.artifacts(agentId, runId),
   );
-  server.handle(deleteSharedDirectory, async ({ agentId, runId }) => {
-    await orchestration.deleteSharedDirectory(agentId, runId);
+  server.handle(deleteSharedDirectory, async ({ agentId, runId, confirmation }) => {
+    await orchestration.deleteSharedDirectory(agentId, runId, confirmation);
     return {};
   });
   server.handle(readArtifact, ({ agentId, runId, path }) =>

@@ -17,7 +17,7 @@ import {
 import { workerConfig } from "./worker-config.js";
 import { LiveSwarm } from "./swarm.js";
 import { StructuredWorkflow, WorkflowRejected } from "./structured-workflow.js";
-import { WorkflowStore } from "./workflow-store.js";
+import { serialize, WorkflowStore } from "./workflow-store.js";
 import { parseWorkflowSource, type ExecutionNode } from "../shared/workflow-definition.js";
 import {
   type Execution,
@@ -26,8 +26,9 @@ import {
   TurnUnavailableError,
   untilAbort,
 } from "./execution.js";
-import { canRerunWorkflow, findFailedAgentStep } from "../shared/contracts.js";
+import { canRerunWorkflow, findFailedAgentStep, sharedCleanupStep } from "../shared/contracts.js";
 import type {
+  ArtifactDirectory,
   BoardPost,
   Member,
   Mode,
@@ -93,7 +94,17 @@ interface State {
   };
 }
 
+// The durable success checkpoint precedes deletion. Followers stop at the first terminal event.
+function publicRun(run: Run): Run {
+  const step = sharedCleanupStep(run);
+  if (run.status === "done" && step?.status === "running") return { ...run, status: "running" };
+  if (step?.status === "failed" && step.error) return { ...run, error: step.error };
+  return run;
+}
+
 export class Orchestration {
+  private readonly cleanups = new Map<string, Promise<void>>();
+  private readonly runUpdates = new Map<string, Promise<unknown>>();
   private stopping = false;
   private states = new Map<string, State>();
   private watchers = new Map<string, Set<(run: Run | null) => void>>();
@@ -111,9 +122,30 @@ export class Orchestration {
   }
 
   private async restoreSaved(paseo: PaseoApi) {
-    const latest = new Map(
-      (await this.store.records()).map((record) => [record.owner, record.run]),
-    );
+    const records = await this.store.records();
+    // A newer run can own the panel while an earlier removal is still staged.
+    for (const { owner, run } of records) {
+      const step = sharedCleanupStep(run);
+      if (
+        run.status !== "done" ||
+        !step ||
+        !run.sharedDirectory ||
+        this.stopping ||
+        step.status === "done"
+      )
+        continue;
+      if (step.status === "failed") {
+        // Only resume staged files automatically. A failed check on a live directory needs review.
+        try {
+          if (!(await this.store.hasRemovalProgress(run.id))) continue;
+        } catch (error) {
+          step.error = errorText(error);
+          continue;
+        }
+      } else if (step.status !== "running") continue;
+      if (!this.stopping) await this.finishCleanup(owner, run, step);
+    }
+    const latest = new Map(records.map((record) => [record.owner, record.run]));
     await Promise.all(
       [...latest].map(async ([id, run]) => {
         if (this.states.has(id) || this.stopping) return;
@@ -475,11 +507,17 @@ ${JSON.stringify(evidence, null, 2)}`,
       .slice(-20)
       .toReversed();
     return Promise.all(
-      recent.map(async ({ run }) => {
+      recent.map(async ({ run: saved }) => {
+        const run = publicRun(saved);
         let sharedDirectory: string | undefined;
-        if (run.status === "done" && run.sharedDirectory) {
+        if (
+          run.status === "done" &&
+          run.sharedDirectory &&
+          sharedCleanupStep(run)?.status !== "running"
+        ) {
           const status = await this.store.sharedDirectoryStatus(run.id).catch(() => "unavailable");
-          if (status !== "missing") sharedDirectory = run.sharedDirectory;
+          if (status !== "missing" || sharedCleanupStep(run)?.status === "failed")
+            sharedDirectory = run.sharedDirectory;
         }
         return {
           runId: run.id,
@@ -487,6 +525,7 @@ ${JSON.stringify(evidence, null, 2)}`,
           path: run.path,
           sharedDirectory,
           status: run.status,
+          cleanupError: sharedCleanupStep(run)?.error,
           startedAt: run.startedAt,
         };
       }),
@@ -618,17 +657,22 @@ ${JSON.stringify(evidence, null, 2)}`,
     return run;
   }
 
-  async artifacts(agentId: string, runId: string) {
+  async artifacts(agentId: string, runId: string): Promise<ArtifactDirectory> {
     const run = await this.clientArtifactRun(agentId, runId);
-    const files = await this.store.list(run.id);
-    if (files) return { files };
+    const cleanup = sharedCleanupStep(run)?.status;
+    if (cleanup === "running") return { files: [], directoryDeletionPending: true as const };
+    const directory = await this.store.describeDirectory(
+      run.id,
+      run.status === "done" && !cleanup ? agentId : undefined,
+    );
+    if (directory) return directory;
     if (run.status !== "done") throw new Error("The workflow shared directory is missing.");
-    if ((await this.store.sharedDirectoryStatus(runId)) === "deleting")
+    if (cleanup === "failed" || (await this.store.sharedDirectoryStatus(runId)) === "deleting")
       return { files: [], directoryDeletionPending: true as const };
     return { files: [], directoryDeleted: true as const };
   }
 
-  async deleteSharedDirectory(agentId: string, runId: string) {
+  async deleteSharedDirectory(agentId: string, runId: string, confirmation?: string) {
     const state = this.states.get(agentId);
     let run: Run;
     if (state?.run.id === runId) {
@@ -640,7 +684,66 @@ ${JSON.stringify(evidence, null, 2)}`,
     if (run.mode !== "workflow" || run.status !== "done")
       throw new Error("The shared directory can be deleted after the workflow completes.");
     if (!run.sharedDirectory) throw new Error("No shared directory is available for this run.");
-    await this.store.deleteSharedDirectory(run.id);
+    const step = sharedCleanupStep(run);
+    if (step?.status === "done") return;
+    const existing = this.cleanups.get(run.id);
+    if (existing) return existing;
+    const job = step
+      ? this.finishCleanup(agentId, run, step).then(() => {
+          if (step.error) throw new Error(step.error);
+          return;
+        })
+      : this.store.deleteSharedDirectory(
+          run.id,
+          confirmation ? { owner: agentId, confirmation } : "manual",
+        );
+    this.cleanups.set(run.id, job);
+    try {
+      await job;
+    } finally {
+      this.cleanups.delete(run.id);
+    }
+  }
+
+  private async finishCleanup(owner: string, run: Run, step: ExecutionNode) {
+    const receipt: ExecutionNode = { ...step, status: "done", error: undefined };
+    try {
+      await this.store.deleteSharedDirectory(run.id, "resume");
+    } catch (error) {
+      receipt.status = "failed";
+      receipt.error = errorText(error);
+    }
+    // A script copy may finish while the receipt is being saved. Keep the snapshot
+    // and its in-memory publication in the same per-run queue as the new path.
+    await serialize(this.runUpdates, run.id, async () => {
+      // Historical saves and retries may have captured different copies of this run.
+      const latest =
+        this.states.get(owner)?.run === run ? run : await this.savedWorkflow(owner, run.id);
+      const target = sharedCleanupStep(latest);
+      if (!target || target.key !== step.key || latest.digest !== run.digest)
+        throw new Error("The workflow changed before cleanup could be recorded.");
+      const commit = () =>
+        this.store.save(owner, {
+          ...latest,
+          execution: latest.execution?.map((item) => (item === target ? receipt : item)),
+        });
+      try {
+        await commit();
+      } catch (error) {
+        receipt.status = "failed";
+        receipt.error = [receipt.error, errorText(error)].filter(Boolean).join("\n");
+        // Keep the failed receipt actionable in history after a different run takes over.
+        try {
+          await commit();
+        } catch (failure) {
+          receipt.error += "\n" + errorText(failure);
+          console.error("Could not record workflow cleanup failure", run.id, failure);
+        }
+      }
+      Object.assign(step, receipt);
+      const state = this.states.get(owner);
+      if (state?.run === run) this.publish(state);
+    });
   }
 
   readArtifact(agentId: string, name: string, runId?: string) {
@@ -660,6 +763,8 @@ ${JSON.stringify(evidence, null, 2)}`,
     expectedRevision: string | null,
   ) {
     const run = await this.clientArtifactRun(agentId, runId);
+    if (sharedCleanupStep(run)?.status === "running")
+      throw new Error("Shared directory cleanup is in progress.");
     return this.store.write(run.id, name, content, expectedRevision);
   }
 
@@ -680,7 +785,14 @@ ${JSON.stringify(evidence, null, 2)}`,
       },
       { once: true },
     );
-    emit(this.inspect(agentId));
+    const initial = this.inspect(agentId);
+    if (!initial && this.restoring) {
+      // Restored states publish to registered watchers. An early null stops CLI followers.
+      const reportEmpty = () => {
+        if (!signal.aborted && !this.inspect(agentId)) emit(null);
+      };
+      void this.restoring.then(reportEmpty, reportEmpty);
+    } else emit(initial);
   }
 
   private async initialize(
@@ -744,9 +856,10 @@ ${JSON.stringify(evidence, null, 2)}`,
 
   inspect(agentId: string) {
     const own = this.states.get(agentId);
-    if (own) return own.run;
+    if (own) return publicRun(own.run);
     for (const { run } of this.states.values()) {
-      if (run.coordinator && run.members.some((member) => member.agentId === agentId)) return run;
+      if (run.coordinator && run.members.some((member) => member.agentId === agentId))
+        return publicRun(run);
     }
     return null;
   }
@@ -874,12 +987,19 @@ ${JSON.stringify(evidence, null, 2)}`,
       state.run.script,
       destinationDirectory,
     );
-    if (state.run.digest === digest) {
+    await serialize(this.runUpdates, runId, async () => {
+      if (this.states.get(agentId) !== state) {
+        const latest = await this.savedWorkflow(agentId, runId);
+        if (latest.digest === digest && latest.script === state.run.script)
+          await this.store.save(agentId, { ...latest, path: savedPath });
+        return;
+      }
+      if (state.run.id !== runId || state.run.digest !== digest) return;
       state.run.path = savedPath;
       if (state.structured) await state.structured.checkpoint();
       else await this.store.save(agentId, state.run);
-    }
-    this.publish(state);
+      this.publish(state);
+    });
     return savedPath;
   }
 
@@ -1085,13 +1205,42 @@ ${JSON.stringify(evidence, null, 2)}`,
         ...state.run.logs!.map((entry) => entry.text),
         ...state.run.members.map((m) => m.id + ": " + (m.result?.summary ?? m.status)),
       ].join("\n");
-      await this.execution(state).notify(
-        "The approved workflow finished. Summarize these results for the user:\n" +
-          (state.run.summary || "Completed successfully."),
-      );
-      state.run.status = "done";
-      this.publish(state);
-      await this.store.save(agentId, state.run);
+      await serialize(this.runUpdates, state.run.id, async () => {
+        state.abort.signal.throwIfAborted();
+        const completed: Run = { ...state.run, status: "done" };
+        try {
+          await this.store.save(agentId, completed);
+        } catch (error) {
+          state.abort.signal.throwIfAborted();
+          console.warn("Retrying Python workflow result write", completed.id, error);
+          try {
+            await this.store.save(agentId, completed);
+          } catch (retryError) {
+            state.abort.signal.throwIfAborted();
+            const message = "Could not commit Python workflow results: " + errorText(retryError);
+            try {
+              await this.store.save(agentId, { ...completed, status: "failed", error: message });
+            } catch (failure) {
+              throw new Error(message + "\nCould not record failure: " + errorText(failure), {
+                cause: failure,
+              });
+            }
+            throw new Error(message, { cause: retryError });
+          }
+        }
+        state.abort.signal.throwIfAborted();
+        state.run.status = "done";
+        this.publish(state);
+      });
+      // Delivery may already have succeeded when the acknowledgement is lost.
+      try {
+        await this.execution(state).notify(
+          "The approved workflow finished. Summarize these results for the user:\n" +
+            (state.run.summary || "Completed successfully."),
+        );
+      } catch (error) {
+        console.warn("Workflow completion notification failed", state.run.id, error);
+      }
     });
   }
 
@@ -1273,13 +1422,23 @@ ${JSON.stringify(evidence, null, 2)}`,
           state.run.error += "\n" + errorText(failure);
         });
       await workflow.checkpoint();
+      return;
     }
+    const step = sharedCleanupStep(state.run);
+    if (step?.status === "running" && !state.abort.signal.aborted)
+      await this.finishCleanup(state.parent.id, state.run, step);
   }
 
   async dispose() {
     this.stopping = true;
     await Promise.allSettled(
       [...this.states.values()].map((state) => {
+        if (state.workflow && state.run.status === "approval") {
+          // Detach pending approvals without persisting a user cancellation on plugin reload.
+          this.states.delete(state.parent.id);
+          state.abort.abort();
+          return;
+        }
         if (!state.structured) return this.cancel(state.parent.id, state.run.id);
         state.abort.abort();
         return Promise.allSettled([state.job, state.stop, state.structured.settle()]);
@@ -1601,7 +1760,7 @@ ${JSON.stringify(evidence, null, 2)}`,
         id === state.parent.id ||
         (state.run.coordinator && state.run.members.some((member) => member.agentId === id))
       ) {
-        for (const notify of listeners) notify(state.run);
+        for (const notify of listeners) notify(publicRun(state.run));
       }
     }
   }
@@ -1616,6 +1775,7 @@ export const workflowInstructions = [
   "An approval writes {approved:boolean,values:{...},comment?:string}. Rejection stops the run unless onReject is 'continue'. To handle a rejection in the workflow set onReject to 'continue' and branch on the output key approved. Use user-input with question, optional inputs and output for a plain text response. parallel adds branches (an array of ordered node arrays).",
   "condition adds condition={file,key?,equals}, whenTrue and otherwise (ordered node arrays).",
   "loop adds maxIterations, until={file,key?,equals}, body and onLimit (ordered node arrays).",
+  "An optional end node can appear only once, last at the top level. Omit cleanupSharedDirectory unless the user explicitly requests permanent deletion of all shared files including review materials and outputs after success. Set it to true to opt in. Run records and project files remain.",
   "Tell Agents to use the workflow artifact tools for declared handoffs and work in their Workspace for code changes.",
   "To edit existing work, first call workflow_get_draft and include the returned base object. Preserve node IDs and unaffected settings.",
   "Use script for free-form Python when requested or required.",

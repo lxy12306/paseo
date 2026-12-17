@@ -29,10 +29,13 @@ export const plan = z.object({
     .max(4),
 });
 
-export const result = z.object({
-  summary: z.string().trim().min(1).max(6000),
+// Older workflows stored the full Agent response in the member summary.
+// Keep those records readable while limiting new task submissions.
+const memberResult = z.object({
+  summary: z.string().trim().min(1),
   items: z.array(z.string().trim().min(1).max(500)).max(maxParallel).optional(),
 });
+export const result = memberResult.extend({ summary: memberResult.shape.summary.max(6000) });
 export const placement = z.enum(["inherit", "branch", "share"]);
 export const swarmMember = z
   .object({
@@ -71,7 +74,7 @@ export const member = z.object({
   thinking: z.string().optional(),
   directory: z.string().optional(),
   brief: z.string().optional(),
-  result: result.optional(),
+  result: memberResult.optional(),
   error: z.string().optional(),
 });
 export const postInput = z.object({
@@ -141,6 +144,17 @@ export type Result = z.infer<typeof result>;
 export type Member = z.infer<typeof member>;
 export type BoardPost = z.infer<typeof post>;
 export type Run = z.infer<typeof run>;
+
+export function cleanupNode(workflow: Run) {
+  const end = workflow.definition?.nodes.at(-1);
+  if (workflow.mode === "workflow" && end?.kind === "end" && end.cleanupSharedDirectory) return end;
+}
+
+export function sharedCleanupStep(workflow: Run) {
+  if (workflow.status !== "done" && workflow.status !== "running") return;
+  const end = cleanupNode(workflow);
+  if (end) return workflow.execution?.find((step) => step.kind === "end" && step.key === end.id);
+}
 
 export function canRerunWorkflow(
   workflow: Run,
@@ -278,6 +292,7 @@ export const listWorkflowHistory = defineRpc({
         sharedDirectory: z.string().optional(),
         startedAt: z.number().optional(),
         status: run.shape.status,
+        cleanupError: z.string().optional(),
       }),
     ),
   }),
@@ -312,6 +327,7 @@ export const rerunWorkflow = defineRpc({
   output: z.object({}),
 });
 
+const artifactRevision = z.string().regex(/^[0-9a-f]{64}$/);
 export const listArtifacts = defineRpc({
   name: "orchestration.artifacts.list",
   input: runRef,
@@ -319,14 +335,16 @@ export const listArtifacts = defineRpc({
     files: z.array(z.string()),
     directoryDeleted: z.literal(true).optional(),
     directoryDeletionPending: z.literal(true).optional(),
+    legacyRemoval: z.object({ path: z.string(), confirmation: artifactRevision }).optional(),
+    removalBlocked: z.literal(true).optional(),
   }),
 });
+export type ArtifactDirectory = z.infer<typeof listArtifacts.output>;
 export const deleteSharedDirectory = defineRpc({
   name: "orchestration.artifacts.delete-directory",
-  input: runRef,
+  input: runRef.extend({ confirmation: artifactRevision.optional() }),
   output: z.object({}),
 });
-const artifactRevision = z.string().regex(/^[0-9a-f]{64}$/);
 
 export const readArtifact = defineRpc({
   name: "orchestration.artifacts.read",

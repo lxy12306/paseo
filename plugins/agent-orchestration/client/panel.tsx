@@ -1,3 +1,4 @@
+import { useWorkflowTranslation, type WorkflowTranslate } from "./workflow-messages.js";
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import {
@@ -13,6 +14,7 @@ import {
   approve,
   cancel,
   canRerunWorkflow,
+  cleanupNode,
   diagnoseWorkflow,
   findFailedAgentStep,
   retryWorkflowWithAi,
@@ -24,6 +26,7 @@ import {
   requestWorkflowEdit,
   save,
   sendPost,
+  sharedCleanupStep,
   type Run,
 } from "../shared/contracts.js";
 import { workflowSource, type ExecutionNode } from "../shared/workflow-definition.js";
@@ -41,14 +44,6 @@ import {
   type SavedArtifactDraft,
 } from "./shared-artifacts.js";
 
-const statuses: Record<Run["status"], string> = {
-  planning: "Planning",
-  approval: "Ready to review",
-  running: "Running",
-  done: "Completed",
-  failed: "Failed",
-  canceled: "Stopped",
-};
 const memberStatuses = {
   waiting: "Waiting",
   retired: "Retired",
@@ -96,6 +91,7 @@ export function WorkflowLibraryPanel({
   layout,
   openRun,
 }: PluginAgentPanelProps & { openRun(workspaceId: string, agentId: string): void }) {
+  const { t } = useWorkflowTranslation();
   const [run, setRun] = useState<Run | null>(null);
   const subscription = useSubscription(observeRun, { agentId }, (event) => setRun(event.run));
   const styles = useMemo(() => createStyles(colors, layout.compact), [colors, layout.compact]);
@@ -117,16 +113,15 @@ export function WorkflowLibraryPanel({
       )}
       {active && (
         <View style={styles.group}>
-          <Text style={styles.muted}>
-            Open the current workflow to continue editing or stop the run.
-          </Text>
-          <Action styles={styles} label="Open current workflow" onPress={showRun} />
+          <Text style={styles.muted}>{t("currentHint")}</Text>
+          <Action styles={styles} label={t("current")} onPress={showRun} />
         </View>
       )}
       <WorkflowLibrary
         agentId={agentId}
         colors={colors}
         disabled={subscription.status !== "live" || Boolean(active)}
+        historyRun={run}
         alwaysOpen
         onOpened={showRun}
       />
@@ -142,6 +137,7 @@ function RunPanel({
   navigation,
   tab,
 }: PluginAgentPanelProps) {
+  const { t } = useWorkflowTranslation();
   const [run, setRun] = useState<Run | null>(null);
   const [artifactState, setArtifactState] = useTabState(tab, artifactTabState, { draft: null });
   const [recoveringDraft, setRecoveringDraft] = useState(false);
@@ -213,14 +209,14 @@ function RunPanel({
     void create({
       agentId,
       mode: "workflow",
-      request: "New workflow",
+      request: t("newWorkflow"),
       script: workflowSource({ version: 1, nodes: [] }),
     })
       .catch((cause: unknown) => {
         setError(cause instanceof Error ? cause.message : String(cause));
       })
       .finally(() => setCreating(false));
-  }, [agentId, create]);
+  }, [agentId, create, t]);
 
   // Drafts from before artifact tabs were introduced are saved on the orchestration tab.
   if (recoveringDraft && artifactState.draft) {
@@ -252,18 +248,19 @@ function RunPanel({
         </Text>
       )}
       {artifactState.draft && (
-        <Action styles={styles} label="Resume saved artifact draft" onPress={resumeDraft} />
+        <Action styles={styles} label={t("resumeDraft")} onPress={resumeDraft} />
       )}
       {live && (!run || ["done", "failed", "canceled"].includes(run.status)) && (
         <View style={styles.row}>
           <Action
-            label="New workflow"
+            label={t("newWorkflow")}
             styles={styles}
             primary
             onPress={createWorkflow}
             disabled={creating || run?.recovery?.status === "diagnosing"}
           />
           <WorkflowLibrary
+            historyRun={run}
             agentId={agentId}
             colors={colors}
             disabled={creating || run?.recovery?.status === "diagnosing"}
@@ -285,9 +282,7 @@ function RunPanel({
           openReview={openReview}
         />
       ) : (
-        <Text style={styles.muted}>
-          {live ? "Start with /swarm or /run-workflow, followed by your task." : "Connecting…"}
-        </Text>
+        <Text style={styles.muted}>{live ? t("startHint") : t("connecting")}</Text>
       )}
     </ScrollView>
   );
@@ -304,18 +299,29 @@ interface RunDetailsProps {
   openArtifact(selection: ArtifactSelection): void;
   openReview(step: ExecutionNode): void;
 }
-function getStopLabel(run: Run) {
+function getStopLabel(run: Run, t: WorkflowTranslate) {
+  if (sharedCleanupStep(run)?.status === "running") return;
   if (
     ["planning", "approval", "running"].includes(run.status) ||
     run.recovery?.status === "diagnosing"
   )
-    return "Stop run";
+    return t("stopRun");
   if (
     (run.status === "canceled" && run.error) ||
     run.recovery?.diagnosisTurnId ||
     run.recovery?.diagnosisAdmissionPending
   )
-    return "Retry stopping";
+    return t("retryStop");
+}
+
+function CleanupWarning({ run, styles }: Pick<RunDetailsProps, "run" | "styles">) {
+  const { t } = useWorkflowTranslation();
+  if (run.status !== "approval" || !cleanupNode(run)) return null;
+  return (
+    <Text accessibilityRole="alert" style={styles.danger}>
+      {t("cleanupWarning")}
+    </Text>
+  );
 }
 
 function RunDetails({
@@ -329,6 +335,7 @@ function RunDetails({
   openArtifact,
   openReview,
 }: RunDetailsProps) {
+  const { t } = useWorkflowTranslation();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const approveRun = useRpc(approve);
@@ -340,7 +347,7 @@ function RunDetails({
   const [confirmingStop, setConfirmingStop] = useState(false);
   const [remember, setRemember] = useState<"conversation" | "workspace">();
   const plannerId = run.plannerId;
-  const stopLabel = getStopLabel(run);
+  const stopLabel = getStopLabel(run, t);
   const disabled = busy || opening || !live;
   const hasDraftChanges = run.status === "approval" && dirty;
 
@@ -397,12 +404,12 @@ function RunDetails({
   return (
     <>
       <View style={styles.group}>
-        <Text style={styles.title}>{run.mode === "swarm" ? "Swarm" : "Dynamic workflow"}</Text>
+        <Text style={styles.title}>{run.mode === "swarm" ? "Swarm" : t("dynamic")}</Text>
         <Text selectable style={styles.text}>
           {run.request}
         </Text>
         <Text accessibilityLiveRegion="polite" style={styles.muted}>
-          {statuses[run.status]}
+          {t(`status.${run.status}`)}
         </Text>
         {(error || run.error) && (
           <Text accessibilityRole="alert" style={styles.danger}>
@@ -417,11 +424,12 @@ function RunDetails({
           disabled={disabled}
           busy={busy}
         />
+        <CleanupWarning run={run} styles={styles} />
         <View style={styles.row}>
           {run.status === "approval" && (
             <Action
               styles={styles}
-              label="Approve and run"
+              label={t("approve")}
               primary
               disabled={disabled || hasDraftChanges}
               onPress={onApprove}
@@ -431,19 +439,19 @@ function RunDetails({
             <Action styles={styles} label={stopLabel} disabled={disabled} onPress={requestStop} />
           )}
           {plannerId && navigation && (
-            <Action styles={styles} label="Open planner" onPress={openAgent} value={plannerId} />
+            <Action styles={styles} label={t("planner")} onPress={openAgent} value={plannerId} />
           )}
         </View>
         {confirmingStop && hasDraftChanges && (
           <View style={styles.group}>
             <Text accessibilityRole="alert" style={styles.danger}>
-              Stopping the workflow will discard your unapplied changes.
+              {t("discardHint")}
             </Text>
             <View style={styles.row}>
-              <Action styles={styles} label="Keep editing" onPress={keepEditing} />
+              <Action styles={styles} label={t("keep")} onPress={keepEditing} />
               <Action
                 styles={styles}
-                label="Discard changes and stop"
+                label={t("discardStop")}
                 disabled={disabled}
                 onPress={onStop}
               />
@@ -504,6 +512,7 @@ function WorkflowRunActions({
   disabled: boolean;
   busy: boolean;
 }) {
+  const { t } = useWorkflowTranslation();
   const diagnose = useRpc(diagnoseWorkflow);
   const reopen = useRpc(openWorkflow);
   const rerun = useRpc(rerunWorkflow);
@@ -534,7 +543,7 @@ function WorkflowRunActions({
         <View style={styles.row}>
           <Action
             styles={styles}
-            label={busy ? "Starting workflow…" : "Run from start"}
+            label={busy ? t("starting") : t("rerun")}
             primary
             disabled={disabled}
             onPress={onRerun}
@@ -554,14 +563,14 @@ function WorkflowRunActions({
           )}
           <Action
             styles={styles}
-            label={diagnosisRequested ? "Diagnose again with AI" : "Diagnose with AI"}
+            label={diagnosisRequested ? t("diagnoseAgain") : t("diagnose")}
             onPress={onDiagnose}
             disabled={disabled || recovering}
           />
           {run.script && (
             <Action
               styles={styles}
-              label="Review and rerun"
+              label={t("reviewAgain")}
               onPress={onReview}
               disabled={disabled || recovering}
             />
@@ -571,7 +580,7 @@ function WorkflowRunActions({
       {recovery && <RecoveryDetails run={run} styles={styles} />}
       {failed && !recovery && diagnosisRequested && (
         <Text style={styles.muted} accessibilityLiveRegion="polite">
-          Diagnosis requested in this conversation.
+          {t("requested")}
         </Text>
       )}
     </>
@@ -588,6 +597,7 @@ function RetryWorkflowAction({
   disabled: boolean;
   primary?: boolean;
 }) {
+  const { t } = useWorkflowTranslation();
   const retry = useRpc(retryWorkflowWithAi);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -604,7 +614,7 @@ function RetryWorkflowAction({
     <View style={styles.group}>
       <Action
         styles={styles}
-        label="Diagnose and retry with AI"
+        label={t("retry")}
         primary={primary}
         onPress={onRetry}
         disabled={disabled || busy}
@@ -618,26 +628,20 @@ function RetryWorkflowAction({
   );
 }
 
-const recoveryLabels = {
-  diagnosing: "AI is diagnosing",
-  retrying: "Retrying",
-  done: "Retried successfully",
-  failed: "Recovery stopped",
-} as const;
-
 function RecoveryDetails({ run, styles }: Pick<RunDetailsProps, "run" | "styles">) {
+  const { t } = useWorkflowTranslation();
   const recovery = run.recovery!;
   const step = run.execution?.find(({ key }) => key === recovery.node);
   return (
     <View style={styles.card}>
       <Text style={styles.section} accessibilityLiveRegion="polite">
-        {recoveryLabels[recovery.status]}
+        {t(`recovery.${recovery.status}`)}
         {step ? " · " + step.label : ""}
       </Text>
       {recovery.cause && (
         <Disclosure
           styles={styles}
-          label="AI diagnosis"
+          label={t("diagnosis")}
           defaultExpanded={recovery.status === "failed"}
         >
           <Text selectable style={styles.text}>
@@ -650,7 +654,7 @@ function RecoveryDetails({ run, styles }: Pick<RunDetailsProps, "run" | "styles"
           {recovery.error}
         </Text>
       )}
-      <Disclosure styles={styles} label="Original step error">
+      <Disclosure styles={styles} label={t("originalError")}>
         <Text selectable style={styles.danger}>
           {recovery.previousError}
         </Text>
@@ -727,6 +731,7 @@ function WorkflowSteps({
   openAgent: ActionProps["onPress"];
   disabled: boolean;
 }) {
+  const { t } = useWorkflowTranslation();
   const completed: ExecutionNode[] = [];
   const remaining: ExecutionNode[] = [];
   for (const node of run.execution ?? []) {
@@ -759,7 +764,7 @@ function WorkflowSteps({
       {remaining.map(renderStep)}
       {completed.length > 0 && (
         <View style={styles.card}>
-          <Disclosure styles={styles} label={`Completed steps (${completed.length})`}>
+          <Disclosure styles={styles} label={t("completedSteps", { total: completed.length })}>
             {completed.map(renderStep)}
           </Disclosure>
         </View>
@@ -877,7 +882,9 @@ function WorkflowExecution({
   styles: Styles;
   retryAction?: ReactNode;
 }) {
-  const { t } = useTranslation(reviewMessages);
+  const { t } = useWorkflowTranslation();
+  const { t: review } = useTranslation(reviewMessages);
+  const cleanup = node === sharedCleanupStep(run);
   const showReceipt = useCallback(() => openReview(node), [openReview, node]);
   const member = run.members.find((item) => item.agentId === node.agentId);
   const hasDetails = [member, node.question, node.answer, node.result].some(
@@ -886,25 +893,29 @@ function WorkflowExecution({
   return (
     <View style={styles.card} testID={"workflow-step-" + node.key}>
       <View style={styles.row}>
-        <Text style={styles.section}>{reviewTitle(node, run.execution)}</Text>
+        <Text style={styles.section}>
+          {node.kind === "shared-directory"
+            ? t("createDirectory")
+            : reviewTitle(node, run.execution)}
+        </Text>
         {node.status === "done" &&
           node.answer !== undefined &&
-          (node.kind === "approval" || node.kind === "user-input") && (
-            <Action label={t("receipt")} styles={styles} onPress={showReceipt} />
+          ["approval", "user-input"].includes(node.kind) && (
+            <Action label={review("receipt")} styles={styles} onPress={showReceipt} />
           )}
         <Text style={styles.muted}>
           {node.kind === "approval" && node.decision !== undefined
-            ? t(node.decision ? "approved" : "rejected")
-            : stepStatus(node.status, run.status)}
+            ? review(node.decision ? "approved" : "rejected")
+            : stepStatus(t, node.status, run.status, cleanup)}
         </Text>
         {node.attempt && node.attempt > 1 ? (
-          <Text style={styles.muted}>Attempt {node.attempt}</Text>
+          <Text style={styles.muted}>{t("attempt", { number: node.attempt })}</Text>
         ) : null}
         {node.iteration !== undefined && (
-          <Text style={styles.muted}>Iteration {node.iteration}</Text>
+          <Text style={styles.muted}>{t("iteration", { number: node.iteration })}</Text>
         )}
         {node.agentId && (
-          <Action label="Open Agent" styles={styles} value={node.agentId} onPress={openAgent} />
+          <Action label={t("openAgent")} styles={styles} value={node.agentId} onPress={openAgent} />
         )}
       </View>
       {node.error && (
@@ -916,7 +927,7 @@ function WorkflowExecution({
       {hasDetails && (
         <Disclosure
           styles={styles}
-          label="Step details"
+          label={t("details")}
           defaultExpanded={run.status === "running" && node.status === "waiting"}
         >
           {member && (
@@ -955,6 +966,7 @@ function ScriptPreview({
   remember?: "conversation" | "workspace";
   chooseApproval: ActionProps["onPress"];
 }) {
+  const { t } = useWorkflowTranslation();
   const saveRun = useRpc(save);
   const [filename, setFilename] = useState("");
   const [folder, setFolder] = useState("");
@@ -978,7 +990,7 @@ function ScriptPreview({
     <View style={styles.card}>
       <Disclosure
         styles={styles}
-        label={run.path ?? "Workflow script"}
+        label={run.path ?? t("script")}
         defaultExpanded={run.status === "approval"}
       >
         {run.status !== "approval" && (
@@ -988,23 +1000,28 @@ function ScriptPreview({
         )}
         {run.args && (
           <Text selectable style={styles.code}>
-            Arguments · {JSON.stringify(run.args)}
+            {t("args")} · {JSON.stringify(run.args)}
           </Text>
         )}
         {run.status === "approval" && (
           <View style={styles.group}>
-            <Text style={styles.muted}>Approval for this exact script</Text>
+            <Text style={styles.muted}>{t("exactApproval")}</Text>
             <View style={styles.row}>
-              <Action label="Once" styles={styles} primary={!remember} onPress={chooseApproval} />
               <Action
-                label="This conversation"
+                label={t("once")}
+                styles={styles}
+                primary={!remember}
+                onPress={chooseApproval}
+              />
+              <Action
+                label={t("conversation")}
                 styles={styles}
                 primary={remember === "conversation"}
                 onPress={chooseApproval}
                 value="conversation"
               />
               <Action
-                label="This workspace"
+                label={t("workspaceScope")}
                 styles={styles}
                 primary={remember === "workspace"}
                 onPress={chooseApproval}
@@ -1015,8 +1032,8 @@ function ScriptPreview({
         )}
         <View style={styles.group}>
           <TextInput
-            accessibilityLabel="Save folder on Paseo host"
-            placeholder="Save folder on Paseo host (optional)"
+            accessibilityLabel={t("saveFolder")}
+            placeholder={t("optionalFolder")}
             placeholderTextColor={styles.muted.color}
             value={folder}
             onChangeText={setFolder}
@@ -1025,7 +1042,7 @@ function ScriptPreview({
             style={styles.input}
           />
           <TextInput
-            accessibilityLabel="Workflow script path"
+            accessibilityLabel={t("scriptPath")}
             placeholder="scripts/review.py"
             placeholderTextColor={styles.muted.color}
             value={filename}
@@ -1034,7 +1051,7 @@ function ScriptPreview({
           />
           <View style={styles.row}>
             <Action
-              label="Save a copy"
+              label={t("copy")}
               styles={styles}
               onPress={onSave}
               disabled={disabled || !filename.trim()}
@@ -1042,7 +1059,7 @@ function ScriptPreview({
           </View>
           {Boolean(saved) && (
             <Text accessibilityLiveRegion="polite" style={styles.muted}>
-              Saved {saved}
+              {t("saved", { path: saved })}
             </Text>
           )}
         </View>
@@ -1057,13 +1074,14 @@ function LiveResults({
   navigation,
   openAgent,
 }: Pick<RunDetailsProps, "run" | "styles" | "navigation"> & { openAgent: ActionProps["onPress"] }) {
+  const { t } = useWorkflowTranslation();
   return (
     <>
       {" "}
       {run.mode === "workflow" &&
         run.phases &&
         [
-          { name: "Workflow", index: -1 },
+          { name: t("workflow"), index: -1 },
           ...run.phases.map((name, index) => ({ name, index })),
         ].map(({ name, index }) => {
           const logs = run.logs?.filter((entry) => entry.phase === index) ?? [];
@@ -1077,17 +1095,17 @@ function LiveResults({
                     <View style={styles.row}>
                       <Text style={styles.text}>
                         {turn.role} ·{" "}
-                        {
-                          memberStatuses[
+                        {t(
+                          `member.${
                             run.members.find(
                               (m) => m.agentId === turn.agentId && m.status === "permission",
                             )?.status ?? turn.status
-                          ]
-                        }
+                          }`,
+                        )}
                       </Text>
                       {navigation && turn.agentId && (
                         <Action
-                          label="Open"
+                          label={t("open")}
                           styles={styles}
                           value={turn.agentId}
                           onPress={openAgent}
@@ -1095,7 +1113,7 @@ function LiveResults({
                       )}
                     </View>
                     {turn.summary && (
-                      <Disclosure styles={styles} label="Step summary">
+                      <Disclosure styles={styles} label={t("summary")}>
                         <Text selectable style={styles.muted}>
                           {turn.summary}
                         </Text>

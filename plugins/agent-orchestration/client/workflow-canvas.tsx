@@ -9,33 +9,28 @@ import {
   type WorkflowNode,
 } from "../shared/workflow-definition.js";
 
-export const nodeKinds = {
-  "create-agent": "Create Agent",
-  "agent-turn": "Run Agent",
-  "user-input": "Wait for input",
-  approval: "Approval",
-  parallel: "Parallel",
-  condition: "Condition",
-  loop: "Loop",
-} as const;
+import { useWorkflowTranslation, type WorkflowTranslate } from "./workflow-messages.js";
 
-export function branchLabel(node: WorkflowNode, index: number) {
-  if (node.kind === "condition") return index === 0 ? "If true" : "Otherwise";
-  if (node.kind === "loop") return index === 0 ? "Repeat" : "On limit";
-  return "Branch " + (index + 1);
+export function branchLabel(t: WorkflowTranslate, node: WorkflowNode, index: number) {
+  if (node.kind === "condition") return t(index === 0 ? "ifTrue" : "otherwise");
+  if (node.kind === "loop") return t(index === 0 ? "repeat" : "limit");
+  return t("branch", { number: index + 1 });
 }
 
-const stepLabels: Record<ExecutionNode["status"], string> = {
-  queued: "Waiting for workspace",
-  waiting: "Waiting for input",
-  running: "Working",
-  done: "Completed",
-  failed: "Failed",
-};
-
-export function stepStatus(status: ExecutionNode["status"], runStatus?: Run["status"]) {
+export function stepStatus(
+  t: WorkflowTranslate,
+  status: ExecutionNode["status"],
+  runStatus?: Run["status"],
+  cleanup = false,
+) {
+  if (cleanup && runStatus === "done") {
+    if (status === "failed") return t("cleanupFailed");
+    return t(status === "done" ? "cleaned" : "cleaning");
+  }
   const stopped = runStatus === "failed" || runStatus === "canceled";
-  return stopped && status !== "done" && status !== "failed" ? "Interrupted" : stepLabels[status];
+  return stopped && status !== "done" && status !== "failed"
+    ? t("interrupted")
+    : t(`step.${status}`);
 }
 
 type Colors = PluginAgentPanelProps["theme"]["colors"];
@@ -43,7 +38,7 @@ interface Point {
   x: number;
   y: number;
 }
-type Card = Point & { id: string; label: string; subtitle: string };
+type Card = Point & { cleanup?: boolean; id: string; label: string; subtitle: string };
 interface Branch {
   width: number;
   nodes: { node: WorkflowNode; branches: Branch[]; width: number }[];
@@ -70,14 +65,14 @@ function measure(nodes: WorkflowNode[]): Branch {
   return { width: Math.max(column, ...measured.map(({ width }) => width)), nodes: measured };
 }
 
-function layoutWorkflow(nodes: WorkflowNode[]) {
+function layoutWorkflow(nodes: WorkflowNode[], t: WorkflowTranslate) {
   const root = measure(nodes);
   const center = padding + root.width / 2;
   const cards: Card[] = [
     {
       id: "shared-directory",
-      label: "Create shared directory",
-      subtitle: "Start",
+      label: t("createDirectory"),
+      subtitle: t("start"),
       x: center,
       y: padding,
     },
@@ -101,8 +96,9 @@ function layoutWorkflow(nodes: WorkflowNode[]) {
     for (const { node, branches, width } of lane.nodes) {
       cards.push({
         id: node.id,
-        label: node.label || nodeKinds[node.kind],
-        subtitle: nodeKinds[node.kind],
+        cleanup: node.kind === "end" && node.cleanupSharedDirectory,
+        label: node.label || t(`node.${node.kind}`),
+        subtitle: t(`node.${node.kind}`),
         x,
         y,
       });
@@ -113,7 +109,7 @@ function layoutWorkflow(nodes: WorkflowNode[]) {
         const exits = branches.map((branch, index) => {
           const branchX = left + branch.width / 2;
           left += branch.width;
-          labels.push({ x: branchX, y: previous.y + 32, label: branchLabel(node, index) });
+          labels.push({ x: branchX, y: previous.y + 32, label: branchLabel(t, node, index) });
           const port = { x: branchX, y: previous.y + gap };
           wire(previous, port);
           return place(branch, branchX, port, port.y + 14);
@@ -163,7 +159,8 @@ export function WorkflowCanvas({
   execution?: ExecutionNode[];
   runStatus?: Run["status"];
 }) {
-  const layout = useMemo(() => layoutWorkflow(nodes), [nodes]);
+  const { t } = useWorkflowTranslation();
+  const layout = useMemo(() => layoutWorkflow(nodes, t), [nodes, t]);
   const styles = useMemo(() => makeStyles(colors), [colors]);
   const [size, setSize] = useState({ width: 0, height: 0 });
   const [zoom, setZoom] = useState(1);
@@ -271,14 +268,14 @@ export function WorkflowCanvas({
             </View>
             {layout.cards.map((card) => {
               const step = steps.get(card.id);
-              const status = step && stepStatus(step.status, runStatus);
+              const status = step && stepStatus(t, step.status, runStatus, card.cleanup);
               const waiting =
                 runStatus === "running" && step?.status === "waiting" && step.answer === undefined;
               const review = openReview && step && canReview(step, waiting);
               let color = colors.border;
               if (step?.status === "failed") color = colors.statusDanger;
               else if (review && waiting) color = colors.statusWarning;
-              else if (status === stepLabels.running || card.id === selected) color = colors.accent;
+              else if (step?.status === "running" || card.id === selected) color = colors.accent;
               return (
                 <Pressable
                   key={card.id}
@@ -308,7 +305,7 @@ export function WorkflowCanvas({
       <View style={styles.controls}>
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel="Zoom out"
+          accessibilityLabel={t("zoomOut")}
           style={styles.button}
           onPress={() => setZoom((value) => Math.max(0.1, value / 1.25))}
         >
@@ -317,7 +314,7 @@ export function WorkflowCanvas({
         <Text style={styles.caption}>{Math.round(scale * 100)}%</Text>
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel="Zoom in"
+          accessibilityLabel={t("zoomIn")}
           style={styles.button}
           onPress={() => setZoom((value) => Math.min(4, value * 1.25))}
         >
@@ -337,7 +334,7 @@ export function WorkflowCanvas({
             setPan({ x: 0, y: 0 });
           }}
         >
-          <Text style={styles.title}>Fit</Text>
+          <Text style={styles.title}>{t("fit")}</Text>
         </Pressable>
       </View>
     </View>

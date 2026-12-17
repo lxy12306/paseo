@@ -6,6 +6,7 @@ import {
   mkdir,
   mkdtemp,
   readFile,
+  readdir,
   realpath,
   rename,
   rm,
@@ -16,7 +17,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import type { PaseoAgent, PaseoAgentHandle, PaseoApi } from "@getpaseo/client";
 import { afterEach, expect, test, vi } from "vitest";
-import type { Run } from "../shared/contracts.js";
+import { observeRun, result, type Run } from "../shared/contracts.js";
 import { approvalNumber, legacyDecision, convertInput, parseDecision } from "../shared/approval.js";
 import {
   parseWorkflowSource,
@@ -142,6 +143,35 @@ test("workflow Codex workers override inherited approvals while respecting read-
     modeId: undefined,
     options: { approval_policy: "never", sandbox_mode: "read-only", fast_mode: true },
   });
+});
+
+test("only Codex workflow workers preapprove the three Paseo workflow tools", async () => {
+  const parent = {
+    provider: "codex",
+    cwd: "/workspace",
+    model: "gpt-5.4",
+    options: { approval_policy: "on-request", sandbox_mode: "workspace-write" },
+  } as PaseoAgent;
+  const paseo = {
+    providers: { listModels: async () => ({ models: [{ id: "gpt-5.4" }] }) },
+  } as unknown as PaseoApi;
+  const expected = {
+    preapproved: [
+      { kind: "mcp", server: "paseo", tool: "workflow_finish" },
+      { kind: "mcp", server: "paseo", tool: "workflow_read_artifact" },
+      { kind: "mcp", server: "paseo", tool: "workflow_write_artifact" },
+    ],
+  };
+  const selection = { key: "review", structured: true, readOnly: true };
+  const reader = await workerConfig(paseo, parent, selection, true);
+  expect(reader.toolPolicy).toEqual(expected);
+  expect(reader.options).toEqual({ approval_policy: "never", sandbox_mode: "read-only" });
+  const writer = await workerConfig(paseo, parent, { ...selection, readOnly: false }, true);
+  expect(writer.toolPolicy).toEqual(expected);
+  expect((await workerConfig(paseo, parent, undefined, true)).toolPolicy).toEqual(expected);
+  expect((await workerConfig(paseo, parent)).toolPolicy).toBeUndefined();
+  const other = await workerConfig(paseo, parent, { ...selection, provider: "pi" }, true);
+  expect(other.toolPolicy).toBeUndefined();
 });
 
 test("round-trips typed nodes and their configuration without accepting free-form Python", () => {
@@ -342,6 +372,8 @@ test("artifact listing preserves an interrupted edit when its parent becomes a f
   const file = path.join(folder, "note.md");
   await writeFile(file, "original");
   const { revision } = await store.readVersioned(id, "notes/note.md");
+  // Create the owned edit directory through the same operation that precedes a crash.
+  await store.write(id, "notes/note.md", "original", revision);
   const journal = path.join(path.dirname(shared), "artifact-edits", randomUUID());
   await mkdir(journal, { recursive: true });
   await writeFile(
@@ -392,6 +424,8 @@ test("a partially removed retired edit does not block artifact operations", asyn
   const store = new WorkflowStore(await directory());
   const id = randomUUID();
   const shared = await store.createSharedDirectory(id);
+  const initial = await store.write(id, "note.md", "before");
+  await store.write(id, "note.md", "original", initial.revision);
   const retired = path.join(path.dirname(shared), "artifact-edits", `retired-${randomUUID()}`);
   await mkdir(retired, { recursive: true });
   await writeFile(path.join(retired, "previous"), "already superseded");
@@ -735,6 +769,1647 @@ function parallelReviews(): WorkflowDefinition["nodes"] {
     },
   ];
 }
+
+const end = { kind: "end", id: "end", label: "Finish" } as const;
+const cleanup = { ...end, cleanupSharedDirectory: true };
+
+async function pendingCleanup() {
+  const root = await realpath(await directory());
+  const store = new WorkflowStore(root);
+  const parent = { id: randomUUID(), cwd: root } as PaseoAgent;
+  const paseo = {
+    agents: { ref: () => ({ refresh: async () => ({ agent: parent }) }) },
+  } as unknown as PaseoApi;
+  const id = randomUUID();
+  const shared = await store.createSharedDirectory(id);
+  const run: Run = {
+    id,
+    mode: "workflow",
+    request: "Clean up",
+    status: "done",
+    members: [],
+    posts: [],
+    sharedDirectory: shared,
+    definition: { version: 1, nodes: [approvalStep, cleanup] },
+    execution: [
+      { ...approvalStep, key: "ask", nodeId: "ask", status: "done", answer: approved },
+      { ...cleanup, key: cleanup.id, nodeId: cleanup.id, status: "running" },
+    ],
+  };
+  run.script = workflowSource(run.definition!);
+  const { revision } = await store.write(id, "notes", "first");
+  await store.write(id, "notes", "edited", revision);
+  await writeFile(path.join(root, "project"), "keep");
+  const other = randomUUID();
+  await store.createSharedDirectory(other);
+  await store.write(other, "notes", "other");
+  async function checkIsolation() {
+    expect(await store.read(other, "notes")).toBe("other");
+    expect(await readFile(path.join(root, "project"), "utf8")).toBe("keep");
+    expect((await store.load(id))?.run.execution?.find((step) => step.key === "ask")?.answer).toBe(
+      approved,
+    );
+  }
+  return { root, store, parent, paseo, run, id, shared, checkIsolation };
+}
+
+test.each([false, true])(
+  "receipt-only recovery never deletes a replacement after retry=%s",
+  async (retry) => {
+    const { root, store, parent, paseo, run, id, shared, checkIsolation } = await pendingCleanup();
+    await store.save(parent.id, run);
+    const replacement = await mkdtemp(path.join(root, "new-"));
+    await writeFile(path.join(replacement, "keep.txt"), "keep");
+    const before = new Orchestration(root);
+    const original = WorkflowStore.prototype.save;
+    const save = vi
+      .spyOn(WorkflowStore.prototype, "save")
+      .mockImplementation(async function (this: WorkflowStore, owner, snapshot) {
+        if (snapshot.id === id && snapshot.execution?.at(-1)?.status === "done")
+          throw new Error("final receipt write failed");
+        await original.call(this, owner, snapshot);
+      });
+    try {
+      if (retry) await writeFile(path.join(root, "shared-removals"), "obstacle");
+      await before.restore(paseo);
+      if (retry) {
+        expect((await store.load(id))?.run.execution?.at(-1)?.status).toBe("failed");
+        await rm(path.join(root, "shared-removals"));
+        await expect(before.deleteSharedDirectory(parent.id, id)).rejects.toThrow("final receipt");
+      }
+      expect(await store.list(id)).toBeUndefined();
+      expect(before.inspect(parent.id)?.execution?.at(-1)?.error).toContain("final receipt");
+      expect(await before.artifacts(parent.id, id)).toMatchObject({
+        directoryDeletionPending: true,
+      });
+    } finally {
+      save.mockRestore();
+      await before.dispose();
+    }
+    await rename(replacement, shared);
+    const after = new Orchestration(root);
+    try {
+      await after.restore(paseo);
+      await Promise.all([
+        after.deleteSharedDirectory(parent.id, id),
+        after.deleteSharedDirectory(parent.id, id),
+      ]);
+      expect(await readFile(path.join(shared, "keep.txt"), "utf8")).toBe("keep");
+      expect((await store.load(id))?.run.execution?.at(-1)?.status).toBe("done");
+      expect(after.inspect(parent.id)?.execution?.at(-1)?.status).toBe("done");
+      expect(await after.workflowHistory(parent.id)).toMatchObject([
+        { runId: id, status: "done", sharedDirectory: undefined },
+      ]);
+      await checkIsolation();
+    } finally {
+      await after.dispose();
+    }
+  },
+);
+
+test.each([false, true])(
+  "resumes a staged edit removal and verifies the remaining shared directory, replaced=%s",
+  async (replaced) => {
+    const { root, store, parent, paseo, run, id, shared, checkIsolation } = await pendingCleanup();
+    await store.save(parent.id, run);
+    const { rm: original } =
+      await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    const block = vi.mocked(rm).mockImplementation(async (file, opts) => {
+      if (opts?.recursive && String(file).includes("shared-removals"))
+        throw new Error("edit removal interrupted");
+      return original(file, opts);
+    });
+    const before = new Orchestration(root);
+    try {
+      await before.restore(paseo);
+      expect(before.inspect(parent.id)?.execution?.at(-1)?.error).toBe("edit removal interrupted");
+      expect(await readFile(path.join(shared, "notes"), "utf8")).toBe("edited");
+    } finally {
+      block.mockRestore();
+      await before.dispose();
+    }
+    if (replaced) {
+      await rename(shared, shared + ".old");
+      await mkdir(shared);
+      await writeFile(path.join(shared, "notes"), "replacement");
+    }
+    const after = new Orchestration(root);
+    try {
+      await after.restore(paseo);
+      expect(await readdir(path.join(root, "shared-removals"))).toEqual([]);
+      expect(after.inspect(parent.id)?.execution?.at(-1)?.status).toBe(
+        replaced ? "failed" : "done",
+      );
+      if (replaced) {
+        await expect(after.deleteSharedDirectory(parent.id, id)).rejects.toThrow(/changed/);
+        expect(await readFile(path.join(shared, "notes"), "utf8")).toBe("replacement");
+      } else expect(await store.list(id)).toBeUndefined();
+      await checkIsolation();
+    } finally {
+      await after.dispose();
+    }
+  },
+);
+
+test("a follower joining during restore gets the durable cleanup result before it can exit", async () => {
+  const { root, store, parent, paseo, run } = await pendingCleanup();
+  await store.save(parent.id, run);
+  const runner = new Orchestration(root);
+  const events: (Run | null)[] = [];
+  const controller = new AbortController();
+  try {
+    const ready = runner.restore(paseo);
+    runner.observe(parent.id, (value) => events.push(structuredClone(value)), controller.signal);
+    await ready;
+    expect(events[0]?.status).toBe("done");
+    expect(events[0]?.execution?.at(-1)?.status).toBe("done");
+  } finally {
+    controller.abort();
+    await runner.dispose();
+  }
+});
+
+test("concurrent owner retries share one removal and receipt", async () => {
+  const { root, store, parent, paseo, run, id, checkIsolation } = await pendingCleanup();
+  await store.save(parent.id, run);
+  const staging = path.join(root, "shared-removals");
+  await writeFile(staging, "obstacle");
+  const runner = new Orchestration(root);
+  try {
+    await runner.restore(paseo);
+    expect(runner.inspect(parent.id)?.execution?.at(-1)?.status).toBe("failed");
+    await rm(staging);
+    const cleanupCall = vi.spyOn(WorkflowStore.prototype, "deleteSharedDirectory");
+    try {
+      await Promise.all([
+        runner.deleteSharedDirectory(parent.id, id),
+        runner.deleteSharedDirectory(parent.id, id),
+      ]);
+      expect(cleanupCall).toHaveBeenCalledTimes(1);
+      expect(runner.inspect(parent.id)?.error).toBeUndefined();
+      expect((await store.load(id))?.run.execution?.at(-1)?.status).toBe("done");
+      await checkIsolation();
+    } finally {
+      cleanupCall.mockRestore();
+    }
+  } finally {
+    await runner.dispose();
+  }
+});
+
+test("legacy cleanup without recorded identities preserves the live directory", async () => {
+  const { root, store, parent, paseo, run, id, checkIsolation } = await pendingCleanup();
+  await writeFile(
+    path.join(root, "runs", id, "run.json"),
+    JSON.stringify({ owner: parent.id, run }),
+  );
+  const after = new Orchestration(root);
+  try {
+    await after.restore(paseo);
+    expect(after.inspect(parent.id)?.execution?.at(-1)?.status).toBe("failed");
+    await expect(after.deleteSharedDirectory(parent.id, id)).rejects.toThrow(/identity/);
+    expect(await store.read(id, "notes")).toBe("edited");
+    await checkIsolation();
+  } finally {
+    await after.dispose();
+  }
+});
+
+test("reading a legacy file never reaps unregistered edit directories", async () => {
+  const root = await directory();
+  const id = randomUUID();
+  const folder = path.join(root, "runs", id);
+  const shared = path.join(folder, "shared");
+  const store = new WorkflowStore(root);
+  await mkdir(shared, { recursive: true });
+  await writeFile(path.join(shared, "notes"), "original");
+  const foreign = path.join(folder, "artifact-edits", "retired-" + randomUUID());
+  await mkdir(foreign, { recursive: true });
+  await writeFile(path.join(foreign, "keep"), "unrelated");
+  const file = await store.readVersioned(id, "notes");
+  expect(file.contents).toBe("original");
+  expect(await store.read(id, "notes")).toBe("original");
+  expect(await store.list(id)).toEqual(["notes"]);
+  expect(await readFile(path.join(foreign, "keep"), "utf8")).toBe("unrelated");
+  await expect(store.write(id, "notes", "changed", file.revision)).rejects.toThrow(/identity/);
+  expect(await readFile(path.join(foreign, "keep"), "utf8")).toBe("unrelated");
+});
+
+test.each([false, true])(
+  "legacy edits allow fresh confirmation without adopting old directories (existing %s)",
+  async (existing) => {
+    const root = await realpath(await directory());
+    const id = randomUUID();
+    const owner = randomUUID();
+    const folder = path.join(root, "runs", id);
+    const shared = path.join(folder, "shared");
+    const edits = path.join(folder, "artifact-edits");
+    await mkdir(shared, { recursive: true });
+    if (existing) await mkdir(edits);
+    await writeFile(path.join(shared, "notes"), "one");
+    const store = new WorkflowStore(root);
+    await store.save(owner, {
+      id,
+      mode: "workflow",
+      status: "done",
+      request: "legacy",
+      sharedDirectory: shared,
+      members: [],
+      posts: [],
+    });
+    const runner = new Orchestration(root);
+    try {
+      const old = (await runner.artifacts(owner, id)).legacyRemoval!.confirmation;
+      const file = await runner.readVersionedArtifact(owner, "notes", id);
+      await runner.writeVersionedArtifact(owner, "notes", "two", id, file.revision);
+      await expect(runner.deleteSharedDirectory(owner, id, old)).rejects.toThrow(/changed/);
+      const fresh = (await runner.artifacts(owner, id)).legacyRemoval!.confirmation;
+      expect(fresh).not.toBe(old);
+      const info = await lstat(edits);
+      await runner.deleteSharedDirectory(owner, id, fresh);
+      expect((await lstat(edits)).ino).toBe(info.ino);
+      expect(await store.sharedDirectoryStatus(id)).toBe("missing");
+      await expect(lstat(shared)).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      await runner.dispose();
+    }
+  },
+);
+
+test.each(["confirm", "changed", "replaced", "unknown staging", "foreign edits"])(
+  "legacy manual removal binds the reviewed directory and files: %s",
+  async (action) => {
+    const { root, store, parent, run, id, shared, checkIsolation } = await pendingCleanup();
+    run.definition!.nodes.pop();
+    run.execution!.pop();
+    run.script = workflowSource(run.definition!);
+    const runFolder = path.dirname(shared);
+    await rm(path.join(runFolder, "shared-identities.json"));
+    await rm(path.join(runFolder, "artifact-edits"), { recursive: true });
+    await rename(path.join(shared, "notes"), path.join(shared, "notes.md"));
+    await writeFile(path.join(runFolder, "run.json"), JSON.stringify({ owner: parent.id, run }));
+    const runner = new Orchestration(root);
+    try {
+      const preview = await runner.artifacts(parent.id, id);
+      expect(preview).toMatchObject({
+        files: ["notes.md"],
+        legacyRemoval: { path: shared, confirmation: expect.stringMatching(/^[a-f0-9]{64}$/) },
+      });
+      const token = preview.legacyRemoval!.confirmation;
+      await expect(runner.deleteSharedDirectory(parent.id, id)).rejects.toThrow(
+        /identity|confirm/i,
+      );
+      await expect(runner.deleteSharedDirectory(randomUUID(), id, token)).rejects.toThrow(
+        /unavailable/,
+      );
+      expect(await store.read(id, "notes.md")).toBe("edited");
+      if (action === "confirm") {
+        await runner.deleteSharedDirectory(parent.id, id, token);
+        expect(await store.list(id)).toBeUndefined();
+        expect((await runner.workflowHistory(parent.id))[0].sharedDirectory).toBeUndefined();
+      } else {
+        if (action === "replaced") {
+          await rename(shared, shared + ".old");
+          await mkdir(shared);
+          await writeFile(path.join(shared, "notes.md"), "edited");
+        } else if (action === "changed") await writeFile(path.join(shared, "notes.md"), "change");
+        else if (action === "foreign edits") {
+          await mkdir(path.join(runFolder, "artifact-edits"));
+          await writeFile(path.join(runFolder, "artifact-edits", "keep"), "unknown");
+        } else await mkdir(path.join(root, "shared-removals", id + ".1.2"), { recursive: true });
+        await expect(runner.deleteSharedDirectory(parent.id, id, token)).rejects.toThrow(
+          /changed|staged|verify|identity/i,
+        );
+        expect(await readFile(path.join(shared, "notes.md"), "utf8")).toBe(
+          action === "changed" ? "change" : "edited",
+        );
+        if (action === "replaced")
+          expect(await readFile(path.join(shared + ".old", "notes.md"), "utf8")).toBe("edited");
+        if (action === "foreign edits" || action === "unknown staging")
+          expect(await runner.artifacts(parent.id, id)).toMatchObject({ removalBlocked: true });
+        await expect(lstat(path.join(runFolder, "shared-cleanup.json"))).rejects.toMatchObject({
+          code: "ENOENT",
+        });
+      }
+      await checkIsolation();
+    } finally {
+      await runner.dispose();
+    }
+  },
+);
+
+test("manual cleanup queues behind a save and ignores later replacements even without an end", async () => {
+  const { root, store, parent, paseo, run, id, shared, checkIsolation } = await pendingCleanup();
+  run.definition!.nodes.pop();
+  run.execution!.pop();
+  await store.save(parent.id, run);
+  const { rename: original } =
+    await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+  const entered = Promise.withResolvers<void>(),
+    release = Promise.withResolvers<void>();
+  const move = vi.mocked(rename).mockImplementation(async (from, to) => {
+    if (String(to) === path.join(shared, "inflight")) {
+      entered.resolve();
+      await release.promise;
+    }
+    return original(from, to);
+  });
+  const runner = new Orchestration(root);
+  try {
+    await runner.restore(paseo);
+    const writing = runner.writeArtifact(parent.id, "inflight", "saved", id);
+    await entered.promise;
+    const removing = runner.deleteSharedDirectory(parent.id, id);
+    expect(await readFile(path.join(shared, "notes"), "utf8")).toBe("edited");
+    release.resolve();
+    await Promise.all([writing, removing]);
+    await mkdir(shared);
+    await writeFile(path.join(shared, "new"), "keep");
+    await runner.deleteSharedDirectory(parent.id, id);
+    expect(await readFile(path.join(shared, "new"), "utf8")).toBe("keep");
+    await checkIsolation();
+  } finally {
+    release.resolve();
+    move.mockRestore();
+    await runner.dispose();
+  }
+});
+
+test.each([false, true])(
+  "first terminal observation includes the cleanup result, failure=%s",
+  async (failure) => {
+    const { runner, parent, run, submit, inspect, store } = await reviewFixture([
+      approvalStep,
+      cleanup,
+    ]);
+    const events: Run[] = [];
+    const controller = new AbortController();
+    const { rm: original } =
+      await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    const entered = Promise.withResolvers<void>(),
+      release = Promise.withResolvers<void>();
+    const remove = vi.mocked(rm).mockImplementation(async (target, options) => {
+      if (
+        options?.recursive &&
+        String(target).includes("shared-removals") &&
+        String(target).includes(run.id)
+      ) {
+        entered.resolve();
+        await release.promise;
+        if (failure) throw new Error("cleanup denied");
+      }
+      return original(target, options);
+    });
+    try {
+      await expect.poll(() => inspect().execution?.at(-1)?.status).toBe("waiting");
+      const capture = (r: Run | null) => {
+        if (r) events.push(structuredClone(r));
+      };
+      runner.observe(parent.id, capture, controller.signal);
+      await submit("ask");
+      await entered.promise;
+      runner.observe(parent.id, capture, controller.signal);
+      expect((await store.load(run.id))?.run.status).toBe("done");
+      expect(inspect().status).toBe("running");
+      expect(events.some((r) => ["done", "failed", "canceled"].includes(r.status))).toBe(false);
+      release.resolve();
+      await expect.poll(() => events.find((r) => r.status === "done")).toBeDefined();
+      const terminal = events.find((r) => r.status === "done")!;
+      expect(terminal.execution?.at(-1)?.status).toBe(failure ? "failed" : "done");
+      if (failure) expect(terminal.error ?? terminal.summary).toContain("cleanup denied");
+      expect(observeRun.event.safeParse({ run: terminal }).success).toBe(true);
+    } finally {
+      release.resolve();
+      remove.mockRestore();
+      controller.abort();
+      await runner.dispose();
+    }
+  },
+);
+
+test.each(["   ", "x".repeat(6001), { large: "字".repeat(6100) }])(
+  "keeps the original JSON result and a readable receipt %#",
+  async (value) => {
+    const root = await directory(),
+      store = new WorkflowStore(root);
+    const parent = { id: randomUUID(), cwd: root };
+    const worker = {
+      id: randomUUID(),
+      cwd: root,
+      provider: "codex",
+      status: "idle",
+      options: { sandbox_mode: "read-only", approval_policy: "never" },
+    };
+    const run = agentRun(worker.id, "read-only");
+    run.sharedDirectory = await store.createSharedDirectory(run.id);
+    run.definition!.nodes.unshift(approvalStep);
+    run.definition!.nodes.push(cleanup);
+    run.execution!.splice(1, 0, {
+      key: "ask",
+      nodeId: "ask",
+      kind: "approval",
+      label: "Ask",
+      status: "done",
+      answer: approved,
+      decision: true,
+    });
+    run.execution!.at(-1)!.result = value;
+    run.script = workflowSource(run.definition!);
+    await store.write(run.id, "answer.json", approved);
+    await store.save(parent.id, run);
+    const paseo = {
+      agents: {
+        ref: (id: string) => ({
+          id,
+          refresh: async () => ({ agent: id === worker.id ? worker : parent }),
+        }),
+      },
+    } as unknown as PaseoApi;
+    const runner = new Orchestration(root);
+    try {
+      await runner.restore(paseo);
+      await expect.poll(() => runner.inspect(parent.id)?.execution?.at(-1)?.status).toBe("done");
+      const current = runner.inspect(parent.id)!;
+      expect(observeRun.event.safeParse({ run: current }).success).toBe(true);
+      const saved = (await store.load(run.id))!.run;
+      expect(saved.execution?.find((e) => e.key === "work")?.result).toEqual(value);
+      expect(saved.execution?.find((e) => e.key === "ask")?.answer).toBe(approved);
+      expect(saved.members[0].result?.summary.trim().length).toBeGreaterThan(0);
+      expect(saved.members[0].result!.summary.length).toBeLessThanOrEqual(6000);
+      expect(await store.list(run.id)).toBeUndefined();
+      expect((await runner.workflowHistory(parent.id))[0].runId).toBe(run.id);
+    } finally {
+      await runner.dispose();
+    }
+  },
+);
+
+test.each(["absent", "empty", "mismatch"])(
+  "legacy staged removal stays actionable with %s journal",
+  async (kind) => {
+    const { root, store, parent, run, id, shared, checkIsolation } = await pendingCleanup();
+    run.definition!.nodes.pop();
+    run.execution!.pop();
+    await store.save(parent.id, run);
+    const staging = path.join(root, "shared-removals");
+    await mkdir(staging);
+    const stat = await lstat(shared, { bigint: true });
+    const moved = path.join(staging, id + "." + stat.dev + "." + stat.ino);
+    await rename(shared, moved);
+    const edits = path.join(root, "runs", id, "artifact-edits");
+    await rename(edits, edits + ".old");
+    const journal = path.join(root, "runs", id, "shared-cleanup.json");
+    if (kind !== "absent")
+      await writeFile(
+        journal,
+        JSON.stringify({
+          runId: id,
+          targets:
+            kind === "empty"
+              ? []
+              : [{ key: "shared", phase: "staged", identity: stat.dev + "." + stat.ino + ".0" }],
+        }),
+      );
+    const runner = new Orchestration(root);
+    try {
+      for (let i = 0; i < 2; i++) {
+        await expect(runner.deleteSharedDirectory(parent.id, id)).rejects.toThrow(
+          /staged|changed/i,
+        );
+        expect(await runner.artifacts(parent.id, id)).toMatchObject({
+          directoryDeletionPending: true,
+        });
+        expect((await runner.workflowHistory(parent.id))[0].sharedDirectory).toBe(shared);
+        expect(await readFile(path.join(moved, "notes"), "utf8")).toBe("edited");
+        if (kind === "absent")
+          await expect(lstat(journal)).rejects.toMatchObject({ code: "ENOENT" });
+        else
+          expect(JSON.parse(await readFile(journal, "utf8")).targets).toHaveLength(
+            kind === "empty" ? 0 : 1,
+          );
+      }
+      await checkIsolation();
+    } finally {
+      await runner.dispose();
+    }
+  },
+);
+
+test.each(["shared", "artifact-edits", "original"])(
+  "restoring a running end uses the original %s identity",
+  async (key) => {
+    const { root, store, parent, run, id, shared, checkIsolation, paseo } = await pendingCleanup();
+    run.status = "running";
+    run.execution!.unshift({
+      key: "shared-directory",
+      nodeId: "shared-directory",
+      kind: "shared-directory",
+      label: "Files",
+      status: "done",
+    });
+    await store.save(parent.id, run);
+    const folder = path.join(root, "runs", id, key);
+    if (key !== "original") {
+      await rename(folder, folder + ".old");
+      await mkdir(folder);
+      await writeFile(path.join(folder, "keep.txt"), "keep");
+    }
+    await expect(lstat(path.join(root, "runs", id, "shared-cleanup.json"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+    const runner = new Orchestration(root);
+    try {
+      await runner.restore(paseo);
+      await expect.poll(() => runner.inspect(parent.id)?.status).toBe("done");
+      const step = (await store.load(id))?.run.execution?.at(-1);
+      if (key === "original") {
+        expect(step?.status).toBe("done");
+        expect(await store.list(id)).toBeUndefined();
+      } else {
+        expect(await readFile(path.join(folder, "keep.txt"), "utf8")).toBe("keep");
+        expect(step).toMatchObject({
+          status: "failed",
+          error: expect.stringMatching(/identity|changed/),
+        });
+        expect(
+          await readFile(path.join(key === "shared" ? shared + ".old" : shared, "notes"), "utf8"),
+        ).toBe("edited");
+        await expect(runner.deleteSharedDirectory(parent.id, id)).rejects.toThrow(
+          /identity|changed/,
+        );
+      }
+      await checkIsolation();
+    } finally {
+      await runner.dispose();
+    }
+  },
+);
+
+test("a replacement before the first successful checkpoint survives live cleanup", async () => {
+  const { runner, store, inspect, parent, run, submit } = await reviewFixture([
+    approvalStep,
+    cleanup,
+  ]);
+  const original = WorkflowStore.prototype.save;
+  let swapped = false;
+  const hold = vi
+    .spyOn(WorkflowStore.prototype, "save")
+    .mockImplementation(async function (this: WorkflowStore, owner, snapshot) {
+      await original.call(this, owner, snapshot);
+      if (!swapped && snapshot.status === "running" && snapshot.execution?.at(-1)?.kind === "end") {
+        swapped = true;
+        const dir = snapshot.sharedDirectory!;
+        await rename(dir, dir + ".old");
+        await mkdir(dir);
+        await writeFile(path.join(dir, "keep.txt"), "keep");
+      }
+    });
+  try {
+    await expect.poll(() => inspect().execution?.at(-1)?.status).toBe("waiting");
+    await submit("ask");
+    await expect.poll(() => inspect().status).toBe("done");
+    expect(swapped).toBe(true);
+    expect(await readFile(path.join(inspect().sharedDirectory!, "keep.txt"), "utf8")).toBe("keep");
+    expect(
+      await readFile(path.join(inspect().sharedDirectory! + ".old", approvalStep.output), "utf8"),
+    ).toBe(approved);
+    expect((await store.load(run.id))?.run.execution?.at(-1)?.status).toBe("failed");
+    expect((await runner.workflowHistory(parent.id))[0].sharedDirectory).toBeDefined();
+  } finally {
+    hold.mockRestore();
+    await runner.dispose();
+  }
+});
+
+test.each(["before registration", "before publication", "after publication", "cleanup", "foreign"])(
+  "reopening a first edit interrupted %s preserves the file and the registration boundary",
+  async (when) => {
+    const root = await directory();
+    const id = randomUUID();
+    const store = new WorkflowStore(root);
+    const shared = await store.createSharedDirectory(id);
+    const folder = path.dirname(shared);
+    const edits = path.join(folder, "artifact-edits");
+    const record = path.join(folder, "shared-identities.json");
+    const { revision } = await store.write(id, "notes", "one");
+    const original = await readFile(record, "utf8");
+    await store.write(id, "notes", "two", revision);
+    const { edits: identity } = JSON.parse(await readFile(record, "utf8"));
+    const pending = edits + ".pending-" + identity;
+    if (when !== "after publication") await rename(edits, pending);
+    if (when === "before registration") await writeFile(record, original);
+    const reopened = new WorkflowStore(root);
+    if (when === "foreign") {
+      await rename(pending, pending + ".old");
+      await mkdir(pending);
+      await writeFile(path.join(pending, "keep"), "unrelated");
+      await expect(reopened.read(id, "notes")).rejects.toThrow(/identity/);
+      await expect(reopened.deleteSharedDirectory(id)).rejects.toThrow(/identity/);
+      expect(await readFile(path.join(pending, "keep"), "utf8")).toBe("unrelated");
+      return;
+    }
+    if (when !== "cleanup") {
+      expect(await reopened.list(id)).toEqual(["notes"]);
+      const before = await reopened.readVersioned(id, "notes");
+      expect(before.contents).toBe("two");
+      await reopened.write(id, "notes", "three", before.revision);
+      expect(await reopened.read(id, "notes")).toBe("three");
+    }
+    await reopened.deleteSharedDirectory(id);
+    expect(await reopened.sharedDirectoryStatus(id)).toBe("missing");
+    if (when === "before registration") expect((await lstat(pending)).isDirectory()).toBe(true);
+    else await expect(lstat(pending)).rejects.toMatchObject({ code: "ENOENT" });
+  },
+);
+
+test.each(["empty", "replaced", "populated"])(
+  "a failed first edit registration preserves %s directories safely",
+  async (fault) => {
+    const { runner, root, run, parent, submit, inspect, store } = await reviewFixture([
+      approvalStep,
+    ]);
+    const folder = path.join(root, "runs", run.id),
+      edits = path.join(folder, "artifact-edits");
+    const { rename: original } =
+      await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    await expect.poll(() => inspect().execution?.at(-1)?.status).toBe("waiting");
+    const { revision } = await store.write(run.id, "notes", "original");
+    let failures = 0;
+    const move = vi.mocked(rename).mockImplementation(async (from, to) => {
+      if (String(to).endsWith(path.join(run.id, "shared-identities.json")) && !failures) {
+        failures++;
+        // The public name must remain free until its identity is durable.
+        await expect(lstat(edits)).rejects.toMatchObject({ code: "ENOENT" });
+        if (fault !== "empty") await mkdir(edits);
+        if (fault === "populated") await writeFile(path.join(edits, "keep"), "keep");
+        throw new Error("registration failed");
+      }
+      return original(from, to);
+    });
+    try {
+      await expect(store.write(run.id, "notes", "late", revision)).rejects.toThrow(
+        "registration failed",
+      );
+      expect(failures).toBe(1);
+      const reopened = new WorkflowStore(root);
+      expect(await readFile(path.join(folder, "shared", "notes"), "utf8")).toBe("original");
+      if (fault !== "empty") {
+        expect((await lstat(edits)).isDirectory()).toBe(true);
+        if (fault === "populated")
+          expect(await readFile(path.join(edits, "keep"), "utf8")).toBe("keep");
+        await expect(reopened.write(run.id, "notes", "late", revision)).rejects.toThrow(/identity/);
+        await expect(reopened.deleteSharedDirectory(run.id)).rejects.toThrow(/identity/);
+        return;
+      }
+      expect(await reopened.list(run.id)).toEqual(["notes"]);
+      expect(await reopened.readVersioned(run.id, "notes")).toEqual({
+        contents: "original",
+        revision,
+      });
+      await reopened.write(run.id, "notes", "correct", revision);
+      await submit("ask");
+      await expect.poll(() => inspect().status).toBe("done");
+      expect(await reopened.read(run.id, approvalStep.output)).toBe(approved);
+      expect(await reopened.read(run.id, "notes")).toBe("correct");
+      await runner.deleteSharedDirectory(parent.id, run.id);
+      expect(await reopened.list(run.id)).toBeUndefined();
+    } finally {
+      move.mockRestore();
+      await runner.dispose();
+    }
+  },
+);
+
+test("the first versioned edit remains possible before a pending removal has moved any target", async () => {
+  const root = await directory(),
+    store = new WorkflowStore(root),
+    id = randomUUID();
+  await store.createSharedDirectory(id);
+  const { revision } = await store.write(id, "notes", "one");
+  const { rename: original } =
+    await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+  const move = vi.mocked(rename).mockImplementation(async (from, to) => {
+    if (String(to).includes("shared-removals")) throw new Error("before move");
+    return original(from, to);
+  });
+  try {
+    await expect(store.deleteSharedDirectory(id)).rejects.toThrow("before move");
+  } finally {
+    move.mockRestore();
+  }
+  await store.write(id, "notes", "two", revision);
+  expect(await store.read(id, "notes")).toBe("two");
+  await store.deleteSharedDirectory(id);
+  expect(await store.sharedDirectoryStatus(id)).toBe("missing");
+  await expect(lstat(path.join(root, "runs", id, "artifact-edits"))).rejects.toMatchObject({
+    code: "ENOENT",
+  });
+});
+
+test("a trusted directory is still editable when cleanup fails before moving anything", async () => {
+  const { root, store, parent, paseo, run, id } = await pendingCleanup();
+  await store.save(parent.id, run);
+  const runner = new Orchestration(root);
+  const { rename: original } =
+    await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+  const move = vi.mocked(rename).mockImplementation(async (from, to) => {
+    if (String(to).includes("shared-removals")) throw new Error("before move");
+    return original(from, to);
+  });
+  try {
+    await runner.restore(paseo);
+    expect(runner.inspect(parent.id)?.error).toContain("before move");
+    expect(await store.hasRemovalProgress(id)).toBe(false);
+    const { revision } = await runner.writeVersionedArtifact(parent.id, "fresh", "one", id, null);
+    await runner.writeVersionedArtifact(parent.id, "fresh", "two", id, revision);
+    expect(await store.read(id, "fresh")).toBe("two");
+  } finally {
+    move.mockRestore();
+    await runner.dispose();
+  }
+});
+
+test("a staged edit blocks versioned replacement without poisoning reads", async () => {
+  const { root, store, parent, paseo, run, id, shared, checkIsolation } = await pendingCleanup();
+  await store.save(parent.id, run);
+  const { revision } = await store.readVersioned(id, "notes");
+  const { rm: original } =
+    await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+  const block = vi.mocked(rm).mockImplementation(async (file, opts) => {
+    if (opts?.recursive && String(file).includes("shared-removals"))
+      throw new Error("edit interrupted");
+    return original(file, opts);
+  });
+  const runner = new Orchestration(root);
+  try {
+    await runner.restore(paseo);
+    expect(runner.inspect(parent.id)?.error).toContain("edit interrupted");
+    await expect(
+      runner.writeVersionedArtifact(parent.id, "new.md", "late", id, null),
+    ).rejects.toThrow(/cleanup/);
+    await expect(store.write(id, "direct.md", "late")).rejects.toThrow(/cleanup/);
+    await expect(runner.writeArtifact(parent.id, "notes", "overwritten", id)).rejects.toThrow(
+      /cleanup/,
+    );
+    await expect(
+      runner.writeVersionedArtifact(parent.id, "notes", "late", id, revision),
+    ).rejects.toThrow();
+    await expect(lstat(path.resolve(shared, "../artifact-edits"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+    expect(await runner.artifacts(parent.id, id)).toEqual({
+      files: ["notes"],
+      directoryDeletionPending: true,
+    });
+    expect(await runner.readVersionedArtifact(parent.id, "notes", id)).toEqual({
+      contents: "edited",
+      revision,
+    });
+    expect(await store.read(id, "notes")).toBe("edited");
+    await expect(runner.deleteSharedDirectory(parent.id, id)).rejects.toThrow("edit interrupted");
+  } finally {
+    block.mockRestore();
+    await runner.dispose();
+  }
+  const after = new Orchestration(root);
+  try {
+    await after.restore(paseo);
+    expect(after.inspect(parent.id)?.execution?.at(-1)?.status).toBe("done");
+    expect(await readdir(path.join(root, "shared-removals"))).toEqual([]);
+    await checkIsolation();
+  } finally {
+    await after.dispose();
+  }
+});
+
+test("journal creation failure allows a cleanup retry without replaying an approval", async () => {
+  const { runner, parent, submit, inspect, run, store, root, paseo } = await reviewFixture([
+    approvalStep,
+    cleanup,
+  ]);
+  const { link: original } =
+    await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+  let attempted = false;
+  const fault = vi.mocked(link).mockImplementation(async (from, to) => {
+    if (!attempted && String(to).endsWith("shared-cleanup.json")) {
+      attempted = true;
+      throw new Error("journal unavailable");
+    }
+    return original(from, to);
+  });
+  try {
+    await expect.poll(() => inspect().execution?.at(-1)?.status).toBe("waiting");
+    await submit("ask");
+    await expect.poll(() => ["done", "failed"].includes(inspect().status)).toBe(true);
+    expect(attempted).toBe(true);
+    expect(inspect()).toMatchObject({ status: "done", error: "journal unavailable" });
+    expect((await store.load(run.id))?.run.execution?.at(-1)?.status).toBe("failed");
+    expect(await store.read(run.id, approvalStep.output)).toBe(approved);
+    expect((await runner.workflowHistory(parent.id))[0].sharedDirectory).toBeDefined();
+  } finally {
+    fault.mockRestore();
+    await runner.dispose();
+  }
+  const after = new Orchestration(root);
+  const execute = vi.spyOn(StructuredWorkflow.prototype, "execute");
+  try {
+    await after.restore(paseo);
+    await after.deleteSharedDirectory(parent.id, run.id);
+    expect(execute).not.toHaveBeenCalled();
+    expect((await store.load(run.id))?.run.execution?.at(-1)?.status).toBe("done");
+    expect(await store.list(run.id)).toBeUndefined();
+  } finally {
+    execute.mockRestore();
+    await after.dispose();
+  }
+});
+
+test.each(["   ", "x".repeat(6001), { large: "字".repeat(6100) }])(
+  "free Python preserves the full return value and publishes a readable summary %#",
+  async (value) => {
+    const root = await directory(),
+      store = new WorkflowStore(root);
+    const parent = { id: randomUUID(), cwd: root, provider: "codex", model: "gpt-5.4" };
+    const notices: string[] = [];
+    const worker = {
+      id: randomUUID(),
+      cwd: root,
+      run: async () => ({ status: "idle", lastMessage: JSON.stringify(value) }),
+    };
+    const paseo = {
+      agents: {
+        create: async () => worker,
+        ref: () => ({
+          refresh: async () => ({ agent: parent }),
+          timeline: { refetch: async () => ({ entries: [] }) },
+          send: async (text: string) => {
+            notices.push(text);
+          },
+        }),
+      },
+    } as unknown as PaseoApi;
+    const runner = new Orchestration(root),
+      controller = new AbortController();
+    const snapshots: Run[] = [];
+    const script =
+      'value = await agent("work", schema={"type": "' +
+      (typeof value === "string" ? "string" : "object") +
+      '"})\nassert value == args["expected"]\nlog("verified")';
+    try {
+      await runner.launch(
+        parent.id,
+        {
+          mode: "workflow",
+          request: "Python",
+          script,
+          args: { expected: value },
+          forceReview: true,
+        },
+        paseo,
+      );
+      const draft = runner.inspect(parent.id)!;
+      runner.observe(
+        parent.id,
+        (r) => {
+          if (r) snapshots.push(structuredClone(r));
+        },
+        controller.signal,
+      );
+      const hold = await holdRunWrite(draft.id, "done");
+      try {
+        await runner.approve(parent.id, draft.id, draft.digest);
+        await hold.started;
+        expect(notices).toEqual([]);
+        expect(runner.inspect(parent.id)?.status).toBe("running");
+        expect(snapshots.at(-1)?.status).toBe("running");
+      } finally {
+        hold.release();
+        hold.restore();
+      }
+      await expect.poll(() => notices.length).toBeGreaterThan(0);
+      await expect.poll(() => runner.inspect(parent.id)?.status).toBe("done");
+      const saved = (await store.load(draft.id))!.run;
+      expect(saved.status).toBe("done");
+      expect(saved.turns?.[0].summary).toBe(
+        typeof value === "string" ? value : JSON.stringify(value),
+      );
+      expect(saved.logs?.at(-1)?.text).toBe("verified");
+      expect(notices).toHaveLength(1);
+      expect(notices[0]).toContain("workflow finished");
+      expect(snapshots.every((run) => observeRun.event.safeParse({ run }).success)).toBe(true);
+      expect(snapshots.filter((r) => r.status === "failed")).toHaveLength(0);
+      const after = new Orchestration(root);
+      try {
+        await after.restore(paseo);
+        expect(after.inspect(parent.id)?.status).toBe("done");
+        expect(notices).toHaveLength(1);
+      } finally {
+        await after.dispose();
+      }
+    } finally {
+      controller.abort();
+      await runner.dispose();
+    }
+  },
+);
+
+test.each(["refused", "lost acknowledgement", "first write", "persistent write"])(
+  "Python completion isolates %s without rerunning work",
+  async (fault) => {
+    const root = await directory();
+    const parent = { id: randomUUID(), cwd: root, provider: "codex", model: "gpt-5.4" };
+    const worker = {
+      id: randomUUID(),
+      cwd: root,
+      run: vi.fn(async () => ({
+        status: "idle",
+        lastMessage: JSON.stringify("   "),
+      })),
+    };
+    const delivered: string[] = [];
+    const send = vi.fn(async (text: string) => {
+      if (fault === "refused") throw new Error(fault);
+      delivered.push(text);
+      if (fault === "lost acknowledgement") throw new Error(fault);
+    });
+    const paseo = {
+      agents: {
+        create: async () => worker,
+        ref: () => ({
+          refresh: async () => ({ agent: parent }),
+          timeline: { refetch: async () => ({ entries: [] }) },
+          send,
+        }),
+      },
+    } as unknown as PaseoApi;
+    const runner = new Orchestration(root),
+      after = new Orchestration(root);
+    const controller = new AbortController();
+    const events: Run[] = [];
+    const { rename: original } =
+      await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    const warning = vi.spyOn(console, "warn");
+    let writes = 0;
+    const move = vi.mocked(rename).mockImplementation(async (from, to) => {
+      if (
+        String(to).endsWith("run.json") &&
+        JSON.parse(await readFile(from, "utf8")).run.status === "done"
+      ) {
+        writes++;
+        expect(events.at(-1)?.status).toBe("running");
+        expect(send).not.toHaveBeenCalled();
+        if (fault === "persistent write" || (fault === "first write" && writes === 1))
+          throw new Error("commit unavailable");
+      }
+      await original(from, to);
+    });
+    try {
+      const script =
+        'value = await agent("work", schema={"type":"string"})\nassert value == "   "\nlog("verified")';
+      await runner.launch(
+        parent.id,
+        { mode: "workflow", request: "Python", script, forceReview: true },
+        paseo,
+      );
+      const draft = runner.inspect(parent.id)!;
+      runner.observe(
+        parent.id,
+        (r) => {
+          if (r) events.push(structuredClone(r));
+        },
+        controller.signal,
+      );
+      await runner.approve(parent.id, draft.id, draft.digest!);
+      await expect.poll(() => send.mock.settledResults[0]?.type).toBeTruthy();
+      const failed = fault === "persistent write";
+      const expected = failed ? "failed" : "done";
+      const saved = (await new WorkflowStore(root).load(draft.id))!.run;
+      expect(runner.inspect(parent.id)?.status).toBe(expected);
+      expect(saved.status).toBe(expected);
+      expect(saved.turns?.[0].summary).toBe("   ");
+      expect(saved.logs?.at(-1)?.text).toBe("verified");
+      expect(
+        events.filter((r) => ["done", "failed"].includes(r.status)).map((r) => r.status),
+      ).toEqual([expected]);
+      expect(events.every((run) => observeRun.event.safeParse({ run }).success)).toBe(true);
+      expect((await runner.workflowHistory(parent.id))[0].status).toBe(expected);
+      if (failed) expect(saved.error).toMatch(/commit unavailable/);
+      await after.restore(paseo);
+      expect(after.inspect(parent.id)?.status).toBe(expected);
+      expect(worker.run).toHaveBeenCalledTimes(1);
+      expect(writes).toBe(fault.endsWith("write") ? 2 : 1);
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(send.mock.calls[0][0]).toContain(failed ? "commit unavailable" : "workflow finished");
+      expect(delivered).toHaveLength(fault === "refused" ? 0 : 1);
+      if (!fault.endsWith("write"))
+        expect(warning).toHaveBeenCalledWith(
+          expect.stringMatching(/notification/i),
+          draft.id,
+          expect.objectContaining({ message: fault }),
+        );
+    } finally {
+      controller.abort();
+      move.mockRestore();
+      warning.mockRestore();
+      await after.dispose();
+      await runner.dispose();
+    }
+  },
+);
+
+test.each([false, true])(
+  "member and history see cleanup in progress until its receipt commits, failure=%s",
+  async (failure) => {
+    const { root, store, run, parent, paseo, id } = await pendingCleanup();
+    const member = randomUUID();
+    run.status = "running";
+    run.coordinator = parent.id;
+    run.members.push({ id: "worker", agentId: member, status: "done", phase: 0 });
+    run.execution!.unshift({
+      key: "shared-directory",
+      nodeId: "shared-directory",
+      kind: "shared-directory",
+      label: "Files",
+      status: "done",
+    });
+    await store.save(parent.id, run);
+    const runner = new Orchestration(root),
+      controller = new AbortController();
+    const entered = Promise.withResolvers<void>(),
+      release = Promise.withResolvers<void>();
+    const { rm: original } =
+      await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    const block = vi.mocked(rm).mockImplementation(async (file, opts) => {
+      if (opts?.recursive && String(file).includes("shared-removals")) {
+        entered.resolve();
+        await release.promise;
+        if (failure) throw new Error("cleanup denied");
+      }
+      return original(file, opts);
+    });
+    const observed: Run[] = [];
+    const capture = (r: Run | null) => {
+      if (r) observed.push(structuredClone(r));
+    };
+    try {
+      await runner.restore(paseo);
+      await entered.promise;
+      const receipt = await holdRunWrite(id, "done");
+      try {
+        for (const agent of [parent.id, member]) {
+          runner.observe(agent, capture, controller.signal);
+          expect(runner.inspect(agent)?.status).toBe("running");
+        }
+        expect((await runner.workflowHistory(parent.id))[0].status).toBe("running");
+        release.resolve();
+        await receipt.started;
+        runner.observe(member, capture, controller.signal);
+        expect((await runner.workflowHistory(parent.id))[0].status).toBe("running");
+        expect(observed.every((s) => s.status === "running")).toBe(true);
+      } finally {
+        release.resolve();
+        receipt.release();
+        receipt.restore();
+      }
+      await expect.poll(() => runner.inspect(member)?.status).toBe("done");
+      const first = observed.find((s) => ["done", "failed", "canceled"].includes(s.status))!;
+      expect(first.execution?.at(-1)?.status).toBe(failure ? "failed" : "done");
+      expect(runner.inspect(member)?.error).toBe(failure ? "cleanup denied" : undefined);
+      expect(first.error).toBe(runner.inspect(parent.id)?.error);
+      expect((await runner.workflowHistory(parent.id))[0].status).toBe("done");
+    } finally {
+      release.resolve();
+      controller.abort();
+      block.mockRestore();
+      await runner.dispose();
+    }
+  },
+);
+
+test.each(["receipt", "path"])(
+  "saving a script during cleanup retry preserves both durable changes, first=%s",
+  async (first) => {
+    const { root, store, parent, paseo, run, id, checkIsolation } = await pendingCleanup();
+    run.digest = scriptDigest(run.script!);
+    await store.save(parent.id, run);
+    const staging = path.join(root, "shared-removals");
+    await writeFile(staging, "obstacle");
+    const runner = new Orchestration(root),
+      controller = new AbortController();
+    const events: Run[] = [];
+    await runner.restore(paseo);
+    expect(runner.inspect(parent.id)?.execution?.at(-1)?.status).toBe("failed");
+    await rm(staging);
+    runner.observe(
+      parent.id,
+      (r) => {
+        if (r) events.push(structuredClone(r));
+      },
+      controller.signal,
+    );
+    const hold = await holdRunWrite(id, "done");
+    const removed = Promise.withResolvers<void>();
+    const original = WorkflowStore.prototype.deleteSharedDirectory;
+    const deletion = vi
+      .spyOn(WorkflowStore.prototype, "deleteSharedDirectory")
+      .mockImplementation(async function (this: WorkflowStore, ...args) {
+        await original.apply(this, args);
+        removed.resolve();
+      });
+    const save = () => runner.save(parent.id, id, run.digest!, "copy.py");
+    const retry = () => runner.deleteSharedDirectory(parent.id, id);
+    try {
+      const a = first === "receipt" ? retry() : save();
+      await hold.started;
+      const b = first === "receipt" ? save() : retry();
+      if (first === "receipt") {
+        await expect
+          .poll(() => readFile(path.join(root, "copy.py"), "utf8").catch(() => undefined))
+          .toBe(run.script);
+      } else await removed.promise;
+      hold.release();
+      await Promise.all([a, b]);
+      const saved = (await store.load(id))!.run;
+      expect(saved.path).toBe("copy.py");
+      expect(saved.execution?.at(-1)?.status).toBe("done");
+      expect(events.at(-1)?.path).toBe("copy.py");
+      expect(events.at(-1)?.execution?.at(-1)?.status).toBe("done");
+      expect((await runner.workflowHistory(parent.id))[0]).toMatchObject({
+        path: "copy.py",
+        sharedDirectory: undefined,
+      });
+      await checkIsolation();
+    } finally {
+      hold.release();
+      hold.restore();
+      deletion.mockRestore();
+      controller.abort();
+      await runner.dispose();
+    }
+  },
+);
+
+test.each(["copy", "receipt"])(
+  "a late copy and historical retry merge with %s first",
+  async (first) => {
+    const { root, store, parent, paseo, run, id, checkIsolation } = await pendingCleanup();
+    run.digest = scriptDigest(run.script!);
+    await store.save(parent.id, run);
+    const stage = path.join(root, "shared-removals");
+    await writeFile(stage, "obstacle");
+    const runner = new Orchestration(root);
+    await runner.restore(paseo);
+    expect(runner.inspect(parent.id)?.execution?.at(-1)?.status).toBe("failed");
+    await rm(stage);
+    const { link: original } =
+      await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    const copying = Promise.withResolvers<void>(),
+      release = Promise.withResolvers<void>();
+    const blocked = vi.mocked(link).mockImplementation(async (from, to) => {
+      if (String(to) === path.join(root, "copy.py")) {
+        copying.resolve();
+        await release.promise;
+      }
+      return original(from, to);
+    });
+    const deleting = Promise.withResolvers<void>(),
+      resume = Promise.withResolvers<void>();
+    const remove = WorkflowStore.prototype.deleteSharedDirectory;
+    const hold = vi
+      .spyOn(WorkflowStore.prototype, "deleteSharedDirectory")
+      .mockImplementation(async function (this: WorkflowStore, ...args) {
+        deleting.resolve();
+        await resume.promise;
+        await remove.apply(this, args);
+      });
+    try {
+      const saving = runner.save(parent.id, id, run.digest, "copy.py");
+      await copying.promise;
+      await runner.launch(
+        parent.id,
+        { mode: "workflow", script: run.script, request: "Next", forceReview: true },
+        paseo,
+      );
+      const next = structuredClone(runner.inspect(parent.id));
+      const retry = runner.deleteSharedDirectory(parent.id, id);
+      await deleting.promise;
+      if (first === "copy") {
+        release.resolve();
+        await saving;
+      } else {
+        resume.resolve();
+        await retry;
+      }
+      release.resolve();
+      resume.resolve();
+      await Promise.all([retry, saving]);
+      const saved = (await store.load(id))!.run;
+      expect(saved.path).toBe("copy.py");
+      expect(saved.execution?.at(-1)?.status).toBe("done");
+      expect((await runner.workflowHistory(parent.id)).find((x) => x.runId === id)).toMatchObject({
+        status: "done",
+        path: "copy.py",
+        sharedDirectory: undefined,
+      });
+      expect(await readFile(path.join(root, "copy.py"), "utf8")).toBe(run.script);
+      expect(runner.inspect(parent.id)).toEqual(next);
+      await checkIsolation();
+    } finally {
+      release.resolve();
+      resume.resolve();
+      blocked.mockRestore();
+      hold.mockRestore();
+      await runner.dispose();
+    }
+  },
+);
+
+test("a failed receipt stays actionable after another run takes over without restart", async () => {
+  const { root, store, parent, paseo, run, id, shared, checkIsolation } = await pendingCleanup();
+  await store.save(parent.id, run);
+  const runner = new Orchestration(root),
+    after = new Orchestration(root);
+  const original = WorkflowStore.prototype.save;
+  let failed = false;
+  const fault = vi
+    .spyOn(WorkflowStore.prototype, "save")
+    .mockImplementation(async function (this: WorkflowStore, owner, snapshot) {
+      if (!failed && snapshot.id === id && snapshot.execution?.at(-1)?.status === "done") {
+        failed = true;
+        throw new Error("receipt unavailable");
+      }
+      await original.call(this, owner, snapshot);
+    });
+  try {
+    await runner.restore(paseo);
+    expect(runner.inspect(parent.id)?.error).toContain("receipt unavailable");
+    await runner.launch(
+      parent.id,
+      { mode: "workflow", script: run.script, request: "Next", forceReview: true },
+      paseo,
+    );
+    const next = structuredClone(runner.inspect(parent.id));
+    await mkdir(shared);
+    await writeFile(path.join(shared, "keep.txt"), "replacement");
+    const history = async () =>
+      (await runner.workflowHistory(parent.id)).find((r) => r.runId === id);
+    expect(await history()).toMatchObject({
+      status: "done",
+      sharedDirectory: shared,
+      cleanupError: "receipt unavailable",
+    });
+    expect(await runner.artifacts(parent.id, id)).toMatchObject({ directoryDeletionPending: true });
+    await runner.deleteSharedDirectory(parent.id, id);
+    expect(await history()).toMatchObject({ status: "done", sharedDirectory: undefined });
+    expect((await store.load(id))?.run.execution?.at(-1)?.status).toBe("done");
+    expect(runner.inspect(parent.id)).toEqual(next);
+    await after.restore(paseo);
+    expect(await readFile(path.join(shared, "keep.txt"), "utf8")).toBe("replacement");
+    await checkIsolation();
+  } finally {
+    fault.mockRestore();
+    await runner.dispose();
+    await after.dispose();
+  }
+});
+
+test("unregistered edit directories are never adopted or reaped", async () => {
+  const root = await directory(),
+    store = new WorkflowStore(root),
+    id = randomUUID();
+  const shared = await store.createSharedDirectory(id);
+  const file = await store.write(id, "notes", "original");
+  const foreign = path.resolve(shared, "../artifact-edits", "retired-" + randomUUID());
+  await mkdir(foreign, { recursive: true });
+  await writeFile(path.join(foreign, "keep.txt"), "keep");
+  await expect(store.write(id, "notes", "late", file.revision)).rejects.toThrow(/identity/);
+  await expect(store.deleteSharedDirectory(id)).rejects.toThrow(/identity/);
+  expect(await readFile(path.join(foreign, "keep.txt"), "utf8")).toBe("keep");
+  expect(await readFile(path.join(shared, "notes"), "utf8")).toBe("original");
+});
+
+test("a failed business checkpoint cannot start cleanup", async () => {
+  const { runner, store, run, submit, parent, inspect, root } = await reviewFixture([
+    approvalStep,
+    cleanup,
+  ]);
+  const { rename: original } =
+    await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+  let failed = false;
+  const fault = vi.mocked(rename).mockImplementation(async (from, to) => {
+    if (
+      !failed &&
+      String(to).endsWith(path.join(run.id, "run.json")) &&
+      JSON.parse(await readFile(from, "utf8")).run.status === "done"
+    ) {
+      failed = true;
+      throw new Error("checkpoint failed");
+    }
+    return original(from, to);
+  });
+  try {
+    await expect.poll(() => inspect().execution?.at(-1)?.status).toBe("waiting");
+    await submit("ask");
+    await expect.poll(async () => (await store.load(run.id))?.run.status).toBe("failed");
+    expect(inspect().error).toContain("checkpoint failed");
+    expect(await store.read(run.id, approvalStep.output)).toBe(approved);
+    await expect(
+      lstat(path.join(root, "runs", run.id, "shared-cleanup.json")),
+    ).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(runner.deleteSharedDirectory(parent.id, run.id)).rejects.toThrow("completes");
+  } finally {
+    fault.mockRestore();
+    await runner.dispose();
+  }
+});
+
+test("refuses an unreadable success record before removing materials", async () => {
+  const { store, parent, run, id } = await pendingCleanup();
+  run.members.push({ id: "bad", phase: 1, status: "done", result: { summary: " " } });
+  await expect(store.save(parent.id, run)).rejects.toThrow();
+  expect(await store.read(id, "notes")).toBe("edited");
+});
+
+test("end is optional, unique, strict and last at the top level", () => {
+  const script = workflowSource({ version: 1, nodes: [approvalStep, cleanup] });
+  expect(parseWorkflowSource(script)?.nodes).toEqual([approvalStep, cleanup]);
+  expect(scriptDigest(script)).not.toBe(
+    scriptDigest(workflowSource({ version: 1, nodes: [approvalStep, end] })),
+  );
+  for (const nodes of [
+    [end, approvalStep],
+    [end, { ...cleanup, id: "another" }],
+    [{ ...end, path: "other" }],
+    [{ ...end, cleanupSharedDirectory: "true" }],
+    [{ kind: "parallel", id: "group", label: "Group", branches: [[end], [approvalStep]] }],
+    [
+      {
+        kind: "condition",
+        id: "if",
+        label: "If",
+        condition: { file: "a", equals: true },
+        whenTrue: [end],
+        otherwise: [],
+      },
+    ],
+    [
+      {
+        kind: "loop",
+        id: "repeat",
+        label: "Repeat",
+        maxIterations: 1,
+        until: { file: "a", equals: true },
+        body: [approvalStep],
+        onLimit: [end],
+      },
+    ],
+  ])
+    expect(workflowDefinition.safeParse({ version: 1, nodes }).success).toBe(false);
+});
+
+test("end keeps files by default and manual cleanup still requires a completed, owned run", async () => {
+  const { runner, inspect, submit, run, store, parent } = await reviewFixture([approvalStep, end]);
+  try {
+    await expect.poll(() => inspect().execution?.at(-1)?.status).toBe("waiting");
+    await expect(runner.deleteSharedDirectory(parent.id, run.id)).rejects.toThrow("completes");
+    await submit("ask");
+    await expect.poll(() => inspect().status).toBe("done");
+    expect(await store.read(run.id, approvalStep.output)).toBe(approved);
+    await expect(runner.deleteSharedDirectory(randomUUID(), run.id)).rejects.toThrow("unavailable");
+    await runner.deleteSharedDirectory(parent.id, run.id);
+    expect(await store.list(run.id)).toBeUndefined();
+  } finally {
+    await runner.dispose();
+  }
+});
+
+test("end cleanup waits for both reviews and durable success, preserving receipts and other runs", async () => {
+  const reviews = parallelReviews();
+  const group = reviews[0];
+  if (group.kind !== "parallel") throw new Error("Expected parallel reviews");
+  group.branches[0] = [{ ...approvalStep, inputs: ["notes.md"] }];
+  const { runner, inspect, submit, run, store, parent, root } = await reviewFixture([
+    ...reviews,
+    cleanup,
+  ]);
+  const other = randomUUID();
+  const sentinel = path.join(root, "project.txt");
+  const hold = await holdRunWrite(run.id, "done");
+  try {
+    await store.createSharedDirectory(other);
+    await store.write(other, approvalStep.output, "other");
+    await writeFile(sentinel, "project");
+    await expect
+      .poll(() => inspect().execution?.filter((step) => step.status === "waiting"))
+      .toHaveLength(2);
+    const { revision } = await store.write(run.id, "notes.md", "Review me");
+    await submit("ask", approved, { "notes.md": revision });
+    expect(await store.read(run.id, approvalStep.output)).toBe(approved);
+    expect(await store.read(run.id, "notes.md")).toBe("Review me");
+    await submit("other");
+    await hold.started;
+    expect(await store.read(run.id, "second.json")).toBe(approved);
+    hold.release();
+    await expect
+      .poll(async () => (await store.load(run.id))?.run.execution?.at(-1))
+      .toMatchObject({ kind: "end", status: "done" });
+    expect(await runner.artifacts(parent.id, run.id)).toEqual({
+      files: [],
+      directoryDeleted: true,
+    });
+    expect((await runner.workflowHistory(parent.id))[0].sharedDirectory).toBeUndefined();
+    expect(
+      (await store.load(run.id))?.run.execution?.find((step) => step.key === "ask")?.answer,
+    ).toBe(approved);
+    await expect(
+      runner.writeVersionedArtifact(parent.id, "late", "ignore", run.id, null),
+    ).rejects.toThrow();
+    expect(await store.list(run.id)).toBeUndefined();
+    expect(await store.read(other, approvalStep.output)).toBe("other");
+    expect(await readFile(sentinel, "utf8")).toBe("project");
+  } finally {
+    hold.release();
+    hold.restore();
+    await runner.dispose();
+  }
+});
+
+test.each(["cancel", "reject", "failure", "continue"])("end cleanup after %s", async (action) => {
+  const nodes: WorkflowDefinition["nodes"] = [
+    { ...approvalStep, onReject: action === "continue" ? "continue" : "stop" },
+  ];
+  if (action === "failure")
+    nodes.push({
+      kind: "condition",
+      id: "missing",
+      label: "Missing",
+      condition: { file: "absent", equals: true },
+      whenTrue: [],
+      otherwise: [],
+    });
+  const { runner, inspect, submit, run, store, parent } = await reviewFixture([...nodes, cleanup]);
+  try {
+    await expect.poll(() => inspect().execution?.at(-1)?.status).toBe("waiting");
+    await store.write(run.id, "notes", "saved");
+    if (action === "cancel") await runner.cancel(parent.id, run.id);
+    else await submit("ask", action === "failure" ? approved : '{"approved":false,"values":{}}');
+    if (action === "continue") {
+      await expect.poll(() => store.sharedDirectoryStatus(run.id)).toBe("missing");
+      expect(inspect().status).toBe("done");
+    } else {
+      await expect.poll(() => inspect().status).toBe(action === "failure" ? "failed" : "canceled");
+      expect(await store.read(run.id, "notes")).toBe("saved");
+    }
+  } finally {
+    await runner.dispose();
+  }
+});
+
+test("end cleanup failure is visible and staged removal resumes without replaying the workflow", async () => {
+  const { runner, inspect, submit, run, store, root, paseo, parent } = await reviewFixture([
+    approvalStep,
+    cleanup,
+  ]);
+  const { rm: original } =
+    await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+  const remove = vi.mocked(rm).mockImplementation(async (target, options) => {
+    if (
+      options?.recursive &&
+      String(target).includes("shared-removals") &&
+      String(target).includes(run.id)
+    )
+      throw new Error("Interrupted removal");
+    return original(target, options);
+  });
+  try {
+    await expect.poll(() => inspect().execution?.at(-1)?.status).toBe("waiting");
+    await submit("ask");
+    await expect
+      .poll(async () => (await store.load(run.id))?.run.execution?.at(-1))
+      .toMatchObject({ status: "failed", error: "Interrupted removal" });
+    expect(inspect().status).toBe("done");
+    expect(await runner.artifacts(parent.id, run.id)).toMatchObject({
+      directoryDeletionPending: true,
+    });
+  } finally {
+    remove.mockRestore();
+    await runner.dispose();
+  }
+  const resumed = new Orchestration(root);
+  const execute = vi.spyOn(StructuredWorkflow.prototype, "execute");
+  try {
+    await resumed.restore(paseo);
+    expect(execute).not.toHaveBeenCalled();
+    expect(await store.sharedDirectoryStatus(run.id)).toBe("missing");
+    expect(resumed.inspect(parent.id)?.execution?.at(-1)).toMatchObject({
+      kind: "end",
+      status: "done",
+    });
+    expect(resumed.inspect(parent.id)?.execution?.find((step) => step.key === "ask")?.answer).toBe(
+      approved,
+    );
+  } finally {
+    execute.mockRestore();
+    await resumed.dispose();
+  }
+});
+
+test("a committed end resumes after shutdown even if another run now owns the panel", async () => {
+  const { runner, inspect, submit, store, parent, run, root, paseo } = await reviewFixture([
+    approvalStep,
+    cleanup,
+  ]);
+  const hold = await holdRunWrite(run.id, "done");
+  try {
+    await expect.poll(() => inspect().execution?.at(-1)?.status).toBe("waiting");
+    await submit("ask");
+    await hold.started;
+    const stopping = runner.dispose();
+    hold.release();
+    await stopping;
+    expect(await store.read(run.id, approvalStep.output)).toBe(approved);
+    expect((await store.load(run.id))?.run.execution?.at(-1)?.status).toBe("running");
+  } finally {
+    hold.release();
+    hold.restore();
+    await runner.dispose();
+  }
+  const next = randomUUID();
+  const sharedDirectory = await store.createSharedDirectory(next);
+  await store.write(next, approvalStep.output, "later");
+  await store.save(parent.id, { ...run, id: next, startedAt: 1, sharedDirectory, status: "done" });
+  const resumed = new Orchestration(root);
+  try {
+    await resumed.restore(paseo);
+    expect(resumed.inspect(parent.id)?.id).toBe(next);
+    expect(await store.read(next, approvalStep.output)).toBe("later");
+    expect(await store.list(run.id)).toBeUndefined();
+    expect((await store.load(run.id))?.run.execution?.at(-1)?.status).toBe("done");
+  } finally {
+    await resumed.dispose();
+  }
+});
+
+test("a redirected shared directory blocks end cleanup until the owner retries", async () => {
+  const { runner, inspect, submit, store, parent, run } = await reviewFixture([
+    approvalStep,
+    cleanup,
+  ]);
+  const other = randomUUID();
+  const target = await store.createSharedDirectory(other);
+  await store.write(other, "notes", "keep");
+  const hold = await holdRunWrite(run.id, "done");
+  try {
+    await expect.poll(() => inspect().execution?.at(-1)?.status).toBe("waiting");
+    await submit("ask");
+    await hold.started;
+    const shared = inspect().sharedDirectory!;
+    await rename(shared, shared + ".backup");
+    await symlink(target, shared, "junction");
+    hold.release();
+    await expect
+      .poll(async () => (await store.load(run.id))?.run.execution?.at(-1))
+      .toMatchObject({ status: "failed", error: "Invalid workflow shared directory." });
+    expect(await store.read(other, "notes")).toBe("keep");
+    await rm(shared);
+    await rename(shared + ".backup", shared);
+    await runner.deleteSharedDirectory(parent.id, run.id);
+    expect(await store.list(run.id)).toBeUndefined();
+    expect((await store.load(run.id))?.run.execution?.at(-1)).toEqual({
+      key: end.id,
+      nodeId: end.id,
+      label: end.label,
+      kind: "end",
+      status: "done",
+    });
+    expect(await store.read(other, "notes")).toBe("keep");
+  } finally {
+    hold.release();
+    hold.restore();
+    await runner.dispose();
+  }
+});
+
+test("changing the end cleanup option invalidates approval of the old script", async () => {
+  const root = await directory();
+  const parent = { id: randomUUID(), cwd: root } as PaseoAgent;
+  const paseo = {
+    agents: { ref: () => ({ refresh: async () => ({ agent: parent }) }) },
+  } as unknown as PaseoApi;
+  const runner = new Orchestration(root);
+  try {
+    const script = workflowSource({ version: 1, nodes: [end] });
+    await runner.submitAgentWorkflow(parent.id, { task: "Review", script }, paseo);
+    const { runId, digest } = runner.workflowDraft(parent.id).base;
+    await runner.revise(parent.id, runId, digest, workflowSource({ version: 1, nodes: [cleanup] }));
+    await expect(runner.approve(parent.id, runId, digest)).rejects.toThrow(
+      "Review the current script",
+    );
+    expect(runner.inspect(parent.id)?.status).toBe("approval");
+  } finally {
+    await runner.dispose();
+  }
+});
 
 test("restores an accepted legacy answer without publishing an empty waiting step", async () => {
   const answer = "Previously accepted";
@@ -1115,6 +2790,29 @@ test("waits for a winding-down writer before cleaning up its lock", async () => 
   }
 });
 
+test("plugin reload preserves a saved draft until the user cancels it", async () => {
+  const root = await directory();
+  const parent = { id: randomUUID(), cwd: root } as PaseoAgent;
+  const paseo = {
+    agents: { ref: () => ({ refresh: async () => ({ agent: parent }) }) },
+  } as unknown as PaseoApi;
+  const first = new Orchestration(root);
+  const script = workflowSource({ version: 1, nodes: [] });
+  await first.submitAgentWorkflow(parent.id, { task: "Review", script }, paseo);
+  const draft = first.workflowDraft(parent.id);
+  await first.dispose();
+
+  const resumed = new Orchestration(root);
+  try {
+    await resumed.restore(paseo);
+    expect(resumed.workflowDraft(parent.id)).toEqual(draft);
+    await resumed.cancel(parent.id, draft.base.runId);
+    expect((await new WorkflowStore(root).load(draft.base.runId))?.run.status).toBe("canceled");
+  } finally {
+    await resumed.dispose();
+  }
+});
+
 test("keeps the current draft in review if an earlier remembered approval finishes late", async () => {
   const root = await directory();
   const store = new WorkflowStore(root);
@@ -1311,6 +3009,27 @@ test("restores and diagnoses a failed run without closing or adopting a manual A
   } finally {
     await orchestration.dispose();
   }
+});
+
+test("long member summaries remain readable in saved history and live updates", async () => {
+  const root = await directory();
+  const owner = randomUUID();
+  const run = agentRun(randomUUID(), "read-only");
+  run.script = workflowSource(run.definition!);
+  const summary = "审".repeat(8655);
+  run.members[0].result = { summary };
+
+  // Reproduce a record written before workflow workers bounded their previews.
+  const folder = path.join(root, "runs", run.id);
+  await mkdir(folder, { recursive: true });
+  await writeFile(path.join(folder, "run.json"), JSON.stringify({ owner, run }));
+  const saved = await new WorkflowStore(root).load(run.id);
+  expect(saved?.run.members[0].result?.summary).toBe(summary);
+  expect(await new Orchestration(root).workflowHistory(owner)).toMatchObject([{ runId: run.id }]);
+  expect(observeRun.event.parse({ run }).run?.members[0].result?.summary).toBe(summary);
+  expect(result.safeParse({ summary }).success).toBe(false);
+  run.members[0].result = { summary: " " };
+  expect(observeRun.event.safeParse({ run }).success).toBe(false);
 });
 
 function agentRun(workerId: string, access: "read-only" | "write"): Run {

@@ -1,3 +1,4 @@
+import { workflowMessages } from "./client/workflow-messages.js";
 import { useCallback } from "react";
 import type { PluginClientContext, PluginAgentPanelProps } from "@getpaseo/plugin/client";
 import { OrchestrationPanel, WorkflowLibraryPanel } from "./client/panel.js";
@@ -13,13 +14,13 @@ export default function contribute(client: PluginClientContext) {
   const panel = "orchestration";
   const removePanel = client.addAgentPanel({
     id: panel,
-    title: "Orchestration",
+    title: workflowMessages.message("orchestration"),
     icon: "Network",
     Component: OrchestrationPanel,
   });
   const removeReview = client.addWorkspacePanel({
     id: REVIEW_PANEL,
-    title: "Workflow review",
+    title: workflowMessages.message("reviewTitle"),
     icon: "FileText",
     params: reviewParams,
     identity: ({ agentId, runId, node }) => JSON.stringify([agentId, runId, node]),
@@ -27,7 +28,7 @@ export default function contribute(client: PluginClientContext) {
   });
   const removeArtifactPanel = client.addWorkspacePanel({
     id: WORKFLOW_ARTIFACT_PANEL,
-    title: "Workflow artifact",
+    title: workflowMessages.message("artifactTitle"),
     icon: "FileText",
     params: artifactPanelParams,
     identity: ({ agentId, runId, path }) => JSON.stringify([agentId, runId, path ?? null]),
@@ -35,7 +36,7 @@ export default function contribute(client: PluginClientContext) {
   });
   const removeCenter = client.addCommandCenterItem({
     id: "open-orchestration",
-    title: "Open orchestration",
+    title: workflowMessages.message("openOrchestration"),
     icon: "Network",
     context: "agent",
     onSelect: ({ openPanel }) => openPanel(panel),
@@ -51,13 +52,13 @@ export default function contribute(client: PluginClientContext) {
   const library = "workflow-library";
   const removeLibrary = client.addAgentPanel({
     id: library,
-    title: "Workflow library",
+    title: workflowMessages.message("library"),
     icon: "FolderOpen",
     Component: OpenWorkflowPanel,
   });
   const removeOpenWorkflow = client.addCommandCenterItem({
     id: "open-workflow",
-    title: "Open workflow",
+    title: workflowMessages.message("openWorkflow"),
     icon: "FolderOpen",
     keywords: ["recent", "python"],
     context: "agent",
@@ -66,7 +67,7 @@ export default function contribute(client: PluginClientContext) {
   const removeOpenCommand = client.addSlashCommand({
     name: "open-workflow",
     argumentHint: "",
-    description: "Open a recent workflow or browse for a Python workflow",
+    description: workflowMessages.message("browseHint"),
     context: "agent",
     onSubmit: ({ openPanel }) => openPanel(library),
   });
@@ -76,8 +77,8 @@ export default function contribute(client: PluginClientContext) {
         name,
         description: name.endsWith("swarm")
           ? "Coordinate a live team of agents"
-          : "Draft an editable workflow or load a Python file",
-        argumentHint: "<task>",
+          : workflowMessages.message("draftHint"),
+        argumentHint: name.endsWith("swarm") ? "<task>" : workflowMessages.message("task"),
         context: "agent",
         async onSubmit({ agent, args, openPanel, rpc }) {
           const mode = name.endsWith("swarm") ? "swarm" : "workflow";

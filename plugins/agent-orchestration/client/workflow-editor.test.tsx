@@ -1,0 +1,867 @@
+// @vitest-environment jsdom
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  PluginTranslationProvider,
+  PluginTranslationRuntime,
+  PluginRpcProvider,
+  type PluginSubscriptionObserver,
+} from "@getpaseo/plugin/client/host";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { expect, test, vi } from "vitest";
+import { ArtifactViewer, SharedArtifacts } from "./shared-artifacts.js";
+import { WorkflowLibrary } from "./workflow-library.js";
+import {
+  deleteSharedDirectory,
+  listArtifacts,
+  listWorkflowHistory,
+  readArtifact,
+  writeArtifact,
+  type Run,
+} from "../shared/contracts.js";
+import { parseWorkflowSource, workflowSource } from "../shared/workflow-definition.js";
+import { WorkflowEditor } from "./workflow-editor.js";
+
+vi.mock("react-native", () => vi.importActual("react-native-web"));
+vi.mock("@getpaseo/plugin/client/ui", async () => {
+  const web = await vi.importActual<typeof import("react-native")>("react-native-web");
+  const Modal = Object.assign(({ children }: { children: React.ReactNode }) => children, {
+    Content: web.View,
+  });
+  return { ...web, Modal, Markdown: web.Text };
+});
+
+const definition = { version: 1 as const, nodes: [] };
+const colors = {
+  surface0: "#14161b",
+  surface1: "#1c1f26",
+  surface2: "#292e38",
+  border: "#444950",
+  foreground: "#fafafa",
+  foregroundMuted: "#babeca",
+  accent: "#316ad8",
+  accentForeground: "#fff",
+  statusDanger: "#fc8087",
+  statusWarning: "#ffc059",
+  statusSuccess: "#58c080",
+};
+
+function input(label: string) {
+  return screen.getByLabelText<HTMLInputElement | HTMLTextAreaElement>(label);
+}
+
+test("switching locale preserves the selected end, unsaved input and reviewed source", () => {
+  let locale = "en";
+  const listeners = new Set<() => void>();
+  const runtime = new PluginTranslationRuntime({
+    getLocale: () => locale,
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  });
+  function changeLanguage(next: string) {
+    act(() => {
+      locale = next;
+      for (const notify of listeners) notify();
+    });
+  }
+  const save = vi.fn<(script: string, digest: string) => void>();
+  const initialSource = workflowSource(definition);
+  const button = (name: string) => screen.getByRole("button", { name });
+  try {
+    render(
+      <PluginTranslationProvider runtime={runtime}>
+        <WorkflowEditor
+          agentId="agent"
+          runId="run"
+          definition={definition}
+          initialSource={initialSource}
+          digest="reviewed"
+          theme={colors}
+          disabled={false}
+          save={save}
+          askAi={vi.fn()}
+          dirty={vi.fn()}
+          onOpeningChange={vi.fn()}
+        />
+      </PluginTranslationProvider>,
+    );
+    fireEvent.click(button("End"));
+    expect(button("End").hasAttribute("disabled")).toBe(true);
+    expect(button("Move up").hasAttribute("disabled")).toBe(true);
+    fireEvent.change(input("Name"), {
+      target: { value: "Keep my label" },
+    });
+    fireEvent.change(input("Changes for AI"), { target: { value: "草稿" } });
+    changeLanguage("zh-CN");
+    expect(input("名称").value).toBe("Keep my label");
+    expect(input("希望 AI 修改的内容").value).toBe("草稿");
+    fireEvent.click(screen.getByRole("checkbox", { name: "成功后删除共享文件" }));
+    expect(screen.getByText(/运行成功后将永久删除/)).toBeTruthy();
+    fireEvent.click(button("Python"));
+    const source = input("Python 源码").value;
+    changeLanguage("en");
+    expect(input("Python source").value).toBe(source);
+    fireEvent.click(button("Canvas"));
+    expect(
+      screen
+        .getByRole("checkbox", { name: "Delete shared files on success" })
+        .getAttribute("aria-checked"),
+    ).toBe("true");
+    fireEvent.click(button("Apply changes"));
+    expect(save).toHaveBeenCalledWith(source, "reviewed");
+    expect(parseWorkflowSource(source)?.nodes).toEqual([
+      expect.objectContaining({
+        kind: "end",
+        label: "Keep my label",
+        cleanupSharedDirectory: true,
+      }),
+    ]);
+    fireEvent.click(button("Remove node"));
+    fireEvent.click(button("End"));
+    fireEvent.click(button("Wait for input"));
+    expect(button("Move down").hasAttribute("disabled")).toBe(true);
+    fireEvent.change(input("Question"), {
+      target: { value: "Ready?" },
+    });
+    fireEvent.click(button("Apply changes"));
+    const nodes = parseWorkflowSource(save.mock.lastCall![0])?.nodes;
+    expect(nodes?.map((node) => node.kind)).toEqual(["user-input", "end"]);
+    expect(nodes?.at(-1)).not.toHaveProperty("cleanupSharedDirectory");
+  } finally {
+    cleanup();
+    runtime.dispose();
+  }
+});
+
+function artifactFixture() {
+  const runId = crypto.randomUUID();
+  const selection = { agentId: "agent", runId, path: "draft.md" };
+  const draft = { ...selection, contents: "local edits", name: "", revision: "a".repeat(64) };
+  const invoke = vi.fn(async (method: string) =>
+    method === listArtifacts.name
+      ? { files: ["draft.md"] }
+      : { contents: "saved", revision: draft.revision },
+  );
+  let observer: PluginSubscriptionObserver | undefined;
+  function subscribe(_method: string, _input: unknown, next: PluginSubscriptionObserver) {
+    observer = next;
+    return Object.assign(() => {}, { ready: Promise.resolve(), release: async () => {} });
+  }
+  function completed(id: string, status = "done") {
+    const end = { id: "end", kind: "end", label: "End", cleanupSharedDirectory: true };
+    act(() =>
+      observer?.event({
+        run: {
+          id,
+          mode: "workflow",
+          request: "Review",
+          status: "done",
+          members: [],
+          posts: [],
+          definition: { version: 1, nodes: [end] },
+          execution: [{ key: end.id, nodeId: end.id, kind: end.kind, label: end.label, status }],
+        },
+      }),
+    );
+  }
+  const newFile = { ...selection, path: null };
+  const newDraft = { ...draft, path: null, revision: null, name: "new.md", contents: "new draft" };
+  return { runId, selection, draft, newFile, newDraft, invoke, subscribe, completed };
+}
+
+test("an open artifact keeps its unsaved draft but cannot save after its run is cleaned", async () => {
+  const client = new QueryClient();
+  const runtime = new PluginTranslationRuntime({
+    getLocale: () => "zh-CN",
+    subscribe: () => () => {},
+  });
+  const { runId, selection, draft, invoke, subscribe, completed } = artifactFixture();
+  try {
+    render(
+      <PluginTranslationProvider runtime={runtime}>
+        <PluginRpcProvider invoke={invoke} subscribe={subscribe}>
+          <QueryClientProvider client={client}>
+            <ArtifactViewer
+              selection={selection}
+              savedDraft={draft}
+              colors={colors}
+              onClose={vi.fn()}
+              onDraftChange={vi.fn()}
+            />
+          </QueryClientProvider>
+        </PluginRpcProvider>
+      </PluginTranslationProvider>,
+    );
+    const save = await screen.findByRole("button", { name: "保存共享文件" });
+    completed(crypto.randomUUID());
+    expect(save.hasAttribute("disabled")).toBe(true);
+    await waitFor(() =>
+      expect(invoke.mock.calls.filter(([method]) => method === listArtifacts.name)).toHaveLength(2),
+    );
+    await waitFor(() => expect(save.hasAttribute("disabled")).toBe(false));
+    completed(runId);
+    expect(await screen.findByText("共享目录已删除。")).toBeTruthy();
+    expect(save.hasAttribute("disabled")).toBe(true);
+    expect(input("共享文件内容").value).toBe("local edits");
+  } finally {
+    cleanup();
+    client.clear();
+    runtime.dispose();
+  }
+});
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+function historyRun(id: string): Run {
+  return {
+    id,
+    mode: "workflow",
+    status: "done",
+    request: "Target",
+    members: [],
+    posts: [],
+    sharedDirectory: "/target",
+  };
+}
+
+test("manual deletion clears both mounted histories, open confirmations and a late history result", async () => {
+  const client = new QueryClient();
+  const runtime = new PluginTranslationRuntime({
+    getLocale: () => "en",
+    subscribe: () => () => {},
+  });
+  const runId = crypto.randomUUID(),
+    other = crypto.randomUUID();
+  const workflows = [
+    { runId, request: "Target", status: "done", sharedDirectory: "/target" },
+    { runId: other, request: "Other", status: "done", sharedDirectory: "/other" },
+  ];
+  const late = deferred<{ workflows: typeof workflows }>();
+  let requests = 0;
+  const invoke = vi.fn(async (method: string) => {
+    if (method === listWorkflowHistory.name) return ++requests === 3 ? late.promise : { workflows };
+    if (method === listArtifacts.name) return { files: ["notes"] };
+    if (method === deleteSharedDirectory.name) return {};
+    throw new Error(method);
+  });
+  const run = historyRun(runId);
+  const button = (name: string) => screen.queryAllByRole("button", { name });
+  try {
+    render(
+      <PluginTranslationProvider runtime={runtime}>
+        <PluginRpcProvider invoke={invoke} subscribe={artifactFixture().subscribe}>
+          <QueryClientProvider client={client}>
+            <SharedArtifacts agentId="agent" run={run} colors={colors} openArtifact={vi.fn()} />
+            {[1, 2, 3].map((i) => (
+              <WorkflowLibrary key={i} agentId="agent" colors={colors} alwaysOpen />
+            ))}
+          </QueryClientProvider>
+        </PluginRpcProvider>
+      </PluginTranslationProvider>,
+    );
+    await waitFor(() => expect(button("Delete shared directory for Target")).toHaveLength(2));
+    fireEvent.click(button("Delete shared directory for Target")[0]);
+    fireEvent.click(button("Delete shared directory")[0]);
+    expect(button("Delete directory")).toHaveLength(2);
+    fireEvent.click(button("Delete directory")[0]);
+    await screen.findAllByText("Shared directory deleted.");
+    await act(async () => late.resolve({ workflows }));
+    await waitFor(() => expect(button("Delete shared directory for Other")).toHaveLength(3));
+    expect(button("Delete shared directory for Target")).toHaveLength(0);
+    expect(button("Delete directory")).toHaveLength(0);
+    expect(invoke.mock.calls.filter(([m]) => m === deleteSharedDirectory.name)).toHaveLength(1);
+  } finally {
+    cleanup();
+    client.clear();
+    runtime.dispose();
+  }
+});
+
+test.each([true, false])(
+  "a different run snapshot rechecks the old artifact after missing cleanup, deleted=%s",
+  async (deleted) => {
+    const client = new QueryClient();
+    const runtime = new PluginTranslationRuntime({
+      getLocale: () => "en",
+      subscribe: () => () => {},
+    });
+    const { runId, selection, draft, subscribe, completed } = artifactFixture();
+    const fresh = deferred<{ files: string[]; directoryDeleted?: true }>();
+    let reads = 0;
+    const invoke = vi.fn(async (method: string) => {
+      if (method === listArtifacts.name)
+        return ++reads === 1 ? { files: ["draft.md"] } : fresh.promise;
+      return { contents: "saved", revision: draft.revision };
+    });
+    try {
+      render(
+        <PluginTranslationProvider runtime={runtime}>
+          <PluginRpcProvider invoke={invoke} subscribe={subscribe}>
+            <QueryClientProvider client={client}>
+              <ArtifactViewer
+                selection={selection}
+                savedDraft={draft}
+                colors={colors}
+                onClose={vi.fn()}
+                onDraftChange={vi.fn()}
+              />
+            </QueryClientProvider>
+          </PluginRpcProvider>
+        </PluginTranslationProvider>,
+      );
+      const save = await screen.findByRole("button", { name: "Save artifact" });
+      await waitFor(() => expect(save.hasAttribute("disabled")).toBe(false));
+      completed(runId, "running");
+      await screen.findByText("Deleting shared files…");
+      completed(crypto.randomUUID());
+      expect(save.hasAttribute("disabled")).toBe(true);
+      await waitFor(() => expect(reads).toBeGreaterThan(1));
+      expect(invoke).toHaveBeenCalledWith(listArtifacts.name, { agentId: "agent", runId });
+      await act(async () =>
+        fresh.resolve(deleted ? { files: [], directoryDeleted: true } : { files: ["draft.md"] }),
+      );
+      await waitFor(() => expect(screen.queryByText("Deleting shared files…")).toBeNull());
+      if (deleted) await screen.findByText("Shared directory deleted.");
+      expect(save.hasAttribute("disabled")).toBe(deleted);
+      expect(input("Artifact contents").value).toBe("local edits");
+    } finally {
+      cleanup();
+      client.clear();
+      runtime.dispose();
+    }
+  },
+);
+
+test.each(["deleted", "available", "error"])(
+  "a missed cleanup locks the cached draft until the latest check reports %s",
+  async (outcome) => {
+    const client = new QueryClient();
+    const runtime = new PluginTranslationRuntime({
+      getLocale: () => "en",
+      subscribe: () => () => {},
+    });
+    const { selection, draft, subscribe, completed, runId } = artifactFixture();
+    const pending = deferred<{ files: string[]; directoryDeleted?: true }>();
+    let reads = 0;
+    const invoke = vi.fn(async (method: string) => {
+      if (method === listArtifacts.name) {
+        if (++reads === 2) {
+          const data = await pending.promise;
+          if (outcome === "error") throw new Error("recheck failed");
+          return data;
+        }
+        return { files: ["draft.md"] };
+      }
+      return { contents: "saved", revision: draft.revision };
+    });
+    const view = (online: boolean) => (
+      <PluginTranslationProvider runtime={runtime}>
+        <PluginRpcProvider invoke={invoke} subscribe={subscribe}>
+          <QueryClientProvider client={client}>
+            <ArtifactViewer
+              selection={selection}
+              savedDraft={draft}
+              colors={colors}
+              online={online}
+              onClose={vi.fn()}
+              onDraftChange={vi.fn()}
+            />
+          </QueryClientProvider>
+        </PluginRpcProvider>
+      </PluginTranslationProvider>
+    );
+    try {
+      const ui = render(view(true));
+      const save = await screen.findByRole("button", { name: "Save artifact" });
+      await waitFor(() => expect(save.hasAttribute("disabled")).toBe(false));
+      completed(crypto.randomUUID());
+      await waitFor(() => expect(reads).toBe(2));
+      expect(save.hasAttribute("disabled")).toBe(true);
+      fireEvent.click(save);
+      expect(invoke).toHaveBeenCalledWith(listArtifacts.name, { agentId: "agent", runId });
+      await act(async () =>
+        pending.resolve(
+          outcome === "deleted" ? { files: [], directoryDeleted: true } : { files: ["draft.md"] },
+        ),
+      );
+      if (outcome === "error") {
+        await screen.findByText("recheck failed");
+        expect(save.hasAttribute("disabled")).toBe(true);
+        fireEvent.click(save);
+        fireEvent.click(screen.getByRole("button", { name: "Retry opening file" }));
+      }
+      await waitFor(() => expect(save.hasAttribute("disabled")).toBe(outcome === "deleted"));
+      if (outcome === "available") {
+        ui.rerender(view(false));
+        expect(save.hasAttribute("disabled")).toBe(true);
+        fireEvent.click(save);
+        ui.rerender(view(true));
+        expect(save.hasAttribute("disabled")).toBe(true);
+        completed(runId, "failed");
+        await waitFor(() => expect(save.hasAttribute("disabled")).toBe(false));
+      }
+      expect(invoke.mock.calls.some(([m]) => m === writeArtifact.name)).toBe(false);
+      expect(input("Artifact contents").value).toBe("local edits");
+    } finally {
+      cleanup();
+      client.clear();
+      runtime.dispose();
+    }
+  },
+);
+
+test("an unverifiable staged directory keeps a visible retry after the server refuses deletion", async () => {
+  const client = new QueryClient();
+  const runtime = new PluginTranslationRuntime({
+    getLocale: () => "en",
+    subscribe: () => () => {},
+  });
+  const run = historyRun(crypto.randomUUID());
+  const invoke = vi.fn(async (method: string) => {
+    if (method === listArtifacts.name) return { files: [], directoryDeletionPending: true };
+    throw new Error("Unrecognized staged directory. Files were preserved.");
+  });
+  try {
+    render(
+      <PluginTranslationProvider runtime={runtime}>
+        <PluginRpcProvider invoke={invoke} subscribe={artifactFixture().subscribe}>
+          <QueryClientProvider client={client}>
+            <SharedArtifacts agentId="agent" run={run} colors={colors} openArtifact={vi.fn()} />
+          </QueryClientProvider>
+        </PluginRpcProvider>
+      </PluginTranslationProvider>,
+    );
+    const retry = await screen.findByRole("button", { name: "Retry deleting shared directory" });
+    fireEvent.click(retry);
+    fireEvent.click(screen.getByRole("button", { name: "Delete directory" }));
+    await screen.findByText(/Unrecognized staged directory/);
+    expect(retry.isConnected).toBe(true);
+    expect(screen.queryByText("Shared directory deleted.")).toBeNull();
+  } finally {
+    cleanup();
+    client.clear();
+    runtime.dispose();
+  }
+});
+
+test("an old availability response cannot unlock a cleaned draft", async () => {
+  const client = new QueryClient();
+  const runtime = new PluginTranslationRuntime({
+    getLocale: () => "en",
+    subscribe: () => () => {},
+  });
+  const { runId, selection, draft, subscribe, completed } = artifactFixture();
+  const pending = deferred<{ files: string[] }>();
+  const invoke = vi.fn(async (method: string) =>
+    method === listArtifacts.name
+      ? pending.promise
+      : { contents: "saved", revision: draft.revision },
+  );
+  try {
+    render(
+      <PluginTranslationProvider runtime={runtime}>
+        <PluginRpcProvider invoke={invoke} subscribe={subscribe}>
+          <QueryClientProvider client={client}>
+            <ArtifactViewer
+              selection={selection}
+              savedDraft={draft}
+              colors={colors}
+              onClose={vi.fn()}
+              onDraftChange={vi.fn()}
+            />
+          </QueryClientProvider>
+        </PluginRpcProvider>
+      </PluginTranslationProvider>,
+    );
+    const save = await screen.findByRole("button", { name: "Save artifact" });
+    expect(save.hasAttribute("disabled")).toBe(true);
+    completed(runId);
+    await act(async () => pending.resolve({ files: ["draft.md"] }));
+    await screen.findByText("Shared directory deleted.");
+    expect(save.hasAttribute("disabled")).toBe(true);
+    expect(input("Artifact contents").value).toBe("local edits");
+  } finally {
+    cleanup();
+    client.clear();
+    runtime.dispose();
+  }
+});
+
+test.each(["deleted", "available", "failed then available", "both failed"])(
+  "staggered reconnect keeps both drafts locked until the shared response: %s",
+  async (outcome) => {
+    const client = new QueryClient();
+    let locale = "en";
+    const listeners = new Set<() => void>();
+    const runtime = new PluginTranslationRuntime({
+      getLocale: () => locale,
+      subscribe(listener) {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    });
+    const { runId, draft } = artifactFixture(),
+      newer = historyRun(crypto.randomUUID());
+    const observers: PluginSubscriptionObserver[] = [];
+    const subscribe = vi.fn(
+      (_method: string, _input: unknown, next: PluginSubscriptionObserver) => {
+        observers.push(next);
+        return Object.assign(() => {}, { ready: Promise.resolve(), release: async () => {} });
+      },
+    );
+    const pages = ["a.md", "b.md"].map((path) => ({
+      selection: { agentId: "agent", runId, path },
+      savedDraft: { ...draft, path, contents: "local " + path },
+    }));
+    const held = [deferred<void>(), deferred<void>()];
+    let reads = 0;
+    const invoke = vi.fn(async (method: string) => {
+      if (method !== listArtifacts.name) return { contents: "old", revision: draft.revision };
+      const index = reads++;
+      if (index === 1 || index === 2) {
+        await held[index - 1].promise;
+        if (outcome === "both failed" || (outcome === "failed then available" && index === 1))
+          throw new Error("unavailable " + index);
+        if (index === 2 && outcome === "deleted") return { files: [], directoryDeleted: true };
+      }
+      return { files: ["a.md", "b.md"] };
+    });
+    const view = (online: boolean) => (
+      <PluginTranslationProvider runtime={runtime}>
+        <PluginRpcProvider invoke={invoke} subscribe={subscribe}>
+          <QueryClientProvider client={client}>
+            {pages.map(({ selection, savedDraft }) => (
+              <ArtifactViewer
+                key={selection.path}
+                selection={selection}
+                online={online}
+                savedDraft={savedDraft}
+                colors={colors}
+                onClose={vi.fn()}
+                onDraftChange={vi.fn()}
+              />
+            ))}
+          </QueryClientProvider>
+        </PluginRpcProvider>
+      </PluginTranslationProvider>
+    );
+    const saves = () =>
+      screen.getAllByRole("button", { name: locale === "en" ? "Save artifact" : "保存共享文件" });
+    const locked = () => saves().map((button) => button.hasAttribute("disabled"));
+    try {
+      const ui = render(view(true));
+      await waitFor(() => expect(locked()).toEqual([false, false]));
+      ui.rerender(view(false));
+      ui.rerender(view(true));
+      expect(locked()).toEqual([true, true]);
+      act(() => observers[0].event({ run: newer }));
+      await waitFor(() => expect(reads).toBe(2));
+      if (outcome.includes("failed")) {
+        await act(async () => held[0].resolve());
+        await screen.findAllByText("unavailable 1");
+      }
+      await act(async () => observers[1].event({ run: newer }));
+      await waitFor(() => expect(reads).toBe(3));
+      expect(locked()).toEqual([true, true]);
+      for (const button of saves()) fireEvent.click(button);
+      act(() => {
+        locale = "zh-CN";
+        for (const notify of listeners) notify();
+      });
+      expect(locked()).toEqual([true, true]);
+      await act(async () => held[1].resolve());
+      if (outcome === "both failed") {
+        await screen.findAllByText("unavailable 2");
+        expect(locked()).toEqual([true, true]);
+        act(() => {
+          locale = "en";
+          for (const notify of listeners) notify();
+        });
+        fireEvent.click(screen.getAllByRole("button", { name: "Retry opening file" })[0]);
+      }
+      if (outcome === "deleted") await screen.findAllByText("共享目录已删除。");
+      const expected = outcome === "deleted" ? [true, true] : [false, false];
+      await waitFor(() => expect(locked()).toEqual(expected));
+      await act(async () => held[0].resolve());
+      expect(locked()).toEqual(expected);
+      expect(
+        screen.getAllByRole("textbox").map((el) => el.getAttribute("aria-label")),
+      ).toHaveLength(2);
+      expect(screen.getByDisplayValue("local a.md")).toBeTruthy();
+      expect(screen.getByDisplayValue("local b.md")).toBeTruthy();
+      expect(invoke.mock.calls.some(([m]) => m === writeArtifact.name)).toBe(false);
+    } finally {
+      for (const req of held) req.resolve();
+      cleanup();
+      client.clear();
+      runtime.dispose();
+    }
+  },
+);
+
+test("partial cleanup keeps files readable but locks existing and new drafts", async () => {
+  const client = new QueryClient(),
+    runtime = new PluginTranslationRuntime({ getLocale: () => "en", subscribe: () => () => {} });
+  const { selection, draft, newFile, newDraft, subscribe } = artifactFixture();
+  const invoke = vi.fn(async (method: string) =>
+    method === listArtifacts.name
+      ? { files: ["draft.md"], directoryDeletionPending: true }
+      : { contents: "visible original", revision: draft.revision },
+  );
+  try {
+    render(
+      <PluginTranslationProvider runtime={runtime}>
+        <PluginRpcProvider invoke={invoke} subscribe={subscribe}>
+          <QueryClientProvider client={client}>
+            <ArtifactViewer
+              selection={selection}
+              savedDraft={null}
+              colors={colors}
+              onClose={vi.fn()}
+              onDraftChange={vi.fn()}
+            />
+            <ArtifactViewer
+              selection={selection}
+              savedDraft={draft}
+              colors={colors}
+              onClose={vi.fn()}
+              onDraftChange={vi.fn()}
+            />
+            <ArtifactViewer
+              selection={newFile}
+              savedDraft={newDraft}
+              colors={colors}
+              onClose={vi.fn()}
+              onDraftChange={vi.fn()}
+            />
+          </QueryClientProvider>
+        </PluginRpcProvider>
+      </PluginTranslationProvider>,
+    );
+    await screen.findAllByText("Shared directory cleanup was interrupted.");
+    await screen.findByText("visible original");
+    expect(screen.queryByRole("button", { name: "Edit artifact" })).toBeNull();
+    for (const b of screen.getAllByRole("button", { name: "Save artifact" })) {
+      expect(b.hasAttribute("disabled")).toBe(true);
+      fireEvent.click(b);
+    }
+    expect(screen.getByDisplayValue("local edits")).toBeTruthy();
+    expect(screen.getByDisplayValue("new draft")).toBeTruthy();
+    expect(invoke.mock.calls.some(([m]) => m === writeArtifact.name)).toBe(false);
+  } finally {
+    cleanup();
+    client.clear();
+    runtime.dispose();
+  }
+});
+
+test("history can retry a failed receipt without reading a file that is already gone", async () => {
+  const client = new QueryClient();
+  const runtime = new PluginTranslationRuntime({
+    getLocale: () => "en",
+    subscribe: () => () => {},
+  });
+  const { runId, selection, draft, subscribe } = artifactFixture();
+  const invoke = vi.fn(async (method: string) => {
+    if (method === listWorkflowHistory.name)
+      return {
+        workflows: [
+          {
+            runId,
+            request: "Target",
+            status: "done",
+            sharedDirectory: "/target",
+            cleanupError: "receipt unavailable",
+          },
+        ],
+      };
+    if (method === listArtifacts.name) return { files: [], directoryDeletionPending: true };
+    if (method === deleteSharedDirectory.name) return {};
+    throw new Error(method);
+  });
+  try {
+    render(
+      <PluginTranslationProvider runtime={runtime}>
+        <PluginRpcProvider invoke={invoke} subscribe={subscribe}>
+          <QueryClientProvider client={client}>
+            <WorkflowLibrary agentId="agent" colors={colors} alwaysOpen />
+            <ArtifactViewer
+              selection={selection}
+              savedDraft={draft}
+              colors={colors}
+              onClose={vi.fn()}
+              onDraftChange={vi.fn()}
+            />
+          </QueryClientProvider>
+        </PluginRpcProvider>
+      </PluginTranslationProvider>,
+    );
+    await screen.findByText("receipt unavailable");
+    await screen.findByText("Shared directory cleanup was interrupted.");
+    fireEvent.click(screen.getByRole("button", { name: "Delete shared directory for Target" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Delete directory" }));
+    await waitFor(() => expect(screen.queryByText("receipt unavailable")).toBeNull());
+    expect(screen.getAllByText("Shared directory deleted.")).toHaveLength(2);
+    expect(input("Artifact contents").value).toBe("local edits");
+    expect(invoke.mock.calls.filter(([m]) => m === deleteSharedDirectory.name)).toHaveLength(1);
+    expect(
+      invoke.mock.calls.some(([m]) => m === readArtifact.name || m === writeArtifact.name),
+    ).toBe(false);
+  } finally {
+    cleanup();
+    client.clear();
+    runtime.dispose();
+  }
+});
+
+test.each(["panel", "history", "blocked"])(
+  "legacy removal shows the reviewed inventory and binds confirmation from %s",
+  async (source) => {
+    const client = new QueryClient(),
+      runtime = new PluginTranslationRuntime({ getLocale: () => "en", subscribe: () => () => {} });
+    const run = historyRun(crypto.randomUUID()),
+      confirmation = "b".repeat(64);
+    const invoke = vi.fn(async (method: string) => {
+      if (method === listWorkflowHistory.name)
+        return {
+          workflows: [
+            { runId: run.id, request: "Target", status: "done", sharedDirectory: "/target" },
+          ],
+        };
+      if (method === listArtifacts.name)
+        return source === "blocked"
+          ? { files: ["notes.md"], removalBlocked: true }
+          : { files: ["notes.md"], legacyRemoval: { path: "/target", confirmation } };
+      if (method === deleteSharedDirectory.name) return {};
+      throw new Error(method);
+    });
+    try {
+      render(
+        <PluginTranslationProvider runtime={runtime}>
+          <PluginRpcProvider invoke={invoke} subscribe={artifactFixture().subscribe}>
+            <QueryClientProvider client={client}>
+              {source === "panel" ? (
+                <SharedArtifacts agentId="agent" run={run} colors={colors} openArtifact={vi.fn()} />
+              ) : (
+                <WorkflowLibrary agentId="agent" colors={colors} alwaysOpen />
+              )}
+            </QueryClientProvider>
+          </PluginRpcProvider>
+        </PluginTranslationProvider>,
+      );
+      const open = await screen.findByRole("button", {
+        name: source === "panel" ? "Delete shared directory" : "Delete shared directory for Target",
+      });
+      fireEvent.click(open);
+      if (source === "blocked") {
+        await screen.findByText(/cannot verify/i);
+        expect(
+          screen.getByRole("button", { name: "Delete directory" }).hasAttribute("disabled"),
+        ).toBe(true);
+      } else {
+        await screen.findByText(/older run/i);
+        expect(screen.getAllByText("/target").length).toBeGreaterThan(0);
+        expect(
+          screen.getByText("notes.md", { selector: "[data-testid=legacy-inventory]" }),
+        ).toBeTruthy();
+      }
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      expect(invoke.mock.calls.some(([m]) => m === deleteSharedDirectory.name)).toBe(false);
+      if (source !== "blocked") {
+        fireEvent.click(open);
+        await screen.findByText(/older run/i);
+        await act(async () => {
+          client.setQueryData(["workflow-artifacts", "agent", run.id], {
+            files: ["replacement.md"],
+            legacyRemoval: { path: "/target", confirmation: "c".repeat(64) },
+          });
+        });
+        expect(screen.getByTestId("legacy-inventory").textContent).toBe("notes.md");
+        fireEvent.click(screen.getByRole("button", { name: "Delete directory" }));
+        await screen.findByText("Shared directory deleted.");
+        expect(invoke).toHaveBeenCalledWith(deleteSharedDirectory.name, {
+          agentId: "agent",
+          runId: run.id,
+          confirmation,
+        });
+      }
+    } finally {
+      cleanup();
+      client.clear();
+      runtime.dispose();
+    }
+  },
+);
+
+test("end placement diagnostics follow locale without changing the rejected source", () => {
+  let locale = "zh-CN";
+  const listeners = new Set<() => void>();
+  const runtime = new PluginTranslationRuntime({
+    getLocale: () => locale,
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  });
+  const save = vi.fn();
+  const end = { kind: "end", label: "Stop", id: "stop" } as const;
+  const ask = {
+    kind: "user-input",
+    id: "ask",
+    label: "Ask",
+    question: "?",
+    output: "out",
+  } as const;
+  try {
+    render(
+      <PluginTranslationProvider runtime={runtime}>
+        <WorkflowEditor
+          agentId="agent"
+          runId="run"
+          initialSource={workflowSource(definition)}
+          digest="reviewed"
+          theme={colors}
+          disabled={false}
+          save={save}
+          askAi={vi.fn()}
+          dirty={vi.fn()}
+          onOpeningChange={vi.fn()}
+        />
+      </PluginTranslationProvider>,
+    );
+    fireEvent.change(input("希望 AI 修改的内容"), { target: { value: "草稿" } });
+    for (const source of [
+      workflowSource({ version: 1, nodes: [end, ask] }),
+      workflowSource({ version: 1, nodes: [end, { ...end, id: "again" }] }),
+      workflowSource({
+        version: 1,
+        nodes: [{ kind: "parallel", id: "p", label: "P", branches: [[end], [ask]] }],
+      }),
+    ]) {
+      fireEvent.change(input("Python 源码"), { target: { value: source } });
+      fireEvent.click(screen.getByRole("button", { name: "画布" }));
+      expect(screen.getByText(/结束节点只能出现一次/)).toBeTruthy();
+      expect(input("Python 源码").value).toBe(source);
+    }
+    const source = input("Python 源码").value;
+    act(() => {
+      locale = "en";
+      listeners.forEach((f) => f());
+    });
+    expect(screen.getByText(/Use a single End/)).toBeTruthy();
+    expect(screen.getByText(/End must be the last top-level node/)).toBeTruthy();
+    expect(input("Python source").value).toBe(source);
+    expect(input("Changes for AI").value).toBe("草稿");
+    expect(save).not.toHaveBeenCalled();
+  } finally {
+    cleanup();
+    runtime.dispose();
+  }
+});

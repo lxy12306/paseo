@@ -43,6 +43,8 @@ The first node creates a shared directory for the run. Add **Create Agent** and 
 
 Connect ordered nodes and add parallel branches, conditions based on artifacts, bounded loops, and **Wait for input** nodes. Use a separate Agent to arbitrate conflicting reviews and route the result with a condition. Code edits run in the original workspace. Write-capable nodes targeting the same workspace wait for each other across runs. Providers with enforced workspace read-only access can review while a writer runs.
 
+Add **End** once at the end of the main sequence. Files are kept by default. Enable **Delete shared files on success** (`cleanupSharedDirectory: true`) to permanently remove this run’s shared files, including review materials and outputs, after all branches succeed. The run record, responses, project files and Git worktrees stay available. Stopping or failing before completion keeps the files. If removal fails, retry it in **Shared directory**.
+
 ### Review a workflow step
 
 Choose **Approval** on the canvas for a decision. Enter the question, shared files to review and a unique result path. Add text, number, single-choice or yes/no fields as needed. Each field has a label for the reviewer and a key for downstream steps. Fields are required by default. Use **Convert to approval** to change a text prompt. The editor updates a single matching condition or loop automatically and preserves its rejection route. If other steps rely on the answer format, update their references first.

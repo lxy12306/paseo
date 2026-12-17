@@ -13,6 +13,7 @@ import { legacyDecision, parseDecision, type InputNode } from "../shared/approva
 import {
   canonicalWorkspace,
   errorText,
+  memberSummary,
   findAgentTurn,
   type Execution,
   TurnUnavailableError,
@@ -244,6 +245,10 @@ export class StructuredWorkflow {
         await this.checkpoint();
       }
       switch (node.kind) {
+        case "end":
+          // The runner commits success with this step still running before removing any files.
+          if (node.cleanupSharedDirectory) return;
+          break;
         case "create-agent":
           await this.createAgent(entry, node);
           break;
@@ -257,11 +262,7 @@ export class StructuredWorkflow {
           await this.parallel(node.branches, scope);
           break;
         case "condition":
-          if (entry.decision === undefined) {
-            entry.decision = await this.matches(node.condition);
-            await this.checkpoint();
-          }
-          await this.sequence(entry.decision ? node.whenTrue : node.otherwise, scope);
+          await this.condition(entry, node, scope);
           break;
         case "loop":
           await this.loop(entry, node, scope);
@@ -284,6 +285,18 @@ export class StructuredWorkflow {
       }
       throw error;
     }
+  }
+
+  private async condition(
+    entry: ExecutionNode,
+    node: Extract<WorkflowNode, { kind: "condition" }>,
+    scope: string,
+  ) {
+    if (entry.decision === undefined) {
+      entry.decision = await this.matches(node.condition);
+      await this.checkpoint();
+    }
+    await this.sequence(entry.decision ? node.whenTrue : node.otherwise, scope);
   }
 
   private async matches(condition: Condition) {
@@ -615,9 +628,7 @@ export class StructuredWorkflow {
           "The Agent did not publish its required workflow artifacts: " + missing.join(", "),
         );
       member.status = "done";
-      member.result = {
-        summary: typeof entry.result === "string" ? entry.result : JSON.stringify(entry.result),
-      };
+      member.result = { summary: memberSummary(entry.result) };
       await this.checkpoint();
     } catch (error) {
       if (!readOnly && !ctx.signal.aborted && !safeToRelease) {

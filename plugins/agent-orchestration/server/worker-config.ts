@@ -1,6 +1,12 @@
 import type { PaseoAgent, PaseoAgentConfig, PaseoApi } from "@getpaseo/client";
 import type { WorkerConfig } from "./execution.js";
 
+export const workflowWorkerTools = {
+  finish: "workflow_finish",
+  read: "workflow_read_artifact",
+  write: "workflow_write_artifact",
+} as const;
+
 export async function workerConfig(
   paseo: PaseoApi,
   parent: PaseoAgent,
@@ -33,6 +39,16 @@ export async function workerConfig(
     provider: `${provider}/${modelId}`,
     ...(thinking ? { thinkingOptionId: thinking } : {}),
   };
+  // Codex rejects unapproved MCP calls under "never", even for shared workflow metadata.
+  if (unattended && provider === "codex") {
+    config.toolPolicy = {
+      preapproved: Object.values(workflowWorkerTools).map((tool) => ({
+        kind: "mcp",
+        server: "paseo",
+        tool,
+      })),
+    };
+  }
   if (readOnly && provider === "codex") {
     return {
       ...config,

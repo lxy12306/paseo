@@ -4,6 +4,12 @@ import { execCommand } from "@getpaseo/plugin/server";
 import type { PaseoAgent, PaseoAgentHandle } from "@getpaseo/client";
 import type { Member, Run } from "../shared/contracts.js";
 
+// Only the member preview is bounded. Turn results and Python return values stay intact.
+export function memberSummary(value: unknown) {
+  const text = typeof value === "string" ? value.trim() : JSON.stringify(value);
+  return (text || "Completed").slice(0, 6000).trimEnd();
+}
+
 export interface WorkerConfig {
   provider?: string;
   model?: string;

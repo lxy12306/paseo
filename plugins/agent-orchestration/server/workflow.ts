@@ -9,7 +9,7 @@ import { execCommand, spawnProcess, terminateProcess } from "@getpaseo/plugin/se
 import type { PaseoAgentHandle } from "@getpaseo/client";
 import { z } from "zod";
 import { placement, type Member, type Run } from "../shared/contracts.js";
-import { errorText, type Execution } from "./execution.js";
+import { errorText, memberSummary, type Execution } from "./execution.js";
 import { pythonRuntime } from "./python-runtime.js";
 import { readJson } from "./planning.js";
 
@@ -379,9 +379,9 @@ export class PythonWorkflow {
           throw new Error("Invalid workflow result: " + this.validator.errorsText(validate.errors));
       }
       member.status = "done";
-      member.result = { summary: typeof value === "string" ? value : JSON.stringify(value) };
+      member.result = { summary: memberSummary(value) };
       entry.status = "done";
-      entry.summary = member.result.summary;
+      entry.summary = typeof value === "string" ? value : JSON.stringify(value);
       return value;
     } catch (error) {
       member.status = call.canceled || ctx.signal.aborted ? "canceled" : "failed";

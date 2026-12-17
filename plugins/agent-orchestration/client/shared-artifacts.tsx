@@ -1,7 +1,10 @@
+import { useWorkflowTranslation } from "./workflow-messages.js";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import {
+  useHosts,
   useRpc,
+  useSubscription,
   useTabState,
   useWorkspaceLayout,
   type PluginWorkspacePanelProps,
@@ -12,8 +15,11 @@ import { z } from "zod";
 import {
   deleteSharedDirectory,
   listArtifacts,
+  observeRun,
+  sharedCleanupStep,
   readArtifact,
   writeArtifact,
+  type ArtifactDirectory,
   type Run,
 } from "../shared/contracts.js";
 import { artifactPath } from "../shared/workflow-definition.js";
@@ -44,11 +50,14 @@ export type SavedArtifactDraft = z.infer<typeof savedArtifactDraft>;
 
 export function WorkflowArtifactPanel({
   params: { agentId, runId, path },
+  host,
   workspaceId,
   revision,
   tab,
   theme: { colors },
 }: PluginWorkspacePanelProps<z.infer<typeof artifactPanelParams>>) {
+  const { t } = useWorkflowTranslation();
+  const online = useHosts().some((item) => item.serverId === host.id && item.status === "online");
   const workspaceLayout = useWorkspaceLayout(workspaceId);
   const [state, setState] = useTabState(tab, artifactTabState, { draft: null });
   const [closing, setClosing] = useState(false);
@@ -58,8 +67,8 @@ export function WorkflowArtifactPanel({
   const modified = state.draft !== null;
 
   useEffect(() => {
-    setTitle(path?.split("/").pop() ?? "New artifact");
-  }, [path, setTitle]);
+    setTitle(path?.split("/").pop() ?? t("newArtifact"));
+  }, [path, setTitle, t]);
   useEffect(() => setModified(modified), [modified, setModified]);
   useEffect(() => {
     if (!closing || modified) return;
@@ -85,6 +94,8 @@ export function WorkflowArtifactPanel({
     <>
       {closeError && <Text accessibilityRole="alert">{closeError}</Text>}
       <ArtifactViewer
+        key={JSON.stringify([agentId, runId, path])}
+        online={online}
         selection={selection}
         openRevision={revision}
         savedDraft={state.draft}
@@ -94,6 +105,37 @@ export function WorkflowArtifactPanel({
       />
     </>
   );
+}
+
+export function useDirectory(agentId: string, runId: string, enabled = true) {
+  const list = useRpc(listArtifacts);
+  return useQuery({
+    queryKey: ["workflow-artifacts", agentId, runId],
+    enabled,
+    queryFn: () => list({ agentId, runId }),
+    retry: false,
+    networkMode: "always",
+  });
+}
+
+function useRunDirectory(agentId: string, run: Run) {
+  const { t } = useWorkflowTranslation();
+  const query = useDirectory(agentId, run.id);
+  const { data, refetch } = query;
+  const cleanup = sharedCleanupStep(run)?.status;
+  useEffect(() => {
+    void refetch();
+  }, [refetch, run.status, run.execution?.length, cleanup]);
+
+  let notice: string | undefined;
+  if (cleanup === "running") notice = t("cleaning");
+  else if (cleanup === "done" || data?.directoryDeleted) notice = t("deleted");
+  let deleteLabel: string | undefined;
+  if (run.status === "done" && !notice) {
+    if (cleanup === "failed" || data?.directoryDeletionPending) deleteLabel = t("retryDelete");
+    else if (data) deleteLabel = t("delete");
+  }
+  return { data, refetch, isFetching: query.isFetching, error: query.error, notice, deleteLabel };
 }
 
 export function SharedArtifacts({
@@ -107,25 +149,15 @@ export function SharedArtifacts({
   colors: Colors;
   openArtifact(selection: ArtifactSelection): void;
 }) {
+  const { t } = useWorkflowTranslation();
   const styles = useMemo(() => createStyles(colors), [colors]);
-  const [confirmDelete, setConfirmDelete] = useState(false);
-  const list = useRpc(listArtifacts);
+  const [confirmDelete, setConfirmDelete] = useState<string>();
   const runId = run.id;
-  const key = ["workflow-artifacts", agentId, run.id];
-  const { data, error, isFetching, refetch } = useQuery({
-    queryKey: key,
-    queryFn: () => list({ agentId, runId }),
-    retry: false,
-    networkMode: "always",
-  });
-
-  useEffect(() => {
-    void refetch();
-  }, [refetch, run.status, run.execution?.length]);
+  const { data, error, isFetching, refetch, notice, deleteLabel } = useRunDirectory(agentId, run);
 
   const refresh = useCallback(() => void refetch(), [refetch]);
-  const showConfirmation = useCallback(() => setConfirmDelete(true), []);
-  const closeConfirmation = useCallback(() => setConfirmDelete(false), []);
+  const showConfirmation = useCallback(() => setConfirmDelete(runId), [runId]);
+  const closeConfirmation = useCallback(() => setConfirmDelete(undefined), []);
   const openFile = useCallback(
     (path?: string) => openArtifact({ agentId, runId, path: path ?? null }),
     [agentId, openArtifact, runId],
@@ -134,22 +166,13 @@ export function SharedArtifacts({
   return (
     <View style={styles.card} testID="workflow-shared-directory">
       <View style={styles.headerRow}>
-        <Text style={styles.heading}>Shared directory</Text>
-        {run.status === "done" && data && !data.directoryDeleted && (
-          <Button
-            styles={styles}
-            label={
-              data.directoryDeletionPending
-                ? "Retry deleting shared directory"
-                : "Delete shared directory"
-            }
-            danger
-            onPress={showConfirmation}
-          />
+        <Text style={styles.heading}>{t("shared")}</Text>
+        {deleteLabel && (
+          <Button styles={styles} label={deleteLabel} danger onPress={showConfirmation} />
         )}
       </View>
-      {data?.directoryDeleted ? (
-        <Text style={styles.muted}>Shared directory deleted.</Text>
+      {notice ? (
+        <Text style={styles.muted}>{notice}</Text>
       ) : (
         <>
           <Text selectable style={styles.muted}>
@@ -158,22 +181,22 @@ export function SharedArtifacts({
           <View style={styles.row}>
             <Button
               styles={styles}
-              label="New artifact"
+              label={t("newArtifact")}
               onPress={openFile}
               disabled={!data || data.directoryDeletionPending}
             />
             <Button
               styles={styles}
-              label={isFetching ? "Refreshing…" : "Refresh files"}
+              label={isFetching ? t("refreshing") : t("refresh")}
               onPress={refresh}
               disabled={isFetching}
             />
           </View>
           {data?.directoryDeletionPending && (
-            <Text style={styles.muted}>Shared directory cleanup was interrupted.</Text>
+            <Text style={styles.muted}>{t("deletionInterrupted")}</Text>
           )}
           {data?.files.length === 0 && !data.directoryDeletionPending && (
-            <Text style={styles.muted}>No shared files yet.</Text>
+            <Text style={styles.muted}>{t("noFiles")}</Text>
           )}
           <View style={styles.row}>
             {data?.files.map((path) => (
@@ -187,7 +210,7 @@ export function SharedArtifacts({
           )}
         </>
       )}
-      {confirmDelete && run.sharedDirectory && (
+      {confirmDelete === runId && deleteLabel && run.sharedDirectory && (
         <SharedDirectoryDeleteDialog
           agentId={agentId}
           runId={runId}
@@ -206,18 +229,24 @@ export function SharedDirectoryDeleteDialog({
   path,
   colors,
   onClose,
-  onDeleted,
 }: {
   agentId: string;
   runId: string;
   path: string;
   colors: Colors;
   onClose(): void;
-  onDeleted?(): void;
 }) {
+  const { t } = useWorkflowTranslation();
   const styles = useMemo(() => createStyles(colors), [colors]);
   const client = useQueryClient();
   const remove = useRpc(deleteSharedDirectory);
+  const directory = useDirectory(agentId, runId);
+  // Freeze what was shown. A cache update must not silently confirm a different target.
+  const [reviewed, setReviewed] = useState(directory.data);
+  useEffect(() => {
+    if (!reviewed && directory.data) setReviewed(directory.data);
+  }, [reviewed, directory.data]);
+  const blocked = !reviewed || reviewed.removalBlocked || reviewed.directoryDeleted;
   const key = ["workflow-artifacts", agentId, runId];
   const {
     mutate: removeDirectory,
@@ -225,16 +254,17 @@ export function SharedDirectoryDeleteDialog({
     error,
   } = useMutation({
     networkMode: "always",
-    mutationFn: () => remove({ agentId, runId }),
+    mutationFn: (confirmation?: string) => remove({ agentId, runId, confirmation }),
     onSuccess: async () => {
       await client.cancelQueries({ queryKey: key, exact: true });
       client.setQueryData(key, { files: [], directoryDeleted: true });
-      onDeleted?.();
       onClose();
     },
     onError: () => void client.invalidateQueries({ queryKey: key, exact: true }),
   });
-  const confirm = useCallback(() => removeDirectory(), [removeDirectory]);
+  const confirm = useCallback(() => {
+    if (!blocked && !isPending) removeDirectory(reviewed?.legacyRemoval?.confirmation);
+  }, [blocked, isPending, removeDirectory, reviewed]);
   const close = useCallback(() => {
     if (!isPending) onClose();
   }, [isPending, onClose]);
@@ -246,27 +276,41 @@ export function SharedDirectoryDeleteDialog({
   );
 
   return (
-    <Modal title="Delete shared directory?" open onOpenChange={onOpenChange}>
+    <Modal title={t("deleteTitle")} open onOpenChange={onOpenChange}>
       <Modal.Content>
-        <Text style={styles.text}>
-          Permanently delete this run’s shared directory and all files inside it?
-        </Text>
+        <Text style={styles.text}>{t("permanent")}</Text>
         <Text selectable style={styles.muted}>
-          {path}
+          {reviewed?.legacyRemoval?.path ?? path}
         </Text>
+        {!reviewed && <Text style={styles.muted}>{directory.error?.message ?? t("loading")}</Text>}
+        {reviewed?.removalBlocked && (
+          <Text accessibilityRole="alert" style={styles.danger}>
+            {t("removalBlocked")}
+          </Text>
+        )}
+        {reviewed?.legacyRemoval && (
+          <>
+            <Text style={styles.danger}>{t("legacyRemoval")}</Text>
+            <ScrollView style={styles.inventory}>
+              <Text selectable testID="legacy-inventory" style={styles.muted}>
+                {reviewed.files.join("\n") || t("noFiles")}
+              </Text>
+            </ScrollView>
+          </>
+        )}
         {error && (
           <Text accessibilityRole="alert" style={styles.danger}>
             {error.message}
           </Text>
         )}
         <View style={styles.row}>
-          <Button styles={styles} label="Cancel" onPress={close} disabled={isPending} />
+          <Button styles={styles} label={t("cancel")} onPress={close} disabled={isPending} />
           <Button
             styles={styles}
-            label={isPending ? "Deleting…" : "Delete directory"}
+            label={isPending ? t("deleting") : t("deleteDirectory")}
             danger
             onPress={confirm}
-            disabled={isPending}
+            disabled={isPending || blocked}
           />
         </View>
       </Modal.Content>
@@ -292,8 +336,147 @@ function hasDraftChanges(draft: ArtifactDraft | null) {
   return draft !== null && (Boolean(draft.name) || draft.contents !== draft.originalContents);
 }
 
+function useArtifactAvailability(agentId: string, runId: string, online: boolean) {
+  const { t } = useWorkflowTranslation();
+  const directory = useDirectory(agentId, runId);
+  const client = useQueryClient();
+  const [cleanup, setCleanup] = useState<"running" | "done">();
+  const generation = useRef(0);
+  const key = useMemo(() => ["workflow-artifacts", agentId, runId], [agentId, runId]);
+  // The installation's QueryClient is shared by all open file tabs. Canceling a
+  // refetch can return cached success without committing any new response.
+  const [check, setCheck] = useState({ version: 0, after: 0 });
+  const awaitingSnapshot = useRef(!online);
+  const lastRun = useRef<string | undefined>(undefined);
+  const { refetch: refreshDirectory, isFetching } = directory;
+  const recheck = useCallback(async () => {
+    if (!online || awaitingSnapshot.current) return;
+    const version = ++generation.current;
+    setCheck({ version, after: client.getQueryState(key)?.dataUpdateCount ?? 0 });
+    setCleanup(undefined);
+    await client.cancelQueries({ queryKey: key, exact: true });
+    if (version === generation.current) await refreshDirectory();
+  }, [key, client, refreshDirectory, online]);
+  const subscription = useSubscription(observeRun, { agentId }, ({ run }) => {
+    const reconnecting = awaitingSnapshot.current;
+    awaitingSnapshot.current = false;
+    const previous = lastRun.current;
+    lastRun.current = run?.id;
+    if (cleanup === "done" || directory.data?.directoryDeleted) return;
+    if (run?.id !== runId) {
+      // A reconnect can replay a newer run. Only the original run's RPC can unlock its draft.
+      if (reconnecting || !previous || previous !== run?.id || cleanup === "running")
+        void recheck();
+      return;
+    }
+    const status = sharedCleanupStep(run)?.status;
+    if (status === "running" || status === "done") {
+      generation.current++;
+      setCleanup(status);
+      if (status === "done") {
+        void client.cancelQueries({ queryKey: key, exact: true });
+        client.setQueryData(key, { files: [], directoryDeleted: true });
+      }
+    } else if (reconnecting || status === "failed" || cleanup === "running") void recheck();
+  });
+  useEffect(() => {
+    if (!online) {
+      ++generation.current;
+      awaitingSnapshot.current = true;
+    }
+    if (!online || subscription.status !== "live") lastRun.current = undefined;
+  }, [online, subscription.status]);
+  const isConfirmed = useCallback(() => {
+    const state = client.getQueryState<ArtifactDirectory>(key);
+    return (
+      !awaitingSnapshot.current &&
+      check.version === generation.current &&
+      state?.status === "success" &&
+      state.fetchStatus === "idle" &&
+      state.dataUpdateCount > check.after
+    );
+  }, [check, client, key]);
+  let notice: string | undefined;
+  if (cleanup === "done" || directory.data?.directoryDeleted) notice = t("deleted");
+  else if (!online) notice = t("connecting");
+  else if (cleanup === "running") notice = t("cleaning");
+  else if (directory.error) notice = directory.error.message;
+  else if (
+    isFetching ||
+    !isConfirmed() ||
+    !directory.isFetchedAfterMount ||
+    subscription.status !== "live"
+  )
+    notice = t("loading");
+  const readOnly = !notice && directory.data?.directoryDeletionPending;
+  const canSave = useCallback(() => {
+    const data = client.getQueryData<ArtifactDirectory>(key);
+    return !notice && isConfirmed() && !data?.directoryDeleted && !data?.directoryDeletionPending;
+  }, [notice, isConfirmed, client, key]);
+  const retry = online && directory.error && !directory.isFetching ? recheck : undefined;
+  return {
+    notice,
+    readOnly,
+    files: directory.data?.files,
+    canSave,
+    retry,
+    recheck,
+    deleted: cleanup === "done" || directory.data?.directoryDeleted,
+  };
+}
+
+function useArtifactPreview(
+  { agentId, runId, path }: ArtifactSelection,
+  online: boolean,
+  openRevision?: number,
+) {
+  const { t } = useWorkflowTranslation();
+  const read = useRpc(readArtifact);
+  const { notice, readOnly, files, canSave, retry, recheck, deleted } = useArtifactAvailability(
+    agentId,
+    runId,
+    online,
+  );
+  const unavailable = Boolean(notice || (readOnly && (path === null || !files?.includes(path))));
+  const key = ["workflow-artifact", agentId, runId, path];
+  const preview = useQuery({
+    queryKey: key,
+    queryFn: path === null || unavailable ? skipToken : () => read({ agentId, runId, path }),
+    networkMode: "always",
+    refetchOnMount: "always",
+    refetchOnWindowFocus: false,
+    retry: false,
+    gcTime: 0,
+  });
+  const { refetch } = preview;
+  const refresh = useCallback(() => void refetch(), [refetch]);
+  const lastOpenRevision = useRef(openRevision);
+  useEffect(() => {
+    if (lastOpenRevision.current === openRevision) return;
+    lastOpenRevision.current = openRevision;
+    if (!deleted) void recheck();
+    if (path !== null && !unavailable) refresh();
+  }, [openRevision, path, refresh, unavailable, recheck, deleted]);
+  const current =
+    !unavailable && preview.isFetchedAfterMount && !preview.isFetching && preview.isSuccess
+      ? preview.data
+      : undefined;
+  return {
+    key,
+    preview,
+    current,
+    refresh,
+    notice: readOnly ? t("deletionInterrupted") : notice,
+    canPreview: !unavailable,
+    canEdit: !readOnly && Boolean(current),
+    canSave,
+    retry,
+  };
+}
+
 export function ArtifactViewer({
   selection,
+  online = true,
   openRevision,
   savedDraft,
   colors,
@@ -301,15 +484,16 @@ export function ArtifactViewer({
   onDraftChange,
 }: {
   selection: ArtifactSelection;
+  online?: boolean;
   openRevision?: number;
   savedDraft: SavedArtifactDraft | null;
   colors: Colors;
   onClose: () => void;
   onDraftChange(draft: SavedArtifactDraft | null): void;
 }) {
+  const { t } = useWorkflowTranslation();
   const { agentId, runId, path } = selection;
   const styles = useMemo(() => createStyles(colors), [colors]);
-  const read = useRpc(readArtifact);
   const write = useRpc(writeArtifact);
   const client = useQueryClient();
   const [draft, setDraft] = useState<ArtifactDraft | null>(() => {
@@ -338,28 +522,9 @@ export function ArtifactViewer({
     },
     [onDraftChange, selection],
   );
-  const key = ["workflow-artifact", agentId, runId, path];
-  const preview = useQuery({
-    queryKey: key,
-    queryFn: path === null ? skipToken : () => read({ agentId, runId, path }),
-    networkMode: "always",
-    refetchOnMount: "always",
-    refetchOnWindowFocus: false,
-    retry: false,
-    gcTime: 0,
-  });
-  const { refetch } = preview;
-  const refresh = useCallback(() => void refetch(), [refetch]);
-  const lastOpenRevision = useRef(openRevision);
-  useEffect(() => {
-    if (lastOpenRevision.current === openRevision) return;
-    lastOpenRevision.current = openRevision;
-    if (path !== null) refresh();
-  }, [openRevision, path, refresh]);
-  const current =
-    preview.isFetchedAfterMount && !preview.isFetching && preview.isSuccess
-      ? preview.data
-      : undefined;
+  const { key, preview, refresh, current, notice, canEdit, canPreview, canSave, retry } =
+    useArtifactPreview(selection, online, openRevision);
+  const locked = Boolean(notice || discard);
   const {
     mutate: saveDraft,
     reset: resetSave,
@@ -445,14 +610,14 @@ export function ArtifactViewer({
     [draft, updateDraft],
   );
   const save = useCallback(() => {
-    if (!discard && draft) saveDraft(draft);
-  }, [discard, draft, saveDraft]);
+    if (!locked && draft && canSave()) saveDraft(draft);
+  }, [locked, draft, saveDraft, canSave]);
 
   return (
     <View style={styles.screen} testID="workflow-artifact-pane">
       <View style={styles.viewerHeader}>
         <Text accessibilityRole="header" style={styles.viewerTitle} selectable>
-          {path ?? "New artifact"}
+          {path ?? t("newArtifact")}
         </Text>
         <View style={styles.row}>
           {draft && (
@@ -460,33 +625,39 @@ export function ArtifactViewer({
               {path !== null && (
                 <Button
                   styles={styles}
-                  label="Cancel edit"
+                  label={t("cancelEdit")}
                   onPress={cancelEdit}
                   disabled={saving || Boolean(discard)}
                 />
               )}
               <Button
                 styles={styles}
-                label={saving ? "Saving…" : "Save artifact"}
+                label={saving ? t("saving") : t("saveArtifact")}
                 onPress={save}
-                disabled={saving || Boolean(discard) || (path === null && !draft.name.trim())}
+                disabled={locked || saving || (path === null && !draft.name.trim())}
               />
             </>
           )}
-          {!draft && current && <Button styles={styles} label="Edit artifact" onPress={edit} />}
-          <Button styles={styles} label="Close artifact" onPress={close} disabled={saving} />
+          {!draft && canEdit && <Button styles={styles} label={t("editArtifact")} onPress={edit} />}
+          <Button styles={styles} label={t("closeArtifact")} onPress={close} disabled={saving} />
         </View>
       </View>
+      {notice && (
+        <Text accessibilityLiveRegion="polite" style={styles.muted}>
+          {notice}
+        </Text>
+      )}
+      {retry && <Button styles={styles} label={t("retryOpen")} onPress={retry} />}
       {discard && (
         <View style={styles.discardPrompt}>
           <Text accessibilityRole="alert" style={styles.text}>
-            This artifact has unsaved changes.
+            {t("unsaved")}
           </Text>
           <View style={styles.row}>
-            <Button styles={styles} label="Keep editing" onPress={keepEditing} />
+            <Button styles={styles} label={t("keep")} onPress={keepEditing} />
             <Button
               styles={styles}
-              label="Discard draft"
+              label={t("discard")}
               danger
               onPress={confirmDiscard}
               disabled={saving}
@@ -499,7 +670,7 @@ export function ArtifactViewer({
           isNew={path === null}
           newPath={draft.name}
           contents={draft.contents}
-          saving={saving || Boolean(discard)}
+          saving={locked || saving}
           error={saveError}
           styles={styles}
           colors={colors}
@@ -507,14 +678,16 @@ export function ArtifactViewer({
           onChangeContents={changeContents}
         />
       ) : (
-        <ArtifactPreview
-          path={path}
-          current={current}
-          fetching={preview.isFetching}
-          error={preview.error}
-          styles={styles}
-          refresh={refresh}
-        />
+        canPreview && (
+          <ArtifactPreview
+            path={path}
+            current={current}
+            fetching={preview.isFetching}
+            error={preview.error}
+            styles={styles}
+            refresh={refresh}
+          />
+        )
       )}
     </View>
   );
@@ -541,12 +714,13 @@ function ArtifactForm({
   onChangePath(value: string): void;
   onChangeContents(value: string): void;
 }) {
+  const { t } = useWorkflowTranslation();
   return (
     <View style={styles.form}>
       {isNew && (
         <TextInput
-          accessibilityLabel="Artifact path"
-          placeholder="Artifact path"
+          accessibilityLabel={t("artifactPath")}
+          placeholder={t("artifactPath")}
           placeholderTextColor={colors.foregroundMuted}
           autoCapitalize="none"
           autoCorrect={false}
@@ -557,8 +731,8 @@ function ArtifactForm({
         />
       )}
       <TextInput
-        accessibilityLabel="Artifact contents"
-        placeholder="Artifact contents"
+        accessibilityLabel={t("contents")}
+        placeholder={t("contents")}
         placeholderTextColor={colors.foregroundMuted}
         autoCapitalize="none"
         autoCorrect={false}
@@ -592,20 +766,16 @@ function ArtifactPreview({
   styles: Styles;
   refresh(): void;
 }) {
+  const { t } = useWorkflowTranslation();
   return (
     <ScrollView style={styles.scroll} contentContainerStyle={styles.body}>
-      {fetching && <Text style={styles.muted}>Loading artifact…</Text>}
+      {fetching && <Text style={styles.muted}>{t("loading")}</Text>}
       {error && (
         <>
           <Text accessibilityRole="alert" style={styles.danger}>
             {error.message}
           </Text>
-          <Button
-            styles={styles}
-            label="Retry opening file"
-            onPress={refresh}
-            disabled={fetching}
-          />
+          <Button styles={styles} label={t("retryOpen")} onPress={refresh} disabled={fetching} />
         </>
       )}
       {current && <ArtifactText path={path} contents={current.contents} styles={styles} />}
@@ -622,7 +792,8 @@ function ArtifactText({
   contents: string;
   styles: Styles;
 }) {
-  if (!contents) return <Text style={styles.muted}>This file is empty.</Text>;
+  const { t } = useWorkflowTranslation();
+  if (!contents) return <Text style={styles.muted}>{t("empty")}</Text>;
   if (path && /\.(md|markdown)$/i.test(path)) return <Markdown>{contents}</Markdown>;
   return (
     <Text selectable style={styles.code}>
@@ -667,6 +838,7 @@ function createStyles(colors: Colors) {
   };
   const input = { ...border, ...code, padding: 12, backgroundColor: colors.surface1 };
   return StyleSheet.create({
+    inventory: { maxHeight: 180 },
     card: { ...border, padding: 12, gap: 8, backgroundColor: colors.surface1 },
     headerRow: {
       flexDirection: "row",

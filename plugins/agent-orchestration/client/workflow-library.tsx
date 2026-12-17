@@ -1,3 +1,4 @@
+import { useWorkflowTranslation } from "./workflow-messages.js";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { useRpc, type PluginAgentPanelProps } from "@getpaseo/plugin/client";
@@ -5,12 +6,14 @@ import { TextInput } from "@getpaseo/plugin/client/ui";
 import { z } from "zod";
 import {
   listWorkflowFiles,
+  sharedCleanupStep,
+  type Run,
   listWorkflowHistory,
   openWorkflow,
   type ReplaceWorkflowReview,
   type WorkflowOpenSource,
 } from "../shared/contracts.js";
-import { SharedDirectoryDeleteDialog } from "./shared-artifacts.js";
+import { SharedDirectoryDeleteDialog, useDirectory } from "./shared-artifacts.js";
 
 type Colors = PluginAgentPanelProps["theme"]["colors"];
 type Styles = ReturnType<typeof makeStyles>;
@@ -23,6 +26,7 @@ interface LibraryProps {
   disabled?: boolean;
   review?: ReplaceWorkflowReview;
   alwaysOpen?: boolean;
+  historyRun?: Run | null;
   onOpened?(): void;
   onOpeningChange?(opening: boolean): void;
 }
@@ -33,9 +37,11 @@ export function WorkflowLibrary({
   disabled,
   review,
   alwaysOpen,
+  historyRun,
   onOpened,
   onOpeningChange,
 }: LibraryProps) {
+  const { t } = useWorkflowTranslation();
   const [expanded, setExpanded] = useState(false);
   const [opening, setOpening] = useState(false);
   const styles = useMemo(() => makeStyles(colors), [colors]);
@@ -59,7 +65,7 @@ export function WorkflowLibrary({
         <View style={styles.row}>
           <LibraryButton
             styles={styles}
-            label={expanded ? "Close workflow browser" : "Open workflow"}
+            label={expanded ? t("closeBrowser") : t("openWorkflow")}
             disabled={opening || (disabled && !expanded)}
             action={toggle}
           />
@@ -67,6 +73,7 @@ export function WorkflowLibrary({
       )}
       {(alwaysOpen || expanded) && (
         <Browser
+          historyRun={historyRun}
           agentId={agentId}
           styles={styles}
           colors={colors}
@@ -81,7 +88,12 @@ export function WorkflowLibrary({
   );
 }
 
+function historyVersion(run?: Run | null) {
+  return run && [run.id, run.status, sharedCleanupStep(run)?.status].join("/");
+}
+
 function Browser({
+  historyRun,
   agentId,
   styles,
   colors,
@@ -90,13 +102,14 @@ function Browser({
   close,
   opening,
   changeOpening,
-}: Pick<LibraryProps, "agentId" | "disabled" | "review"> & {
+}: Pick<LibraryProps, "agentId" | "disabled" | "review" | "historyRun"> & {
   styles: Styles;
   colors: Colors;
   close(): void;
   opening: boolean;
   changeOpening(opening: boolean): void;
 }) {
+  const { t } = useWorkflowTranslation();
   const filesRpc = useRpc(listWorkflowFiles);
   const historyRpc = useRpc(listWorkflowHistory);
   const openRpc = useRpc(openWorkflow);
@@ -126,6 +139,7 @@ function Browser({
     };
   }, [agentId, directory, filesRpc, sourceDirectory, tab]);
 
+  const version = historyVersion(historyRun);
   useEffect(() => {
     if (tab !== "recent") return;
     let current = true;
@@ -139,7 +153,7 @@ function Browser({
     return () => {
       current = false;
     };
-  }, [agentId, historyRpc, tab]);
+  }, [agentId, historyRpc, tab, version]);
 
   const open = useCallback(
     (source: WorkflowOpenSource) => {
@@ -180,7 +194,7 @@ function Browser({
     if (files?.parent !== undefined) changeDirectory(files.parent);
     else if (files?.rootParent) browse(files.rootParent);
   }, [browse, changeDirectory, files]);
-  const currentFolder = [canonicalRoot ?? "Workspace", files?.directory]
+  const currentFolder = [canonicalRoot ?? t("workspace"), files?.directory]
     .filter(Boolean)
     .join(" / ");
   const blocked = disabled || opening;
@@ -190,13 +204,13 @@ function Browser({
       <View style={styles.row}>
         <LibraryButton
           styles={styles}
-          label="Workflow files"
+          label={t("workflowFiles")}
           selected={tab === "files"}
           action={showFiles}
         />
         <LibraryButton
           styles={styles}
-          label="Recent workflows"
+          label={t("recent")}
           selected={tab === "recent"}
           action={showRecent}
         />
@@ -205,8 +219,8 @@ function Browser({
         <>
           <View style={styles.row}>
             <TextInput
-              accessibilityLabel="Folder on Paseo host"
-              placeholder="Folder on Paseo host"
+              accessibilityLabel={t("folder")}
+              placeholder={t("folder")}
               placeholderTextColor={styles.muted.color}
               style={styles.input}
               value={folder}
@@ -216,14 +230,14 @@ function Browser({
             />
             <LibraryButton
               styles={styles}
-              label="Browse folder"
+              label={t("browse")}
               disabled={opening || !folder.trim()}
               action={browseFolder}
             />
             {sourceDirectory && (
               <LibraryButton
                 styles={styles}
-                label="Use workspace"
+                label={t("useWorkspace")}
                 disabled={opening}
                 action={browseWorkspace}
               />
@@ -233,7 +247,7 @@ function Browser({
             {(files?.parent !== undefined || files?.rootParent) && (
               <LibraryButton
                 styles={styles}
-                label="Parent folder"
+                label={t("parent")}
                 disabled={opening}
                 action={moveUp}
               />
@@ -251,8 +265,8 @@ function Browser({
           />
           <View style={styles.row}>
             <TextInput
-              accessibilityLabel="Workflow file path"
-              placeholder="Workflow path within folder"
+              accessibilityLabel={t("filePath")}
+              placeholder={t("within")}
               placeholderTextColor={styles.muted.color}
               style={styles.input}
               value={manual}
@@ -262,7 +276,7 @@ function Browser({
             />
             <LibraryButton
               styles={styles}
-              label="Open file"
+              label={t("openFile")}
               disabled={blocked || !manual.trim()}
               action={openManual}
             />
@@ -281,7 +295,7 @@ function Browser({
       )}
       {opening && (
         <Text accessibilityLiveRegion="polite" style={styles.muted}>
-          Opening workflow…
+          {t("opening")}
         </Text>
       )}
       {Boolean(error) && (
@@ -306,9 +320,9 @@ function FileEntries({
   loadFolder(path: string): void;
   openFile(path: string): void;
 }) {
+  const { t } = useWorkflowTranslation();
   if (!files) return null;
-  if (files.entries.length === 0)
-    return <Text style={styles.muted}>No folders or Python files</Text>;
+  if (files.entries.length === 0) return <Text style={styles.muted}>{t("noFolders")}</Text>;
   return (
     <View style={styles.entries}>
       {files.entries.map(({ kind, name, path }) => (
@@ -342,9 +356,10 @@ function HistoryEntries({
   currentRunId?: string;
   openRecent(runId: string): void;
 }) {
+  const { t } = useWorkflowTranslation();
   if (!history) return null;
   const previous = history.workflows.filter(({ runId }) => runId !== currentRunId);
-  if (previous.length === 0) return <Text style={styles.muted}>No previous workflows</Text>;
+  if (previous.length === 0) return <Text style={styles.muted}>{t("noHistory")}</Text>;
   return (
     <View style={styles.entries}>
       {previous.map((entry) => (
@@ -377,11 +392,11 @@ function HistoricalWorkflowRow({
   disabled?: boolean;
   select(runId: string): void;
 }) {
+  const { t, locale } = useWorkflowTranslation();
   const [confirm, setConfirm] = useState(false);
-  const [deleted, setDeleted] = useState(false);
+  const deleted = useDirectory(agentId, entry.runId, false).data?.directoryDeleted;
   const showDelete = useCallback(() => setConfirm(true), []);
   const closeDelete = useCallback(() => setConfirm(false), []);
-  const markDeleted = useCallback(() => setDeleted(true), []);
   const { runId, request, path, sharedDirectory, startedAt, status } = entry;
   const title = path ?? request;
   return (
@@ -390,31 +405,35 @@ function HistoricalWorkflowRow({
         styles={styles}
         title={title}
         value={runId}
-        detail={[status, startedAt && new Date(startedAt).toLocaleString()]
+        detail={[t(`status.${status}`), startedAt && new Date(startedAt).toLocaleString(locale)]
           .filter(Boolean)
           .join(" · ")}
         disabled={disabled}
         select={select}
       />
+      {entry.cleanupError && !deleted && (
+        <Text accessibilityRole="alert" style={styles.muted}>
+          {entry.cleanupError}
+        </Text>
+      )}
       {sharedDirectory && !deleted && (
         <View style={styles.row}>
           <LibraryButton
             styles={styles}
-            label="Delete shared directory"
-            accessibilityLabel={"Delete shared directory for " + title}
+            label={t("delete")}
+            accessibilityLabel={t("deleteFor", { title })}
             action={showDelete}
           />
         </View>
       )}
-      {deleted && <Text style={styles.muted}>Shared directory deleted.</Text>}
-      {confirm && sharedDirectory && (
+      {deleted && <Text style={styles.muted}>{t("deleted")}</Text>}
+      {confirm && sharedDirectory && !deleted && (
         <SharedDirectoryDeleteDialog
           agentId={agentId}
           runId={runId}
           path={sharedDirectory}
           colors={colors}
           onClose={closeDelete}
-          onDeleted={markDeleted}
         />
       )}
     </View>
