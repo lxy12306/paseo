@@ -1,26 +1,20 @@
 /* eslint-disable react-perf/jsx-no-new-function-as-prop, react-perf/jsx-no-new-array-as-prop -- Each control binds to a field in this tab's draft. */
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useRunSubscription } from "./use-run-subscription.js";
+import { useWorkflowTranslation } from "./workflow-messages.js";
 import { z } from "zod";
 import {
   defineTranslations,
   useTranslation,
   useRpc,
-  useSubscription,
   useTabState,
   useWorkspaceLayout,
   type PluginWorkspacePanelProps,
 } from "@getpaseo/plugin/client";
 import { Markdown, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
-import {
-  answerInput,
-  cancel,
-  listArtifacts,
-  observeRun,
-  readArtifact,
-  type Run,
-} from "../shared/contracts.js";
+import { answerInput, cancel, listArtifacts, readArtifact, type Run } from "../shared/contracts.js";
 import {
   answerLimit,
   approvalNumber,
@@ -60,6 +54,7 @@ export const reviewMessages = defineTranslations({
       receipt: "View response",
       workflow: "Back to workflow",
       waiting: "Awaiting decision",
+      paused: "Review paused while AI diagnoses a failed step.",
       approved: "Approved",
       rejected: "Rejected",
       submitted: "Answer submitted",
@@ -97,6 +92,7 @@ export const reviewMessages = defineTranslations({
       receipt: "查看回执",
       workflow: "返回工作流",
       waiting: "等待审批",
+      paused: "AI 正在诊断失败的步骤，暂时无法提交。",
       approved: "已通过",
       rejected: "已拒绝",
       submitted: "已提交",
@@ -148,7 +144,8 @@ export function WorkflowReview(props: Props) {
   const workspace = useWorkspaceLayout(workspaceId);
   const { t } = useTranslation(reviewMessages);
   const [run, setRun] = useState<Run | null>();
-  const subscription = useSubscription(observeRun, { agentId }, (event) => setRun(event.run));
+  const connection = useRunSubscription(agentId, setRun);
+  const { live } = connection;
   const step = run?.id === runId ? run.execution?.find((entry) => entry.key === node) : undefined;
   const definition = step && run?.definition && findWorkflowNode(run.definition.nodes, step.nodeId);
   const styles = useMemo(() => makeStyles(colors, layout.compact), [colors, layout.compact]);
@@ -157,7 +154,6 @@ export function WorkflowReview(props: Props) {
   useEffect(() => {
     if (title) setTitle(title);
   }, [title, setTitle]);
-  const live = subscription.status === "live";
   const current =
     run?.id === runId &&
     step &&
@@ -179,11 +175,7 @@ export function WorkflowReview(props: Props) {
           </Text>
         )}
       </View>
-      {subscription.status === "error" && (
-        <Text accessibilityRole="alert" style={styles.danger}>
-          {subscription.error.message}
-        </Text>
-      )}
+      <ReviewConnection connection={connection} run={current ? run : undefined} styles={styles} />
       {current ? (
         <ReviewBody
           key={JSON.stringify([agentId, runId, node])}
@@ -198,6 +190,41 @@ export function WorkflowReview(props: Props) {
         <Text style={styles.notice}>{live && run !== undefined ? t("stale") : t("loading")}</Text>
       )}
     </View>
+  );
+}
+
+function ReviewConnection({
+  connection,
+  run,
+  styles,
+}: {
+  connection: ReturnType<typeof useRunSubscription>;
+  run?: Run;
+  styles: Styles;
+}) {
+  const { t: workflowText } = useWorkflowTranslation();
+  const { subscription, canReconnect, reconnect } = connection;
+  return (
+    <>
+      {subscription.status === "error" && (
+        <Text accessibilityRole="alert" style={styles.danger}>
+          {subscription.error.message}
+        </Text>
+      )}
+      {run?.publicationIssue && (
+        <Text selectable accessibilityRole="alert" style={styles.danger}>
+          {workflowText(
+            run.publicationIssue === "unverified"
+              ? "unverifiedPublication"
+              : "unresolvedPublication",
+          )}{" "}
+          {run.error}
+        </Text>
+      )}
+      {canReconnect(run) && (
+        <Button styles={styles} label={workflowText("reconnect")} onPress={reconnect} />
+      )}
+    </>
   );
 }
 
@@ -226,14 +253,23 @@ function useReviewFiles(
   const read = useRpc(readArtifact);
   const list = useRpc(listArtifacts);
   const [selected, setSelected] = useState("");
+  const client = useQueryClient();
+  const queryKey = useMemo(
+    () => ["workflow-review-files", agentId, runId, node, revision, selected],
+    [agentId, runId, node, revision, selected],
+  );
+  useEffect(() => {
+    if (!enabled) void client.cancelQueries({ queryKey, exact: true });
+  }, [client, enabled, queryKey]);
   const files = useQuery({
-    queryKey: ["workflow-review-files", agentId, runId, node, revision, selected],
-    queryFn: async () => {
+    queryKey,
+    queryFn: async ({ signal }) => {
       const ref = { agentId, runId };
       const declared = definition.inputs ?? [];
       const names = declared.length
         ? [...new Set(declared)]
         : (await list(ref)).files.filter((name) => name !== definition.output);
+      signal.throwIfAborted();
       const active = names.includes(selected)
         ? selected
         : (names.find((name) => definition.question.includes(name)) ?? names[0]);
@@ -323,13 +359,19 @@ function useReview(props: ReviewProps) {
   const approval = definition.kind === "approval";
   const waiting =
     run.status === "running" && step.status === "waiting" && step.answer === undefined && !sent;
-  const disabled = !waiting || busy || !live;
+  const disabled =
+    !waiting || busy || !live || !!run.publicationIssue || run.recovery?.status === "diagnosing";
   const dirty = !!(draft.answer || draft.comment || Object.values(draft.fields).some(Boolean));
   useEffect(() => {
     setModified(waiting && dirty);
   }, [setModified, dirty, waiting]);
 
-  const materials = useReviewFiles(props.params, definition, revision, live && waiting);
+  const materials = useReviewFiles(
+    props.params,
+    definition,
+    revision,
+    live && waiting && !run.publicationIssue,
+  );
   const legacy = useMemo(
     () =>
       definition.kind === "user-input" && run.definition
@@ -369,11 +411,12 @@ function useReview(props: ReviewProps) {
 
   function refresh() {
     setError("");
-    void materials.files.refetch();
+    if (live && waiting && !run.publicationIssue) void materials.files.refetch();
   }
   return {
     respond,
     refresh,
+    refreshDisabled: !live || !waiting || !!run.publicationIssue,
     materials,
     approval,
     waiting,
@@ -406,6 +449,7 @@ function useReceipt(
       : undefined;
   let status = t("closed");
   if (waiting) status = t(approval ? "waiting" : "pending");
+  if (waiting && run.recovery?.status === "diagnosing") status = t("paused");
   if (sent && run.status === "running") status = t("submitting");
   if (done && step.answer !== undefined) status = t("submitted");
   if (recorded) status = t(recorded.approved ? "approved" : "rejected");
@@ -487,7 +531,7 @@ function ReviewFiles({ wide, styles, definition, state }: SectionProps) {
         <Text style={styles.heading}>{t("files")}</Text>
         <Button
           label={t("refresh")}
-          disabled={files.isFetching}
+          disabled={state.refreshDisabled || files.isFetching}
           styles={styles}
           onPress={() => {
             refresh();

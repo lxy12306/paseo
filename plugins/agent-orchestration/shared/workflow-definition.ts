@@ -161,7 +161,7 @@ export function findWorkflowNode(nodes: WorkflowNode[], nodeId: string): Workflo
   }
 }
 
-function overlaps(left: string, right: string) {
+export function overlaps(left: string, right: string) {
   const a = left.toLowerCase();
   const b = right.toLowerCase();
   return a === b || a.startsWith(b + "/") || b.startsWith(a + "/");
@@ -190,7 +190,15 @@ function branchFiles(nodes: WorkflowNode[]): BranchFile[] {
   });
 }
 
-function parallelConflict(branches: WorkflowNode[][]) {
+export function checkParallelWrite(siblings: WorkflowNode[], path: string, extraOutputs: string[]) {
+  if (
+    extraOutputs.some((name) => overlaps(name, path)) ||
+    branchFiles(siblings).some((file) => overlaps(file.path, path))
+  )
+    throw new Error("Cannot overwrite a parallel branch's workflow artifact: " + path);
+}
+
+function parallelConflict(branches: WorkflowNode[][], includeOutputs = false) {
   const previous: BranchFile[] = [];
   for (const branch of branches) {
     const files = branchFiles(branch);
@@ -198,7 +206,7 @@ function parallelConflict(branches: WorkflowNode[][]) {
       if (
         previous.some(
           (other) =>
-            (file.review || other.review) &&
+            (file.review || other.review || includeOutputs) &&
             (file.writes || other.writes) &&
             overlaps(file.path, other.path),
         )
@@ -206,6 +214,17 @@ function parallelConflict(branches: WorkflowNode[][]) {
         return file.path;
     }
     previous.push(...files);
+  }
+}
+
+// Keep older definitions readable, but check ownership before any branch can write.
+export function checkParallelOutputs(nodes: WorkflowNode[]) {
+  for (const node of nodes) {
+    if (node.kind === "parallel") {
+      const path = parallelConflict(node.branches, true);
+      if (path) throw new Error(node.label + " has conflicting parallel outputs: " + path);
+    }
+    for (const children of childLists(node)) checkParallelOutputs(children);
   }
 }
 
@@ -288,8 +307,11 @@ export const executionNode = z.object({
   kind: z.string(),
   status: z.enum(["waiting", "queued", "running", "done", "failed"]),
   attempt: z.number().int().optional(),
+  outputBaseline: z.record(artifactPath, z.string()).optional(),
+  extraOutputs: z.array(artifactPath).optional(),
   messageId: z.string().optional(),
   turnId: z.string().optional(),
+  stoppedTurnId: z.string().optional(),
   agentId: z.string().optional(),
   question: z.string().optional(),
   answer: z.string().optional(),

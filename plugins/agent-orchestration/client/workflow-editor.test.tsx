@@ -4,6 +4,7 @@ import {
   PluginTranslationProvider,
   PluginTranslationRuntime,
   PluginRpcProvider,
+  PluginWorkspaceLayoutProvider,
   type PluginSubscriptionObserver,
 } from "@getpaseo/plugin/client/host";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -11,6 +12,11 @@ import { expect, test, vi } from "vitest";
 import { ArtifactViewer, SharedArtifacts } from "./shared-artifacts.js";
 import { WorkflowLibrary } from "./workflow-library.js";
 import {
+  answerInput,
+  approve,
+  cancel,
+  rerunWorkflow,
+  retryWorkflowWithAi,
   deleteSharedDirectory,
   listArtifacts,
   listWorkflowHistory,
@@ -20,6 +26,8 @@ import {
 } from "../shared/contracts.js";
 import { parseWorkflowSource, workflowSource } from "../shared/workflow-definition.js";
 import { WorkflowEditor } from "./workflow-editor.js";
+import { OrchestrationPanel } from "./panel.js";
+import { WorkflowReview } from "./workflow-review.js";
 
 vi.mock("react-native", () => vi.importActual("react-native-web"));
 vi.mock("@getpaseo/plugin/client/ui", async () => {
@@ -131,6 +139,558 @@ test("switching locale preserves the selected end, unsaved input and reviewed so
   } finally {
     cleanup();
     runtime.dispose();
+  }
+});
+
+const agentParams = { agentId: "agent" };
+
+function panelFixture(locale: string) {
+  const runtime = new PluginTranslationRuntime({
+    getLocale: () => locale,
+    subscribe: () => () => {},
+  });
+  const client = new QueryClient();
+  const layout = {
+    workspaceId: "space",
+    open: vi.fn(),
+    focus: vi.fn(),
+    close: vi.fn(),
+    move: vi.fn(),
+    closePane: vi.fn(),
+    explorer: { show: vi.fn(), hide: vi.fn(), toggle: vi.fn() },
+    get: vi.fn(),
+    subscribe: vi.fn(),
+  };
+  const props = {
+    workspaceId: layout.workspaceId,
+    theme: { colors },
+    host: { id: "local", label: "Local" },
+    layout: { compact: locale === "zh-CN", platform: "web" as const },
+    revision: 1,
+    openScreen: vi.fn(),
+    tab: {
+      id: "panel",
+      state: undefined,
+      setState: vi.fn(),
+      setTitle: vi.fn(),
+      setModified: vi.fn(),
+    },
+  };
+  const observers = new Set<PluginSubscriptionObserver>();
+  function subscribe(_method: string, _input: unknown, next: PluginSubscriptionObserver) {
+    observers.add(next);
+    return Object.assign(
+      () => {
+        observers.delete(next);
+      },
+      { ready: Promise.resolve(), release: async () => {} },
+    );
+  }
+  const invoke = vi.fn(async (_method: string, _input: unknown) => ({}));
+  const workspace = { source: { layout: () => layout } };
+  const api = { invoke, subscribe };
+  async function mount(children: React.ReactNode) {
+    // Flush the subscription acknowledgement before delivering the first live snapshot.
+    await act(async () => {
+      render(
+        <PluginWorkspaceLayoutProvider {...workspace}>
+          <PluginTranslationProvider runtime={runtime}>
+            <PluginRpcProvider {...api}>
+              <QueryClientProvider client={client}>{children}</QueryClientProvider>
+            </PluginRpcProvider>
+          </PluginTranslationProvider>
+        </PluginWorkspaceLayoutProvider>,
+      );
+    });
+  }
+  function publish(run: Run) {
+    act(() => {
+      for (const observer of observers) observer.event({ run });
+    });
+  }
+  function dispose() {
+    cleanup();
+    client.clear();
+    runtime.dispose();
+  }
+  const panel = (
+    <OrchestrationPanel {...props} context="agent" agentId="agent" params={agentParams} />
+  );
+  return { props, panel, mount, publish, invoke, dispose, observers };
+}
+
+test("the run and rerun controls opt in separately and only for structured workflows", async () => {
+  const { panel, mount, publish, invoke, dispose } = panelFixture("en");
+  const agentId = "agent";
+  const run: Run = {
+    id: crypto.randomUUID(),
+    request: "Publish",
+    mode: "workflow",
+    status: "approval",
+    script: workflowSource(definition),
+    definition,
+    digest: "approved",
+    members: [],
+    posts: [],
+  };
+  const checkbox = () =>
+    screen.getByRole("checkbox", { name: "Automatically diagnose and retry with AI" });
+  const button = (name: string) => screen.getByRole("button", { name });
+  try {
+    await mount(panel);
+    publish(run);
+    await waitFor(() => expect(button("Approve and run").hasAttribute("disabled")).toBe(false));
+    expect(checkbox().getAttribute("aria-checked")).toBe("false");
+    fireEvent.click(checkbox());
+    expect(checkbox().getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(button("This conversation"));
+    await act(async () => {
+      fireEvent.click(button("Approve and run"));
+    });
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith(approve.name, {
+        agentId,
+        runId: run.id,
+        digest: run.digest,
+        remember: "conversation",
+        autoRetry: true,
+      }),
+    );
+    publish({ ...run, status: "done", autoRetry: "enabled" });
+    expect(checkbox().getAttribute("aria-checked")).toBe("false");
+    fireEvent.click(checkbox());
+    expect(checkbox().getAttribute("aria-checked")).toBe("true");
+    await act(async () => {
+      fireEvent.click(button("Run from start"));
+    });
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith(rerunWorkflow.name, {
+        agentId,
+        runId: run.id,
+        autoRetry: true,
+      }),
+    );
+    publish({ ...run, status: "done", id: crypto.randomUUID() });
+    expect(checkbox().getAttribute("aria-checked")).toBe("false");
+    publish({ ...run, status: "done", script: "print(42)", definition: undefined });
+    expect(screen.queryByRole("checkbox")).toBeNull();
+    expect(screen.getByText(/Free-form Python/)).toBeTruthy();
+  } finally {
+    dispose();
+  }
+});
+
+test("automatic diagnosis offers stop and leaves manual retry available on failure", async () => {
+  const { panel, mount, publish, invoke, dispose } = panelFixture("zh-CN");
+  const agentId = "agent",
+    runId = crypto.randomUUID();
+  const run: Run = {
+    id: runId,
+    request: "Publish",
+    mode: "workflow",
+    status: "running",
+    autoRetry: "used",
+    definition,
+    members: [],
+    posts: [],
+    execution: [
+      {
+        key: "work",
+        nodeId: "work",
+        kind: "agent-turn",
+        label: "Work",
+        agentId: "worker",
+        status: "failed",
+      },
+    ],
+  };
+  const recovery = { id: "diagnosis", node: "work", previousError: "Missing file" };
+  try {
+    await mount(panel);
+    publish({ ...run, recovery: { ...recovery, status: "diagnosing" } });
+    expect(screen.getByText(/AI 正在诊断/)).toBeTruthy();
+    expect(screen.getByText(/已用完本次自动重试/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "用 AI 诊断并重试" })).toBeNull();
+    const stop = screen.getByRole("button", { name: "停止运行" });
+    await waitFor(() => expect(stop.hasAttribute("disabled")).toBe(false));
+    await act(async () => {
+      fireEvent.click(stop);
+    });
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith(cancel.name, { agentId, runId }));
+    publish({
+      ...run,
+      status: "failed",
+      recovery: { ...recovery, status: "failed", error: "Invalid guidance" },
+    });
+    expect(screen.getByText("Invalid guidance")).toBeTruthy();
+    fireEvent.click(screen.getAllByRole("button", { name: "用 AI 诊断并重试" })[0]);
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith(retryWorkflowWithAi.name, { agentId, runId }),
+    );
+  } finally {
+    dispose();
+  }
+});
+
+test("both retry actions follow the publication check across connection and run changes", async () => {
+  const { panel, mount, publish, invoke, dispose, observers } = panelFixture("en");
+  const run: Run = {
+    id: crypto.randomUUID(),
+    request: "Publish",
+    mode: "workflow",
+    status: "failed",
+    definition,
+    script: workflowSource(definition),
+    members: [],
+    posts: [],
+    execution: [
+      {
+        key: "work",
+        nodeId: "work",
+        kind: "agent-turn",
+        label: "Work",
+        agentId: "worker",
+        status: "failed",
+      },
+    ],
+  };
+  const blocked: Run = {
+    ...run,
+    publicationIssue: "unresolved",
+    error: "Review input-staging for routing.json",
+    recovery: { id: "diagnosis", node: "work", previousError: "Missing file", status: "failed" },
+  };
+  const retries = () => screen.queryAllByRole("button", { name: "Diagnose and retry with AI" });
+  function checkBlocked() {
+    expect(retries()).toHaveLength(0);
+    expect(screen.getByText(/review the file and staging directory/i)).toBeTruthy();
+    expect(screen.getByText(/input-staging/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Diagnose with AI" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Review and rerun" })).toBeTruthy();
+  }
+  try {
+    await mount(panel);
+    publish(blocked);
+    checkBlocked();
+    publish(run);
+    expect(retries()).toHaveLength(2);
+    publish(blocked);
+    checkBlocked();
+    act(() => {
+      for (const observer of observers) observer.closed(new Error("Disconnected"));
+    });
+    expect(retries()).toHaveLength(0);
+    cleanup();
+    await mount(panel);
+    publish(blocked);
+    checkBlocked();
+    publish({ ...run, publicationIssue: "unverified", error: "Cannot verify files" });
+    expect(retries()).toHaveLength(0);
+    expect(invoke.mock.calls.some(([method]) => method === retryWorkflowWithAi.name)).toBe(false);
+    publish({ ...run, id: crypto.randomUUID() });
+    expect(retries()).toHaveLength(2);
+  } finally {
+    dispose();
+  }
+});
+
+test("an unverified retry reservation still offers stop for this run", async () => {
+  const { panel, mount, publish, invoke, dispose } = panelFixture("en");
+  const id = crypto.randomUUID(),
+    retryId = crypto.randomUUID();
+  try {
+    await mount(panel);
+    publish({
+      id,
+      request: "Paused",
+      mode: "workflow",
+      status: "running",
+      members: [],
+      posts: [],
+      definition,
+      publicationIssue: "unverified",
+      autoRetry: "used",
+      recovery: {
+        id: retryId,
+        status: "retrying",
+        node: "work",
+        retryAttempt: 2,
+        guidance: "Resume",
+        previousError: "Missing",
+      },
+      execution: [
+        {
+          kind: "agent-turn",
+          key: "work",
+          nodeId: "work",
+          label: "Work",
+          agentId: "worker",
+          status: "failed",
+          attempt: 1,
+        },
+      ],
+    });
+    const stop = screen.getByRole("button", { name: "Stop run" });
+    expect(stop.hasAttribute("disabled")).toBe(false);
+    fireEvent.click(stop);
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith(cancel.name, { agentId: "agent", runId: id, retryId }),
+    );
+  } finally {
+    dispose();
+  }
+});
+
+test.each(["unverified", "unresolved"] as const)(
+  "%s publication locks the directory and open draft",
+  async (publicationIssue) => {
+    const { mount, publish, invoke, dispose } = panelFixture("en");
+    const { runId, selection, draft } = artifactFixture();
+    const run: Run = { ...historyRun(runId), status: "failed", sharedDirectory: "/shared" };
+    const open = vi.fn();
+    const restricted = historyRun(runId);
+    restricted.status = run.status;
+    restricted.sharedDirectory = run.sharedDirectory;
+    restricted.publicationIssue = publicationIssue;
+    restricted.error = "Verify input-123";
+    invoke.mockImplementation(async (method) =>
+      method === listArtifacts.name
+        ? { files: ["draft.md"] }
+        : { contents: "saved", revision: draft.revision },
+    );
+    try {
+      await mount(
+        <>
+          <SharedArtifacts agentId="agent" run={restricted} colors={colors} openArtifact={open} />
+          <ArtifactViewer
+            selection={selection}
+            savedDraft={draft}
+            colors={colors}
+            onClose={vi.fn()}
+            onDraftChange={vi.fn()}
+          />
+        </>,
+      );
+      publish(restricted);
+      const save = await screen.findByRole("button", { name: "Save artifact" });
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(screen.queryByRole("button", { name: "New artifact" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "draft.md" })).toBeNull();
+      expect(screen.getByText("/shared")).toBeTruthy();
+      expect(screen.getAllByText(/Verify input-123/).length).toBeGreaterThan(0);
+      expect(save.hasAttribute("disabled")).toBe(true);
+      fireEvent.click(save);
+      expect(
+        invoke.mock.calls.filter(([m]) => m === readArtifact.name || m === writeArtifact.name),
+      ).toHaveLength(0);
+      expect(input("Artifact contents").value).toBe("local edits");
+      publish(run);
+      await waitFor(() => expect(save.hasAttribute("disabled")).toBe(false));
+      expect(input("Artifact contents").value).toBe("local edits");
+    } finally {
+      dispose();
+    }
+  },
+);
+
+test("multiple failed workers offer review without a single-step retry", async () => {
+  const { panel, mount, publish, dispose } = panelFixture("en");
+  try {
+    await mount(panel);
+    publish({
+      id: crypto.randomUUID(),
+      request: "Parallel work",
+      mode: "workflow",
+      status: "failed",
+      definition,
+      script: workflowSource(definition),
+      autoRetry: "enabled",
+      members: [],
+      posts: [],
+      execution: ["A", "B"].map((key) => ({
+        key,
+        nodeId: key,
+        label: key,
+        kind: "agent-turn",
+        status: "failed",
+        agentId: key,
+        error: key + " failed",
+      })),
+    });
+    expect(screen.queryByRole("button", { name: "Diagnose and retry with AI" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Review and rerun" })).toBeTruthy();
+    expect(screen.getByText(/multiple Agent steps failed/i)).toBeTruthy();
+    expect(screen.getByText("A failed")).toBeTruthy();
+    expect(screen.getByText("B failed")).toBeTruthy();
+  } finally {
+    dispose();
+  }
+});
+
+test("parallel review tabs keep their drafts but pause submissions during diagnosis", async () => {
+  const { props, mount, publish, invoke, dispose } = panelFixture("en");
+  const runId = crypto.randomUUID();
+  const nodes = ["first", "second"].map((id) => ({
+    id,
+    kind: "approval" as const,
+    label: id,
+    question: "Review " + id,
+    output: id + ".json",
+    inputs: [id + ".md"],
+    fields: [{ key: "days", type: "number" as const, label: id + " days" }],
+  }));
+  const run: Run = {
+    id: runId,
+    status: "running",
+    request: "Parallel",
+    mode: "workflow",
+    members: [],
+    posts: [],
+    definition: {
+      version: 1,
+      nodes: [
+        {
+          id: "parallel",
+          label: "Reviews",
+          kind: "parallel",
+          branches: nodes.map((node) => [node]),
+        },
+      ],
+    },
+    execution: nodes.map(({ id, kind, label }) => ({
+      key: id,
+      nodeId: id,
+      kind,
+      label,
+      status: "waiting",
+    })),
+  };
+  const recovery = { id: "diagnosis", node: "work", previousError: "Missing file" };
+  let revision = "a".repeat(64);
+  invoke.mockImplementation(async (method, payload) => {
+    if (method === readArtifact.name)
+      return { contents: readArtifact.input.parse(payload).path + " preview", revision };
+    const answer = answerInput.input.parse(payload);
+    if (answer.revisions?.["first.md"] !== revision) throw new Error("Review file changed");
+    return {};
+  });
+  const tabs = nodes.map(({ id }, index) => ({
+    params: { agentId: "agent", runId, node: id },
+    tab: {
+      ...props.tab,
+      id,
+      state: { answer: "", comment: "", fields: { days: String(index + 1) } },
+    },
+  }));
+  const confirm = () => screen.getAllByRole("button", { name: "Confirm" })[0];
+  try {
+    await mount(
+      <>
+        {tabs.map((tab) => (
+          <WorkflowReview key={tab.tab.id} {...props} context="workspace" {...tab} />
+        ))}
+      </>,
+    );
+    publish(run);
+    await screen.findByText("first.md preview");
+    await screen.findByText("second.md preview");
+    await waitFor(() => expect(confirm().hasAttribute("disabled")).toBe(false));
+    const calls = invoke.mock.calls.length;
+    publish({ ...run, publicationIssue: "unverified", error: "Cannot scan this run" });
+    expect(screen.getAllByText(/Cannot scan this run/)).toHaveLength(2);
+    for (const button of screen.getAllByRole("button", { name: /Refresh files|Confirm|Reject/ })) {
+      expect(button.hasAttribute("disabled")).toBe(true);
+      fireEvent.click(button);
+    }
+    expect(invoke.mock.calls).toHaveLength(calls);
+    await act(async () => fireEvent.click(screen.getAllByRole("button", { name: "Reconnect" })[0]));
+    expect(confirm().hasAttribute("disabled")).toBe(true);
+    expect(invoke.mock.calls).toHaveLength(calls);
+    expect(input("first days").value).toBe("1");
+    expect(input("second days").value).toBe("2");
+    publish(run);
+    await waitFor(() => expect(confirm().hasAttribute("disabled")).toBe(false));
+    publish({ ...run, autoRetry: "used", recovery: { ...recovery, status: "diagnosing" } });
+    expect(confirm().hasAttribute("disabled")).toBe(true);
+    expect(screen.getAllByRole("button", { name: "Reject" })[1].hasAttribute("disabled")).toBe(
+      true,
+    );
+    expect(input("first days").value).toBe("1");
+    expect(input("second days").value).toBe("2");
+    publish({ ...run, autoRetry: "used", recovery: { ...recovery, status: "retrying" } });
+    revision = "b".repeat(64);
+    fireEvent.click(confirm());
+    await screen.findByText("Review file changed");
+    fireEvent.click(screen.getAllByRole("button", { name: "Refresh files" })[0]);
+    await waitFor(() => expect(confirm().hasAttribute("disabled")).toBe(false));
+    fireEvent.click(confirm());
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith(answerInput.name, {
+        agentId: "agent",
+        runId,
+        node: "first",
+        revisions: { "first.md": revision },
+        answer: JSON.stringify({ approved: true, values: { days: 1 } }),
+      }),
+    );
+    expect(input("second days").value).toBe("2");
+  } finally {
+    dispose();
+  }
+});
+
+test("a legacy text step still submits its original answer after retry", async () => {
+  const { props, mount, publish, invoke, dispose } = panelFixture("en");
+  const step = {
+    id: "ask",
+    kind: "user-input" as const,
+    label: "Ask",
+    question: "Why?",
+    output: "why.txt",
+    inputs: ["source.md"],
+  };
+  const params = { agentId: "agent", runId: crypto.randomUUID(), node: "cycle:2/ask" };
+  const view = {
+    params,
+    tab: { ...props.tab, state: { answer: "A reason", fields: {}, comment: "" } },
+  };
+  const revision = "f".repeat(64);
+  invoke.mockResolvedValueOnce({ contents: "Notes", revision });
+  try {
+    await mount(<WorkflowReview {...props} context="workspace" {...view} />);
+    publish({
+      id: params.runId,
+      status: "running",
+      request: "Question",
+      mode: "workflow",
+      members: [],
+      posts: [],
+      autoRetry: "used",
+      recovery: { id: "diagnosis", node: "work", previousError: "Error", status: "retrying" },
+      definition: { version: 1, nodes: [step] },
+      execution: [
+        {
+          key: params.node,
+          nodeId: step.id,
+          kind: step.kind,
+          label: step.label,
+          status: "waiting",
+        },
+      ],
+    });
+    await screen.findByText("Notes");
+    fireEvent.click(screen.getByRole("button", { name: "Submit answer" }));
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith(answerInput.name, {
+        ...params,
+        revisions: { "source.md": revision },
+        answer: "A reason",
+      }),
+    );
+  } finally {
+    dispose();
   }
 });
 

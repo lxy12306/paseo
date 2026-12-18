@@ -18,6 +18,7 @@ export const workflowMessages = defineTranslations({
       newWorkflow: "New workflow",
       startHint: "Start with /swarm or /run-workflow, followed by your task.",
       connecting: "Connecting…",
+      reconnect: "Reconnect",
       stopRun: "Stop run",
       retryStop: "Retry stopping",
       dynamic: "Dynamic workflow",
@@ -28,6 +29,20 @@ export const workflowMessages = defineTranslations({
       discardStop: "Discard changes and stop",
       starting: "Starting workflow…",
       rerun: "Run from start",
+      autoRetry: "Automatically diagnose and retry with AI",
+      autoRetryHint:
+        "Once per run, the original Agent can resume a failed step with AI guidance. Completed steps and approval decisions are kept.",
+      pythonRetryHint:
+        "Free-form Python cannot resume a failed step automatically. Review the script before running it again.",
+      autoRetryEnabled: "Automatic retry is on for this run. One attempt available.",
+      autoRetryUsed: "Automatic retry used (1 of 1).",
+      reviewMultipleFailures:
+        "Multiple Agent steps failed. Review the workflow before running it again.",
+      unresolvedPublication:
+        "Retry is blocked. Review the file and staging directory listed in the error.",
+      unverifiedPublication:
+        "Workflow files could not be verified. Check the run directory and reconnect.",
+      autoRetrySkipped: "Automatic retry skipped. No failed Agent step could safely resume.",
       diagnoseAgain: "Diagnose again with AI",
       diagnose: "Diagnose with AI",
       reviewAgain: "Review and rerun",
@@ -233,6 +248,7 @@ export const workflowMessages = defineTranslations({
       newWorkflow: "新建工作流",
       startHint: "输入 /swarm 或 /run-workflow，后接任务描述。",
       connecting: "正在连接…",
+      reconnect: "重新连接",
       stopRun: "停止运行",
       retryStop: "重试停止",
       dynamic: "动态工作流",
@@ -243,6 +259,16 @@ export const workflowMessages = defineTranslations({
       discardStop: "放弃更改并停止",
       starting: "正在启动工作流…",
       rerun: "从头运行",
+      autoRetry: "失败后自动用 AI 诊断并重试",
+      autoRetryHint:
+        "仅本次运行，最多一次。原智能体按诊断建议继续失败的步骤，保留已完成的步骤和审批决定。",
+      pythonRetryHint: "自由编写的 Python 脚本无法自动从失败步骤续跑，请审查后重新运行。",
+      autoRetryEnabled: "本次运行已开启自动重试，还可使用一次。",
+      autoRetryUsed: "已用完本次自动重试次数（1/1）。",
+      reviewMultipleFailures: "多个智能体步骤失败，请先重新审查工作流再运行。",
+      unresolvedPublication: "暂时无法重试。请核对错误信息中列出的文件和暂存目录。",
+      unverifiedPublication: "无法核实工作流文件。请检查运行目录后重新连接。",
+      autoRetrySkipped: "没有可安全续跑的智能体步骤，已跳过自动重试。",
       diagnoseAgain: "再次用 AI 诊断",
       diagnose: "用 AI 诊断",
       reviewAgain: "审查并重新运行",

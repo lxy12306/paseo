@@ -1,10 +1,10 @@
 import { useWorkflowTranslation } from "./workflow-messages.js";
+import { useRunSubscription } from "./use-run-subscription.js";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import {
   useHosts,
   useRpc,
-  useSubscription,
   useTabState,
   useWorkspaceLayout,
   type PluginWorkspacePanelProps,
@@ -15,7 +15,6 @@ import { z } from "zod";
 import {
   deleteSharedDirectory,
   listArtifacts,
-  observeRun,
   sharedCleanupStep,
   readArtifact,
   writeArtifact,
@@ -120,15 +119,17 @@ export function useDirectory(agentId: string, runId: string, enabled = true) {
 
 function useRunDirectory(agentId: string, run: Run) {
   const { t } = useWorkflowTranslation();
-  const query = useDirectory(agentId, run.id);
+  const query = useDirectory(agentId, run.id, !run.publicationIssue);
   const { data, refetch } = query;
   const cleanup = sharedCleanupStep(run)?.status;
   useEffect(() => {
-    void refetch();
-  }, [refetch, run.status, run.execution?.length, cleanup]);
+    if (!run.publicationIssue) void refetch();
+  }, [refetch, run.status, run.execution?.length, cleanup, run.publicationIssue]);
 
   let notice: string | undefined;
-  if (cleanup === "running") notice = t("cleaning");
+  if (run.publicationIssue || data?.publicationIssue)
+    notice = run.error || data?.publicationError || t("unverifiedPublication");
+  else if (cleanup === "running") notice = t("cleaning");
   else if (cleanup === "done" || data?.directoryDeleted) notice = t("deleted");
   let deleteLabel: string | undefined;
   if (run.status === "done" && !notice) {
@@ -172,7 +173,16 @@ export function SharedArtifacts({
         )}
       </View>
       {notice ? (
-        <Text style={styles.muted}>{notice}</Text>
+        <>
+          {(run.publicationIssue || data?.publicationIssue) && (
+            <Text selectable style={styles.muted}>
+              {run.sharedDirectory}
+            </Text>
+          )}
+          <Text selectable style={styles.muted}>
+            {notice}
+          </Text>
+        </>
       ) : (
         <>
           <Text selectable style={styles.muted}>
@@ -223,6 +233,21 @@ export function SharedArtifacts({
   );
 }
 
+function canDeleteDirectory(
+  reviewed: ArtifactDirectory | undefined,
+  directory: ReturnType<typeof useDirectory>,
+) {
+  return (
+    !!reviewed &&
+    !reviewed.removalBlocked &&
+    !reviewed.directoryDeleted &&
+    !reviewed.publicationIssue &&
+    !directory.isError &&
+    !directory.data?.publicationIssue &&
+    !directory.data?.directoryDeleted
+  );
+}
+
 export function SharedDirectoryDeleteDialog({
   agentId,
   runId,
@@ -246,7 +271,7 @@ export function SharedDirectoryDeleteDialog({
   useEffect(() => {
     if (!reviewed && directory.data) setReviewed(directory.data);
   }, [reviewed, directory.data]);
-  const blocked = !reviewed || reviewed.removalBlocked || reviewed.directoryDeleted;
+  const blocked = !canDeleteDirectory(reviewed, directory);
   const key = ["workflow-artifacts", agentId, runId];
   const {
     mutate: removeDirectory,
@@ -283,6 +308,11 @@ export function SharedDirectoryDeleteDialog({
           {reviewed?.legacyRemoval?.path ?? path}
         </Text>
         {!reviewed && <Text style={styles.muted}>{directory.error?.message ?? t("loading")}</Text>}
+        {directory.data?.publicationIssue && (
+          <Text selectable accessibilityRole="alert" style={styles.danger}>
+            {directory.data.publicationError ?? t("unverifiedPublication")}
+          </Text>
+        )}
         {reviewed?.removalBlocked && (
           <Text accessibilityRole="alert" style={styles.danger}>
             {t("removalBlocked")}
@@ -336,9 +366,27 @@ function hasDraftChanges(draft: ArtifactDraft | null) {
   return draft !== null && (Boolean(draft.name) || draft.contents !== draft.originalContents);
 }
 
+function availabilityNotice(
+  t: ReturnType<typeof useWorkflowTranslation>["t"],
+  directory: ReturnType<typeof useDirectory>,
+  cleanup: "done" | "running" | undefined,
+  blocked: string | undefined,
+  online: boolean,
+  confirmed: boolean,
+) {
+  if (cleanup === "done" || directory.data?.directoryDeleted) return t("deleted");
+  if (blocked || directory.data?.publicationIssue)
+    return blocked || directory.data?.publicationError || t("unverifiedPublication");
+  if (!online) return t("connecting");
+  if (cleanup === "running") return t("cleaning");
+  if (directory.error) return directory.error.message;
+  if (directory.isFetching || !confirmed || !directory.isFetchedAfterMount) return t("loading");
+}
+
 function useArtifactAvailability(agentId: string, runId: string, online: boolean) {
   const { t } = useWorkflowTranslation();
-  const directory = useDirectory(agentId, runId);
+  const [blocked, setBlocked] = useState<string>();
+  const directory = useDirectory(agentId, runId, !blocked);
   const client = useQueryClient();
   const [cleanup, setCleanup] = useState<"running" | "done">();
   const generation = useRef(0);
@@ -357,16 +405,25 @@ function useArtifactAvailability(agentId: string, runId: string, online: boolean
     await client.cancelQueries({ queryKey: key, exact: true });
     if (version === generation.current) await refreshDirectory();
   }, [key, client, refreshDirectory, online]);
-  const subscription = useSubscription(observeRun, { agentId }, ({ run }) => {
-    const reconnecting = awaitingSnapshot.current;
+  const needsRefresh = blocked || cleanup === "running";
+  const deleted = cleanup === "done" || directory.data?.directoryDeleted;
+  const { live, disconnected, reconnect } = useRunSubscription(agentId, (run) => {
+    const needsCheck = needsRefresh || awaitingSnapshot.current;
     awaitingSnapshot.current = false;
     const previous = lastRun.current;
     lastRun.current = run?.id;
-    if (cleanup === "done" || directory.data?.directoryDeleted) return;
+    if (deleted) return;
+    if (run?.id === runId && run.publicationIssue) {
+      generation.current++;
+      setBlocked(run.error || t("unverifiedPublication"));
+      void client.cancelQueries({ queryKey: key, exact: true });
+      void client.cancelQueries({ queryKey: ["workflow-artifact", agentId, runId] });
+      return;
+    }
+    setBlocked(undefined);
     if (run?.id !== runId) {
       // A reconnect can replay a newer run. Only the original run's RPC can unlock its draft.
-      if (reconnecting || !previous || previous !== run?.id || cleanup === "running")
-        void recheck();
+      if (needsCheck || !previous || previous !== lastRun.current) void recheck();
       return;
     }
     const status = sharedCleanupStep(run)?.status;
@@ -377,15 +434,15 @@ function useArtifactAvailability(agentId: string, runId: string, online: boolean
         void client.cancelQueries({ queryKey: key, exact: true });
         client.setQueryData(key, { files: [], directoryDeleted: true });
       }
-    } else if (reconnecting || status === "failed" || cleanup === "running") void recheck();
+    } else if (needsCheck || status === "failed") void recheck();
   });
   useEffect(() => {
-    if (!online) {
+    if (!online || disconnected) {
       ++generation.current;
       awaitingSnapshot.current = true;
     }
-    if (!online || subscription.status !== "live") lastRun.current = undefined;
-  }, [online, subscription.status]);
+    if (!online || !live) lastRun.current = undefined;
+  }, [online, live, disconnected]);
   const isConfirmed = useCallback(() => {
     const state = client.getQueryState<ArtifactDirectory>(key);
     return (
@@ -396,24 +453,21 @@ function useArtifactAvailability(agentId: string, runId: string, online: boolean
       state.dataUpdateCount > check.after
     );
   }, [check, client, key]);
-  let notice: string | undefined;
-  if (cleanup === "done" || directory.data?.directoryDeleted) notice = t("deleted");
-  else if (!online) notice = t("connecting");
-  else if (cleanup === "running") notice = t("cleaning");
-  else if (directory.error) notice = directory.error.message;
-  else if (
-    isFetching ||
-    !isConfirmed() ||
-    !directory.isFetchedAfterMount ||
-    subscription.status !== "live"
-  )
-    notice = t("loading");
+  const notice = availabilityNotice(t, directory, cleanup, blocked, online, live && isConfirmed());
   const readOnly = !notice && directory.data?.directoryDeletionPending;
   const canSave = useCallback(() => {
     const data = client.getQueryData<ArtifactDirectory>(key);
-    return !notice && isConfirmed() && !data?.directoryDeleted && !data?.directoryDeletionPending;
+    return (
+      !notice &&
+      isConfirmed() &&
+      !data?.publicationIssue &&
+      !data?.directoryDeleted &&
+      !data?.directoryDeletionPending
+    );
   }, [notice, isConfirmed, client, key]);
-  const retry = online && directory.error && !directory.isFetching ? recheck : undefined;
+  let retry;
+  if (online && (disconnected || blocked)) retry = reconnect;
+  else if (online && directory.error && !isFetching) retry = recheck;
   return {
     notice,
     readOnly,
@@ -421,13 +475,14 @@ function useArtifactAvailability(agentId: string, runId: string, online: boolean
     canSave,
     retry,
     recheck,
-    deleted: cleanup === "done" || directory.data?.directoryDeleted,
+    deleted,
   };
 }
 
 function useArtifactPreview(
   { agentId, runId, path }: ArtifactSelection,
   online: boolean,
+  editing: boolean,
   openRevision?: number,
 ) {
   const { t } = useWorkflowTranslation();
@@ -441,6 +496,7 @@ function useArtifactPreview(
   const key = ["workflow-artifact", agentId, runId, path];
   const preview = useQuery({
     queryKey: key,
+    enabled: !editing,
     queryFn: path === null || unavailable ? skipToken : () => read({ agentId, runId, path }),
     networkMode: "always",
     refetchOnMount: "always",
@@ -454,9 +510,9 @@ function useArtifactPreview(
   useEffect(() => {
     if (lastOpenRevision.current === openRevision) return;
     lastOpenRevision.current = openRevision;
-    if (!deleted) void recheck();
-    if (path !== null && !unavailable) refresh();
-  }, [openRevision, path, refresh, unavailable, recheck, deleted]);
+    if (!deleted && !unavailable) void recheck();
+    if (path !== null && !unavailable && !editing) refresh();
+  }, [openRevision, path, refresh, unavailable, recheck, deleted, editing]);
   const current =
     !unavailable && preview.isFetchedAfterMount && !preview.isFetching && preview.isSuccess
       ? preview.data
@@ -523,7 +579,7 @@ export function ArtifactViewer({
     [onDraftChange, selection],
   );
   const { key, preview, refresh, current, notice, canEdit, canPreview, canSave, retry } =
-    useArtifactPreview(selection, online, openRevision);
+    useArtifactPreview(selection, online, Boolean(draft), openRevision);
   const locked = Boolean(notice || discard);
   const {
     mutate: saveDraft,

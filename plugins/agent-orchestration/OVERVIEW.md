@@ -43,6 +43,8 @@ The first node creates a shared directory for the run. Add **Create Agent** and 
 
 Connect ordered nodes and add parallel branches, conditions based on artifacts, bounded loops, and **Wait for input** nodes. Use a separate Agent to arbitrate conflicting reviews and route the result with a condition. Code edits run in the original workspace. Write-capable nodes targeting the same workspace wait for each other across runs. Providers with enforced workspace read-only access can review while a writer runs.
 
+Before **Approve and run** or **Run from start**, select **Automatically diagnose and retry with AI** to allow one recovery attempt for that run. The coordinator diagnoses a failed Agent turn and guides the original Agent to finish the step. Completed steps, review decisions and shared files are kept. Pending reviews still need your response. If the diagnosis cannot guide a retry or the retry fails, review the error before trying again. Remembering approval leaves automatic retry off for future runs. Free-form Python has no safe step to resume.
+
 Add **End** once at the end of the main sequence. Files are kept by default. Enable **Delete shared files on success** (`cleanupSharedDirectory: true`) to permanently remove this run’s shared files, including review materials and outputs, after all branches succeed. The run record, responses, project files and Git worktrees stay available. Stopping or failing before completion keeps the files. If removal fails, retry it in **Shared directory**.
 
 ### Review a workflow step

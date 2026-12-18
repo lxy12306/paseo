@@ -66,6 +66,8 @@ export async function findAgentTurn(
   }
 }
 
+// A transport error or an unavailable turn is not evidence that the task failed.
+export class AgentTurnFailure extends Error {}
 export class TurnUnavailableError extends Error {}
 
 export function errorText(error: unknown) {

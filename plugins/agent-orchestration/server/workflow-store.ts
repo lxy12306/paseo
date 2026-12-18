@@ -23,6 +23,21 @@ import {
 } from "../shared/contracts.js";
 import { artifactPath } from "../shared/workflow-definition.js";
 
+interface ArtifactParent {
+  directory: string;
+  identity: string;
+  created: boolean;
+}
+
+interface ArtifactCommit {
+  owner: string;
+  run: Run;
+  output: string;
+  key: string;
+  assertCurrent(): void;
+  onCommit(): void;
+}
+
 type RemovalMode = "manual" | "resume" | { owner: string; confirmation: string };
 const uuid = z.uuid();
 const workflowRecord = z.object({
@@ -36,6 +51,80 @@ const directoryRecord = z.object({
   shared: identitySchema,
   edits: identitySchema.optional(),
 });
+const publication = z.object({
+  runId: uuid,
+  key: z.string(),
+  output: artifactPath,
+  result: identitySchema,
+  previous: identitySchema.nullable(),
+});
+
+// A recursive removal can fail halfway through. Move the whole transaction out
+// of the startup scan before a later publication can change the same path.
+function retirePublication(scratch: string) {
+  const retired = path.join(path.dirname(scratch), "retired-" + path.basename(scratch));
+  renameSync(scratch, retired);
+  return retired;
+}
+
+// Older approvals only staged the proposed snapshot. A later saved decision
+// for every staged input proves that none of them still needs to be published.
+async function hasSavedDecisions(scratch: string, owner: string, run: Run) {
+  const staged = workflowRecord.parse(
+    JSON.parse(await readFile(path.join(scratch, "run.json"), "utf8")),
+  );
+  if (staged.owner !== owner || staged.run.id !== run.id || staged.run.digest !== run.digest)
+    return false;
+  let found = false;
+  for (const input of staged.run.execution ?? []) {
+    const saved = run.execution?.find(
+      (step) => step.key === input.key && step.nodeId === input.nodeId,
+    );
+    if (input.extraOutputs?.some((output) => !saved?.extraOutputs?.includes(output))) return false;
+    if (input.answer === undefined || input.status !== "done") continue;
+    if (saved?.status !== "done" || saved.answer === undefined) return false;
+    found = true;
+  }
+  return found;
+}
+
+async function completedStagedTurn(
+  run: Run,
+  intent: z.infer<typeof publication>,
+  scratch: string,
+  owner: string,
+) {
+  const staged = workflowRecord.parse(
+    JSON.parse(await readFile(path.join(scratch, "run.json"), "utf8")),
+  );
+  const from = staged.run.execution?.find((step) => step.key === intent.key);
+  const to = run.execution?.find((step) => step.key === intent.key);
+  return (
+    staged.owner === owner &&
+    staged.run.id === run.id &&
+    staged.run.digest === run.digest &&
+    staged.run.status === "running" &&
+    from?.kind === "agent-turn" &&
+    from.status === "running" &&
+    !!from.extraOutputs?.includes(intent.output) &&
+    to?.status === "done" &&
+    from.nodeId === to.nodeId &&
+    from.agentId === to.agentId &&
+    from.attempt === to.attempt &&
+    !!from.messageId &&
+    from.messageId === to.messageId
+  );
+}
+
+export class PublicationFailure extends Error {
+  constructor(
+    readonly key: string,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
 const removalRecord = z.object({
   runId: uuid,
   targets: z
@@ -95,6 +184,14 @@ function artifactRevision(contents: Buffer | string) {
   return createHash("sha256").update(contents).digest("hex");
 }
 
+// Saved versions include timestamps. Backup links change ctime, and setting
+// mtime on macOS can change birthtime. Neither publishes a new output.
+function outputIdentity(version: string) {
+  const [file, , , revision] = version.split(":");
+  const [device, inode] = file.split(".");
+  return `${device}.${inode}:${revision}`;
+}
+
 function artifactText(contents: Buffer) {
   try {
     return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(contents);
@@ -111,6 +208,24 @@ function statIfPresent(file: string) {
   return lstat(file, { bigint: true }).catch((error: unknown) => {
     if (!missing(error)) throw error;
   });
+}
+
+function rollbackParents(parents: ArtifactParent[]) {
+  if (!parents.some((parent) => parent.created)) return;
+  try {
+    // Validate the whole chain before descending through a possibly replaced parent.
+    for (const { directory, identity } of parents) {
+      const current = lstatSync(directory, { bigint: true });
+      if (!current.isDirectory() || directoryIdentity(current) !== identity) return;
+    }
+    for (const { directory, created } of parents.toReversed()) {
+      if (created) rmdirSync(directory);
+    }
+  } catch (error) {
+    // Another writer may already have populated the directory.
+    if (!missing(error) && !exists(error) && (error as NodeJS.ErrnoException).code !== "ENOTEMPTY")
+      console.warn("Could not roll back workflow artifact directories", error);
+  }
 }
 
 async function directoryInfo(file: string) {
@@ -137,10 +252,16 @@ async function legacyEditDirectory(edits: string, create: boolean) {
   return edits;
 }
 
-async function atomic(file: string, contents: string, createOnly = false) {
+async function atomic(
+  file: string,
+  contents: string,
+  createOnly = false,
+  assertCurrent?: () => void,
+) {
   const scratch = file + "." + randomUUID();
   try {
     await writeFile(scratch, contents, { flag: "wx", mode: 0o600 });
+    assertCurrent?.();
     if (createOnly) {
       await link(scratch, file).catch((error: unknown) => {
         if ((error as NodeJS.ErrnoException).code === "EEXIST")
@@ -179,6 +300,7 @@ async function readOwner(file: string) {
 export class WorkflowStore {
   private static readonly writerChanges = new Map<string, Promise<unknown>>();
   private readonly writes = new Map<string, Promise<unknown>>();
+  private readonly failedPublications = new Map<string, PublicationFailure>();
 
   constructor(private readonly root: string) {}
 
@@ -347,9 +469,149 @@ export class WorkflowStore {
     return saved.targets.some((t) => names.includes(stagedName(runId, t.identity)));
   }
 
-  async save(owner: string, run: Run) {
+  publicationFailure(runId: string) {
+    return this.failedPublications.get(runId);
+  }
+
+  assertPublicationResolved(runId: string) {
+    const failure = this.publicationFailure(runId);
+    if (failure) throw failure;
+  }
+
+  // Only startup inspects staging directories. A missing result with a remaining
+  // snapshot puts the interruption between the two renames or in rollback.
+  async restorePublication(run: Run, owner: string) {
+    const runId = run.id;
+    const directory = this.directory(runId);
+    for (const entry of await readdir(directory, { withFileTypes: true })) {
+      if (
+        !entry.isDirectory() ||
+        !entry.name.startsWith("input-") ||
+        !uuid.safeParse(entry.name.slice(6)).success
+      )
+        continue;
+      const scratch = path.join(directory, entry.name);
+      let key = "";
+      let output = entry.name;
+      try {
+        if (
+          !(await statIfPresent(path.join(scratch, "run.json"))) ||
+          (await statIfPresent(path.join(scratch, "result")))
+        )
+          continue;
+        const metadata = await readOwner(path.join(scratch, "publication.json"));
+        const intent = metadata === undefined ? undefined : publication.parse(JSON.parse(metadata));
+        if (intent) {
+          if (intent.runId !== runId) throw new Error("Publication belongs to a different run.");
+          key = intent.key;
+          output = intent.output;
+        }
+        // Either the diagnostic or the terminal checkpoint may be the only
+        // surviving copy. Match the specific transaction, not just its path.
+        const failure =
+          run.status === "failed" && run.error?.includes(entry.name)
+            ? run.error
+            : await readOwner(path.join(scratch, "failure.txt"));
+        if (failure) throw new PublicationFailure(key, failure);
+        if (!intent) {
+          if (!(await hasSavedDecisions(scratch, owner, run)))
+            throw new Error("Missing publication record.");
+        } else await this.verifyRollback(run, intent, scratch, owner);
+        // A crash may have happened after rollback but before retirement.
+        // Do not let a later, legitimate write invalidate this observation.
+        retirePublication(scratch);
+      } catch (error) {
+        if (!(error instanceof PublicationFailure))
+          throw new Error(`Check ${output} in ${entry.name} before resuming. ${String(error)}`, {
+            cause: error,
+          });
+        this.failedPublications.set(runId, error);
+        return error;
+      }
+    }
+  }
+
+  private async verifyRollback(
+    run: Run,
+    intent: z.infer<typeof publication>,
+    scratch: string,
+    owner: string,
+  ) {
+    const { runId, key, output } = intent;
+    const current = await this.file(runId, output)
+      .then(statIfPresent)
+      .catch((error: unknown) => {
+        if (!missing(error)) throw error;
+      });
+    const identity = current ? directoryIdentity(current) : null;
+    const step = run.execution?.find((item) => item.key === key);
+    const superseded =
+      step?.extraOutputs?.includes(output) ||
+      (step?.status === "done" && step.answer !== undefined);
+    if (identity !== intent.result) {
+      if (identity === intent.previous || superseded) return;
+      if (run.status === "done") {
+        // A completed run may have been edited or removed before the first upgrade.
+        // An unexplained replacement alone cannot invalidate its saved outcome.
+        if (
+          await this.completedAfterRollback(run, intent, scratch, owner, current?.isFile() ?? false)
+        )
+          return;
+        throw new Error("File identity changed. Verify the later edit or cleanup.");
+      }
+    }
+    const reason =
+      identity === intent.result ? "Snapshot not committed." : "File identity changed.";
+    throw new PublicationFailure(
+      key,
+      `Unresolved publication of ${output}. Review ${path.basename(scratch)} manually. ${reason}`,
+    );
+  }
+
+  private async completedAfterRollback(
+    run: Run,
+    intent: z.infer<typeof publication>,
+    scratch: string,
+    owner: string,
+    hasFile: boolean,
+  ) {
+    const bound = await this.identities(run.id);
+    if (!bound) return false;
+    const { shared, edits, staging } = await this.sharedLocation(run.id);
+    const removal = await this.removal(run.id);
+    const directory = await directoryInfo(shared);
+    if (removal) {
+      const targets = removal.targets;
+      return (
+        !directory &&
+        !(await directoryInfo(edits)) &&
+        !(await this.stagedRemovals(staging, run.id)).length &&
+        targets.filter((t) => t.key === "shared").length === 1 &&
+        targets.every((t) => t.phase === "removed" && t.identity === bound[t.key]) &&
+        targets.length === (bound.edits ? 2 : 1)
+      );
+    }
+    // In the old format restoring the backup consumed "previous". Require a
+    // later completion of the same turn and the run's registered edit area.
+    if (
+      !hasFile ||
+      !directory ||
+      directoryIdentity(directory) !== bound.shared ||
+      (await statIfPresent(path.join(scratch, "previous")))
+    )
+      return false;
+    if (intent.previous) {
+      if (!bound.edits) return false;
+      const editDirectory = await directoryInfo(edits);
+      if (!editDirectory || directoryIdentity(editDirectory) !== bound.edits) return false;
+    }
+    return completedStagedTurn(run, intent, scratch, owner);
+  }
+
+  async save(owner: string, run: Run, assertCurrent?: () => void) {
     const directory = this.directory(run.id);
     await serialize(this.writes, directory, async () => {
+      if (run.status !== "failed") this.assertPublicationResolved(run.id);
       // Persist the business success before attempting even the first journal write.
       // A legacy record without an authorization or journal cannot start a removal.
       const step = run.status === "done" ? sharedCleanupStep(run) : undefined;
@@ -360,7 +622,7 @@ export class WorkflowStore {
       await mkdir(directory, { recursive: true, mode: 0o700 });
       await directoryInfo(path.dirname(directory));
       await directoryInfo(directory);
-      return atomic(path.join(directory, "run.json"), contents);
+      return atomic(path.join(directory, "run.json"), contents, false, assertCurrent);
     });
   }
 
@@ -440,7 +702,7 @@ export class WorkflowStore {
             files: preview.files,
             legacyRemoval: { path: root, confirmation: preview.confirmation },
           };
-      } else await this.recoverArtifactEdits(runId);
+      } else if (!this.failedPublications.has(runId)) await this.recoverArtifactEdits(runId);
       const paths = await readdir(root, { recursive: true, withFileTypes: true });
       const files = paths
         .filter((entry) => entry.isFile())
@@ -473,6 +735,7 @@ export class WorkflowStore {
   async deleteSharedDirectory(runId: string, mode: RemovalMode = "manual") {
     await serialize(this.writes, this.sharedDirectory(runId), async () => {
       const locations = await this.sharedLocation(runId);
+      this.assertPublicationResolved(runId);
       const { staging, journal } = locations;
       const record = await this.prepareRemoval(runId, mode);
       for (const target of record.targets) {
@@ -507,20 +770,49 @@ export class WorkflowStore {
     });
   }
 
-  private async file(runId: string, name: string, create: boolean) {
+  private async publish<Result>(
+    runId: string,
+    write: (parents: ArtifactParent[]) => Promise<Result>,
+  ) {
+    return serialize(this.writes, this.sharedDirectory(runId), async () => {
+      this.assertPublicationResolved(runId);
+      await this.assertWritable(runId);
+      await this.recoverArtifactEdits(runId);
+      const parents: ArtifactParent[] = [];
+      try {
+        return await write(parents);
+      } catch (error) {
+        rollbackParents(parents);
+        throw error;
+      }
+    });
+  }
+
+  private async file(runId: string, name: string, parents?: ArtifactParent[]) {
     const parts = artifactPath.parse(name).split("/");
     const basename = parts.pop()!;
     let { shared: directory } = await this.sharedLocation(runId);
-    if (!(await lstat(directory)).isDirectory())
-      throw new Error("Invalid workflow shared directory.");
+    const shared = await lstat(directory, { bigint: true });
+    if (!shared.isDirectory()) throw new Error("Invalid workflow shared directory.");
+    parents?.push({ directory, identity: directoryIdentity(shared), created: false });
     for (const part of parts) {
       directory = path.join(directory, part);
-      if (create)
-        await mkdir(directory, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
-          if (error.code !== "EEXIST") throw error;
-        });
-      if (!(await lstat(directory)).isDirectory())
+      let created = false;
+      if (parents) {
+        try {
+          mkdirSync(directory, { mode: 0o700 });
+          created = true;
+        } catch (error) {
+          if (!exists(error)) throw error;
+        }
+      }
+      // Record ownership in the same turn as the exclusive mkdir.
+      const info = created
+        ? lstatSync(directory, { bigint: true })
+        : await lstat(directory, { bigint: true });
+      if (!info.isDirectory())
         throw new ArtifactParentUnavailable("Artifact paths must use regular directories.");
+      parents?.push({ directory, identity: directoryIdentity(info), created });
     }
     return path.join(directory, basename);
   }
@@ -549,51 +841,99 @@ export class WorkflowStore {
 
   async read(runId: string, name: string) {
     return serialize(this.writes, this.sharedDirectory(runId), async () => {
+      this.assertPublicationResolved(runId);
       await this.recoverArtifactEdits(runId);
-      return (await this.readBytes(await this.file(runId, name, false))).toString("utf8");
+      return (await this.readBytes(await this.file(runId, name))).toString("utf8");
     });
+  }
+
+  // An atomic publication can replace a previous iteration's file with identical bytes.
+  async outputVersion(runId: string, name: string) {
+    return serialize(this.writes, this.sharedDirectory(runId), async () => {
+      this.assertPublicationResolved(runId);
+      await this.recoverArtifactEdits(runId);
+      try {
+        const file = await this.file(runId, name);
+        const stat = await lstat(file, { bigint: true });
+        const bytes = await this.readBytes(file);
+        return [directoryIdentity(stat), stat.mtimeNs, stat.ctimeNs, artifactRevision(bytes)].join(
+          ":",
+        );
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+        throw error;
+      }
+    });
+  }
+
+  async hasNewOutput(runId: string, name: string, baseline?: string) {
+    const version = await this.outputVersion(runId, name);
+    if (!version) return false;
+    if (typeof baseline !== "string") return true;
+    return outputIdentity(version) !== outputIdentity(baseline);
   }
 
   async readVersioned(runId: string, name: string) {
     return serialize(this.writes, this.sharedDirectory(runId), async () => {
+      this.assertPublicationResolved(runId);
       await this.recoverArtifactEdits(runId);
-      const bytes = await this.readBytes(await this.file(runId, name, false));
+      const bytes = await this.readBytes(await this.file(runId, name));
       return { contents: artifactText(bytes), revision: artifactRevision(bytes) };
     });
   }
 
   // A decision is visible to other plugin operations only after both the output
-  // and the completed step have been published. A crash before the run rename
-  // leaves the step waiting for a new decision, never an answer to replay.
-  async commitInput(input: {
-    owner: string;
-    run: Run;
-    output: string;
-    answer: string;
-    files: string[];
-    revisions?: Record<string, string>;
-    assertCurrent(): void;
-    onCommit(): void;
-  }) {
-    const { owner, run, output, answer, files, revisions, assertCurrent } = input;
+  // and the completed step have been published. Never replay a staged answer.
+  async commitInput(
+    input: ArtifactCommit & {
+      answer: string;
+      files: string[];
+      revisions?: Record<string, string>;
+    },
+  ) {
+    await this.commitArtifact(input, input.answer, input.files, input.revisions);
+  }
+
+  async commitArtifact(
+    input: ArtifactCommit,
+    contents: string,
+    files: string[] = [],
+    revisions?: Record<string, string>,
+  ) {
+    if (Buffer.byteLength(contents) > artifactLimit)
+      throw new Error("Choose an artifact under 1 MB.");
+    const { owner, run, output, assertCurrent } = input;
     const directory = this.directory(run.id);
-    return serialize(this.writes, this.sharedDirectory(run.id), async () => {
-      await this.assertWritable(run.id);
-      await this.recoverArtifactEdits(run.id);
-      const target = await this.file(run.id, output, true);
+    return this.publish(run.id, async (parents) => {
+      assertCurrent();
+      const target = await this.file(run.id, output, parents);
       const previous = await statIfPresent(target);
+      assertCurrent();
       if (previous && !previous.isFile())
         throw new Error("Choose a regular output file: " + output);
-      const scratch = path.join(directory, "input-" + randomUUID());
+      let scratch = path.join(directory, "input-" + randomUUID());
       await mkdir(scratch, { mode: 0o700 });
       const result = path.join(scratch, "result");
       const snapshot = path.join(scratch, "run.json");
       const backup = path.join(scratch, "previous");
-      let preserveBackup = false;
+      let unresolved = false;
+      let staged = false;
       try {
         if (previous) await link(target, backup);
-        await writeFile(result, answer, { flag: "wx", mode: 0o600 });
+        await writeFile(result, contents, { flag: "wx", mode: 0o600 });
+        const intent = {
+          runId: run.id,
+          key: input.key,
+          output,
+          result: directoryIdentity(await lstat(result, { bigint: true })),
+          previous: previous ? directoryIdentity(previous) : null,
+        };
+        await writeFile(path.join(scratch, "publication.json"), JSON.stringify(intent), {
+          flag: "wx",
+          mode: 0o600,
+        });
         await serialize(this.writes, directory, async () => {
+          staged = true;
           await writeFile(snapshot, serializeRecord(owner, run), { flag: "wx", mode: 0o600 });
           const checkFiles = await this.checkReviewFiles(run.id, files, revisions);
           const current = await statIfPresent(target);
@@ -603,22 +943,49 @@ export class WorkflowStore {
           assertCurrent();
           // Keep the two renames and any rollback in one event-loop turn.
           renameSync(result, target);
+          staged = false;
           try {
             renameSync(snapshot, path.join(directory, "run.json"));
           } catch (error) {
-            preserveBackup = Boolean(previous);
-            if (previous) renameSync(backup, target);
-            else unlinkSync(target);
-            preserveBackup = false;
+            let operation = "Rollback";
+            try {
+              if (previous) renameSync(backup, target);
+              else unlinkSync(target);
+              operation = "Recording rollback";
+              scratch = retirePublication(scratch);
+            } catch (rollback) {
+              unresolved = true;
+              const failure = new PublicationFailure(
+                input.key,
+                `Unresolved publication of ${output}. Commit failed: ${String(error)}. ${operation} failed: ${String(rollback)}. Review ${path.basename(scratch)} manually.`,
+              );
+              // Block queued work before releasing either lock, even if the disk
+              // also rejects the diagnostic. The staged intent survives that case.
+              this.failedPublications.set(run.id, failure);
+              await writeFile(path.join(scratch, "failure.txt"), failure.message, {
+                flag: "wx",
+                mode: 0o600,
+              }).catch((cause: unknown) =>
+                console.error("Could not record publication failure", cause),
+              );
+              throw failure;
+            }
             throw error;
           }
           input.onCommit();
         });
+        return { revision: artifactRevision(contents) };
       } finally {
-        if (!preserveBackup)
-          await rm(scratch, { recursive: true, force: true }).catch((error: unknown) => {
+        if (!unresolved) {
+          try {
+            // Before the first rename, keep result and run.json together even
+            // when cancellation or a file revision check interrupts staging.
+            if (staged) scratch = retirePublication(scratch);
+            await rm(scratch, { recursive: true, force: true });
+          } catch (error) {
             console.error("Could not remove workflow input staging files", error);
-          });
+          }
+        }
       }
     });
   }
@@ -630,7 +997,7 @@ export class WorkflowStore {
   ) {
     const checks: Array<() => void> = [];
     for (const name of new Set(names)) {
-      const file = await this.file(runId, name, false);
+      const file = await this.file(runId, name);
       const changed = () =>
         new Error(name + " changed. Refresh the review files before approving.");
       const before = await lstat(file, { bigint: true });
@@ -661,16 +1028,23 @@ export class WorkflowStore {
     }
   }
 
-  async write(runId: string, name: string, contents: string, expectedRevision?: string | null) {
+  async write(
+    runId: string,
+    name: string,
+    contents: string,
+    expectedRevision?: string | null,
+    assertCurrent?: () => void,
+  ) {
     if (Buffer.byteLength(contents) > artifactLimit)
       throw new Error("Choose an artifact under 1 MB.");
-    return serialize(this.writes, this.sharedDirectory(runId), async () => {
-      await this.assertWritable(runId);
-      await this.recoverArtifactEdits(runId);
+    return this.publish(runId, async (parents) => {
+      assertCurrent?.();
       if (typeof expectedRevision === "string") {
         await this.replaceArtifact(runId, name, contents, expectedRevision);
       } else {
-        await atomic(await this.file(runId, name, true), contents, expectedRevision === null);
+        const target = await this.file(runId, name, parents);
+        assertCurrent?.();
+        await atomic(target, contents, expectedRevision === null, assertCurrent);
       }
       return { revision: artifactRevision(contents) };
     });
@@ -771,7 +1145,7 @@ export class WorkflowStore {
   }
 
   private async replaceArtifact(runId: string, name: string, contents: string, revision: string) {
-    const file = await this.file(runId, name, false).catch((error: unknown) => {
+    const file = await this.file(runId, name).catch((error: unknown) => {
       if (!missing(error)) throw error;
       throw new Error(staleArtifact);
     });
@@ -829,7 +1203,7 @@ export class WorkflowStore {
       const { name, revision } = artifactEdit.parse(
         JSON.parse(await readFile(path.join(edit, "target.json"), "utf8")),
       );
-      const file = await this.file(runId, name, false).catch((error: unknown) => {
+      const file = await this.file(runId, name).catch((error: unknown) => {
         if (
           !missing(error) &&
           !(error instanceof ArtifactParentUnavailable) &&
@@ -846,7 +1220,7 @@ export class WorkflowStore {
             artifactRevision(await this.readBytes(previous)) !== revision))
       ) {
         recovered = `recovered-${path.basename(edit)}.txt`;
-        const target = await this.file(runId, recovered, false);
+        const target = await this.file(runId, recovered);
         await link(previous, target).catch(async (error: unknown) => {
           if (!exists(error)) throw error;
           const existing = await statIfPresent(target);

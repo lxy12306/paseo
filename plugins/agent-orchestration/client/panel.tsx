@@ -1,3 +1,4 @@
+import { useRunSubscription } from "./use-run-subscription.js";
 import { useWorkflowTranslation, type WorkflowTranslate } from "./workflow-messages.js";
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
@@ -16,7 +17,9 @@ import {
   canRerunWorkflow,
   cleanupNode,
   diagnoseWorkflow,
+  failedAgentSteps,
   findFailedAgentStep,
+  reservedRetryId,
   retryWorkflowWithAi,
   launch,
   observeRun,
@@ -98,7 +101,8 @@ export function WorkflowLibraryPanel({
   const showRun = useCallback(() => openRun(workspaceId, agentId), [agentId, openRun, workspaceId]);
   const active =
     run &&
-    (["planning", "approval", "running"].includes(run.status) ||
+    (run.publicationIssue === "unverified" ||
+      ["planning", "approval", "running"].includes(run.status) ||
       run.recovery?.status === "diagnosing");
   return (
     <ScrollView
@@ -126,6 +130,13 @@ export function WorkflowLibraryPanel({
         onOpened={showRun}
       />
     </ScrollView>
+  );
+}
+
+function canStartWorkflow(run: Run | null) {
+  return (
+    !run ||
+    (run.publicationIssue !== "unverified" && ["done", "failed", "canceled"].includes(run.status))
   );
 }
 
@@ -164,9 +175,8 @@ function RunPanel({
       Boolean(artifactState.draft) || (modifiedWorkflowId !== null && modifiedWorkflowId === runId),
     );
   }, [artifactState.draft, modifiedWorkflowId, runId, setModified]);
-  const subscription = useSubscription(observeRun, { agentId }, (event) => setRun(event.run));
+  const { subscription, live, canReconnect, reconnect } = useRunSubscription(agentId, setRun);
   const styles = useMemo(() => createStyles(colors, layout.compact), [colors, layout.compact]);
-  const live = subscription.status === "live";
   const create = useRpc(launch);
   const [error, setError] = useState("");
   const [creating, setCreating] = useState(false);
@@ -250,7 +260,7 @@ function RunPanel({
       {artifactState.draft && (
         <Action styles={styles} label={t("resumeDraft")} onPress={resumeDraft} />
       )}
-      {live && (!run || ["done", "failed", "canceled"].includes(run.status)) && (
+      {live && canStartWorkflow(run) && (
         <View style={styles.row}>
           <Action
             label={t("newWorkflow")}
@@ -267,6 +277,7 @@ function RunPanel({
           />
         </View>
       )}
+      {canReconnect(run) && <Action styles={styles} label={t("reconnect")} onPress={reconnect} />}
       <PendingReviews run={run} openReview={openReview} styles={styles} />
       {run ? (
         <RunDetails
@@ -324,6 +335,12 @@ function CleanupWarning({ run, styles }: Pick<RunDetailsProps, "run" | "styles">
   );
 }
 
+function runAvailability(run: Run, unavailable: boolean) {
+  const retryId = run.publicationIssue === "unverified" ? reservedRetryId(run) : undefined;
+  const disabled = unavailable || run.publicationIssue === "unverified";
+  return { retryId, disabled, stopDisabled: retryId ? unavailable : disabled };
+}
+
 function RunDetails({
   agentId,
   run,
@@ -338,7 +355,6 @@ function RunDetails({
   const { t } = useWorkflowTranslation();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const approveRun = useRpc(approve);
   const stopRun = useRpc(cancel);
   const revise = useRpc(reviseWorkflow);
   const requestEdit = useRpc(requestWorkflowEdit);
@@ -348,7 +364,7 @@ function RunDetails({
   const [remember, setRemember] = useState<"conversation" | "workspace">();
   const plannerId = run.plannerId;
   const stopLabel = getStopLabel(run, t);
-  const disabled = busy || opening || !live;
+  const { disabled, stopDisabled, retryId } = runAvailability(run, busy || opening || !live);
   const hasDraftChanges = run.status === "approval" && dirty;
 
   useEffect(() => {
@@ -372,13 +388,9 @@ function RunDetails({
   const chooseApproval = useCallback((value?: string) => {
     setRemember(value === "workspace" || value === "conversation" ? value : undefined);
   }, []);
-  const onApprove = useCallback(
-    () => void act(() => approveRun({ agentId, runId: run.id, digest: run.digest, remember })),
-    [act, approveRun, agentId, run.id, run.digest, remember],
-  );
   const onStop = useCallback(
-    () => void act(() => stopRun({ agentId, runId: run.id })),
-    [act, stopRun, agentId, run.id],
+    () => void act(() => stopRun({ agentId, runId: run.id, ...(retryId ? { retryId } : {}) })),
+    [act, stopRun, agentId, run.id, retryId],
   );
   const requestStop = useCallback(() => {
     if (hasDraftChanges) setConfirmingStop(true);
@@ -422,26 +434,30 @@ function RunDetails({
           styles={styles}
           act={act}
           disabled={disabled}
-          busy={busy}
         />
         <CleanupWarning run={run} styles={styles} />
-        <View style={styles.row}>
-          {run.status === "approval" && (
+        <RunControls
+          key={run.status}
+          agentId={agentId}
+          run={run}
+          styles={styles}
+          act={act}
+          busy={busy}
+          disabled={disabled || hasDraftChanges}
+          remember={remember}
+        >
+          {stopLabel && (
             <Action
               styles={styles}
-              label={t("approve")}
-              primary
-              disabled={disabled || hasDraftChanges}
-              onPress={onApprove}
+              label={stopLabel}
+              disabled={stopDisabled}
+              onPress={requestStop}
             />
-          )}
-          {stopLabel && (
-            <Action styles={styles} label={stopLabel} disabled={disabled} onPress={requestStop} />
           )}
           {plannerId && navigation && (
             <Action styles={styles} label={t("planner")} onPress={openAgent} value={plannerId} />
           )}
-        </View>
+        </RunControls>
         {confirmingStop && hasDraftChanges && (
           <View style={styles.group}>
             <Text accessibilityRole="alert" style={styles.danger}>
@@ -500,22 +516,99 @@ function RunDetails({
   );
 }
 
-function WorkflowRunActions({
+interface RunActionProps extends Pick<RunDetailsProps, "agentId" | "run" | "styles"> {
+  act: (action: () => Promise<unknown>) => Promise<void>;
+  disabled: boolean;
+}
+
+function RunControls({
   agentId,
   run,
   styles,
   act,
   disabled,
   busy,
-}: Pick<RunDetailsProps, "agentId" | "run" | "styles"> & {
-  act: (action: () => Promise<unknown>) => Promise<void>;
-  disabled: boolean;
+  remember,
+  children,
+}: RunActionProps & {
+  children: ReactNode;
   busy: boolean;
+  remember?: "conversation" | "workspace";
 }) {
+  const { t } = useWorkflowTranslation();
+  const approveRun = useRpc(approve);
+  const rerun = useRpc(rerunWorkflow);
+  const [checked, setChecked] = useState(false);
+  const toggle = useCallback(() => setChecked((value) => !value), []);
+  const approval = run.status === "approval";
+  const start = useCallback(() => {
+    const ref = { agentId, runId: run.id, autoRetry: run.definition && checked };
+    void act(() => (approval ? approveRun({ ...ref, digest: run.digest, remember }) : rerun(ref)));
+  }, [
+    act,
+    agentId,
+    run.id,
+    run.definition,
+    checked,
+    approval,
+    approveRun,
+    run.digest,
+    remember,
+    rerun,
+  ]);
+  const label = approval ? t("approve") : t("rerun");
+  if (!approval && !canRerunWorkflow(run)) return <View style={styles.row}>{children}</View>;
+  return (
+    <>
+      {run.definition && (
+        <>
+          <Pressable
+            accessibilityRole="checkbox"
+            accessibilityLabel={t("autoRetry")}
+            aria-checked={checked}
+            disabled={disabled}
+            style={styles.button}
+            onPress={toggle}
+          >
+            <Text style={styles.text}>
+              {checked ? "☑ " : "☐ "}
+              {t("autoRetry")}
+            </Text>
+          </Pressable>
+          <Text style={styles.muted}>{t("autoRetryHint")}</Text>
+        </>
+      )}
+      {run.mode === "workflow" && run.script && !run.definition && (
+        <Text style={styles.muted}>{t("pythonRetryHint")}</Text>
+      )}
+      <View style={styles.row}>
+        <Action
+          styles={styles}
+          label={busy && !approval ? t("starting") : label}
+          primary
+          disabled={disabled}
+          onPress={start}
+        />
+        {children}
+      </View>
+    </>
+  );
+}
+
+function autoRetryStatus(run: Run, t: WorkflowTranslate) {
+  if (run.publicationIssue === "unresolved") return t("unresolvedPublication");
+  if (run.publicationIssue === "unverified") return t("unverifiedPublication");
+  if (run.status === "failed" && failedAgentSteps(run).length > 1)
+    return t("reviewMultipleFailures");
+  if (run.autoRetry !== "enabled" || run.recovery) return;
+  if (run.status === "running") return t("autoRetryEnabled");
+  if (run.status === "failed") return t("autoRetrySkipped");
+}
+
+function WorkflowRunActions({ agentId, run, styles, act, disabled }: RunActionProps) {
   const { t } = useWorkflowTranslation();
   const diagnose = useRpc(diagnoseWorkflow);
   const reopen = useRpc(openWorkflow);
-  const rerun = useRpc(rerunWorkflow);
   const recovery = run.recovery;
   const recovering = recovery?.status === "diagnosing" || recovery?.status === "retrying";
   const [diagnosisRequested, setDiagnosisRequested] = useState(false);
@@ -531,25 +624,12 @@ function WorkflowRunActions({
     () => void act(() => reopen({ agentId, source: { kind: "history", runId: run.id } })),
     [act, agentId, reopen, run.id],
   );
-  const onRerun = useCallback(
-    () => void act(() => rerun({ agentId, runId: run.id })),
-    [act, agentId, rerun, run.id],
-  );
   const canResume = run.definition && findFailedAgentStep(run);
   const failed = run.mode === "workflow" && run.status === "failed";
+  const retryStatus = autoRetryStatus(run, t);
   return (
     <>
-      {canRerunWorkflow(run) && (
-        <View style={styles.row}>
-          <Action
-            styles={styles}
-            label={busy ? t("starting") : t("rerun")}
-            primary
-            disabled={disabled}
-            onPress={onRerun}
-          />
-        </View>
-      )}
+      {retryStatus && <Text style={styles.muted}>{retryStatus}</Text>}
       {failed && (
         <View style={styles.row}>
           {canResume && (
@@ -638,6 +718,7 @@ function RecoveryDetails({ run, styles }: Pick<RunDetailsProps, "run" | "styles"
         {t(`recovery.${recovery.status}`)}
         {step ? " · " + step.label : ""}
       </Text>
+      {run.autoRetry === "used" && <Text style={styles.muted}>{t("autoRetryUsed")}</Text>}
       {recovery.cause && (
         <Disclosure
           styles={styles}
@@ -825,7 +906,7 @@ function PendingReviews({
             step.answer === undefined,
         ) ?? [])
       : [];
-  if (!pending.length) return null;
+  if (!pending.length || run?.publicationIssue) return null;
   return (
     <View style={styles.card} testID="workflow-pending-reviews">
       <Text style={styles.section}>

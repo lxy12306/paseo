@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { readFileSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import {
   link,
   lstat,
@@ -11,11 +11,15 @@ import {
   rename,
   rm,
   symlink,
+  utimes,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { setTimeout as delay } from "node:timers/promises";
 import path from "node:path";
 import type { PaseoAgent, PaseoAgentHandle, PaseoApi } from "@getpaseo/client";
+import type { AgentToolDefinition } from "@getpaseo/plugin/server";
+import contribute from "../index.server.js";
 import { afterEach, expect, test, vi } from "vitest";
 import { observeRun, result, type Run } from "../shared/contracts.js";
 import { approvalNumber, legacyDecision, convertInput, parseDecision } from "../shared/approval.js";
@@ -36,6 +40,7 @@ import { workerConfig } from "./worker-config.js";
 
 vi.mock("node:fs/promises", { spy: true });
 vi.mock("node:fs", { spy: true });
+vi.mock("node:timers/promises", { spy: true });
 
 const roots: string[] = [];
 
@@ -341,6 +346,81 @@ test("creating and editing an artifact never silently replaces a different versi
   await expect(store.write(id, "removed.md", "stale draft", revision)).rejects.toThrow("changed");
   expect(await store.list(id)).toEqual(["note.md"]);
 });
+
+test.each(["parent", "staging"])(
+  "an interrupted publication frees directories created before a mkdir failure (%s)",
+  async (phase) => {
+    const store = new WorkflowStore(await directory());
+    const run = agentRun(randomUUID(), "read-only");
+    const shared = await store.createSharedDirectory(run.id);
+    const fs = await vi.importActual<typeof import("node:fs")>("node:fs");
+    const failure = new Error("mkdir interrupted");
+    const create =
+      phase === "staging"
+        ? vi.mocked(mkdir).mockRejectedValueOnce(failure)
+        : vi.mocked(mkdirSync).mockImplementation((dir, options) => {
+            if (path.basename(String(dir)) === "nested") throw failure;
+            return fs.mkdirSync(dir, options);
+          });
+    const onCommit = vi.fn();
+    try {
+      await expect(
+        store.commitArtifact(
+          {
+            owner: randomUUID(),
+            run,
+            output: "routing/nested/draft",
+            key: "work",
+            assertCurrent: vi.fn(),
+            onCommit,
+          },
+          "draft",
+        ),
+      ).rejects.toBe(failure);
+    } finally {
+      create.mockRestore();
+    }
+    expect(onCommit).not.toHaveBeenCalled();
+    expect(await readdir(shared)).toEqual([]);
+  },
+);
+
+test.each(["empty", "replaced", "nonempty"])(
+  "a failed ordinary write only rolls back its own empty parents (%s)",
+  async (state) => {
+    const store = new WorkflowStore(await directory());
+    const id = randomUUID();
+    const shared = await store.createSharedDirectory(id);
+    const existing = path.join(shared, "existing");
+    await mkdir(existing);
+    const original = await lstat(existing);
+    const branch = path.join(existing, "branch");
+    const nested = path.join(branch, "nested");
+    const write = vi.mocked(writeFile).mockImplementationOnce(async () => {
+      if (state === "replaced") {
+        await rename(nested, path.join(shared, "moved"));
+        await mkdir(nested);
+      }
+      if (state === "nonempty") writeFileSync(path.join(nested, "other"), "keep");
+      throw new Error("staging interrupted");
+    });
+    try {
+      await expect(store.write(id, "existing/branch/nested/draft", "draft")).rejects.toThrow(
+        "staging interrupted",
+      );
+    } finally {
+      write.mockRestore();
+    }
+    expect((await lstat(existing)).ino).toBe(original.ino);
+    if (state === "empty") await expect(lstat(branch)).rejects.toMatchObject({ code: "ENOENT" });
+    if (state === "replaced") {
+      expect(await readdir(nested)).toEqual([]);
+      expect(await readdir(path.join(shared, "moved"))).toEqual([]);
+    }
+    if (state === "nonempty")
+      expect(await readFile(path.join(nested, "other"), "utf8")).toBe("keep");
+  },
+);
 
 test("an out-of-band update made while preparing an edit is restored on conflict", async () => {
   const store = new WorkflowStore(await directory());
@@ -813,6 +893,99 @@ async function pendingCleanup() {
   return { root, store, parent, paseo, run, id, shared, checkIsolation };
 }
 
+test.each(["once", "persistent"])(
+  "an unreadable run directory pauses only its own recovery (%s)",
+  async (mode) => {
+    const { root, store, parent, run, id, shared, checkIsolation } = await pendingCleanup();
+    await store.save(parent.id, run);
+    const other = { ...parent, id: randomUUID() };
+    const healthy = {
+      ...run,
+      id: randomUUID(),
+      definition: { version: 1 as const, nodes: [end] },
+      execution: [],
+      sharedDirectory: undefined,
+      script: workflowSource({ version: 1, nodes: [end] }),
+    };
+    await store.save(other.id, healthy);
+    const paseo = {
+      agents: {
+        ref: (key: string) => ({
+          refresh: async () => ({ agent: key === parent.id ? parent : other }),
+        }),
+      },
+    } as unknown as PaseoApi;
+    const original = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    let blocked = true;
+    let scans = 0;
+    const scan = vi.mocked(readdir).mockImplementation(async (dir, options) => {
+      if (String(dir) === path.join(root, "runs", id)) {
+        scans++;
+        if (blocked) {
+          blocked = mode === "persistent";
+          throw Object.assign(new Error("directory scan rejected"), { code: "EIO" });
+        }
+      }
+      return original.readdir(dir, options);
+    });
+    const removal = vi.spyOn(WorkflowStore.prototype, "deleteSharedDirectory");
+    const runner = new Orchestration(root);
+    const later = new Orchestration(root);
+    const ctrl = new AbortController();
+    const events: Array<string | null> = [];
+    const affected: Array<string | null> = [];
+    try {
+      const initial = runner.restore(paseo);
+      runner.observe(other.id, (r) => events.push(r?.id ?? null), ctrl.signal);
+      runner.observe(parent.id, (r) => affected.push(r?.id ?? null), ctrl.signal);
+      await Promise.all([initial, runner.restore(paseo)]);
+      expect(scans).toBe(1);
+      expect(events).toEqual([healthy.id]);
+      expect(affected).toEqual([id]);
+      expect(runner.inspect(parent.id)?.error).toContain("directory scan rejected");
+      expect(runner.inspect(parent.id)?.publicationIssue).toBe("unverified");
+      expect(runner.inspect(other.id)?.status).toBe("done");
+      expect((await store.load(id))?.run.execution?.at(-1)?.status).toBe("running");
+      expect(await readFile(path.join(shared, "notes"), "utf8")).toBe("edited");
+      await expect(runner.readVersionedArtifact(parent.id, "notes", id)).rejects.toThrow(
+        "directory scan rejected",
+      );
+      await expect(runner.deleteSharedDirectory(parent.id, id)).rejects.toThrow(
+        "directory scan rejected",
+      );
+      expect(removal).not.toHaveBeenCalled();
+      if (mode === "persistent") {
+        await runner.launch(
+          other.id,
+          { mode: "workflow", request: "New", script: healthy.script, forceReview: true },
+          paseo,
+          true,
+        );
+        expect(runner.inspect(other.id)?.status).toBe("approval");
+        expect(runner.inspect(parent.id)?.error).toContain("directory scan rejected");
+        expect(removal).not.toHaveBeenCalled();
+      }
+      blocked = false;
+      await Promise.all([runner.restore(paseo), runner.restore(paseo)]);
+      expect(runner.inspect(parent.id)?.status).toBe("done");
+      expect(runner.inspect(parent.id)?.error).toBeUndefined();
+      expect(affected).not.toContain(null);
+      expect(events).not.toContain(null);
+      expect((await store.load(id))?.run.execution?.at(-1)?.status).toBe("done");
+      await runner.dispose();
+      await later.restore(paseo);
+      expect(removal).toHaveBeenCalledTimes(1);
+      await checkIsolation();
+    } finally {
+      ctrl.abort();
+      scan.mockRestore();
+      removal.mockRestore();
+      await runner.dispose();
+      await later.dispose();
+    }
+  },
+);
+
 test.each([false, true])(
   "receipt-only recovery never deletes a replacement after retry=%s",
   async (retry) => {
@@ -1117,7 +1290,7 @@ test("manual cleanup queues behind a save and ignores later replacements even wi
   const runner = new Orchestration(root);
   try {
     await runner.restore(paseo);
-    const writing = runner.writeArtifact(parent.id, "inflight", "saved", id);
+    const writing = runner.writeArtifact(parent.id, "inflight", "saved", { runId: id });
     await entered.promise;
     const removing = runner.deleteSharedDirectory(parent.id, id);
     expect(await readFile(path.join(shared, "notes"), "utf8")).toBe("edited");
@@ -1548,9 +1721,9 @@ test("a staged edit blocks versioned replacement without poisoning reads", async
       runner.writeVersionedArtifact(parent.id, "new.md", "late", id, null),
     ).rejects.toThrow(/cleanup/);
     await expect(store.write(id, "direct.md", "late")).rejects.toThrow(/cleanup/);
-    await expect(runner.writeArtifact(parent.id, "notes", "overwritten", id)).rejects.toThrow(
-      /cleanup/,
-    );
+    await expect(
+      runner.writeArtifact(parent.id, "notes", "overwritten", { runId: id }),
+    ).rejects.toThrow(/cleanup/);
     await expect(
       runner.writeVersionedArtifact(parent.id, "notes", "late", id, revision),
     ).rejects.toThrow();
@@ -2519,6 +2692,289 @@ test("a failed parallel commit preserves the old output and never leaks its answ
   }
 });
 
+test.each(["new", "replace", "retirement failed"])(
+  "a rolled back approval cannot invalidate a later decision after restart (%s)",
+  async (mode) => {
+    const { runner, inspect, submit, store, run, root, parent, paseo } =
+      await reviewFixture(parallelReviews());
+    const next = new Orchestration(root);
+    const fs = await vi.importActual<typeof import("node:fs")>("node:fs");
+    const io = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    try {
+      await expect
+        .poll(() => inspect().execution?.filter((e) => e.status === "waiting"))
+        .toHaveLength(2);
+      if (mode !== "new") await store.write(run.id, "answer.json", "old");
+      const dir = path.join(root, "runs", run.id);
+      let stage = "";
+      const move = vi.mocked(renameSync).mockImplementation((from, to) => {
+        if (path.dirname(path.dirname(String(from))) === dir && to === path.join(dir, "run.json")) {
+          stage = path.dirname(String(from));
+          throw new Error("snapshot rejected");
+        }
+        if (stage && from === stage) {
+          if (mode === "retirement failed") throw new Error("retirement denied");
+          stage = String(to);
+        }
+        fs.renameSync(from, to);
+      });
+      const removed: string[] = [];
+      const remove = vi.mocked(rm).mockImplementation(async (file, options) => {
+        if (file === stage) {
+          removed.push(stage);
+          if (removed.length === 2) await io.rm(path.join(stage, "publication.json"));
+          throw new Error("staging busy");
+        }
+        await io.rm(file, options);
+      });
+      try {
+        await expect(submit("ask")).rejects.toThrow("snapshot rejected");
+        if (mode !== "retirement failed")
+          await expect(submit("ask")).rejects.toThrow("snapshot rejected");
+      } finally {
+        move.mockRestore();
+        remove.mockRestore();
+      }
+      if (mode === "retirement failed") {
+        await expect.poll(() => inspect().status).toBe("failed");
+        expect(inspect().error).toContain("retirement denied");
+        expect(await store.read(run.id, "answer.json")).toBe("old");
+        expect(removed).toEqual([]);
+        await runner.dispose();
+        await next.restore(paseo);
+        expect(next.inspect(parent.id)?.error).toContain("retirement denied");
+        await expect(next.answer(parent.id, run.id, "other", approved)).rejects.toThrow();
+        return;
+      }
+      expect(new Set(removed).size).toBe(2);
+      expect(inspect().execution?.find((e) => e.key === "ask")?.answer).toBeUndefined();
+      await submit("ask");
+      await runner.dispose();
+      await next.restore(paseo);
+      expect(next.inspect(parent.id)?.status).toBe("running");
+      expect(next.inspect(parent.id)?.execution?.find((e) => e.key === "ask")).toMatchObject({
+        status: "done",
+        answer: approved,
+      });
+      await next.answer(parent.id, run.id, "other", approved);
+      await expect.poll(() => next.inspect(parent.id)?.status).toBe("done");
+      expect(await store.read(run.id, "answer.json")).toBe(approved);
+      expect(await store.read(run.id, "second.json")).toBe(approved);
+    } finally {
+      await runner.dispose();
+      await next.dispose();
+    }
+  },
+);
+
+test.each([
+  "delete",
+  "edit twice",
+  "changed",
+  "wrong target",
+  "partial",
+  "still published",
+  "explicit failure",
+])("a completed retry with legacy staging preserves verified later work (%s)", async (mode) => {
+  const { root, store, parent, runner, handle, paseo, inspect } = await retryFixture();
+  const run = agentRun(handle.id, "read-only");
+  const name = "routing.json";
+  const shared = await store.createSharedDirectory(run.id);
+  run.sharedDirectory = shared;
+  const { revision } = await store.write(run.id, name, "prior");
+  const target = path.join(shared, name);
+  const stat = await lstat(target, { bigint: true });
+  const original = [stat.dev, stat.ino, stat.birthtimeNs].join(".");
+  const dir = path.join(root, "runs", run.id);
+  const stage = path.join(dir, "input-" + randomUUID());
+  await mkdir(stage);
+  const work = run.execution![2]!;
+  Object.assign(work, { attempt: 2, messageId: randomUUID(), extraOutputs: [name] });
+  await writeFile(path.join(stage, "run.json"), JSON.stringify({ owner: parent.id, run }));
+  await writeFile(
+    path.join(stage, "publication.json"),
+    JSON.stringify({
+      runId: run.id,
+      key: work.key,
+      output: name,
+      result: mode === "still published" ? original : "1.2.3",
+      previous: mode === "still published" ? null : original,
+    }),
+  );
+  delete work.extraOutputs;
+  work.status = "done";
+  run.status = "done";
+  await store.save(parent.id, run);
+  if (mode === "edit twice") {
+    const updated = await store.write(run.id, name, "edited", revision);
+    await expect(store.write(run.id, name, "stale", revision)).rejects.toThrow();
+    await store.write(run.id, name, "latest", updated.revision);
+  } else if (mode === "changed") {
+    await store.write(run.id, name, "unknown");
+  } else if (mode === "explicit failure") {
+    await writeFile(path.join(stage, "failure.txt"), "Rollback failed");
+  } else if (mode !== "still published") {
+    await store.deleteSharedDirectory(run.id);
+    if (mode !== "delete") {
+      const journal = path.join(dir, "shared-cleanup.json");
+      const record = JSON.parse(await readFile(journal, "utf8"));
+      if (mode === "partial") record.targets[0].phase = "staged";
+      else record.targets[0].identity = "1.2.3";
+      await writeFile(journal, JSON.stringify(record));
+    }
+  }
+  try {
+    await runner.restore(paseo);
+    if (mode === "still published" || mode === "explicit failure") {
+      expect(inspect().publicationIssue).toBe("unresolved");
+      expect(await runner.artifacts(parent.id, run.id)).toMatchObject({
+        publicationIssue: "unresolved",
+        files: [name],
+      });
+      await expect(runner.readVersionedArtifact(parent.id, name, run.id)).rejects.toThrow();
+      await expect(
+        runner.writeVersionedArtifact(parent.id, name, "late", run.id, revision),
+      ).rejects.toThrow();
+    } else {
+      expect((await store.load(run.id))?.run.status).toBe("done");
+      expect(inspect().status).toBe("done");
+      if (mode === "edit twice" || mode === "delete") {
+        expect(inspect().publicationIssue).toBeUndefined();
+        if (mode === "edit twice") expect(await store.read(run.id, name)).toBe("latest");
+        else expect(await store.list(run.id)).toBeUndefined();
+      } else {
+        expect(inspect().publicationIssue).toBe("unverified");
+        await expect(runner.deleteSharedDirectory(parent.id, run.id)).rejects.toThrow();
+      }
+    }
+    expect(handle.startTurn).not.toHaveBeenCalled();
+  } finally {
+    await runner.dispose();
+  }
+});
+
+test.each(["edit", "republish"] as const)(
+  "a completed retry with legacy staging and no prior file preserves later %s",
+  async (mode) => {
+    const { root, store, parent, runner, handle, paseo, inspect } = await retryFixture();
+    const run = agentRun(handle.id, "read-only");
+    const name = "routing.json";
+    const shared = await store.createSharedDirectory(run.id);
+    run.sharedDirectory = shared;
+    const dir = path.join(root, "runs", run.id);
+    const stage = path.join(dir, "input-" + randomUUID());
+    await mkdir(stage);
+    const work = run.execution![2]!;
+    Object.assign(work, { attempt: 2, messageId: randomUUID(), extraOutputs: [name] });
+    await writeFile(path.join(stage, "run.json"), JSON.stringify({ owner: parent.id, run }));
+    await writeFile(
+      path.join(stage, "publication.json"),
+      JSON.stringify({
+        runId: run.id,
+        key: work.key,
+        output: name,
+        result: "1.2.3",
+        previous: null,
+      }),
+    );
+    delete work.extraOutputs;
+    work.status = "done";
+    run.status = "done";
+    await store.save(parent.id, run);
+    await store.write(run.id, name, "created");
+    if (mode === "edit") {
+      const { revision } = await store.readVersioned(run.id, name);
+      await store.write(run.id, name, "edited", revision);
+      expect(await store.read(run.id, name)).toBe("edited");
+    } else {
+      await store.commitArtifact(
+        {
+          owner: parent.id,
+          run,
+          output: name,
+          key: work.key,
+          assertCurrent: () => {},
+          onCommit: () => {},
+        },
+        "republished",
+      );
+      expect(await store.read(run.id, name)).toBe("republished");
+    }
+    try {
+      await runner.restore(paseo);
+      expect((await store.load(run.id))?.run.status).toBe("done");
+      expect(inspect().status).toBe("done");
+      expect(inspect().publicationIssue).toBeUndefined();
+      expect(await store.read(run.id, name)).toBe(mode === "edit" ? "edited" : "republished");
+      expect(handle.startTurn).not.toHaveBeenCalled();
+    } finally {
+      await runner.dispose();
+    }
+  },
+);
+
+test.each(["before retirement", "later approval", "legacy approval", "unknown legacy"])(
+  "startup reconciles interrupted input staging before resuming (%s)",
+  async (mode) => {
+    const { runner, inspect, submit, store, run, root, parent, paseo } =
+      await reviewFixture(parallelReviews());
+    const next = new Orchestration(root);
+    const last = new Orchestration(root);
+    try {
+      await expect
+        .poll(() => inspect().execution?.filter((e) => e.status === "waiting"))
+        .toHaveLength(2);
+      const dir = path.join(root, "runs", run.id);
+      const scratch = path.join(dir, "input-" + randomUUID());
+      await mkdir(scratch);
+      const staged = (await store.load(run.id))!;
+      Object.assign(staged.run.execution!.find((e) => e.key === "ask")!, {
+        status: "done",
+        answer: approved,
+        decision: true,
+      });
+      await writeFile(path.join(scratch, "run.json"), JSON.stringify(staged));
+      if (!mode.includes("legacy")) {
+        await writeFile(
+          path.join(scratch, "publication.json"),
+          JSON.stringify({
+            runId: run.id,
+            key: "ask",
+            output: "answer.json",
+            previous: null,
+            result: "1.2.3",
+          }),
+        );
+      }
+      if (mode.endsWith("approval")) await submit("ask");
+      await runner.dispose();
+      await next.restore(paseo);
+      if (mode === "unknown legacy") {
+        expect(next.inspect(parent.id)?.error).toContain(path.basename(scratch));
+        expect((await store.load(run.id))?.run.status).toBe("running");
+        expect(() => next.answer(parent.id, run.id, "ask", approved)).toThrow(
+          "Missing publication record",
+        );
+        return;
+      }
+      expect(next.inspect(parent.id)?.status).toBe("running");
+      if (mode === "before retirement") await next.answer(parent.id, run.id, "ask", approved);
+      await next.dispose();
+      await last.restore(paseo);
+      expect(last.inspect(parent.id)?.status).toBe("running");
+      expect(last.inspect(parent.id)?.execution?.find((e) => e.key === "ask")?.answer).toBe(
+        approved,
+      );
+      await last.answer(parent.id, run.id, "other", approved);
+      await expect.poll(() => last.inspect(parent.id)?.status).toBe("done");
+    } finally {
+      await runner.dispose();
+      await next.dispose();
+      await last.dispose();
+    }
+  },
+);
+
 test("a stop decision blocks queued sibling approvals and stale submissions after restoration", async () => {
   const { runner, submit, inspect, store, run, root, paseo, parent } =
     await reviewFixture(parallelReviews());
@@ -2847,7 +3303,9 @@ test("keeps the current draft in review if an earlier remembered approval finish
   } as unknown as PaseoApi;
   const orchestration = new Orchestration(root);
   await orchestration.restore(paseo);
-  const approval = orchestration.approve(parent.id, old.id, old.digest, "conversation");
+  const approval = orchestration.approve(parent.id, old.id, old.digest, {
+    remember: "conversation",
+  });
   const rejectedApproval = expect(approval).rejects.toThrow("no longer current");
   try {
     await started.promise;
@@ -3146,7 +3604,7 @@ test("restoration waits for its original turn and rejects a manual result during
         ]),
       }),
     );
-    expect(handle.waitForFinish).toHaveBeenCalledWith(expect.any(Number), "workflow-turn");
+    expect(handle.waitForFinish).toHaveBeenCalledWith(0, "workflow-turn");
     expect(handle.closeSession).not.toHaveBeenCalled();
   } finally {
     finish.resolve();
@@ -3355,6 +3813,3630 @@ function mockDiagnosisAgent(parent: PaseoAgent, wrapReply = (json: string) => js
     closeSession: vi.fn(async () => {}),
   };
 }
+
+async function retryFixture(
+  wrapReply?: (json: string) => string,
+  setup?: (root: string, paseo: PaseoApi) => Promise<Orchestration>,
+) {
+  const root = await directory();
+  const store = new WorkflowStore(root);
+  const parent = { id: randomUUID(), cwd: root, provider: "codex", status: "idle" } as PaseoAgent;
+  const coordinator = mockDiagnosisAgent(parent, wrapReply);
+  const worker = {
+    id: randomUUID(),
+    cwd: root,
+    provider: "codex",
+    status: "idle",
+    options: { sandbox_mode: "read-only", approval_policy: "never" },
+  };
+  const handle = {
+    id: worker.id,
+    refresh: async () => ({ agent: worker }),
+    startTurn: vi.fn(
+      async (_prompt: string, _options: { messageId: string }): Promise<string> => randomUUID(),
+    ),
+    timeline: { refetch: async (): Promise<{ entries: unknown[] }> => ({ entries: [] }) },
+    waitForFinish: vi.fn(
+      async (
+        _timeout: number,
+        _turnId: string,
+      ): Promise<{ status: string; lastMessage: string | null }> => ({
+        status: "idle",
+        lastMessage: "Finished",
+      }),
+    ),
+    closeSession: vi.fn(),
+  };
+  const create = vi.fn(async () => handle);
+  const workers = new Map<string, typeof handle>([[worker.id, handle]]);
+  const paseo = {
+    agents: { create, ref: (id: string) => workers.get(id) ?? coordinator },
+    providers: { listModels: async () => ({ models: [{ id: "test" }] }) },
+  } as unknown as PaseoApi;
+  const runner = setup ? await setup(root, paseo) : new Orchestration(root);
+  const nodes: WorkflowDefinition["nodes"] = [
+    { kind: "create-agent", id: "worker", label: "Worker", access: "read-only" },
+    {
+      kind: "agent-turn",
+      id: "work",
+      label: "Work",
+      agent: "worker",
+      prompt: "Publish both files",
+      outputs: ["kept.md", "missing.md"],
+    },
+  ];
+  const inspect = () => runner.inspect(parent.id)!;
+  async function launch(options = { autoRetry: true }) {
+    const script = workflowSource({ version: 1, nodes });
+    await runner.launch(
+      parent.id,
+      { mode: "workflow", request: "Publish", script, forceReview: true },
+      paseo,
+    );
+    const { id, digest } = inspect();
+    await runner.approve(parent.id, id, digest, options);
+    return id;
+  }
+  return {
+    root,
+    runner,
+    store,
+    parent,
+    coordinator,
+    worker,
+    handle,
+    workers,
+    create,
+    paseo,
+    nodes,
+    inspect,
+    launch,
+  };
+}
+
+async function registeredRetryFixture() {
+  const addHook = vi.fn();
+  const notifications = { send: vi.fn() };
+  const fixture = await retryFixture(undefined, async (root, paseo) => {
+    const onReady = vi.fn();
+    const restore = vi.spyOn(Orchestration.prototype, "restore");
+    try {
+      contribute({
+        dataDirectory: root,
+        onReady,
+        addHook,
+        notifications,
+        handle: vi.fn(),
+        registerProvider: vi.fn(),
+        registerUsageSource: vi.fn(),
+        registerSettings: vi.fn(),
+        registerWorktreeManager: vi.fn(),
+        registerTunnelProvider: vi.fn(),
+        on: vi.fn(),
+        before: vi.fn(),
+      });
+      await onReady.mock.calls[0][0](paseo);
+      const runner = restore.mock.contexts[0];
+      if (!(runner instanceof Orchestration)) throw new Error("Plugin did not restore its runner");
+      return runner;
+    } finally {
+      restore.mockRestore();
+    }
+  });
+  const { worker, parent, paseo } = fixture;
+  const open = addHook.mock.calls.find(([hook]) => hook === "agent.open.before")![1];
+  const { tools }: { tools: AgentToolDefinition[] } = await open({
+    request: {
+      agentId: worker.id,
+      provider: worker.provider,
+      tools: [],
+      labels: {
+        "agent-orchestration/role": "worker",
+        "agent-orchestration/mode": "workflow",
+        "agent-orchestration/structured": "true",
+      },
+    },
+  });
+  const write = tools.find((tool) => tool.name === "workflow_write_artifact")!;
+  async function publish(turnId: string, name: string, contents: string) {
+    return write.execute(write.input.parse({ path: name, contents }), {
+      agent: {
+        ...worker,
+        turnId,
+        parentAgentId: parent.id,
+        workspaceId: null,
+        title: null,
+        metadata: {},
+        background: false,
+      },
+      notifications,
+      paseo,
+      signal: new AbortController().signal,
+    });
+  }
+  return { ...fixture, publish };
+}
+
+test.each([
+  { flow: "sequential", answer: '{"approved":false,"values":{}}' },
+  { flow: "same branch", answer: '{"approved":false,"values":{}}' },
+  { flow: "approved", answer: approved },
+  { flow: "legacy", answer: "no" },
+  { flow: "empty", answer: "" },
+])("a retry preserves the submitted human answer ($flow)", async ({ flow, answer }) => {
+  const {
+    runner,
+    root,
+    store,
+    parent,
+    coordinator,
+    handle,
+    nodes,
+    inspect,
+    launch,
+    paseo,
+    publish,
+  } = await registeredRetryFixture();
+  const restored = new Orchestration(root);
+  const legacy = flow === "legacy" || flow === "empty";
+  const gate = legacy ? legacyStep : { ...approvalStep, onReject: "continue" as const };
+  const work = nodes.pop()!;
+  if (work.kind !== "agent-turn") throw new Error("Expected worker step");
+  work.outputs = ["report.md"];
+  if (flow === "same branch") {
+    nodes.push({
+      kind: "parallel",
+      id: "both",
+      label: "Both",
+      branches: [[gate, work], [{ ...approvalStep, id: "other", output: "other.json" }]],
+    });
+  } else nodes.push(gate, work);
+  nodes.push({
+    kind: "condition",
+    id: "route",
+    label: "Route",
+    condition: legacy
+      ? { file: gate.output, equals: "yes" }
+      : { file: gate.output, key: "approved", equals: true },
+    whenTrue: [{ kind: "create-agent", id: "allowed", label: "Allowed", access: "read-only" }],
+    otherwise: [],
+  });
+  let outcome: unknown;
+  handle.waitForFinish
+    .mockResolvedValueOnce({ status: "idle", lastMessage: "Missing report" })
+    .mockImplementationOnce(async (_, turnId) => {
+      await publish(turnId, "report.md", "complete");
+      const opposite = answer === approved ? '{"approved":false,"values":{}}' : approved;
+      const replacement = legacy ? "yes" : opposite;
+      outcome = await publish(turnId, gate.output, replacement).catch((error: unknown) => error);
+      return { status: "idle", lastMessage: "Published" };
+    });
+  const step = (key: string) => inspect().execution?.find((item) => item.key === key);
+  const commit = vi.spyOn(WorkflowStore.prototype, "commitInput");
+  try {
+    const id = await launch();
+    await expect.poll(() => step("ask")?.status).toBe("waiting");
+    await runner.answer(parent.id, id, "ask", answer);
+    if (flow === "same branch") {
+      await expect.poll(() => step("work")?.status).toBe("done");
+      expect(step("other")?.status).toBe("waiting");
+      await runner.answer(parent.id, id, "other", approved);
+    }
+    await expect.poll(() => inspect().status).toBe("done");
+    await runner.dispose();
+    await restored.restore(paseo);
+    const runs = [inspect(), (await store.load(id))!.run, restored.inspect(parent.id)!];
+    expect({
+      file: await store.read(id, gate.output),
+      outcome,
+      routes: runs.map((run) => run.execution?.find((item) => item.key === "route")?.decision),
+    }).toEqual({
+      file: answer,
+      outcome: expect.objectContaining({ message: expect.stringMatching(/answer/i) }),
+      routes: runs.map(() => answer === approved),
+    });
+    for (const run of runs) {
+      expect(run.execution?.find((item) => item.key === "ask")).toMatchObject({
+        answer,
+        status: "done",
+      });
+      expect(run.execution?.some((item) => item.key === "allowed")).toBe(answer === approved);
+    }
+    expect(await store.read(id, "report.md")).toBe("complete");
+    expect(commit).toHaveBeenCalledTimes(flow === "same branch" ? 2 : 1);
+    expect(handle.startTurn).toHaveBeenCalledTimes(2);
+    expect(coordinator.startTurn).toHaveBeenCalledTimes(1);
+  } finally {
+    commit.mockRestore();
+    await runner.dispose();
+    await restored.dispose();
+  }
+});
+
+async function pendingRetryReceipt() {
+  const fixture = await retryFixture();
+  const { runner, handle, nodes } = fixture;
+  const issued = Promise.withResolvers<string>();
+  const receipt = Promise.withResolvers<string>();
+  nodes.push(cleanup);
+  handle.startTurn.mockResolvedValueOnce("first").mockImplementationOnce((_, options) => {
+    issued.resolve(options.messageId);
+    return receipt.promise;
+  });
+  handle.waitForFinish
+    .mockImplementationOnce(async (_, turnId) => {
+      await runner.writeArtifact(handle.id, "kept.md", "first", { turnId });
+      return { status: "idle", lastMessage: "Partial" };
+    })
+    .mockResolvedValue({ status: "idle", lastMessage: null });
+  const id = await fixture.launch();
+  const message = await issued.promise;
+  handle.timeline.refetch = async () => ({
+    entries: [{ turnId: "retry", item: { type: "user_message", clientMessageId: message } }],
+  });
+  await runner.writeArtifact(handle.id, "missing.md", "second", { turnId: "retry" });
+  const submit = (value: string | null, signal?: AbortSignal) =>
+    runner.workflowResult(handle.id, value, "retry", signal);
+  return { ...fixture, id, submit, receipt };
+}
+
+test.each([false, true])(
+  "a canceled result lookup cannot commit over a retry receipt (resubmit=%s)",
+  async (resubmit) => {
+    const { runner, root, parent, paseo, store, id, inspect, handle, submit, receipt } =
+      await pendingRetryReceipt();
+    const restored = new Orchestration(root);
+    const lookup = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const original = handle.timeline.refetch;
+    vi.spyOn(handle.timeline, "refetch").mockImplementationOnce(async () => {
+      lookup.resolve();
+      await resume.promise;
+      return original();
+    });
+    try {
+      const request = new AbortController();
+      const pending = submit("canceled", request.signal);
+      await lookup.promise;
+      request.abort();
+      if (resubmit) await submit("accepted");
+      resume.resolve();
+      const error = await pending.catch((reason: unknown) => reason);
+      const before = (await store.load(id))!.run;
+      receipt.resolve("retry");
+      await expect.poll(() => inspect().status).not.toBe("running");
+      await runner.dispose();
+      await restored.restore(paseo);
+      for (const run of [
+        before,
+        inspect(),
+        (await store.load(id))!.run,
+        restored.inspect(parent.id)!,
+      ])
+        expect(run.execution!.find((step) => step.key === "work")!.result).toBe(
+          resubmit ? "accepted" : undefined,
+        );
+      expect(error).toBe(request.signal.reason);
+      expect(inspect().status).toBe(resubmit ? "done" : "failed");
+      expect(handle.startTurn).toHaveBeenCalledTimes(2);
+      if (!resubmit) {
+        expect(inspect().execution!.some((step) => step.kind === "end")).toBe(false);
+        expect(await store.read(id, "kept.md")).toBe("first");
+      }
+    } finally {
+      resume.resolve();
+      receipt.resolve("retry");
+      await runner.dispose();
+      await restored.dispose();
+    }
+  },
+);
+
+test("an accepted JSON null survives the retry's empty terminal reply", async () => {
+  const { runner, store, id, inspect, submit, receipt } = await pendingRetryReceipt();
+  try {
+    await submit(null);
+    expect((await store.load(id))!.run.execution!.at(-1)!.result).toBeNull();
+    receipt.resolve("retry");
+    await expect.poll(() => inspect().status).toBe("done");
+    expect(
+      (await store.load(id))!.run.execution!.find((step) => step.key === "work")!.result,
+    ).toBeNull();
+  } finally {
+    receipt.resolve("retry");
+    await runner.dispose();
+  }
+});
+
+test.each(["none", "prior", "resubmit", "abort staged"] as const)(
+  "a rejected result checkpoint cannot leak into another save (%s)",
+  async (mode) => {
+    const { runner, store, id, inspect, handle, submit, receipt } = await pendingRetryReceipt();
+    const prior = mode === "prior" ? "accepted" : undefined;
+    if (prior) await submit(prior);
+    const request = new AbortController();
+    const save = WorkflowStore.prototype.save;
+    let rejected = false;
+    const snapshots: unknown[] = [];
+    const spy = vi.spyOn(WorkflowStore.prototype, "save").mockImplementation(async function (
+      this: WorkflowStore,
+      owner,
+      run,
+      ...options
+    ) {
+      const work = run.execution?.find((step) => step.key === "work");
+      if (
+        !rejected &&
+        work?.attempt === 2 &&
+        work.status === "running" &&
+        work.result === "invalid"
+      ) {
+        rejected = true;
+        if (mode === "abort staged") request.abort();
+        else throw new Error("Result not saved");
+      }
+      await save.call(this, owner, run, ...options);
+      snapshots.push(
+        (await store.load(id))?.run.execution?.find((step) => step.key === "work")?.result,
+      );
+    });
+    try {
+      const error = await submit("invalid", request.signal).catch((reason: unknown) => reason);
+      const live = inspect().execution!.at(-1)!.result;
+      if (mode === "resubmit") await submit("accepted");
+      const expected = mode === "resubmit" ? "accepted" : prior;
+      const committed = (await store.load(id))!.run.execution!.at(-1)!.result;
+      receipt.resolve("retry");
+      await expect.poll(() => inspect().status).not.toBe("running");
+      await runner.dispose();
+      expect(rejected).toBe(true);
+      expect(snapshots).not.toContain("invalid");
+      expect(live).toBe(prior);
+      expect(committed).toBe(expected);
+      expect(error).toEqual(request.signal.reason ?? new Error("Result not saved"));
+      expect(inspect().status).toBe(expected ? "done" : "failed");
+      expect(
+        (await store.load(id))!.run.execution!.find((step) => step.key === "work")!.result,
+      ).toBe(expected);
+      expect(handle.startTurn).toHaveBeenCalledTimes(2);
+      if (!expected) {
+        expect(inspect().execution!.some((step) => step.kind === "end")).toBe(false);
+        expect(await store.read(id, "missing.md")).toBe("second");
+      }
+    } finally {
+      receipt.resolve("retry");
+      spy.mockRestore();
+      await runner.dispose();
+    }
+  },
+);
+
+test.each(["approval", "nested legacy"] as const)(
+  "a retry cannot publish over a parallel answer outside its declared outputs (%s)",
+  async (mode) => {
+    const { runner, root, store, handle, parent, coordinator, nodes, launch, inspect, paseo } =
+      await retryFixture();
+    const restored = new Orchestration(root);
+    const nested = mode === "nested legacy";
+    const gate = nested ? { ...legacyStep, output: "reviews/answer.txt" } : approvalStep;
+    const answer = nested ? "yes" : approved;
+    const condition = {
+      file: gate.output,
+      key: nested ? undefined : "approved",
+      equals: nested ? "yes" : true,
+    };
+    const work = nodes[1];
+    if (work.kind !== "agent-turn") throw new Error("Expected worker step");
+    work.outputs = ["report.json"];
+    const parallel: WorkflowDefinition["nodes"][number] = {
+      kind: "parallel",
+      id: "both",
+      label: "Both",
+      branches: [
+        [gate],
+        nested
+          ? [
+              {
+                kind: "parallel",
+                id: "inner",
+                label: "Inner",
+                branches: [[work], [{ ...legacyStep, id: "innerGate", output: "inner.txt" }]],
+              },
+            ]
+          : [work],
+      ],
+    };
+    nodes.splice(
+      1,
+      1,
+      nested
+        ? {
+            kind: "loop",
+            id: "repeat",
+            label: "Repeat",
+            maxIterations: 2,
+            body: [parallel],
+            until: condition,
+            onLimit: [],
+          }
+        : parallel,
+      { kind: "condition", id: "route", label: "Route", condition, whenTrue: [], otherwise: [] },
+    );
+    const release = Promise.withResolvers<void>();
+    const conflicts: unknown[] = [];
+    handle.waitForFinish
+      .mockImplementationOnce(async () => {
+        await release.promise;
+        return { status: "idle", lastMessage: "No report" };
+      })
+      .mockImplementationOnce(async (_, turnId) => {
+        const publish = (name: string, text: string) =>
+          runner.writeArtifact(handle.id, name, text, { turnId });
+        await publish("report.json", "partial");
+        await publish("report.json", "complete");
+        await publish("extra.txt", "metadata");
+        for (const target of [
+          gate.output,
+          gate.output.toUpperCase(),
+          gate.output + "/child",
+          ...(nested ? ["reviews", "inner.txt"] : []),
+        ])
+          conflicts.push(
+            await publish(target, nested ? "no" : '{"approved":false}').catch(
+              (error: unknown) => error,
+            ),
+          );
+        return { status: "idle", lastMessage: "Published" };
+      });
+    try {
+      const id = await launch();
+      const key = nested ? "repeat:1/ask" : "ask";
+      await expect
+        .poll(() => inspect().execution?.find((step) => step.key === key)?.status)
+        .toBe("waiting");
+      await runner.answer(parent.id, id, key, answer);
+      if (nested) {
+        await expect
+          .poll(() => inspect().execution?.find((step) => step.nodeId === "innerGate")?.status)
+          .toBe("waiting");
+        await runner.answer(parent.id, id, "repeat:1/innerGate", "original");
+      }
+      release.resolve();
+      await expect.poll(() => conflicts.length).toBe(nested ? 5 : 3);
+      expect(await store.read(id, gate.output)).toBe(answer);
+      for (const conflict of conflicts)
+        expect(conflict).toEqual(
+          expect.objectContaining({ message: expect.stringMatching(/parallel/i) }),
+        );
+      await expect.poll(() => inspect().status).toBe("done");
+      await runner.dispose();
+      await restored.restore(paseo);
+      for (const run of [inspect(), (await store.load(id))!.run, restored.inspect(parent.id)!]) {
+        expect(run.execution?.find((step) => step.key === key)).toMatchObject({
+          status: "done",
+          answer,
+        });
+        expect(run.execution?.find((step) => step.key === "route")?.decision).toBe(true);
+      }
+      expect(await store.read(id, "report.json")).toBe("complete");
+      expect(await store.read(id, "extra.txt")).toBe("metadata");
+      if (nested) expect(await store.read(id, "inner.txt")).toBe("original");
+      expect(coordinator.startTurn).toHaveBeenCalledTimes(1);
+      expect(handle.startTurn).toHaveBeenCalledTimes(2);
+    } finally {
+      release.resolve();
+      await runner.dispose();
+      await restored.dispose();
+    }
+  },
+);
+
+test.each([false, true])(
+  "a shared worker stays running after a parallel retry hands it off (cancel=%s)",
+  async (cancel) => {
+    const { runner, root, parent, paseo, handle, nodes, store, inspect, launch } =
+      await retryFixture();
+    const restored = new Orchestration(root);
+    const work = nodes[1];
+    if (work.kind !== "agent-turn") throw new Error("Expected a worker");
+    nodes.splice(1, 1, {
+      kind: "parallel",
+      id: "both",
+      label: "Both",
+      branches: [[work], [legacyStep, { ...work, id: "next", outputs: ["next.md"] }]],
+    });
+    const polling = Promise.withResolvers<void>();
+    const tick = Promise.withResolvers<void>();
+    const saving = Promise.withResolvers<void>();
+    const commit = Promise.withResolvers<void>();
+    const running = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    handle.startTurn
+      .mockResolvedValueOnce("initial")
+      .mockResolvedValueOnce("retry")
+      .mockResolvedValueOnce("next");
+    handle.waitForFinish
+      .mockImplementationOnce(async (_, turnId) => {
+        await runner.writeArtifact(handle.id, "kept.md", "first", { turnId });
+        return { status: "idle", lastMessage: "Partial" };
+      })
+      .mockImplementationOnce(async (_, turnId) => {
+        await runner.writeArtifact(handle.id, "missing.md", "second", { turnId });
+        vi.mocked(delay).mockImplementationOnce(() => {
+          polling.resolve();
+          return tick.promise;
+        });
+        await runner.answer(parent.id, inspect().id, "ask", "go");
+        await polling.promise;
+        return { status: "idle", lastMessage: "Retry complete" };
+      })
+      .mockImplementationOnce(async (_, turnId) => {
+        await runner.writeArtifact(handle.id, "next.md", "next", { turnId });
+        running.resolve();
+        await finish.promise;
+        return { status: "idle", lastMessage: "Next complete" };
+      });
+    const save = WorkflowStore.prototype.save;
+    const spy = vi.spyOn(WorkflowStore.prototype, "save").mockImplementation(async function (
+      this: WorkflowStore,
+      owner,
+      run,
+      ...options
+    ) {
+      if (run.execution?.some((item) => item.key === "work" && item.status === "done")) {
+        saving.resolve();
+        await commit.promise;
+      }
+      return save.call(this, owner, run, ...options);
+    });
+    const controller = new AbortController();
+    const frames: Run[] = [];
+    runner.observe(
+      parent.id,
+      (run) => {
+        if (run) frames.push(structuredClone(run));
+      },
+      controller.signal,
+    );
+    try {
+      const id = await launch();
+      await saving.promise;
+      tick.resolve();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      await expect(
+        runner.writeArtifact(handle.id, "kept.md", "late", { turnId: "retry" }),
+      ).rejects.toThrow(/turn/i);
+      commit.resolve();
+      await running.promise;
+      const current = [structuredClone(inspect()), frames.at(-1)!, (await store.load(id))!.run];
+      if (cancel) await runner.cancel(parent.id, id);
+      finish.resolve();
+      await expect.poll(() => inspect().status).toBe(cancel ? "canceled" : "done");
+      await runner.dispose();
+      await restored.restore(paseo);
+      for (const run of current) {
+        expect(run.execution!.find((step) => step.key === "next")).toMatchObject({
+          status: "running",
+          turnId: "next",
+        });
+        expect(run.members[0].status).toBe("running");
+      }
+      for (const run of [inspect(), (await store.load(id))!.run, restored.inspect(parent.id)!])
+        expect(run.members[0].status).toBe(cancel ? "canceled" : "done");
+      expect(handle.startTurn).toHaveBeenCalledTimes(3);
+      expect(await store.read(id, "kept.md")).toBe("first");
+    } finally {
+      controller.abort();
+      tick.resolve();
+      commit.resolve();
+      finish.resolve();
+      spy.mockRestore();
+      await runner.dispose();
+      await restored.dispose();
+    }
+  },
+);
+
+test.each(["waiting for writer", "restored retry", "matching retry"] as const)(
+  "only the dispatched retry can publish missing artifacts (%s)",
+  async (phase) => {
+    const { runner, store, parent, worker, handle, coordinator, inspect, paseo, nodes } =
+      await retryFixture();
+    const waiting = phase === "waiting for writer";
+    const valid = phase === "matching retry";
+    const run = agentRun(handle.id, waiting ? "write" : "read-only");
+    if (waiting) worker.options.sandbox_mode = "workspace-write";
+    run.definition!.nodes = [...nodes, cleanup];
+    run.sharedDirectory = await store.createSharedDirectory(run.id);
+    run.autoRetry = "used";
+    const messageId = randomUUID();
+    run.recovery = {
+      id: randomUUID(),
+      node: "work",
+      status: "retrying",
+      retryAttempt: 2,
+      retryMessageId: messageId,
+      previousError: "Missing missing.md",
+      guidance: "Publish missing.md",
+    };
+    Object.assign(
+      run.execution![2],
+      waiting
+        ? { attempt: 1, status: "failed", messageId: randomUUID(), turnId: "previous" }
+        : { attempt: 2, messageId, turnId: "retry-A" },
+    );
+    await store.write(run.id, "kept.md", "first");
+    await store.save(parent.id, run);
+    const entered = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const acquire = WorkflowStore.prototype.acquire;
+    const writer = vi
+      .spyOn(WorkflowStore.prototype, "acquire")
+      .mockImplementationOnce(async function (this: WorkflowStore, ...args) {
+        entered.resolve();
+        await resume.promise;
+        return acquire.apply(this, args);
+      });
+    handle.startTurn.mockResolvedValue("retry-A");
+    handle.waitForFinish.mockImplementationOnce(async () => {
+      entered.resolve();
+      await resume.promise;
+      return { status: "idle", lastMessage: "Summary only" };
+    });
+    try {
+      await runner.restore(paseo);
+      await entered.promise;
+      if (valid) {
+        await runner.writeArtifact(handle.id, "missing.md", "second", { turnId: "retry-A" });
+      } else {
+        await expect(
+          runner.writeArtifact(handle.id, "missing.md", "manual", { turnId: "manual-B" }),
+        ).rejects.toThrow(/turn/i);
+        await expect(
+          runner.writeArtifact(handle.id, "kept.md", "late", { turnId: "previous" }),
+        ).rejects.toThrow(/turn/i);
+        await expect(
+          runner.writeArtifact(handle.id, "missing.md", "anonymous", { turnId: null }),
+        ).rejects.toThrow(/turn/i);
+      }
+      resume.resolve();
+      await expect.poll(() => inspect().status).toBe(valid ? "done" : "failed");
+      expect(handle.startTurn).toHaveBeenCalledTimes(waiting ? 1 : 0);
+      expect(handle.waitForFinish).toHaveBeenCalledExactlyOnceWith(expect.any(Number), "retry-A");
+      expect(coordinator.startTurn).not.toHaveBeenCalled();
+      if (!valid) {
+        expect(inspect().error).toContain("missing.md");
+        expect(inspect().execution!.some((e) => e.kind === "end")).toBe(false);
+        expect(await store.read(run.id, "kept.md")).toBe("first");
+        await expect(store.read(run.id, "missing.md")).rejects.toThrow();
+      }
+    } finally {
+      resume.resolve();
+      writer.mockRestore();
+      await runner.dispose();
+    }
+  },
+);
+
+test.each(["touch", "replace", "edit"])(
+  "a restored retry checks file identity and contents against its saved baseline (%s)",
+  async (action) => {
+    const { runner, store, parent, handle, nodes, inspect, paseo } = await retryFixture();
+    const run = agentRun(handle.id, "read-only");
+    run.definition!.nodes = nodes;
+    run.sharedDirectory = await store.createSharedDirectory(run.id);
+    await store.write(run.id, "kept.md", "partial");
+    const { revision } = await store.write(run.id, "missing.md", "prior");
+    const file = path.join(run.sharedDirectory, "missing.md");
+    const stat = await lstat(file, { bigint: true });
+    const baseline = [
+      `${stat.dev}.${stat.ino}.${stat.birthtimeNs}`,
+      stat.mtimeNs,
+      stat.ctimeNs,
+      revision,
+    ].join(":");
+    const messageId = randomUUID();
+    run.autoRetry = "used";
+    run.recovery = {
+      id: randomUUID(),
+      node: "work",
+      status: "retrying",
+      retryAttempt: 2,
+      retryMessageId: messageId,
+      previousError: "Missing output",
+      guidance: "Publish missing.md",
+    };
+    Object.assign(run.execution![2], {
+      attempt: 2,
+      messageId,
+      turnId: "retry",
+      outputBaseline: { "missing.md": baseline },
+    });
+    await store.save(parent.id, run);
+    if (action === "touch") await utimes(file, 1, 1);
+    else if (action === "edit") await writeFile(file, "updated in place");
+    else await store.write(run.id, "missing.md", "prior");
+    try {
+      await runner.restore(paseo);
+      await expect.poll(() => inspect().status).not.toBe("running");
+      expect(inspect().status).toBe(action === "touch" ? "failed" : "done");
+      if (action === "touch") expect(inspect().error).toContain("missing.md");
+      expect(await store.read(run.id, "kept.md")).toBe("partial");
+      expect(handle.startTurn).not.toHaveBeenCalled();
+    } finally {
+      await runner.dispose();
+    }
+  },
+);
+
+test("a stopped turn cannot publish an artifact staged before cancellation", async () => {
+  const { runner, handle, store, parent, launch } = await retryFixture();
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const waiting = Promise.withResolvers<void>();
+  const reply = Promise.withResolvers<{ status: string; lastMessage: string }>();
+  handle.startTurn.mockResolvedValue("turn-A");
+  handle.waitForFinish.mockImplementationOnce(() => {
+    waiting.resolve();
+    return reply.promise;
+  });
+  const original = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+  const write = vi.mocked(writeFile).mockImplementation(async (file, data, opts) => {
+    await original.writeFile(file, data, opts);
+    if (path.basename(String(file)).startsWith("missing.md.")) {
+      entered.resolve();
+      await release.promise;
+    }
+  });
+  try {
+    const id = await launch();
+    await waiting.promise;
+    const saving = runner.writeArtifact(handle.id, "missing.md", "late", { turnId: "turn-A" });
+    await entered.promise;
+    const stopping = runner.cancel(parent.id, id);
+    release.resolve();
+    await expect(saving).rejects.toThrow();
+    await stopping;
+    await expect(store.read(id, "missing.md")).rejects.toThrow();
+  } finally {
+    release.resolve();
+    reply.resolve({ status: "idle", lastMessage: "Finished" });
+    write.mockRestore();
+    await runner.dispose();
+  }
+});
+
+test.each([
+  { stage: "target", reject: true },
+  { stage: "target", reject: false },
+  { stage: "run", reject: true },
+  { stage: "run", reject: false },
+])(
+  "reconnecting during a $stage checkpoint sees only durable success (reject=$reject)",
+  async ({ stage, reject }) => {
+    const { runner, root, parent, handle, launch, inspect, store, paseo, nodes } =
+      await retryFixture();
+    nodes.push(end);
+    handle.waitForFinish
+      .mockResolvedValueOnce({ status: "timeout", lastMessage: "" })
+      .mockImplementationOnce(async (_, turnId) => {
+        await runner.writeArtifact(handle.id, "kept.md", "one", { turnId });
+        await runner.writeArtifact(handle.id, "missing.md", "two", { turnId });
+        return { status: "idle", lastMessage: "Complete" };
+      });
+    const next = new Orchestration(root);
+    const blocked = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let seen = false;
+    const original = WorkflowStore.prototype.save;
+    const save = vi
+      .spyOn(WorkflowStore.prototype, "save")
+      .mockImplementation(async function (this: WorkflowStore, owner, run) {
+        if (
+          !seen &&
+          (stage === "target" ? run.recovery?.status === "done" : run.status === "done")
+        ) {
+          seen = true;
+          blocked.resolve();
+          await release.promise;
+          if (reject) throw new Error("Save failed: " + stage);
+        }
+        return original.call(this, owner, run);
+      });
+    const ctrl = new AbortController();
+    const observe = () => {
+      const events: Run[] = [];
+      runner.observe(
+        parent.id,
+        (run) => {
+          if (run) events.push(structuredClone(run));
+        },
+        ctrl.signal,
+      );
+      return events;
+    };
+    try {
+      const early = observe();
+      const id = await launch();
+      await blocked.promise;
+      const late = observe();
+      const history = async () => (await runner.workflowHistory(parent.id))[0].status;
+      expect(await history()).toBe("running");
+      for (const current of [inspect(), early.at(-1)!, late.at(-1)!, (await store.load(id))!.run]) {
+        expect(current.status).toBe("running");
+        if (stage === "target") {
+          expect(current.recovery?.status).toBe("retrying");
+          expect(current.members[0].status).toBe("running");
+          expect(current.execution?.find((e) => e.key === "work")?.status).toBe("running");
+        }
+      }
+      release.resolve();
+      const expected = reject ? "failed" : "done";
+      for (const events of [early, late]) {
+        await expect
+          .poll(() => events.find((e) => e.status !== "running" && e.status !== "approval")?.status)
+          .toBe(expected);
+        if (reject && stage === "target")
+          expect(events.some((e) => e.recovery?.status === "done")).toBe(false);
+      }
+      await runner.dispose();
+      await next.restore(paseo);
+      expect(await history()).toBe(expected);
+      for (const current of [inspect(), (await store.load(id))!.run, next.inspect(parent.id)!]) {
+        expect(current.status).toBe(expected);
+        expect(current.recovery?.status).toBe(reject && stage === "target" ? "failed" : "done");
+      }
+    } finally {
+      release.resolve();
+      ctrl.abort();
+      save.mockRestore();
+      await runner.dispose();
+      await next.dispose();
+    }
+  },
+);
+
+test.each(["dispose", "cancel"] as const)(
+  "a retry interrupted before startTurn retains the first receipt after %s",
+  async (mode) => {
+    const { runner, parent, coordinator, handle, inspect, launch, store, paseo, root, nodes } =
+      await retryFixture();
+    nodes.push(cleanup);
+    const next = new Orchestration(root);
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const original = WorkflowStore.prototype.save;
+    const first = randomUUID();
+    handle.startTurn.mockResolvedValueOnce(first);
+    handle.waitForFinish.mockImplementationOnce(async () => {
+      await runner.writeArtifact(handle.id, "kept.md", "first", { turnId: first });
+      await runner.workflowResult(handle.id, { summary: "ready" }, first);
+      return { status: "idle", lastMessage: null };
+    });
+    const spy = vi
+      .spyOn(WorkflowStore.prototype, "save")
+      .mockImplementation(async function (this: WorkflowStore, owner, run) {
+        await original.call(this, owner, run);
+        if (
+          run.recovery?.status === "retrying" &&
+          run.execution?.at(-1)?.attempt === 2 &&
+          !run.execution.at(-1)?.turnId
+        ) {
+          entered.resolve();
+          await release.promise;
+        }
+      });
+    try {
+      const id = await launch();
+      await entered.promise;
+      const receipt = {
+        turnId: first,
+        messageId: handle.startTurn.mock.calls[0][1].messageId,
+        attempt: 1,
+        result: { summary: "ready" },
+      };
+      expect(inspect().execution?.at(-1)).toMatchObject(receipt);
+      const stopping = mode === "cancel" ? runner.cancel(parent.id, id) : runner.dispose();
+      release.resolve();
+      await stopping;
+      await runner.dispose();
+      const saved = (await store.load(id))!.run;
+      await next.restore(paseo);
+      for (const run of [saved, next.inspect(parent.id)!]) {
+        expect(run.execution?.at(-1)).toMatchObject(receipt);
+        expect(run).toMatchObject({
+          status: mode === "cancel" ? "canceled" : "failed",
+          autoRetry: "used",
+          recovery: { status: "failed", previousError: expect.stringContaining("missing.md") },
+        });
+        if (mode === "dispose") expect(run.execution?.at(-1)?.error).toContain("missing.md");
+        expect(run.execution?.some((step) => step.kind === "end")).toBe(false);
+      }
+      expect(handle.startTurn).toHaveBeenCalledTimes(1);
+      expect(coordinator.startTurn).toHaveBeenCalledTimes(1);
+      expect(await store.read(id, "kept.md")).toBe("first");
+    } finally {
+      release.resolve();
+      spy.mockRestore();
+      await runner.dispose();
+      await next.dispose();
+    }
+  },
+);
+
+test("a file error obtained before a sibling timeout still counts after internal cancellation", async () => {
+  const { runner, handle, nodes, store, coordinator, launch, inspect } = await retryFixture();
+  const work = nodes[1];
+  nodes.splice(
+    1,
+    1,
+    {
+      kind: "parallel",
+      id: "both",
+      label: "Both",
+      branches: [
+        [work],
+        [
+          {
+            kind: "condition",
+            id: "gate",
+            label: "Gate",
+            condition: { file: "absent.json", equals: true },
+            whenTrue: [],
+            otherwise: [],
+          },
+        ],
+      ],
+    },
+    cleanup,
+  );
+  const missing = Promise.withResolvers<void>();
+  const stopping = Promise.withResolvers<void>();
+  const stop = StructuredWorkflow.prototype.stop;
+  const cleanupStarted = vi
+    .spyOn(StructuredWorkflow.prototype, "stop")
+    .mockImplementationOnce(function (this: StructuredWorkflow) {
+      stopping.resolve();
+      return stop.call(this);
+    });
+  const read = WorkflowStore.prototype.read;
+  const reads = vi
+    .spyOn(WorkflowStore.prototype, "read")
+    .mockImplementationOnce(async function (this: WorkflowStore, id, file) {
+      try {
+        return await read.call(this, id, file);
+      } catch (error) {
+        expect(error).toMatchObject({ code: "ENOENT" });
+        missing.resolve();
+        await stopping.promise;
+        await store.write(id, file, "true");
+        throw error;
+      }
+    });
+  handle.waitForFinish.mockImplementationOnce(async () => {
+    await missing.promise;
+    return { status: "timeout", lastMessage: null };
+  });
+  try {
+    const id = await launch();
+    await expect.poll(() => inspect().status).not.toBe("running");
+    expect(cleanupStarted).toHaveBeenCalledTimes(1);
+    expect(coordinator.startTurn).not.toHaveBeenCalled();
+    expect(handle.startTurn).toHaveBeenCalledTimes(1);
+    expect(reads.mock.calls.filter(([, file]) => file === "absent.json")).toHaveLength(1);
+    for (const run of [inspect(), (await store.load(id))!.run]) {
+      expect(run).toMatchObject({ status: "failed", autoRetry: "enabled" });
+      expect(run.recovery).toBeUndefined();
+      expect(run.error).toContain("timed out");
+      expect(run.error).toContain("absent.json");
+      expect(run.execution!.find((step) => step.key === "gate")?.error).toContain("absent.json");
+      expect(run.execution!.some((step) => step.kind === "end")).toBe(false);
+    }
+  } finally {
+    missing.resolve();
+    stopping.resolve();
+    cleanupStarted.mockRestore();
+    reads.mockRestore();
+    await runner.dispose();
+  }
+});
+
+test.each(["agent", "condition"] as const)(
+  "independent parallel failures prevent retry when %s fails first",
+  async (first) => {
+    const { runner, handle, coordinator, nodes, store, inspect, launch } = await retryFixture();
+    const work = nodes[1];
+    nodes.splice(
+      1,
+      1,
+      {
+        kind: "parallel",
+        id: "both",
+        label: "Both",
+        branches: [
+          [work],
+          [
+            {
+              kind: "condition",
+              id: "gate",
+              label: "Gate",
+              condition: { file: "absent.json", equals: true },
+              whenTrue: [],
+              otherwise: [],
+            },
+          ],
+        ],
+      },
+      cleanup,
+    );
+    const releaseAgent = Promise.withResolvers<void>();
+    const releaseRead = Promise.withResolvers<void>();
+    const waiting = Promise.withResolvers<void>();
+    const reading = Promise.withResolvers<void>();
+    const read = WorkflowStore.prototype.read;
+    const reads = vi
+      .spyOn(WorkflowStore.prototype, "read")
+      .mockImplementation(async function (this: WorkflowStore, id, file) {
+        if (file === "absent.json") {
+          reading.resolve();
+          await releaseRead.promise;
+        }
+        return read.call(this, id, file);
+      });
+    handle.waitForFinish.mockImplementationOnce(async () => {
+      waiting.resolve();
+      await releaseAgent.promise;
+      return { status: "timeout", lastMessage: null };
+    });
+    const original = WorkflowStore.prototype.save;
+    let gated = false;
+    const save = vi
+      .spyOn(WorkflowStore.prototype, "save")
+      .mockImplementation(async function (this: WorkflowStore, owner, run) {
+        const failed = (key: string) =>
+          run.execution?.some((step) => step.key === key && step.status === "failed");
+        if (
+          !gated &&
+          failed(first === "agent" ? "work" : "gate") &&
+          !failed(first === "agent" ? "gate" : "work")
+        ) {
+          gated = true;
+          releaseAgent.resolve();
+          releaseRead.resolve();
+          await vi.waitFor(() => expect(failed("work") && failed("gate")).toBe(true));
+          await store.write(run.id, "absent.json", "true");
+        }
+        return original.call(this, owner, run);
+      });
+    try {
+      const id = await launch();
+      await Promise.all([reading.promise, waiting.promise]);
+      if (first === "agent") releaseAgent.resolve();
+      else releaseRead.resolve();
+      await expect.poll(() => inspect().status).not.toBe("running");
+      expect(coordinator.startTurn).not.toHaveBeenCalled();
+      expect(handle.startTurn).toHaveBeenCalledTimes(1);
+      expect(reads.mock.calls.filter(([, name]) => name === "absent.json")).toHaveLength(1);
+      for (const snapshot of [inspect(), (await store.load(id))!.run]) {
+        expect(snapshot).toMatchObject({ status: "failed", autoRetry: "enabled" });
+        expect(snapshot.recovery).toBeUndefined();
+        expect(snapshot.error).toContain("absent.json");
+        expect(snapshot.error).toContain("timed out");
+        expect(snapshot.execution?.find((e) => e.key === "work")?.error).toContain("timed out");
+        expect(snapshot.execution?.find((e) => e.key === "gate")?.error).toContain("absent.json");
+        expect(snapshot.execution?.some((e) => e.kind === "end")).toBe(false);
+      }
+    } finally {
+      releaseAgent.resolve();
+      releaseRead.resolve();
+      reads.mockRestore();
+      save.mockRestore();
+      await runner.dispose();
+    }
+  },
+);
+
+test.each([true, false])(
+  "an idle worker without a reply never inherits a later manual turn error (notified=%s)",
+  async (notified) => {
+    const { runner, root, handle, coordinator, parent, paseo, inspect, launch, store } =
+      await retryFixture();
+    const next = new Orchestration(root);
+    const marker = "manual-B-only";
+    const send = vi.fn();
+    Object.assign(coordinator, { send });
+    handle.startTurn.mockResolvedValueOnce("turn-A");
+    handle.waitForFinish.mockImplementation(async () => {
+      if (notified) await runner.parentTurnEnded(handle.id, "manual-B", marker);
+      return { status: "idle", lastMessage: null, final: { status: "error", lastError: marker } };
+    });
+    try {
+      const id = await launch();
+      await expect.poll(() => inspect().status).toBe("failed");
+      await runner.dispose();
+      await next.restore(paseo);
+      await next.diagnoseFailure(parent.id, id);
+      for (const snapshot of [inspect(), (await store.load(id))!.run, next.inspect(parent.id)!]) {
+        expect(snapshot.error).toMatch(/check.*original Agent/i);
+        expect(JSON.stringify(snapshot)).not.toContain(marker);
+      }
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(send.mock.calls[0][0]).not.toContain(marker);
+      expect(handle.waitForFinish.mock.calls.map(([, turn]) => turn)).toEqual(["turn-A", "turn-A"]);
+      expect(coordinator.startTurn).not.toHaveBeenCalled();
+      expect(handle.startTurn).toHaveBeenCalledTimes(1);
+      expect(handle.closeSession).not.toHaveBeenCalled();
+    } finally {
+      await runner.dispose();
+      await next.dispose();
+    }
+  },
+);
+
+test.each([
+  { source: "query", readable: true },
+  { source: "query", readable: false },
+  { source: "history", readable: true },
+  { source: "history", readable: false },
+] as const)(
+  "only the original worker turn can resolve a lost $source result (readable=$readable)",
+  async ({ source, readable }) => {
+    const { runner, root, paseo, parent, handle, coordinator, store, inspect, launch, nodes } =
+      await retryFixture();
+    const next = new Orchestration(root);
+    const turnId = randomUUID();
+    const query = source === "query";
+    const reason = query
+      ? "Lookup failed for A"
+      : "Conversation history could not be saved: disk full";
+    const unreadable = {
+      status: query ? "error" : "idle",
+      // Only the per-turn lookup can supply the original reason. The session may already be on B.
+      error: reason,
+      lastMessage: null,
+      final: { status: "error", lastError: "Manual B failed" },
+    };
+    nodes.push(readable ? end : cleanup);
+    handle.startTurn.mockResolvedValueOnce(turnId);
+    handle.waitForFinish.mockImplementationOnce(async () => {
+      await runner.writeArtifact(handle.id, "kept.md", "first", { turnId });
+      await runner.writeArtifact(handle.id, "missing.md", "second", { turnId });
+      await runner.parentTurnEnded(handle.id, turnId);
+      if (query) {
+        await runner.parentTurnEnded(handle.id, "manual-B", "Manual B failed");
+        throw new Error("Transport interrupted");
+      }
+      return unreadable;
+    });
+    if (query) handle.waitForFinish.mockResolvedValueOnce(unreadable);
+    if (!readable) handle.waitForFinish.mockResolvedValueOnce(unreadable);
+    try {
+      const id = await launch();
+      await expect.poll(() => inspect().status).not.toBe("running");
+      expect(handle.startTurn).toHaveBeenCalledTimes(1);
+      expect(coordinator.startTurn).not.toHaveBeenCalled();
+      expect(handle.closeSession).not.toHaveBeenCalled();
+      const waits = handle.waitForFinish.mock.calls;
+      expect(waits).toHaveLength(query ? 3 : 2);
+      expect(waits.every(([ms, key]) => key === turnId && ms <= waits[0][0])).toBe(true);
+      await runner.dispose();
+      await next.restore(paseo);
+      const restored = next.inspect(parent.id)!;
+      expect(restored.status).toBe(readable ? "done" : "failed");
+      const step = restored.execution!.find((item) => item.key === "work")!;
+      expect(step).toMatchObject({
+        turnId,
+        messageId: handle.startTurn.mock.calls[0][1].messageId,
+        attempt: 1,
+      });
+      if (readable) expect(step.result).toBe("Finished");
+      else {
+        expect(restored.error).toContain(reason);
+        expect(restored.error).toMatch(/check.*original Agent/i);
+        expect(restored.execution!.some((item) => item.kind === "end")).toBe(false);
+      }
+      expect(await store.read(id, "kept.md")).toBe("first");
+      expect(await store.read(id, "missing.md")).toBe("second");
+      expect(handle.startTurn).toHaveBeenCalledTimes(1);
+      expect(coordinator.startTurn).not.toHaveBeenCalled();
+    } finally {
+      await runner.dispose();
+      await next.dispose();
+    }
+  },
+);
+
+test.each(["submitted", "failed"] as const)(
+  "worker terminal evidence belongs to the requested turn (%s)",
+  async (outcome) => {
+    const { runner, handle, coordinator, inspect, launch } = await retryFixture();
+    const id = randomUUID();
+    handle.startTurn.mockResolvedValueOnce(id);
+    handle.waitForFinish.mockImplementationOnce(async (_, turnId) => {
+      await runner.writeArtifact(handle.id, "kept.md", "first", { turnId });
+      await runner.writeArtifact(handle.id, "missing.md", "second", { turnId });
+      if (outcome === "submitted") {
+        await runner.workflowResult(handle.id, { ok: true }, id);
+        return {
+          status: "idle",
+          lastMessage: null,
+          final: { status: "error", lastError: "History unavailable" },
+        };
+      }
+      await runner.parentTurnEnded(handle.id, id, "Original turn failed");
+      return {
+        status: "error",
+        lastMessage: null,
+        error: "Original turn failed",
+        final: { status: "idle" },
+      };
+    });
+    try {
+      await launch();
+      await expect.poll(() => inspect().status).toBe("done");
+      const retry = outcome === "failed";
+      expect(coordinator.startTurn).toHaveBeenCalledTimes(retry ? 1 : 0);
+      expect(handle.startTurn).toHaveBeenCalledTimes(retry ? 2 : 1);
+      expect(handle.waitForFinish).toHaveBeenCalledTimes(retry ? 2 : 1);
+      if (retry) expect(inspect().recovery?.previousError).toBe("Original turn failed");
+      else expect(inspect().execution?.at(-1)?.result).toEqual({ ok: true });
+    } finally {
+      await runner.dispose();
+    }
+  },
+);
+
+test("a timeout while rechecking an unreadable reply cannot authorize a new attempt", async () => {
+  const { runner, handle, coordinator, inspect, launch } = await retryFixture();
+  handle.waitForFinish
+    .mockImplementationOnce(async (_, turnId) => {
+      await runner.writeArtifact(handle.id, "kept.md", "first", { turnId });
+      await runner.writeArtifact(handle.id, "missing.md", "second", { turnId });
+      return {
+        status: "idle",
+        lastMessage: null,
+        final: { status: "error", lastError: "History unavailable" },
+      };
+    })
+    .mockResolvedValueOnce({ status: "timeout", lastMessage: null });
+  try {
+    await launch();
+    await expect.poll(() => inspect().status).not.toBe("running");
+    expect(handle.startTurn).toHaveBeenCalledTimes(1);
+    expect(coordinator.startTurn).not.toHaveBeenCalled();
+    expect(inspect()).toMatchObject({
+      status: "failed",
+      error: expect.stringContaining("History unavailable"),
+    });
+  } finally {
+    await runner.dispose();
+  }
+});
+
+test.each(["reservation", "dispatch"] as const)(
+  "a failed retry %s preserves the submitted attempt on disk and reload",
+  async (stage) => {
+    const { root, runner, store, handle, parent, inspect, paseo, launch, coordinator, nodes } =
+      await retryFixture();
+    const next = new Orchestration(root);
+    const id = randomUUID();
+    nodes.push(cleanup);
+    const submitted = { summary: "Kept file ready", count: 1 };
+    const saveError = "Retry " + stage + " unavailable";
+    handle.startTurn.mockResolvedValueOnce(id);
+    handle.waitForFinish.mockImplementationOnce(async (_, turnId) => {
+      await runner.writeArtifact(handle.id, "kept.md", "first", { turnId });
+      await runner.workflowResult(handle.id, submitted, id);
+      return { status: "idle", lastMessage: null };
+    });
+    const save = WorkflowStore.prototype.save;
+    let failed = false;
+    const spy = vi
+      .spyOn(WorkflowStore.prototype, "save")
+      .mockImplementation(function (this: WorkflowStore, owner, run) {
+        const target = run.execution?.find((step) => step.key === "work");
+        if (
+          !failed &&
+          run.recovery?.status === "retrying" &&
+          (stage === "reservation" ||
+            (target?.attempt === 2 && !target.turnId && handle.startTurn.mock.calls.length === 1))
+        ) {
+          failed = true;
+          throw new Error(saveError);
+        }
+        return save.call(this, owner, run);
+      });
+    try {
+      const runId = await launch();
+      await expect.poll(() => inspect().status).toBe("failed");
+      expect(failed).toBe(true);
+      const current = structuredClone(inspect());
+      await runner.dispose();
+      const saved = (await store.load(runId))!.run;
+      await next.restore(paseo);
+      for (const run of [current, saved, next.inspect(parent.id)!]) {
+        expect(run).toMatchObject({
+          status: "failed",
+          autoRetry: "used",
+          error: stage === "reservation" ? expect.stringContaining("missing.md") : saveError,
+        });
+        expect(run.recovery).toMatchObject({
+          status: "failed",
+          previousError: expect.stringContaining("missing.md"),
+        });
+        if (stage === "reservation") expect(run.recovery?.error).toBe(saveError);
+        expect(run.execution?.at(-1)).toMatchObject({
+          key: "work",
+          status: "failed",
+          turnId: id,
+          messageId: handle.startTurn.mock.calls[0][1].messageId,
+          result: submitted,
+          attempt: 1,
+        });
+      }
+      expect(await store.read(runId, "kept.md")).toBe("first");
+      expect(handle.startTurn).toHaveBeenCalledTimes(1);
+      expect(coordinator.startTurn).toHaveBeenCalledTimes(1);
+    } finally {
+      spy.mockRestore();
+      await runner.dispose();
+      await next.dispose();
+    }
+  },
+);
+
+test.each(["resolved", "unknown", "execution failure"] as const)(
+  "worker result lookup distinguishes a failed query from a failed turn (%s)",
+  async (outcome) => {
+    const { runner, coordinator, handle, launch, inspect, store } = await retryFixture();
+    const turnId = randomUUID();
+    handle.startTurn.mockResolvedValueOnce(turnId);
+    const failure = {
+      status: "error",
+      lastMessage: null,
+      final: { status: outcome === "execution failure" ? "error" : "idle" },
+      error: outcome === "execution failure" ? "Provider failed" : "Last message read failed",
+    };
+    handle.waitForFinish.mockImplementationOnce(async () => {
+      await runner.writeArtifact(handle.id, "kept.md", "first", { turnId });
+      await runner.writeArtifact(handle.id, "missing.md", "second", { turnId });
+      if (outcome === "execution failure")
+        await runner.parentTurnEnded(handle.id, turnId, failure.error);
+      return failure;
+    });
+    if (outcome === "unknown") handle.waitForFinish.mockResolvedValueOnce(failure);
+    try {
+      const id = await launch();
+      await expect.poll(() => inspect().status).not.toBe("running");
+      const retry = outcome === "execution failure";
+      expect(handle.startTurn).toHaveBeenCalledTimes(retry ? 2 : 1);
+      expect(coordinator.startTurn).toHaveBeenCalledTimes(retry ? 1 : 0);
+      expect(handle.waitForFinish).toHaveBeenCalledTimes(2);
+      if (!retry)
+        expect(handle.waitForFinish.mock.calls.map(([, waitedTurn]) => waitedTurn)).toEqual([
+          turnId,
+          turnId,
+        ]);
+      expect(inspect().status).toBe(outcome === "unknown" ? "failed" : "done");
+      if (outcome === "unknown") {
+        expect(inspect().error).toMatch(/check.*original Agent/i);
+        expect((await store.load(id))!.run.execution?.at(-1)).toMatchObject({ turnId, attempt: 1 });
+      }
+      expect(await store.read(id, "kept.md")).toBe("first");
+    } finally {
+      await runner.dispose();
+    }
+  },
+);
+
+test.each(["canceled", "failed", "finished"] as const)(
+  "submitted worker result does not prove completion after both waits disconnect (%s)",
+  async (outcome) => {
+    const { runner, handle, worker, store, inspect, nodes, launch, coordinator } =
+      await retryFixture();
+    const turnId = randomUUID();
+    nodes.push(cleanup);
+    let active = false;
+    vi.spyOn(handle, "refresh").mockImplementation(async () => ({
+      agent: { ...worker, activeTurn: active ? { turnId } : null },
+    }));
+    handle.startTurn.mockResolvedValueOnce(turnId);
+    handle.waitForFinish
+      .mockImplementationOnce(async () => {
+        active = true;
+        await runner.writeArtifact(handle.id, "kept.md", "first", { turnId });
+        await runner.writeArtifact(handle.id, "missing.md", "second", { turnId });
+        await runner.workflowResult(handle.id, { submitted: true }, turnId);
+        throw new Error("Disconnected");
+      })
+      .mockRejectedValueOnce(new Error("Disconnected again"));
+    handle.closeSession.mockImplementation(async (id: string) => {
+      active = false;
+      if (outcome === "canceled") await runner.stopParent(handle.id, id);
+      else
+        await runner.parentTurnEnded(
+          handle.id,
+          id,
+          outcome === "failed" ? "Late failure" : undefined,
+        );
+    });
+    try {
+      const id = await launch();
+      await expect.poll(() => inspect().status).not.toBe("running");
+      expect(inspect().status).toBe("failed");
+      expect(inspect().error).toMatch(/check.*original Agent/i);
+      expect(handle.closeSession).toHaveBeenCalledExactlyOnceWith(turnId);
+      expect(handle.startTurn).toHaveBeenCalledTimes(1);
+      expect(coordinator.startTurn).not.toHaveBeenCalled();
+      const saved = (await store.load(id))!.run;
+      expect(saved.execution!.at(-1)).toMatchObject({
+        key: "work",
+        status: "failed",
+        result: { submitted: true },
+        turnId,
+        attempt: 1,
+      });
+      expect(await store.read(id, "missing.md")).toBe("second");
+    } finally {
+      await runner.dispose();
+    }
+  },
+);
+
+test.each(["hook", "response", "restored"] as const)(
+  "a canceled worker turn stops automatic recovery (%s)",
+  async (order) => {
+    const { runner, store, parent, coordinator, handle, inspect, launch, paseo } =
+      await retryFixture();
+    const turnId = randomUUID();
+    const pending = Promise.withResolvers<{ status: string; lastMessage: string; error: string }>();
+    const canceled = {
+      status: "error",
+      lastMessage: "",
+      error: "The requested Agent turn was canceled.",
+    };
+    handle.startTurn.mockResolvedValue(turnId);
+    handle.waitForFinish.mockImplementationOnce(() => pending.promise);
+    try {
+      let id: string;
+      if (order === "restored") {
+        const run = agentRun(handle.id, "read-only");
+        id = run.id;
+        run.autoRetry = "enabled";
+        run.sharedDirectory = await store.createSharedDirectory(id);
+        Object.assign(run.execution![2], { turnId, attempt: 1, messageId: randomUUID() });
+        await store.save(parent.id, run);
+        await runner.restore(paseo);
+      } else id = await launch();
+      await expect.poll(() => handle.waitForFinish.mock.calls.length).toBe(1);
+      await runner.writeArtifact(handle.id, "kept.md", "first", { turnId });
+      await runner.stopParent(handle.id, "unrelated-turn");
+      expect(inspect().status).toBe("running");
+      await runner.stopParent(parent.id, "unrelated-coordinator-turn");
+      expect(inspect().status).toBe("running");
+      if (order === "hook") {
+        await runner.stopParent(handle.id, turnId);
+        expect(inspect().status).toBe("canceled");
+      }
+      pending.resolve(canceled);
+      await expect.poll(() => inspect().status).not.toBe("running");
+      expect(inspect().status).toBe("canceled");
+      await runner.stopParent(handle.id, turnId);
+      expect(handle.startTurn).toHaveBeenCalledTimes(order === "restored" ? 0 : 1);
+      expect(coordinator.startTurn).not.toHaveBeenCalled();
+      expect(await store.read(id, "kept.md")).toBe("first");
+    } finally {
+      pending.resolve(canceled);
+      await runner.dispose();
+    }
+  },
+);
+
+test.each(["admission", "wait", "unknown admission", "unknown wait", "unknown history"] as const)(
+  "a lost worker receipt never repeats completed work (%s)",
+  async (loss) => {
+    const { runner, store, handle, coordinator, launch, inspect } = await retryFixture();
+    const turnId = randomUUID();
+    const unknown = loss.startsWith("unknown");
+    let messageId: string;
+    handle.startTurn.mockImplementationOnce(async (_, options) => {
+      messageId = options.messageId;
+      // Direct writes can predate a lost admission receipt, even without a readable timeline.
+      await store.write(inspect().id, "kept.md", "first");
+      await store.write(inspect().id, "missing.md", "second");
+      if (!loss.endsWith("wait")) throw new Error("Lost admission receipt");
+      return turnId;
+    });
+    handle.timeline.refetch = async () => ({
+      entries: unknown
+        ? []
+        : [
+            { turnId: "manual", item: { type: "user_message", clientMessageId: "other" } },
+            { turnId, item: { type: "user_message", clientMessageId: messageId } },
+          ],
+    });
+    if (loss === "unknown history")
+      handle.timeline.refetch = async () => {
+        throw new Error("History disconnected");
+      };
+    if (loss.endsWith("wait"))
+      handle.waitForFinish.mockRejectedValueOnce(new Error("Lost wait response"));
+    if (unknown)
+      handle.waitForFinish.mockImplementation(async () => ({
+        status: "error",
+        lastMessage: "",
+        turnUnavailable: true,
+        error: "Unknown outcome",
+      }));
+    try {
+      const id = await launch();
+      await expect.poll(() => inspect().status).not.toBe("running");
+      expect(handle.startTurn).toHaveBeenCalledTimes(1);
+      expect(coordinator.startTurn).not.toHaveBeenCalled();
+      expect(inspect().status).toBe(unknown ? "failed" : "done");
+      const step = (await store.load(id))!.run.execution!.at(-1)!;
+      expect(step.messageId).toBe(handle.startTurn.mock.calls[0][1].messageId);
+      if (unknown) expect(step.error).toMatch(/check|verify/i);
+      else {
+        expect(step).toMatchObject({ attempt: 1, turnId, result: "Finished" });
+        expect(handle.waitForFinish).toHaveBeenLastCalledWith(expect.any(Number), turnId);
+      }
+      expect(await store.read(id, "kept.md")).toBe("first");
+    } finally {
+      await runner.dispose();
+    }
+  },
+);
+
+test.each(["once", "persistent", "save failure", "no stop", "concurrent"])(
+  "a reserved retry can be stopped before directory verification (%s)",
+  async (mode) => {
+    const { root, runner, store, parent, handle, coordinator, paseo, inspect } =
+      await retryFixture();
+    const run = agentRun(handle.id, "read-only");
+    run.autoRetry = "used";
+    run.sharedDirectory = await store.createSharedDirectory(run.id);
+    run.recovery = {
+      id: randomUUID(),
+      node: "work",
+      status: "retrying",
+      retryAttempt: 2,
+      retryMessageId: randomUUID(),
+      previousError: "Interrupted",
+      guidance: "Finish the approved step",
+    };
+    Object.assign(run.execution![2], {
+      status: "failed",
+      attempt: 1,
+      messageId: randomUUID(),
+      error: "Interrupted",
+    });
+    await store.save(parent.id, run);
+    const original = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    let blocked = true;
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const scan = vi.mocked(readdir).mockImplementation(async (dir, options) => {
+      if (String(dir) === path.join(root, "runs", run.id)) {
+        if (blocked) {
+          blocked = mode !== "once";
+          throw Object.assign(new Error("cannot scan"), { code: "EIO" });
+        }
+        if (mode === "concurrent") {
+          entered.resolve();
+          await release.promise;
+        }
+      }
+      return original.readdir(dir, options);
+    });
+    const controller = new AbortController();
+    const later = new Orchestration(root);
+    try {
+      await runner.restore(paseo);
+      expect(inspect().publicationIssue).toBe("unverified");
+      await expect(runner.cancel(randomUUID(), run.id)).rejects.toThrow();
+      await expect(runner.cancel(parent.id, randomUUID())).rejects.toThrow();
+      await expect(runner.cancel(parent.id, run.id, randomUUID())).rejects.toThrow();
+      expect((await store.load(run.id))?.run.status).toBe("running");
+      const events: Array<string | undefined> = [];
+      runner.observe(parent.id, (r) => events.push(r?.status), controller.signal);
+      let restoring: Promise<void> | undefined;
+      if (mode === "concurrent") {
+        blocked = false;
+        restoring = runner.restore(paseo);
+        await entered.promise;
+      }
+      if (mode === "save failure") {
+        const save = vi
+          .spyOn(WorkflowStore.prototype, "save")
+          .mockRejectedValueOnce(new Error("stop write failed"));
+        try {
+          await expect(runner.cancel(parent.id, run.id)).rejects.toThrow("stop write failed");
+        } finally {
+          save.mockRestore();
+        }
+        blocked = false;
+        await runner.restore(paseo);
+        expect(handle.startTurn).not.toHaveBeenCalled();
+        expect(inspect().error).toContain("stop write failed");
+      }
+      if (mode !== "no stop") {
+        await runner.cancel(parent.id, run.id, run.recovery.id);
+        expect((await store.load(run.id))?.run).toMatchObject({
+          status: "canceled",
+          recovery: { status: "failed" },
+        });
+        expect(events).toContain("canceled");
+        if (mode === "persistent") await runner.restore(paseo);
+      }
+      blocked = false;
+      release.resolve();
+      await Promise.all([restoring, runner.restore(paseo), runner.restore(paseo)]);
+      const expected = mode === "no stop" ? "done" : "canceled";
+      await expect.poll(() => inspect().status).toBe(expected);
+      expect(inspect().publicationIssue).toBeUndefined();
+      await runner.dispose();
+      await later.restore(paseo);
+      expect(later.inspect(parent.id)?.status).toBe(expected);
+      expect(handle.startTurn).toHaveBeenCalledTimes(mode === "no stop" ? 1 : 0);
+      expect(handle.closeSession).not.toHaveBeenCalled();
+      expect(coordinator.startTurn).not.toHaveBeenCalled();
+      expect(events).not.toContain(undefined);
+    } finally {
+      release.resolve();
+      controller.abort();
+      scan.mockRestore();
+      await runner.dispose();
+      await later.dispose();
+    }
+  },
+);
+
+test.each(["reserved", "separate reservation", "already sent", "missing guidance"] as const)(
+  "only the exact saved retry can dispatch on restore (%s)",
+  async (state) => {
+    const { runner, store, parent, coordinator, handle, inspect, paseo } = await retryFixture();
+    const run = agentRun(handle.id, "read-only");
+    run.autoRetry = "used";
+    run.sharedDirectory = await store.createSharedDirectory(run.id);
+    run.recovery = {
+      id: randomUUID(),
+      node: "work",
+      status: "retrying",
+      retryAttempt: 2,
+      previousError: "Interrupted",
+      guidance: state === "missing guidance" ? undefined : "Complete the approved step",
+    };
+    const messageId = randomUUID();
+    const separate = state === "separate reservation";
+    if (separate) run.recovery.retryMessageId = messageId;
+    Object.assign(run.execution![2], {
+      status: "failed",
+      attempt: state === "already sent" ? 2 : 1,
+      messageId: separate ? randomUUID() : messageId,
+      turnId: separate ? "original-turn" : undefined,
+      result: separate ? { previous: true } : undefined,
+      error: "Interrupted",
+    });
+    await store.save(parent.id, run);
+    try {
+      await runner.restore(paseo);
+      await expect.poll(() => inspect().status).not.toBe("running");
+      expect(coordinator.startTurn).not.toHaveBeenCalled();
+      if (state === "reserved" || separate) {
+        expect(inspect().status).toBe("done");
+        expect(inspect().execution?.at(-1)).toMatchObject({
+          attempt: 2,
+          result: "Finished",
+          messageId,
+        });
+        expect(handle.startTurn).toHaveBeenCalledExactlyOnceWith(
+          expect.stringContaining("Complete the approved step"),
+          { messageId },
+        );
+      } else {
+        expect(inspect()).toMatchObject({ status: "failed", error: "Interrupted" });
+        expect(handle.startTurn).not.toHaveBeenCalled();
+      }
+    } finally {
+      await runner.dispose();
+    }
+  },
+);
+
+test("a downstream failure saved after retry cannot reuse the recovery of another step", async () => {
+  const { runner, store, parent, coordinator, handle, inspect, paseo } = await retryFixture();
+  const run = agentRun(handle.id, "read-only");
+  run.autoRetry = "used";
+  run.sharedDirectory = await store.createSharedDirectory(run.id);
+  run.recovery = {
+    id: randomUUID(),
+    node: "work",
+    status: "retrying",
+    retryAttempt: 2,
+    previousError: "First failed",
+    guidance: "Finish work",
+  };
+  Object.assign(run.execution![2], { status: "done", attempt: 2, result: "Complete" });
+  run.definition!.nodes.push({
+    kind: "agent-turn",
+    id: "next",
+    label: "Next",
+    agent: "worker",
+    prompt: "Next",
+  });
+  run.execution!.push({
+    ...agentStep(handle.id, "next"),
+    status: "failed",
+    attempt: 1,
+    turnId: "lost",
+    error: "Next failed",
+  });
+  handle.waitForFinish.mockImplementationOnce(async () => ({
+    status: "error",
+    turnUnavailable: true,
+    lastMessage: "",
+  }));
+  await store.save(parent.id, run);
+  try {
+    await runner.restore(paseo);
+    await expect.poll(() => inspect().status).not.toBe("running");
+    expect(handle.startTurn).not.toHaveBeenCalled();
+    expect(coordinator.startTurn).not.toHaveBeenCalled();
+    expect(inspect()).toMatchObject({
+      status: "failed",
+      error: "Next failed",
+      autoRetry: "used",
+      recovery: { status: "done", node: "work" },
+    });
+    expect(inspect().execution?.at(-1)).toMatchObject({
+      status: "failed",
+      error: "Next failed",
+      attempt: 1,
+    });
+  } finally {
+    await runner.dispose();
+  }
+});
+
+test.each([false, true])(
+  "a loop output must be published in its own iteration (republish=%s)",
+  async (republish) => {
+    const { runner, store, nodes, coordinator, handle, inspect, launch } = await retryFixture();
+    const work: WorkflowDefinition["nodes"][number] = {
+      kind: "agent-turn",
+      id: "publish",
+      label: "Publish",
+      agent: "worker",
+      prompt: "Publish",
+      outputs: ["report.json"],
+    };
+    nodes.splice(
+      1,
+      1,
+      {
+        kind: "loop",
+        id: "cycle",
+        label: "Cycle",
+        maxIterations: 2,
+        until: { file: "report.json", equals: true },
+        body: [work],
+        onLimit: [],
+      },
+      cleanup,
+    );
+    const publish = async (_: number, turnId: string) => {
+      await runner.writeArtifact(handle.id, "report.json", "false", { turnId });
+      return { status: "idle", lastMessage: "Published" };
+    };
+    handle.waitForFinish
+      .mockImplementationOnce(publish)
+      .mockResolvedValueOnce({ status: "timeout", lastMessage: "" });
+    if (republish) handle.waitForFinish.mockImplementationOnce(publish);
+    try {
+      const id = await launch();
+      await expect.poll(() => inspect().status).not.toBe("running");
+      expect(inspect().status).toBe(republish ? "done" : "failed");
+      expect(coordinator.startTurn).toHaveBeenCalledTimes(1);
+      expect(handle.startTurn).toHaveBeenCalledTimes(3);
+      expect(inspect().recovery?.node).toBe("cycle:2/publish");
+      if (!republish) {
+        expect(inspect().error).toContain("report.json");
+        expect(await store.read(id, "report.json")).toBe("false");
+      }
+    } finally {
+      await runner.dispose();
+    }
+  },
+);
+
+test("a later failure does not change a successful retry into a failed recovery", async () => {
+  const { runner, handle, coordinator, nodes, inspect, launch } = await retryFixture();
+  nodes.push({ kind: "agent-turn", id: "later", agent: "worker", label: "Later", prompt: "Next" });
+  handle.waitForFinish
+    .mockResolvedValueOnce({ status: "timeout", lastMessage: "" })
+    .mockImplementationOnce(async (_, turnId) => {
+      await runner.writeArtifact(handle.id, "kept.md", "done", { turnId });
+      await runner.writeArtifact(handle.id, "missing.md", "done", { turnId });
+      return { status: "idle", lastMessage: "Complete" };
+    })
+    .mockResolvedValueOnce({ status: "timeout", lastMessage: "" });
+  try {
+    await launch();
+    await expect.poll(() => inspect().status).toBe("failed");
+    expect(inspect()).toMatchObject({
+      autoRetry: "used",
+      recovery: { node: "work", status: "done" },
+    });
+    expect(inspect().execution?.at(-1)).toMatchObject({ key: "later", status: "failed" });
+    expect(coordinator.startTurn).toHaveBeenCalledTimes(1);
+    expect(handle.startTurn).toHaveBeenCalledTimes(3);
+  } finally {
+    await runner.dispose();
+  }
+});
+
+test("the draft tool and followers agree while automatic diagnosis is pending", async () => {
+  const { runner, parent, coordinator, inspect, launch, paseo } = await retryFixture();
+  const reply = Promise.withResolvers<{ status: string; lastMessage: string }>();
+  coordinator.waitForFinish.mockImplementationOnce(() => reply.promise);
+  const controller = new AbortController();
+  const events: Run[] = [];
+  runner.observe(
+    parent.id,
+    (run) => {
+      if (run) events.push(structuredClone(run));
+    },
+    controller.signal,
+  );
+  try {
+    await launch();
+    await expect.poll(() => coordinator.waitForFinish.mock.calls.length).toBe(1);
+    const draft = runner.workflowDraft(parent.id);
+    expect(draft.status).toBe("running");
+    expect(inspect().status).toBe("running");
+    expect(events.at(-1)?.status).toBe("running");
+    expect((await runner.workflowHistory(parent.id))[0].status).toBe("running");
+    await expect(runner.submitAgentWorkflow(parent.id, draft, paseo)).rejects.toThrow("executing");
+    reply.resolve({ status: "idle", lastMessage: "Not a valid plan" });
+    await expect.poll(() => inspect().status).toBe("failed");
+    expect(runner.workflowDraft(parent.id).status).toBe("failed");
+    expect((await runner.workflowHistory(parent.id))[0].status).toBe("failed");
+    expect(events.at(-1)?.status).toBe("failed");
+  } finally {
+    controller.abort();
+    reply.resolve({ status: "idle", lastMessage: "" });
+    await runner.dispose();
+  }
+});
+
+test.each([0, 31])(
+  "an outstanding permission can resume the original worker turn after %i minutes",
+  async (elapsedMinutes) => {
+    const { runner, handle, coordinator, worker, nodes, inspect, launch } = await retryFixture();
+    nodes.splice(1, 1, {
+      kind: "agent-turn",
+      id: "work",
+      agent: "worker",
+      label: "Work",
+      prompt: "Work",
+    });
+    const turnId = randomUUID();
+    const clock = vi.spyOn(Date, "now");
+    const refresh = vi.spyOn(handle, "refresh");
+    handle.startTurn.mockResolvedValueOnce(turnId);
+    let pending = true;
+    const check = Promise.withResolvers<void>();
+    const resumed = Promise.withResolvers<void>();
+    handle.waitForFinish
+      .mockImplementationOnce(async () => {
+        refresh.mockImplementation(async () => {
+          check.resolve();
+          return {
+            agent: {
+              ...worker,
+              activeTurn: { turnId },
+              pendingPermissions: pending ? [{ id: "permission" }] : [],
+            },
+          };
+        });
+        clock.mockReturnValue(Date.now() + elapsedMinutes * 60_000);
+        return { status: "permission", lastMessage: "" };
+      })
+      .mockImplementationOnce(async () => {
+        resumed.resolve();
+        return { status: "idle", lastMessage: "Completed" };
+      });
+    try {
+      await launch();
+      await check.promise;
+      expect(inspect().members[0].status).toBe("permission");
+      expect(handle.startTurn).toHaveBeenCalledTimes(1);
+      expect(coordinator.startTurn).not.toHaveBeenCalled();
+      pending = false;
+      await resumed.promise;
+      await expect.poll(() => inspect().status).toBe("done");
+      expect(coordinator.startTurn).not.toHaveBeenCalled();
+      expect(handle.startTurn).toHaveBeenCalledTimes(1);
+      expect(handle.waitForFinish.mock.calls).toEqual([
+        [0, turnId],
+        [0, turnId],
+      ]);
+    } finally {
+      clock.mockRestore();
+      await runner.dispose();
+    }
+  },
+);
+
+test.each(["unavailable", "canceled"])(
+  "parallel cleanup never adopts or redispatches an unverified sibling turn (%s)",
+  async (outcome) => {
+    const { runner, worker, workers, handle, coordinator, nodes, inspect, launch, create } =
+      await retryFixture();
+    const active = Promise.withResolvers<void>();
+    const delayed = Promise.withResolvers<{ status: string; lastMessage: string }>();
+    const { handle: sibling, worker: second } = await retryFixture();
+    second.cwd = worker.cwd;
+    workers.set(second.id, sibling);
+    let running = false;
+    vi.spyOn(sibling, "refresh").mockImplementation(async () => ({
+      agent: { ...second, activeTurn: running ? { turnId: "sibling-turn" } : null },
+    }));
+    sibling.startTurn.mockImplementation(async () => {
+      running = true;
+      return "sibling-turn";
+    });
+    sibling.waitForFinish.mockImplementation(async () => {
+      if (running) {
+        active.resolve();
+        return delayed.promise;
+      }
+      if (outcome === "canceled")
+        return {
+          status: "error",
+          lastMessage: "",
+          error: "The requested Agent turn was canceled.",
+        };
+      return {
+        status: "error",
+        lastMessage: "",
+        turnUnavailable: true,
+        error: "Sibling outcome unavailable",
+      };
+    });
+    sibling.closeSession.mockImplementation(async (turnId: string) => {
+      running = false;
+      await runner.stopParent(second.id, turnId);
+    });
+    create.mockResolvedValueOnce(handle).mockResolvedValueOnce(sibling);
+    const [first, work] = nodes;
+    nodes.splice(
+      0,
+      2,
+      first,
+      { kind: "create-agent", id: "other", label: "Other", access: "read-only" },
+      {
+        kind: "parallel",
+        id: "both",
+        label: "Both",
+        branches: [
+          [work],
+          [
+            {
+              kind: "agent-turn",
+              id: "other-work",
+              label: "Sibling",
+              agent: "other",
+              prompt: "Other",
+            },
+          ],
+        ],
+      },
+    );
+    handle.waitForFinish
+      .mockImplementationOnce(async () => {
+        await active.promise;
+        return { status: "timeout", lastMessage: "" };
+      })
+      .mockImplementationOnce(async (_, turnId) => {
+        await runner.writeArtifact(handle.id, "kept.md", "done", { turnId });
+        await runner.writeArtifact(handle.id, "missing.md", "done", { turnId });
+        return { status: "idle", lastMessage: "Complete" };
+      });
+    try {
+      await launch();
+      await expect.poll(() => inspect().status).not.toBe("running");
+      expect(sibling.closeSession).toHaveBeenCalledExactlyOnceWith("sibling-turn");
+      expect(sibling.startTurn).toHaveBeenCalledTimes(1);
+      expect(inspect().status).toBe("failed");
+      expect(inspect().error).toContain(
+        outcome === "unavailable" ? "Sibling outcome unavailable" : "sibling-turn",
+      );
+      expect(coordinator.startTurn).toHaveBeenCalledTimes(1);
+    } finally {
+      active.resolve();
+      delayed.resolve({ status: "idle", lastMessage: "Late" });
+      await runner.dispose();
+    }
+  },
+);
+
+test("automatic retry finishes a missing output on the original Agent without a terminal failure event", async () => {
+  const { runner, store, parent, coordinator, handle, create, inspect, launch } =
+    await retryFixture();
+  const controller = new AbortController();
+  const events: Run[] = [];
+  const dispatchCounts: number[] = [];
+  runner.observe(
+    parent.id,
+    (run) => {
+      if (run) events.push(structuredClone(run));
+      if (run?.execution?.at(-1)?.attempt === 2)
+        dispatchCounts.push(handle.startTurn.mock.calls.length);
+    },
+    controller.signal,
+  );
+  handle.waitForFinish
+    .mockImplementationOnce(async (_, turnId) => {
+      await runner.writeArtifact(handle.id, "kept.md", "first", { turnId });
+      return { status: "idle", lastMessage: "Partial" };
+    })
+    .mockImplementationOnce(async (_, turnId) => {
+      await runner.writeArtifact(handle.id, "missing.md", "second", { turnId });
+      return { status: "idle", lastMessage: "Complete" };
+    });
+  try {
+    const id = await launch();
+    await expect
+      .poll(() => events.find((run) => ["done", "failed", "canceled"].includes(run.status))?.status)
+      .toBe("done");
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(coordinator.startTurn).toHaveBeenCalledTimes(1);
+    expect(handle.startTurn).toHaveBeenCalledTimes(2);
+    expect(dispatchCounts[0]).toBe(2);
+    const [first, retry] = handle.startTurn.mock.calls;
+    expect(retry[1].messageId).not.toBe(first[1].messageId);
+    expect(retry[0]).toContain("Finish the work already started.");
+    expect(retry[0]).toContain("Required output files: kept.md, missing.md");
+    expect(await store.read(id, "kept.md")).toBe("first");
+    expect(await store.read(id, "missing.md")).toBe("second");
+    expect(events.find((run) => run.recovery?.status === "diagnosing")?.status).toBe("running");
+    expect(events.every((run) => run.id === id && run.digest === inspect().digest)).toBe(true);
+    expect((await store.load(id))?.run).toMatchObject({
+      status: "done",
+      autoRetry: "used",
+      sharedDirectory: events.find((run) => run.sharedDirectory)?.sharedDirectory,
+      recovery: {
+        status: "done",
+        node: "work",
+        previousError: expect.stringContaining("missing.md"),
+      },
+      execution: expect.arrayContaining([
+        expect.objectContaining({
+          key: "work",
+          agentId: handle.id,
+          attempt: 2,
+          result: "Complete",
+        }),
+      ]),
+    });
+  } finally {
+    controller.abort();
+    await runner.dispose();
+  }
+});
+
+test("a fresh run from the start never inherits the previous automatic retry choice", async () => {
+  const { runner, store, parent, coordinator, handle, paseo, inspect, launch } =
+    await retryFixture();
+  async function complete(_: number, turnId: string) {
+    await runner.writeArtifact(handle.id, "kept.md", "first", { turnId });
+    await runner.writeArtifact(handle.id, "missing.md", "second", { turnId });
+    return { status: "idle", lastMessage: "Complete" };
+  }
+  handle.waitForFinish.mockImplementationOnce(complete);
+  try {
+    const first = await launch({ autoRetry: false });
+    await expect.poll(() => inspect().status).toBe("done");
+    expect(inspect().autoRetry).toBeUndefined();
+    handle.waitForFinish
+      .mockResolvedValueOnce({ status: "timeout", lastMessage: "" })
+      .mockImplementationOnce(complete);
+    await runner.rerunWorkflow(parent.id, first, paseo, { autoRetry: true });
+    await expect.poll(() => inspect().status).toBe("done");
+    const second = inspect().id;
+    expect(second).not.toBe(first);
+    expect(inspect().autoRetry).toBe("used");
+    expect(inspect().recovery?.previousError).toContain("timed out");
+    await runner.rerunWorkflow(parent.id, second, paseo);
+    await expect.poll(() => inspect().status).toBe("failed");
+    expect(inspect().id).not.toBe(second);
+    expect(inspect().autoRetry).toBeUndefined();
+    expect(inspect().recovery).toBeUndefined();
+    expect(coordinator.startTurn).toHaveBeenCalledTimes(1);
+    expect((await store.load(second))?.run.autoRetry).toBe("used");
+    await runner.retryWithAi(parent.id, inspect().id);
+    await expect.poll(() => inspect().recovery?.status).toBe("failed");
+    expect(coordinator.startTurn).toHaveBeenCalledTimes(2);
+  } finally {
+    await runner.dispose();
+  }
+});
+
+test("an older running snapshot never opts in to automatic diagnosis", async () => {
+  const { runner, store, parent, coordinator, handle, paseo, inspect } = await retryFixture();
+  const run = agentRun(handle.id, "read-only");
+  await store.save(parent.id, run);
+  handle.waitForFinish.mockResolvedValueOnce({ status: "timeout", lastMessage: "" });
+  try {
+    await runner.restore(paseo);
+    await expect.poll(() => inspect().status).toBe("failed");
+    expect(inspect().error).toContain("timed out");
+    expect(handle.startTurn).toHaveBeenCalledTimes(1);
+    expect(coordinator.startTurn).not.toHaveBeenCalled();
+  } finally {
+    await runner.dispose();
+  }
+});
+
+test.each([
+  ["wrong id", (json: string) => JSON.stringify({ ...JSON.parse(json), id: "another" })],
+  ["blank guidance", (json: string) => JSON.stringify({ ...JSON.parse(json), guidance: " " })],
+  ["unsafe to retry", (json: string) => JSON.stringify({ ...JSON.parse(json), guidance: null })],
+  ["blank cause", (json: string) => JSON.stringify({ ...JSON.parse(json), cause: "" })],
+])("automatic diagnosis stops on %s and keeps the original error", async (_reason, reply) => {
+  const { runner, coordinator, handle, inspect, launch } = await retryFixture(reply);
+  try {
+    await launch();
+    await expect.poll(() => inspect().recovery?.status).toBe("failed");
+    expect(inspect()).toMatchObject({
+      status: "failed",
+      autoRetry: "used",
+      error: expect.stringContaining("missing.md"),
+      recovery: {
+        previousError: expect.stringContaining("missing.md"),
+        error: expect.stringContaining("AI"),
+      },
+    });
+    expect(coordinator.startTurn).toHaveBeenCalledTimes(1);
+    expect(handle.startTurn).toHaveBeenCalledTimes(1);
+  } finally {
+    await runner.dispose();
+  }
+});
+
+test("a failed automatic retry preserves shared files without attempting a third turn", async () => {
+  const { runner, store, coordinator, handle, nodes, inspect, launch } = await retryFixture();
+  nodes.push(cleanup);
+  handle.waitForFinish
+    .mockImplementationOnce(async (_, turnId) => {
+      await runner.writeArtifact(handle.id, "kept.md", "first", { turnId });
+      return { status: "idle", lastMessage: "Partial" };
+    })
+    .mockResolvedValueOnce({ status: "timeout", lastMessage: "" });
+  try {
+    const id = await launch();
+    await expect.poll(async () => (await store.load(id))?.run.status).toBe("failed");
+    await expect.poll(() => inspect().status).toBe("failed");
+    expect(inspect().recovery).toMatchObject({
+      status: "failed",
+      previousError: expect.stringContaining("missing.md"),
+    });
+    expect(inspect().error).toContain("timed out");
+    expect(coordinator.startTurn).toHaveBeenCalledTimes(1);
+    expect(handle.startTurn).toHaveBeenCalledTimes(2);
+    expect(await store.read(id, "kept.md")).toBe("first");
+  } finally {
+    await runner.dispose();
+  }
+});
+
+test("automatic diagnosis saves its reservation before admission, rejects competing retries and honors stop", async () => {
+  const { runner, store, parent, coordinator, handle, inspect, launch } = await retryFixture();
+  const admission = Promise.withResolvers<string>();
+  coordinator.startTurn.mockImplementationOnce(() => admission.promise);
+  try {
+    const id = await launch();
+    await expect.poll(() => coordinator.startTurn.mock.calls.length).toBe(1);
+    expect(inspect()).toMatchObject({ status: "running", recovery: { status: "diagnosing" } });
+    expect(await runner.workflowHistory(parent.id)).toMatchObject([
+      { runId: id, status: "running" },
+    ]);
+    expect((await store.load(id))?.run).toMatchObject({
+      autoRetry: "used",
+      recovery: {
+        id: inspect().recovery?.id,
+        diagnosisAdmissionPending: true,
+        node: "work",
+        status: "diagnosing",
+      },
+    });
+    await expect(runner.retryWithAi(parent.id, id)).rejects.toThrow("already recovering");
+    await expect(runner.diagnoseFailure(parent.id, id)).rejects.toThrow("failed workflow");
+    await runner.stopParent(parent.id, "manual-turn");
+    expect(inspect().status).toBe("running");
+    const stopping = runner.cancel(parent.id, id);
+    admission.resolve("diagnosis-turn");
+    await stopping;
+    expect(coordinator.closeSession).toHaveBeenCalledExactlyOnceWith("diagnosis-turn");
+    expect(handle.startTurn).toHaveBeenCalledTimes(1);
+    expect((await store.load(id))?.run).toMatchObject({
+      status: "canceled",
+      autoRetry: "used",
+      recovery: { status: "failed" },
+    });
+  } finally {
+    admission.resolve("diagnosis-turn");
+    await runner.dispose();
+  }
+});
+
+test("restarting during automatic diagnosis closes only its saved turn and never rediagnoses", async () => {
+  const { runner, root, store, parent, coordinator, handle, paseo, launch } = await retryFixture();
+  const next = new Orchestration(root);
+  const reply = Promise.withResolvers<{ status: string; lastMessage: string }>();
+  coordinator.waitForFinish.mockImplementationOnce(() => reply.promise);
+  try {
+    const id = await launch();
+    await expect.poll(() => coordinator.waitForFinish.mock.calls.length).toBe(1);
+    await runner.dispose();
+    await next.restore(paseo);
+    expect((await store.load(id))?.run).toMatchObject({
+      status: "failed",
+      autoRetry: "used",
+      recovery: { status: "failed", error: expect.stringContaining("interrupted") },
+    });
+    expect(next.inspect(parent.id)?.status).toBe("failed");
+    expect(coordinator.closeSession).toHaveBeenCalledExactlyOnceWith("diagnosis-turn");
+    expect(coordinator.startTurn).toHaveBeenCalledTimes(1);
+    expect(handle.startTurn).toHaveBeenCalledTimes(1);
+  } finally {
+    reply.resolve({ status: "idle", lastMessage: "Late" });
+    await runner.dispose();
+    await next.dispose();
+  }
+});
+
+test("a failure saved before the run checkpoint cannot silently restart the worker", async () => {
+  const { runner, store, parent, coordinator, handle, inspect, paseo } = await retryFixture();
+  const run = agentRun(handle.id, "read-only");
+  run.autoRetry = "enabled";
+  run.sharedDirectory = await store.createSharedDirectory(run.id);
+  const step = run.execution![2];
+  step.status = "failed";
+  step.attempt = 1;
+  step.error = "Interrupted before cleanup";
+  step.messageId = randomUUID();
+  await store.save(parent.id, run);
+  try {
+    await runner.restore(paseo);
+    await expect.poll(() => inspect().status).not.toBe("running");
+    expect(handle.startTurn).not.toHaveBeenCalled();
+    expect(coordinator.startTurn).not.toHaveBeenCalled();
+    expect(inspect()).toMatchObject({
+      status: "failed",
+      error: expect.stringContaining(step.error),
+    });
+  } finally {
+    await runner.dispose();
+  }
+});
+
+test("restoring an unavailable retry turn never sends a third prompt", async () => {
+  const { runner, root, store, parent, coordinator, handle, paseo, launch } = await retryFixture();
+  const next = new Orchestration(root);
+  const waiting = Promise.withResolvers<{ status: string; lastMessage: string }>();
+  handle.waitForFinish
+    .mockResolvedValueOnce({ status: "timeout", lastMessage: "" })
+    .mockImplementationOnce(() => waiting.promise);
+  try {
+    const id = await launch();
+    await expect.poll(() => handle.waitForFinish.mock.calls.length).toBe(2);
+    await runner.dispose();
+    const saved = (await store.load(id))!.run;
+    expect(saved.recovery?.status).toBe("retrying");
+    expect(saved.execution?.at(-1)?.attempt).toBe(2);
+    handle.waitForFinish.mockImplementationOnce(async () => ({
+      status: "error",
+      turnUnavailable: true,
+      lastMessage: "",
+      error: "Retry turn unavailable",
+    }));
+    await next.restore(paseo);
+    await expect.poll(() => next.inspect(parent.id)?.status).toBe("failed");
+    expect(handle.startTurn).toHaveBeenCalledTimes(2);
+    expect(coordinator.startTurn).toHaveBeenCalledTimes(1);
+    expect(next.inspect(parent.id)?.error).toContain("Retry turn unavailable");
+  } finally {
+    waiting.resolve({ status: "idle", lastMessage: "Late" });
+    await next.dispose();
+    await runner.dispose();
+  }
+});
+
+test.each(["before", "after"] as const)(
+  "diagnosis timeout keeps the recovery error when internal cancellation arrives %s close",
+  async (order) => {
+    const { runner, coordinator, parent, launch, inspect, store } = await retryFixture();
+    coordinator.waitForFinish.mockResolvedValueOnce({ status: "timeout", lastMessage: "" });
+    coordinator.closeSession.mockImplementationOnce(async () => {
+      if (order === "before") await runner.stopParent(parent.id, "diagnosis-turn");
+    });
+    try {
+      const id = await launch();
+      await expect.poll(() => inspect().status).not.toBe("running");
+      if (order === "after") await runner.stopParent(parent.id, "diagnosis-turn");
+      expect(inspect().status).toBe("failed");
+      expect(inspect().error).toContain("missing.md");
+      expect(inspect().recovery?.error).toContain("timed out");
+      expect((await store.load(id))!.run.recovery?.status).toBe("failed");
+      expect(coordinator.closeSession).toHaveBeenCalledTimes(1);
+    } finally {
+      await runner.dispose();
+    }
+  },
+);
+
+test("retry completion checkpoint failure never publishes a successful recovery for a failed target", async () => {
+  const { root, runner, parent, paseo, handle, store, launch, inspect } = await retryFixture();
+  const original = WorkflowStore.prototype.save;
+  let rejected = false;
+  const save = vi
+    .spyOn(WorkflowStore.prototype, "save")
+    .mockImplementation(function (this: WorkflowStore, owner, run) {
+      if (
+        !rejected &&
+        run.recovery?.status === "done" &&
+        run.execution?.at(-1)?.status === "done"
+      ) {
+        rejected = true;
+        throw new Error("Target checkpoint failed");
+      }
+      return original.call(this, owner, run);
+    });
+  const events: Run[] = [];
+  const controller = new AbortController();
+  runner.observe(
+    parent.id,
+    (run) => {
+      if (run) events.push(structuredClone(run));
+    },
+    controller.signal,
+  );
+  handle.waitForFinish
+    .mockResolvedValueOnce({ status: "timeout", lastMessage: "" })
+    .mockImplementationOnce(async (_, turnId) => {
+      await runner.writeArtifact(handle.id, "kept.md", "first", { turnId });
+      await runner.writeArtifact(handle.id, "missing.md", "second", { turnId });
+      return { status: "idle", lastMessage: "Submitted" };
+    });
+  const next = new Orchestration(root);
+  try {
+    const id = await launch();
+    await expect.poll(() => events.at(-1)?.status).toBe("failed");
+    expect(rejected).toBe(true);
+    const disk = (await store.load(id))!.run;
+    await runner.dispose();
+    await next.restore(paseo);
+    for (const run of [inspect(), disk, next.inspect(parent.id)!]) {
+      expect(run.execution?.at(-1)).toMatchObject({ status: "failed", result: "Submitted" });
+      expect(run.recovery).toMatchObject({ status: "failed", error: "Target checkpoint failed" });
+    }
+    expect(events.some((run) => run.recovery?.status === "done")).toBe(false);
+    expect(await store.read(id, "missing.md")).toBe("second");
+    expect(handle.startTurn).toHaveBeenCalledTimes(2);
+  } finally {
+    save.mockRestore();
+    controller.abort();
+    await runner.dispose();
+    await next.dispose();
+  }
+});
+
+async function parallelWorkers(sameOutput: boolean) {
+  const fixture = await retryFixture();
+  const { create, handle, worker, workers, nodes } = fixture;
+  const { handle: sibling, worker: second } = await retryFixture();
+  second.cwd = worker.cwd;
+  workers.set(second.id, sibling);
+  create.mockResolvedValueOnce(handle).mockResolvedValueOnce(sibling);
+  const work = nodes.pop()!;
+  if (work.kind !== "agent-turn") throw new Error("Expected worker step");
+  nodes.push(
+    { kind: "create-agent", id: "other", label: "Other", access: "read-only" },
+    {
+      kind: "parallel",
+      id: "both",
+      label: "Both",
+      branches: [
+        [{ ...work, outputs: ["report.json"] }],
+        [
+          {
+            ...work,
+            id: "other-work",
+            label: "Sibling",
+            agent: "other",
+            outputs: [sameOutput ? "report.json" : "other.json"],
+          },
+        ],
+      ],
+    },
+    cleanup,
+  );
+  return { ...fixture, sibling };
+}
+
+test.each([false, true])(
+  "a parallel retry preserves extra outputs across checkpoints (restore=%s)",
+  async (restore) => {
+    const { root, runner, store, handle, sibling, parent, paseo, coordinator, nodes, launch } =
+      await parallelWorkers(false);
+    const next = new Orchestration(root);
+    const reloaded = new Orchestration(root);
+    const route = "meta/route.json";
+    nodes.splice(-1, 1, {
+      kind: "condition",
+      id: "route",
+      label: "Route",
+      condition: { file: route, key: "owner", equals: "A" },
+      whenTrue: [],
+      otherwise: [],
+    });
+    const completed = Promise.withResolvers<void>();
+    const disposed = Promise.withResolvers<void>();
+    const ctrl = new AbortController();
+    const terminal: string[] = [];
+    let active = runner;
+    const observe = (run: Run | null) => {
+      if (run?.execution?.some((step) => step.key === "work" && step.status === "done"))
+        completed.resolve();
+      if (run && ["done", "failed", "canceled"].includes(run.status)) terminal.push(run.status);
+      if (restore && active === runner && run?.recovery?.status === "retrying") {
+        active = next;
+        void runner.dispose().then(disposed.resolve, disposed.reject);
+      }
+    };
+    runner.observe(parent.id, observe, ctrl.signal);
+    const published = '{"owner":"A"}';
+    const conflicts: unknown[] = [];
+    handle.waitForFinish.mockImplementationOnce(async (_, turnId) => {
+      await runner.writeArtifact(handle.id, "report.json", "A", { turnId });
+      await runner.writeArtifact(handle.id, route, "draft", { turnId });
+      await runner.writeArtifact(handle.id, route, published, { turnId });
+      return { status: "idle", lastMessage: "Published" };
+    });
+    sibling.waitForFinish
+      .mockImplementationOnce(async () => {
+        await completed.promise;
+        return { status: "idle", lastMessage: "Missing report" };
+      })
+      .mockImplementationOnce(async (_, turnId) => {
+        const write = (name: string, value: string) =>
+          active.writeArtifact(sibling.id, name, value, { turnId });
+        await write("other.json", "partial");
+        await write("other.json", "complete");
+        await write("meta/extra.txt", "extra");
+        for (const target of [route, route.toUpperCase(), "meta", route + "/child"])
+          conflicts.push(await write(target, '{"owner":"B"}').catch((error: unknown) => error));
+        return { status: "idle", lastMessage: "Complete" };
+      });
+    try {
+      const id = await launch();
+      if (restore) {
+        await disposed.promise;
+        next.observe(parent.id, observe, ctrl.signal);
+        await next.restore(paseo);
+      }
+      await expect.poll(() => active.inspect(parent.id)?.status).toBe("done");
+      await active.dispose();
+      await reloaded.restore(paseo);
+      expect(await store.read(id, route)).toBe(published);
+      expect(conflicts).toEqual(
+        Array(4).fill(expect.objectContaining({ message: expect.stringMatching(/parallel/i) })),
+      );
+      expect(await store.read(id, "other.json")).toBe("complete");
+      expect(await store.read(id, "meta/extra.txt")).toBe("extra");
+      for (const run of [
+        active.inspect(parent.id)!,
+        (await store.load(id))!.run,
+        reloaded.inspect(parent.id)!,
+      ]) {
+        expect(run.execution?.find((item) => item.key === "route")?.decision).toBe(true);
+        expect(run.recovery?.status).toBe("done");
+      }
+      expect(terminal[0]).toBe("done");
+      expect(handle.startTurn).toHaveBeenCalledTimes(1);
+      expect(sibling.startTurn).toHaveBeenCalledTimes(2);
+      expect(coordinator.startTurn).toHaveBeenCalledTimes(1);
+    } finally {
+      ctrl.abort();
+      completed.resolve();
+      await runner.dispose();
+      await next.dispose();
+      await reloaded.dispose();
+    }
+  },
+);
+
+async function rejectArtifactRollback(runId: string, queued?: () => void) {
+  const fs = await vi.importActual<typeof import("node:fs")>("node:fs");
+  let stage = "";
+  let target = "";
+  const faults: string[] = [];
+  const fail = (error: string): never => {
+    faults.push(error);
+    throw new Error(error);
+  };
+  const move = vi.mocked(renameSync).mockImplementation((from, to) => {
+    if (
+      path.basename(String(from)) === "result" &&
+      path.basename(path.dirname(path.dirname(String(from)))) === runId
+    ) {
+      stage = path.dirname(String(from));
+      target = String(to);
+    }
+    if (stage && from === path.join(stage, "run.json")) {
+      queued?.();
+      fail("snapshot rejected");
+    }
+    if (stage && from === path.join(stage, "previous") && to === target) fail("restore rejected");
+    fs.renameSync(from, to);
+  });
+  const unlink = vi.mocked(unlinkSync).mockImplementation((file) => {
+    if (stage && file === target) fail("unlink rejected");
+    fs.unlinkSync(file);
+  });
+  return {
+    faults,
+    backup: () => readFile(path.join(stage, "previous"), "utf8"),
+    restore: () => {
+      move.mockRestore();
+      unlink.mockRestore();
+    },
+  };
+}
+
+test.each([false, true])(
+  "an unresolved publication stops a retry even when the tool error is caught (replace=%s)",
+  async (replace) => {
+    const {
+      runner,
+      store,
+      handle,
+      sibling,
+      coordinator,
+      nodes,
+      inspect,
+      launch,
+      parent,
+      root,
+      paseo,
+    } = await parallelWorkers(false);
+    nodes.splice(-1, 0, {
+      kind: "condition",
+      id: "route",
+      label: "Route",
+      condition: { file: "routing.json", equals: true },
+      whenTrue: [],
+      otherwise: [],
+    });
+    const ready = Promise.withResolvers<string>();
+    const finished = Promise.withResolvers<void>();
+    sibling.waitForFinish.mockImplementationOnce(async (_, turnId) => {
+      await runner.writeArtifact(sibling.id, "other.json", "kept", { turnId });
+      finished.resolve();
+      return { status: "idle", lastMessage: "Complete" };
+    });
+    handle.waitForFinish
+      .mockImplementationOnce(async () => {
+        await finished.promise;
+        return { status: "idle", lastMessage: "Missing report" };
+      })
+      .mockImplementationOnce(async (_, turnId) => {
+        await runner.writeArtifact(handle.id, "report.json", "complete", { turnId });
+        ready.resolve(turnId);
+        return new Promise(() => {});
+      });
+    const next = new Orchestration(root);
+    const ctrl = new AbortController();
+    const terminal: string[] = [];
+    runner.observe(
+      parent.id,
+      (r) => {
+        if (r && ["failed", "canceled", "done"].includes(r.status)) terminal.push(r.status);
+      },
+      ctrl.signal,
+    );
+    try {
+      const id = await launch();
+      const turnId = await ready.promise;
+      if (replace) await store.write(id, "routing.json", "false");
+      const reason = replace ? "restore rejected" : "unlink rejected";
+      let queued: Promise<PromiseSettledResult<unknown>[]> | undefined;
+      const fault = await rejectArtifactRollback(id, () => {
+        queued = Promise.allSettled([
+          runner.readArtifact(sibling.id, "routing.json"),
+          runner.writeVersionedArtifact(parent.id, "late.json", "late", id, null),
+          runner.workflowResult(handle.id, "late", turnId),
+        ]);
+      });
+      try {
+        const error = await runner
+          .writeArtifact(handle.id, "routing.json", "true", { turnId })
+          .catch((failure: unknown) => failure);
+        expect(fault.faults).toEqual(["snapshot rejected", reason]);
+        expect(error).toMatchObject({ message: expect.stringContaining("snapshot rejected") });
+        expect((await queued)?.map((reply) => reply.status)).toEqual([
+          "rejected",
+          "rejected",
+          "rejected",
+        ]);
+        await runner.cancel(parent.id, id);
+        await expect.poll(async () => (await store.load(id))?.run.status).toBe("failed");
+        await runner.dispose();
+        await next.restore(paseo);
+        expect(terminal[0]).toBe("failed");
+        for (const run of [inspect(), (await store.load(id))!.run, next.inspect(parent.id)!]) {
+          expect(run).toMatchObject({ status: "failed", recovery: { status: "failed" } });
+          expect(run.error).toContain("routing.json");
+          expect(run.error).toContain("snapshot rejected");
+          expect(run.error).toContain(reason);
+          const work = run.execution?.find((step) => step.key === "work");
+          expect(work).toMatchObject({ attempt: 2, status: "failed" });
+          expect(work?.extraOutputs ?? []).toEqual([]);
+          expect(work?.result).toBeUndefined();
+          expect(run.execution?.some((step) => step.key === "route" || step.kind === "end")).toBe(
+            false,
+          );
+        }
+        const views: Array<Run | null> = [];
+        next.observe(parent.id, (item) => views.push(item), ctrl.signal);
+        expect(views).toMatchObject([{ publicationIssue: "unresolved" }]);
+        expect(next.inspect(parent.id)?.publicationIssue).toBe("unresolved");
+        await expect(next.retryWithAi(parent.id, id)).rejects.toThrow("routing.json");
+        expect(handle.startTurn).toHaveBeenCalledTimes(2);
+        expect(coordinator.startTurn).toHaveBeenCalledTimes(1);
+        expect(await store.read(id, "other.json")).toBe("kept");
+        expect(await store.read(id, "report.json")).toBe("complete");
+        expect(await store.read(id, "routing.json")).toBe("true");
+        expect(await store.list(id)).not.toContain("late.json");
+        if (replace) expect(await fault.backup()).toBe("false");
+      } finally {
+        fault.restore();
+      }
+    } finally {
+      ctrl.abort();
+      await runner.dispose();
+      await next.dispose();
+    }
+  },
+);
+
+test.each(["checkpoint", "diagnostic"])(
+  "an unresolved publication survives loss of the %s without replaying approvals",
+  async (lost) => {
+    const { runner, store, root, parent, run, inspect, submit, paseo } = await reviewFixture([
+      ...parallelReviews(),
+      cleanup,
+    ]);
+    const next = new Orchestration(root);
+    const fs = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    try {
+      await expect
+        .poll(() => inspect().execution?.filter((step) => step.status === "waiting"))
+        .toHaveLength(2);
+      await store.write(run.id, "answer.json", "prior");
+      const fault = await rejectArtifactRollback(run.id);
+      const diagnostic = vi.mocked(writeFile).mockImplementation(async (file, bytes, options) => {
+        if (lost === "diagnostic" && path.basename(String(file)) === "failure.txt")
+          throw new Error("diagnostic unavailable");
+        return fs.writeFile(file, bytes, options);
+      });
+      const checkpoint = vi.mocked(rename).mockImplementation(async (from, to) => {
+        if (
+          lost === "checkpoint" &&
+          String(to).endsWith(path.join(run.id, "run.json")) &&
+          JSON.parse(await readFile(from, "utf8")).run.status === "failed"
+        )
+          throw new Error("terminal checkpoint unavailable");
+        return fs.rename(from, to);
+      });
+      try {
+        const replies = await Promise.allSettled([submit("ask"), submit("other"), submit("ask")]);
+        expect(fault.faults).toEqual(["snapshot rejected", "restore rejected"]);
+        expect(replies.map((reply) => reply.status)).toEqual(["rejected", "rejected", "rejected"]);
+        await expect
+          .poll(() => inspect().error)
+          .toContain(
+            lost === "checkpoint" ? "terminal checkpoint unavailable" : "restore rejected",
+          );
+        await runner.dispose();
+        expect((await store.load(run.id))!.run.status).toBe(
+          lost === "checkpoint" ? "running" : "failed",
+        );
+        expect(await fault.backup()).toBe("prior");
+        const interrupted = new Orchestration(root);
+        try {
+          await interrupted.restore(paseo);
+          expect(interrupted.inspect(parent.id)).toMatchObject({
+            status: "failed",
+            error: expect.stringContaining("restore rejected"),
+          });
+          expect(await interrupted.workflowHistory(parent.id)).toMatchObject([
+            { status: "failed" },
+          ]);
+          await expect(interrupted.answer(parent.id, run.id, "ask", approved)).rejects.toThrow();
+        } finally {
+          await interrupted.dispose();
+        }
+      } finally {
+        checkpoint.mockRestore();
+        diagnostic.mockRestore();
+        fault.restore();
+      }
+      await next.restore(paseo);
+      await next.cancel(parent.id, run.id);
+      await expect(next.answer(parent.id, run.id, "ask", approved)).rejects.toThrow();
+      for (const saved of [next.inspect(parent.id)!, (await store.load(run.id))!.run]) {
+        expect(saved.status).toBe("failed");
+        expect(saved.error).toContain("answer.json");
+        expect(saved.error).toContain("snapshot rejected");
+        expect(saved.error).toContain("restore rejected");
+        expect(saved.execution?.find((step) => step.key === "ask")?.status).toBe("failed");
+        expect(
+          saved.execution?.some((step) => step.answer !== undefined || step.decision !== undefined),
+        ).toBe(false);
+      }
+      expect(await store.list(run.id)).toEqual(["answer.json"]);
+    } finally {
+      await runner.dispose();
+      await next.dispose();
+    }
+  },
+);
+
+async function failStagedPublication(
+  fault: string,
+  publish: (signal: AbortSignal) => Promise<unknown>,
+) {
+  const ctrl = new AbortController();
+  const fs = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+  const sync = await vi.importActual<typeof import("node:fs")>("node:fs");
+  const stage = vi.mocked(writeFile).mockImplementation(async (file, data, options) => {
+    await fs.writeFile(file, data, options);
+    if (fault === "cancel" && path.basename(String(file)) === "run.json")
+      ctrl.abort(new Error("staged cancellation"));
+  });
+  const commit = vi.mocked(renameSync).mockImplementation((from, to) => {
+    if (
+      fault === "save" &&
+      path.basename(String(from)) === "run.json" &&
+      path.basename(String(to)) === "run.json"
+    )
+      throw new Error("staged save failure");
+    sync.renameSync(from, to);
+  });
+  try {
+    return await publish(ctrl.signal);
+  } finally {
+    stage.mockRestore();
+    commit.mockRestore();
+  }
+}
+
+test.each(["cancel", "save"])(
+  "a failed parallel publication cannot satisfy a retry or start cleanup (%s)",
+  async (fault) => {
+    const { runner, store, nodes, handle, sibling, coordinator, inspect, launch } =
+      await parallelWorkers(false);
+    const parallel = nodes[2];
+    if (parallel.kind !== "parallel") throw new Error("Expected parallel workers");
+    const work = parallel.branches[0][0];
+    if (work.kind !== "agent-turn") throw new Error("Expected worker");
+    nodes.splice(2, 0, { ...work, id: "prior" });
+    let failure: unknown;
+    handle.waitForFinish
+      .mockImplementationOnce(async (_, turnId) => {
+        await runner.writeArtifact(handle.id, "report.json", "prior", { turnId });
+        return { status: "idle", lastMessage: "Published" };
+      })
+      .mockResolvedValueOnce({ status: "idle", lastMessage: "Missing report" })
+      .mockImplementationOnce(async (_, turnId) => {
+        // On case-insensitive volumes the backup is a hard link to the required file.
+        failure = await failStagedPublication(fault, (signal) =>
+          runner.writeArtifact(handle.id, "REPORT.json", "new", { turnId, signal }),
+        ).catch((error: unknown) => error);
+        return { status: "idle", lastMessage: "No new report" };
+      });
+    sibling.waitForFinish.mockImplementationOnce(async (_, turnId) => {
+      await runner.writeArtifact(sibling.id, "other.json", "other", { turnId });
+      return { status: "idle", lastMessage: "Complete" };
+    });
+    try {
+      const id = await launch();
+      await expect.poll(() => inspect().status).not.toBe("running");
+      expect(failure).toMatchObject({ message: expect.stringMatching(/staged/) });
+      expect(handle.startTurn).toHaveBeenCalledTimes(3);
+      expect(coordinator.startTurn).toHaveBeenCalledTimes(1);
+      expect(inspect()).toMatchObject({ status: "failed", recovery: { status: "failed" } });
+      expect(inspect().error).toContain("report.json");
+      expect(inspect().execution?.some((step) => step.kind === "end")).toBe(false);
+      expect(await store.read(id, "report.json")).toBe("prior");
+    } finally {
+      await runner.dispose();
+    }
+  },
+);
+
+test.each(["cancel", "save"])(
+  "a rolled back nested publication frees its parent for a sibling retry (%s)",
+  async (fault) => {
+    const { runner, store, handle, sibling, nodes, parent, coordinator, inspect, launch } =
+      await parallelWorkers(false);
+    nodes.splice(-1, 1, {
+      kind: "condition",
+      id: "route",
+      label: "Route",
+      condition: { file: "routing", key: "owner", equals: "B" },
+      whenTrue: [],
+      otherwise: [],
+    });
+    const completed = Promise.withResolvers<void>();
+    const ctrl = new AbortController();
+    runner.observe(
+      parent.id,
+      (run) => {
+        if (run?.execution?.some((step) => step.key === "work" && step.status === "done"))
+          completed.resolve();
+      },
+      ctrl.signal,
+    );
+    let failure: unknown;
+    let absent = false;
+    handle.waitForFinish.mockImplementationOnce(async (_, turnId) => {
+      await runner.writeArtifact(handle.id, "report.json", "A", { turnId });
+      failure = await failStagedPublication(fault, (signal) =>
+        runner.writeArtifact(handle.id, "routing/nested/draft.json", "draft", { turnId, signal }),
+      ).catch((error: unknown) => error);
+      absent = await lstat(path.join(inspect().sharedDirectory!, "routing")).then(
+        () => false,
+        (e: NodeJS.ErrnoException) => e.code === "ENOENT",
+      );
+      return { status: "idle", lastMessage: "Published A" };
+    });
+    sibling.waitForFinish
+      .mockImplementationOnce(async () => {
+        await completed.promise;
+        return { status: "idle", lastMessage: "Missing B" };
+      })
+      .mockImplementationOnce(async (_, turnId) => {
+        await runner.writeArtifact(sibling.id, "other.json", "B", { turnId });
+        await runner.writeArtifact(sibling.id, "routing", '{"owner":"B"}', { turnId });
+        return { status: "idle", lastMessage: "Published B" };
+      });
+    try {
+      const id = await launch();
+      await expect.poll(() => inspect().status).not.toBe("running");
+      expect(failure).toMatchObject({ message: expect.stringMatching(/staged/) });
+      expect(absent).toBe(true);
+      for (const run of [inspect(), (await store.load(id))!.run]) {
+        expect(run.execution?.find((step) => step.key === "work")?.extraOutputs ?? []).toEqual([]);
+        expect(run.execution?.find((step) => step.key === "route")?.decision).toBe(true);
+        expect(run).toMatchObject({ status: "done", recovery: { status: "done" } });
+      }
+      expect(handle.startTurn).toHaveBeenCalledTimes(1);
+      expect(sibling.startTurn).toHaveBeenCalledTimes(2);
+      expect(coordinator.startTurn).toHaveBeenCalledTimes(1);
+    } finally {
+      completed.resolve();
+      ctrl.abort();
+      await runner.dispose();
+    }
+  },
+);
+
+test("only one parallel worker can publish an unclaimed path and failed writes leave no claim", async () => {
+  const { runner, store, handle, sibling, launch, inspect, nodes } = await parallelWorkers(false);
+  nodes.pop();
+  const finish = Promise.withResolvers<void>();
+  const [a, b] = [handle, sibling].map((worker) => {
+    const ready = Promise.withResolvers<string>();
+    worker.waitForFinish.mockImplementationOnce(async (_, turnId) => {
+      ready.resolve(turnId);
+      await finish.promise;
+      return { status: "idle", lastMessage: "Complete" };
+    });
+    return async (name: string, signal?: AbortSignal) =>
+      runner.writeArtifact(worker.id, name, worker.id, { turnId: await ready.promise, signal });
+  });
+  try {
+    const id = await launch();
+    await Promise.all([a("report.json"), b("other.json")]);
+    const results = await Promise.allSettled([a("race.txt"), b("race.txt")]);
+    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+    expect(results.find((r) => r.status === "rejected")?.reason.message).toMatch(/parallel/i);
+    expect(await store.read(id, "race.txt")).toBe(
+      results[0].status === "fulfilled" ? handle.id : sibling.id,
+    );
+    for (const fault of ["cancel", "save"]) {
+      const name = fault + ".txt";
+      await expect(failStagedPublication(fault, (signal) => a(name, signal))).rejects.toThrow(
+        /staged/,
+      );
+      await expect(store.read(id, name)).rejects.toMatchObject({ code: "ENOENT" });
+      await b(name);
+      expect(await store.read(id, name)).toBe(sibling.id);
+    }
+    finish.resolve();
+    await expect.poll(() => inspect().status).toBe("done");
+  } finally {
+    finish.resolve();
+    await runner.dispose();
+  }
+});
+
+test("nested output ownership ends with the parallel iteration and human answers can advance", async () => {
+  const { runner, store, handle, sibling, launch, inspect, nodes, parent, coordinator } =
+    await parallelWorkers(false);
+  const parallel = nodes[2];
+  if (parallel.kind !== "parallel") throw new Error("Expected parallel workers");
+  const work = parallel.branches[0][0];
+  if (work.kind !== "agent-turn") throw new Error("Expected worker step");
+  parallel.branches[0] = [
+    {
+      kind: "parallel",
+      id: "inner",
+      label: "Inner",
+      branches: [[work], [{ ...approvalStep, onReject: "continue" }]],
+    },
+  ];
+  const extra = "handoff.txt";
+  nodes.splice(
+    2,
+    2,
+    {
+      kind: "loop",
+      id: "repeat",
+      label: "Repeat",
+      maxIterations: 2,
+      body: [parallel],
+      until: { file: approvalStep.output, key: "approved", equals: true },
+      onLimit: [],
+    },
+    { ...work, id: "after", outputs: [extra] },
+  );
+  const ready = Promise.withResolvers<void>();
+  let conflict: unknown;
+  handle.waitForFinish
+    .mockImplementationOnce(async (_, turnId) => {
+      await runner.writeArtifact(handle.id, "report.json", "first", { turnId });
+      await runner.writeArtifact(handle.id, extra, "A", { turnId });
+      ready.resolve();
+      return { status: "idle", lastMessage: "First" };
+    })
+    .mockImplementationOnce(async (_, turnId) => {
+      await runner.writeArtifact(handle.id, "report.json", "second", { turnId });
+      return { status: "idle", lastMessage: "Second" };
+    })
+    .mockImplementationOnce(async (_, turnId) => {
+      await runner.writeArtifact(handle.id, extra, "sequential", { turnId });
+      return { status: "idle", lastMessage: "Final" };
+    });
+  sibling.waitForFinish
+    .mockImplementationOnce(async (_, turnId) => {
+      await ready.promise;
+      conflict = await runner
+        .writeArtifact(sibling.id, extra, "B", { turnId })
+        .catch((error: unknown) => error);
+      await runner.writeArtifact(sibling.id, "other.json", "first", { turnId });
+      return { status: "idle", lastMessage: "First" };
+    })
+    .mockImplementationOnce(async (_, turnId) => {
+      await runner.writeArtifact(sibling.id, extra, "B", { turnId });
+      await runner.writeArtifact(sibling.id, "other.json", "second", { turnId });
+      return { status: "idle", lastMessage: "Second" };
+    });
+  try {
+    const id = await launch();
+    for (const iteration of [1, 2]) {
+      const key = "repeat:" + iteration + "/ask";
+      await expect
+        .poll(() => inspect().execution?.find((step) => step.key === key)?.status)
+        .toBe("waiting");
+      await runner.answer(
+        parent.id,
+        id,
+        key,
+        iteration === 1 ? '{"approved":false,"values":{}}' : approved,
+      );
+    }
+    await expect.poll(() => inspect().status).toBe("done");
+    expect(conflict).toEqual(
+      expect.objectContaining({ message: expect.stringMatching(/parallel/i) }),
+    );
+    expect(await store.read(id, extra)).toBe("sequential");
+    const receipt = await runner.readVersionedArtifact(parent.id, approvalStep.output, id);
+    expect(receipt.contents).toBe(approved);
+    await runner.writeVersionedArtifact(
+      parent.id,
+      approvalStep.output,
+      "manual",
+      id,
+      receipt.revision,
+    );
+    expect(await store.read(id, approvalStep.output)).toBe("manual");
+    expect(coordinator.startTurn).not.toHaveBeenCalled();
+  } finally {
+    ready.resolve();
+    await runner.dispose();
+  }
+});
+
+test.each([true, false])(
+  "completed legacy parallel paths preserve the pending review (approve=%s)",
+  async (approve) => {
+    const { runner, store, handle, sibling, parent, paseo, inspect, coordinator, nodes } =
+      await parallelWorkers(true);
+    const [first, second, parallel] = nodes;
+    if (parallel.kind !== "parallel") throw new Error("Expected parallel workers");
+    const condition = { file: "flag.json", equals: true };
+    const run = agentRun(handle.id, "read-only");
+    run.sharedDirectory = await store.createSharedDirectory(run.id);
+    run.definition!.nodes = [
+      first,
+      second,
+      {
+        ...parallel,
+        branches: parallel.branches.map((branch, i) => [
+          {
+            kind: "condition",
+            id: "route" + i,
+            label: "Route",
+            condition,
+            whenTrue: i === 0 ? branch : [],
+            otherwise: i === 1 ? branch : [],
+          },
+        ]),
+      },
+      { ...approvalStep, inputs: ["report.json"] },
+    ];
+    run.script = workflowSource(run.definition!);
+    run.members.push({ id: "other", agentId: sibling.id, phase: 1, status: "done" });
+    run.execution!.splice(
+      2,
+      1,
+      {
+        key: "other",
+        nodeId: "other",
+        kind: "create-agent",
+        label: "Other",
+        status: "done",
+        agentId: sibling.id,
+      },
+      { key: "both", nodeId: "both", kind: "parallel", label: "Both", status: "done" },
+      {
+        key: "route0",
+        nodeId: "route0",
+        kind: "condition",
+        label: "Route",
+        status: "done",
+        decision: true,
+      },
+      {
+        ...agentStep(handle.id),
+        status: "done",
+        turnId: "completed",
+        attempt: 1,
+        result: "Published",
+      },
+      {
+        key: "route1",
+        nodeId: "route1",
+        kind: "condition",
+        label: "Route",
+        status: "done",
+        decision: true,
+      },
+      { key: "ask", nodeId: "ask", kind: "approval", label: "Decision", status: "waiting" },
+    );
+    await store.write(run.id, "flag.json", "true");
+    await store.write(run.id, "report.json", "original");
+    await store.save(parent.id, run);
+    try {
+      await runner.restore(paseo);
+      await expect
+        .poll(
+          () =>
+            (inspect().status === "running" &&
+              inspect().execution?.at(-1)?.question !== undefined) ||
+            inspect().status === "failed",
+        )
+        .toBe(true);
+      expect(inspect().status).toBe("running");
+      const file = await runner.readVersionedArtifact(parent.id, "report.json", run.id);
+      expect(file.contents).toBe("original");
+      await runner.answer(
+        parent.id,
+        run.id,
+        "ask",
+        JSON.stringify({ approved: approve, values: {} }),
+        { "report.json": file.revision },
+      );
+      await expect.poll(() => inspect().status).toBe(approve ? "done" : "canceled");
+      const saved = (await store.load(run.id))!.run;
+      expect(saved.execution!.at(-1)).toMatchObject({ decision: approve, status: "done" });
+      expect(saved.execution!.find((n) => n.key === "work")).toMatchObject({
+        turnId: "completed",
+        result: "Published",
+      });
+      expect(await store.read(run.id, "report.json")).toBe("original");
+      expect(handle.startTurn).not.toHaveBeenCalled();
+      expect(sibling.startTurn).not.toHaveBeenCalled();
+      expect(coordinator.startTurn).not.toHaveBeenCalled();
+    } finally {
+      await runner.dispose();
+    }
+  },
+);
+
+test.each(["skip", "pending", "future"] as const)(
+  "nested parallel output checks use the current iteration and saved decision (%s)",
+  async (mode) => {
+    const { runner, store, handle, sibling, parent, paseo, inspect, coordinator, nodes } =
+      await parallelWorkers(true);
+    const [first, second, parallel] = nodes;
+    const condition = { file: "flag.json", equals: true };
+    const run = agentRun(handle.id, "read-only");
+    run.sharedDirectory = await store.createSharedDirectory(run.id);
+    run.definition!.nodes = [
+      first,
+      second,
+      {
+        kind: "loop",
+        id: "repeat",
+        label: "Repeat",
+        maxIterations: mode === "future" ? 3 : 2,
+        until: condition,
+        onLimit: [],
+        body: [
+          {
+            kind: "condition",
+            id: "route",
+            label: "Route",
+            condition,
+            whenTrue: [parallel],
+            otherwise: [],
+          },
+        ],
+      },
+    ];
+    run.execution!.splice(
+      2,
+      1,
+      {
+        key: "other",
+        nodeId: "other",
+        kind: "create-agent",
+        label: "Other",
+        status: "done",
+        agentId: sibling.id,
+      },
+      {
+        key: "repeat",
+        nodeId: "repeat",
+        kind: "loop",
+        label: "Repeat",
+        status: "running",
+        iteration: 2,
+      },
+      {
+        key: "repeat:1/route",
+        nodeId: "route",
+        kind: "condition",
+        label: "Route",
+        status: "done",
+        decision: false,
+      },
+      {
+        key: "repeat:2/route",
+        nodeId: "route",
+        kind: "condition",
+        label: "Route",
+        status: "running",
+        decision: mode === "pending",
+      },
+    );
+    await store.write(run.id, "flag.json", "true");
+    await store.save(parent.id, run);
+    try {
+      await runner.restore(paseo);
+      await expect.poll(() => inspect().status).not.toBe("running");
+      expect(inspect().status).toBe(mode === "skip" ? "done" : "failed");
+      if (mode !== "skip") expect(inspect().error).toMatch(/parallel.*report.json/i);
+      expect(handle.startTurn).not.toHaveBeenCalled();
+      expect(sibling.startTurn).not.toHaveBeenCalled();
+      expect(coordinator.startTurn).not.toHaveBeenCalled();
+    } finally {
+      await runner.dispose();
+    }
+  },
+);
+
+test("a pending parallel sibling cannot overwrite a completed branch on restore", async () => {
+  const { runner, store, handle, sibling, parent, paseo, inspect, coordinator, nodes } =
+    await parallelWorkers(true);
+  const run = agentRun(handle.id, "read-only");
+  run.sharedDirectory = await store.createSharedDirectory(run.id);
+  run.definition!.nodes = nodes.slice(0, 3);
+  run.members.push({ id: "other", agentId: sibling.id, phase: 1, status: "running" });
+  run.execution!.splice(
+    2,
+    1,
+    {
+      key: "other",
+      nodeId: "other",
+      kind: "create-agent",
+      label: "Other",
+      status: "done",
+      agentId: sibling.id,
+    },
+    { key: "both", nodeId: "both", kind: "parallel", label: "Both", status: "running" },
+    {
+      ...agentStep(handle.id),
+      status: "done",
+      turnId: "completed",
+      attempt: 1,
+      result: "Published",
+    },
+  );
+  await store.write(run.id, "report.json", "first");
+  await store.save(parent.id, run);
+  sibling.waitForFinish.mockImplementationOnce(async (_, turnId) => {
+    await runner.writeArtifact(sibling.id, "report.json", "second", { turnId });
+    return { status: "idle", lastMessage: "Updated" };
+  });
+  try {
+    await runner.restore(paseo);
+    await expect.poll(() => inspect().status).not.toBe("running");
+    expect(await store.read(run.id, "report.json")).toBe("first");
+    expect(inspect().error).toMatch(/parallel.*report.json/i);
+    expect(sibling.startTurn).not.toHaveBeenCalled();
+    expect(coordinator.startTurn).not.toHaveBeenCalled();
+  } finally {
+    await runner.dispose();
+  }
+});
+
+test.each([
+  { writer: "agent", output: "answer.txt" },
+  { writer: "input", output: "answer.txt" },
+  { writer: "agent", output: "other.txt" },
+  { writer: "input", output: "other.txt" },
+])(
+  "restored legacy answer survives a parallel $writer writing $output",
+  async ({ writer, output }) => {
+    const { root, runner, store, parent, handle, coordinator, paseo, inspect, nodes } =
+      await retryFixture();
+    const next = new Orchestration(root);
+    const [create, work] = nodes;
+    if (work.kind !== "agent-turn") throw new Error("Expected worker step");
+    const run = agentRun(handle.id, "read-only");
+    const conflict = output === "answer.txt";
+    const agent = writer === "agent";
+    const gate = { ...legacyStep, id: "gate", output: agent ? "gate.txt" : output };
+    run.sharedDirectory = await store.createSharedDirectory(run.id);
+    run.definition!.nodes = [
+      create,
+      {
+        kind: "parallel",
+        id: "both",
+        label: "Both",
+        branches: [
+          [{ ...legacyStep, output: "answer.txt" }],
+          agent ? [gate, { ...work, outputs: [output] }] : [gate],
+        ],
+      },
+      conflict ? cleanup : end,
+    ];
+    run.execution!.splice(
+      2,
+      1,
+      { key: "both", nodeId: "both", kind: "parallel", label: "Both", status: "running" },
+      {
+        key: "ask",
+        nodeId: "ask",
+        kind: "user-input",
+        label: "Decision",
+        status: "done",
+        answer: "first",
+      },
+      { key: "gate", nodeId: "gate", kind: "user-input", label: "Decision", status: "waiting" },
+    );
+    await store.write(run.id, "answer.txt", "first");
+    await store.save(parent.id, run);
+    handle.waitForFinish.mockImplementationOnce(async (_, turnId) => {
+      await runner.writeArtifact(handle.id, output, "second", { turnId });
+      return { status: "idle", lastMessage: "Published" };
+    });
+    try {
+      await runner.restore(paseo);
+      await expect
+        .poll(() => inspect().status === "failed" || !!inspect().execution?.at(-1)?.question)
+        .toBe(true);
+      const [submission] = await Promise.allSettled([
+        runner.answer(parent.id, run.id, "gate", "second"),
+      ]);
+      await expect.poll(() => inspect().status).not.toBe("running");
+      await runner.dispose();
+      const saved = (await store.load(run.id))!.run;
+      await next.restore(paseo);
+      for (const snapshot of [inspect(), saved, next.inspect(parent.id)!]) {
+        expect(snapshot.status).toBe(conflict ? "failed" : "done");
+        expect(snapshot.execution?.find((step) => step.key === "ask")).toMatchObject({
+          status: "done",
+          answer: "first",
+        });
+        if (conflict) expect(snapshot.error).toMatch(/parallel.*answer\.txt/i);
+      }
+      expect(submission.status).toBe(conflict ? "rejected" : "fulfilled");
+      expect(await store.read(run.id, "answer.txt")).toBe("first");
+      if (!conflict) expect(await store.read(run.id, output)).toBe("second");
+      expect(handle.startTurn).toHaveBeenCalledTimes(agent && !conflict ? 1 : 0);
+      expect(coordinator.startTurn).not.toHaveBeenCalled();
+    } finally {
+      await runner.dispose();
+      await next.dispose();
+    }
+  },
+);
+
+test("parallel workers cannot share a declared output even when a sibling returns only a summary", async () => {
+  const { runner, handle, sibling, store, create, coordinator, inspect, launch } =
+    await parallelWorkers(true);
+  const ready = Promise.withResolvers<void>();
+  handle.waitForFinish.mockImplementationOnce(async (_, turnId) => {
+    await ready.promise;
+    await runner.writeArtifact(handle.id, "report.json", "{}", { turnId });
+    return { status: "idle", lastMessage: "Published" };
+  });
+  sibling.waitForFinish.mockImplementationOnce(async () => {
+    ready.resolve();
+    return { status: "timeout", lastMessage: "" };
+  });
+  try {
+    const id = await launch();
+    await expect.poll(() => inspect().status).not.toBe("running");
+    expect(inspect().status).toBe("failed");
+    expect(inspect().error).toMatch(/parallel.*report.json/i);
+    expect(create).not.toHaveBeenCalled();
+    expect(coordinator.startTurn).not.toHaveBeenCalled();
+    expect((await store.load(id))!.run.definition).toEqual(inspect().definition);
+  } finally {
+    await runner.dispose();
+  }
+});
+
+test.each([true, false])(
+  "two failed parallel workers require review before retry (automatic=%s)",
+  async (autoRetry) => {
+    const { runner, parent, handle, sibling, store, coordinator, inspect, launch } =
+      await parallelWorkers(false);
+    const both = Promise.withResolvers<void>();
+    handle.waitForFinish.mockImplementationOnce(async () => {
+      await both.promise;
+      return { status: "timeout", lastMessage: "" };
+    });
+    sibling.waitForFinish.mockImplementationOnce(async () => {
+      both.resolve();
+      return { status: "idle", lastMessage: "Missing file" };
+    });
+    try {
+      const id = await launch({ autoRetry });
+      await expect.poll(() => inspect().status).not.toBe("running");
+      const failures = (await store.load(id))!.run.execution!.filter(
+        (n) => n.kind === "agent-turn" && n.status === "failed",
+      );
+      expect(failures).toHaveLength(2);
+      expect(failures.map((n) => n.error)).toEqual(
+        expect.arrayContaining([
+          expect.stringContaining("timed out"),
+          expect.stringContaining("other.json"),
+        ]),
+      );
+      expect(failures.every((n) => n.turnId && n.attempt === 1)).toBe(true);
+      expect(inspect().autoRetry).toBe(autoRetry ? "enabled" : undefined);
+      await expect(runner.retryWithAi(parent.id, id)).rejects.toThrow(/multiple.*review/i);
+      expect(coordinator.startTurn).not.toHaveBeenCalled();
+      expect(handle.startTurn).toHaveBeenCalledTimes(1);
+      expect(sibling.startTurn).toHaveBeenCalledTimes(1);
+    } finally {
+      await runner.dispose();
+    }
+  },
+);
+
+test("a diagnosis timeout closes the coordinator turn and leaves the worker untouched", async () => {
+  const { runner, coordinator, handle, inspect, launch } = await retryFixture();
+  coordinator.waitForFinish.mockResolvedValueOnce({ status: "timeout", lastMessage: "" });
+  try {
+    await launch();
+    await expect.poll(() => inspect().status).toBe("failed");
+    expect(inspect().recovery?.error).toContain("timed out");
+    expect(coordinator.closeSession).toHaveBeenCalledExactlyOnceWith("diagnosis-turn");
+    expect(handle.startTurn).toHaveBeenCalledTimes(1);
+  } finally {
+    await runner.dispose();
+  }
+});
+
+test("a busy coordinator can be stopped without sending or closing its manual turn", async () => {
+  const { runner, parent, coordinator, handle, inspect, launch } = await retryFixture();
+  parent.activeTurn = { turnId: "manual", startedAt: null };
+  const refresh = vi.spyOn(coordinator, "refresh");
+  try {
+    const id = await launch();
+    await expect.poll(() => refresh.mock.calls.length).toBe(2);
+    expect(inspect().recovery?.status).toBe("diagnosing");
+    expect(runner.workflowDraft(parent.id).status).toBe("running");
+    await runner.cancel(parent.id, id);
+    expect(inspect().status).toBe("canceled");
+    expect(coordinator.startTurn).not.toHaveBeenCalled();
+    expect(coordinator.closeSession).not.toHaveBeenCalled();
+    expect(handle.startTurn).toHaveBeenCalledTimes(1);
+  } finally {
+    await runner.dispose();
+  }
+});
+
+test("parallel recovery preserves a recorded decision and waits for the other approval before cleanup", async () => {
+  const { runner, store, parent, coordinator, handle, nodes, inspect, launch } =
+    await retryFixture();
+  const [create, work] = nodes;
+  nodes.splice(
+    0,
+    nodes.length,
+    create,
+    {
+      kind: "parallel",
+      id: "review",
+      label: "Review",
+      branches: [[approvalStep, work], [{ ...approvalStep, id: "other", output: "other.json" }]],
+    },
+    cleanup,
+  );
+  handle.waitForFinish
+    .mockResolvedValueOnce({ status: "timeout", lastMessage: "" })
+    .mockImplementationOnce(async (_, turnId) => {
+      await runner.writeArtifact(handle.id, "kept.md", "first", { turnId });
+      await runner.writeArtifact(handle.id, "missing.md", "second", { turnId });
+      return { status: "idle", lastMessage: "Complete" };
+    });
+  const step = (key: string) => inspect().execution?.find((node) => node.key === key);
+  const commit = vi.spyOn(WorkflowStore.prototype, "commitInput");
+  try {
+    const id = await launch();
+    await expect.poll(() => step("other")?.status).toBe("waiting");
+    expect(coordinator.startTurn).not.toHaveBeenCalled();
+    await runner.answer(parent.id, id, "ask", approved);
+    await expect.poll(() => step("work")?.status).toBe("done");
+    expect(inspect().status).toBe("running");
+    expect(inspect().recovery).toMatchObject({ node: "work", status: "done" });
+    expect(step("ask")).toMatchObject({ status: "done", answer: approved });
+    expect(step("other")).toMatchObject({ status: "waiting" });
+    expect(await store.read(id, "answer.json")).toBe(approved);
+    expect(await store.read(id, "kept.md")).toBe("first");
+    expect(commit).toHaveBeenCalledTimes(1);
+    await runner.answer(parent.id, id, "other", approved);
+    await expect.poll(() => inspect().status).toBe("done");
+    expect(commit).toHaveBeenCalledTimes(2);
+    expect(await store.sharedDirectoryStatus(id)).toBe("missing");
+    expect(coordinator.startTurn).toHaveBeenCalledTimes(1);
+  } finally {
+    commit.mockRestore();
+    await runner.dispose();
+  }
+});
+
+test.each(["stop", "continue"] as const)(
+  "a declined approval follows %s without triggering recovery",
+  async (onReject) => {
+    const { runner, parent, coordinator, nodes, inspect, launch } = await retryFixture();
+    nodes.splice(0, nodes.length, { ...approvalStep, onReject }, end);
+    try {
+      const id = await launch();
+      await expect.poll(() => inspect().execution?.at(-1)?.status).toBe("waiting");
+      await runner.answer(parent.id, id, "ask", JSON.stringify({ approved: false, values: {} }));
+      await expect.poll(() => inspect().status).toBe(onReject === "stop" ? "canceled" : "done");
+      expect(coordinator.startTurn).not.toHaveBeenCalled();
+    } finally {
+      await runner.dispose();
+    }
+  },
+);
+
+test("a failed reservation write prevents diagnosis and leaves a manual recovery target", async () => {
+  const { runner, coordinator, handle, inspect, launch } = await retryFixture();
+  const original = WorkflowStore.prototype.save;
+  const save = vi
+    .spyOn(WorkflowStore.prototype, "save")
+    .mockImplementation(function (this: WorkflowStore, owner, run) {
+      if (run.recovery?.status === "diagnosing") throw new Error("Reservation unavailable");
+      return original.call(this, owner, run);
+    });
+  try {
+    await launch();
+    await expect.poll(() => inspect().status).toBe("failed");
+    expect(inspect().recovery).toMatchObject({
+      status: "failed",
+      error: "Reservation unavailable",
+    });
+    expect(inspect().error).toContain("missing.md");
+    expect(inspect().execution?.at(-1)?.status).toBe("failed");
+    expect(coordinator.startTurn).not.toHaveBeenCalled();
+    expect(handle.startTurn).toHaveBeenCalledTimes(1);
+  } finally {
+    save.mockRestore();
+    await runner.dispose();
+  }
+});
+
+test("a failed writer shutdown prevents automatic diagnosis and retains the lock", async () => {
+  const { runner, store, root, coordinator, worker, handle, inspect, launch } =
+    await retryFixture();
+  worker.options.sandbox_mode = "workspace-write";
+  handle.closeSession.mockRejectedValue(new Error("Cannot close writer"));
+  handle.waitForFinish.mockResolvedValueOnce({ status: "timeout", lastMessage: "" });
+  try {
+    const id = await launch();
+    await expect.poll(() => inspect().status).toBe("failed");
+    expect(inspect().error).toContain("Cannot close writer");
+    expect(await store.owns(await realpath(root), id + ":work")).toBe(true);
+    expect(coordinator.startTurn).not.toHaveBeenCalled();
+    expect(handle.startTurn).toHaveBeenCalledTimes(1);
+  } finally {
+    await runner.dispose();
+  }
+});
+
+test("a worker moved to another directory does not receive the automatic retry", async () => {
+  const { runner, coordinator, worker, handle, inspect, launch } = await retryFixture();
+  const moved = await directory();
+  const diagnose = coordinator.waitForFinish.getMockImplementation()!;
+  coordinator.waitForFinish.mockImplementationOnce(async (...args) => {
+    worker.cwd = moved;
+    return diagnose(...args);
+  });
+  try {
+    await launch();
+    await expect.poll(() => inspect().status).toBe("failed");
+    expect(handle.startTurn).toHaveBeenCalledTimes(1);
+    expect(inspect().error).toContain("original workspace");
+  } finally {
+    await runner.dispose();
+  }
+});
+
+test("a condition failure never starts automatic diagnosis", async () => {
+  const { runner, coordinator, nodes, inspect, launch } = await retryFixture();
+  nodes.unshift({
+    kind: "condition",
+    id: "gate",
+    label: "Gate",
+    condition: { file: "absent", equals: true },
+    whenTrue: [],
+    otherwise: [],
+  });
+  try {
+    await launch();
+    await expect.poll(() => inspect().status).toBe("failed");
+    expect(inspect().autoRetry).toBe("enabled");
+    expect(inspect().recovery).toBeUndefined();
+    expect(coordinator.startTurn).not.toHaveBeenCalled();
+  } finally {
+    await runner.dispose();
+  }
+});
 
 test("AI diagnosis keeps its turn through permission and starts a distinct worker retry", async () => {
   const root = await directory();

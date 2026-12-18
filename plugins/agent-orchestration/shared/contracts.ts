@@ -1,7 +1,12 @@
 import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 import { answerLimit } from "./approval.js";
-import { artifactPath, executionNode, workflowDefinition } from "./workflow-definition.js";
+import {
+  artifactPath,
+  executionNode,
+  workflowDefinition,
+  type ExecutionNode,
+} from "./workflow-definition.js";
 
 export const maxParallel = 6;
 export const maxTasks = 18;
@@ -91,6 +96,8 @@ const workflowRecovery = z.object({
   id: z.string().min(1),
   node: z.string(),
   status: z.enum(["diagnosing", "retrying", "done", "failed"]),
+  retryAttempt: z.number().int().positive().optional(),
+  retryMessageId: z.string().optional(),
   diagnosisTurnId: z.string().optional(),
   diagnosisAdmissionPending: z.literal(true).optional(),
   previousError: z.string(),
@@ -107,6 +114,8 @@ export const run = z.object({
   definition: workflowDefinition.optional(),
   execution: z.array(executionNode).optional(),
   recovery: workflowRecovery.optional(),
+  autoRetry: z.enum(["enabled", "used"]).optional(),
+  publicationIssue: z.enum(["unverified", "unresolved"]).optional(),
   mode,
   request: z.string(),
   plannerId: z.string().optional(),
@@ -145,6 +154,27 @@ export type Member = z.infer<typeof member>;
 export type BoardPost = z.infer<typeof post>;
 export type Run = z.infer<typeof run>;
 
+export function pendingRetry(workflow: Run, entry: ExecutionNode) {
+  const recovery = workflow.recovery;
+  return (
+    recovery?.status === "retrying" &&
+    recovery.node === entry.key &&
+    Boolean(recovery.guidance?.trim()) &&
+    recovery.retryAttempt === (entry.attempt ?? 0) + 1
+  );
+}
+
+export function reservedRetryId(workflow: Run) {
+  if (
+    workflow.status === "running" &&
+    workflow.execution?.some(
+      (step) =>
+        step.kind === "agent-turn" && step.status === "failed" && pendingRetry(workflow, step),
+    )
+  )
+    return workflow.recovery?.id;
+}
+
 export function cleanupNode(workflow: Run) {
   const end = workflow.definition?.nodes.at(-1);
   if (workflow.mode === "workflow" && end?.kind === "end" && end.cleanupSharedDirectory) return end;
@@ -162,14 +192,22 @@ export function canRerunWorkflow(
   return (
     workflow.mode === "workflow" &&
     workflow.status === "done" &&
+    !workflow.publicationIssue &&
     Boolean(workflow.script && workflow.digest)
   );
 }
 
-export function findFailedAgentStep(workflow: Run) {
-  return workflow.execution?.find(
-    (step) => step.kind === "agent-turn" && step.status === "failed" && step.agentId,
+export function failedAgentSteps(workflow: Run) {
+  return (
+    workflow.execution?.filter((step) => step.kind === "agent-turn" && step.status === "failed") ??
+    []
   );
+}
+
+export function findFailedAgentStep(workflow: Run) {
+  if (workflow.publicationIssue) return;
+  const failed = failedAgentSteps(workflow);
+  if (failed.length === 1 && failed[0].agentId) return failed[0];
 }
 
 const agent = z.object({ agentId: z.string().min(1) });
@@ -180,14 +218,16 @@ export const prepare = defineRpc({
   input: agent.extend({ mode, request: z.string().trim().min(1).max(6000) }),
   output: z.object({}),
 });
+const runOptions = runRef.extend({ autoRetry: z.boolean().optional() });
 export const approve = defineRpc({
   name: "orchestration.approve",
-  input: runRef.extend({
+  input: runOptions.extend({
     digest: z.string().optional(),
     remember: z.enum(["conversation", "workspace"]).optional(),
   }),
   output: z.object({}),
 });
+export type RunOptions = Pick<z.infer<typeof approve.input>, "autoRetry" | "remember">;
 export const launchInput = z.object({
   mode,
   request: z.string().trim().min(1),
@@ -215,7 +255,10 @@ export const inspect = defineRpc({
 });
 export const cancel = defineRpc({
   name: "orchestration.cancel",
-  input: runRef.extend({ waitingNode: z.string().min(1).optional() }),
+  input: runRef.extend({
+    waitingNode: z.string().min(1).optional(),
+    retryId: z.string().min(1).optional(),
+  }),
   output: z.object({}),
 });
 export const sendPost = defineRpc({
@@ -323,7 +366,7 @@ export const openWorkflow = defineRpc({
 
 export const rerunWorkflow = defineRpc({
   name: "orchestration.workflow.rerun",
-  input: runRef,
+  input: runOptions,
   output: z.object({}),
 });
 
@@ -335,6 +378,8 @@ export const listArtifacts = defineRpc({
     files: z.array(z.string()),
     directoryDeleted: z.literal(true).optional(),
     directoryDeletionPending: z.literal(true).optional(),
+    publicationIssue: run.shape.publicationIssue,
+    publicationError: z.string().optional(),
     legacyRemoval: z.object({ path: z.string(), confirmation: artifactRevision }).optional(),
     removalBlocked: z.literal(true).optional(),
   }),

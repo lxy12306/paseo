@@ -3,7 +3,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import type { PaseoAgent, PaseoAgentHandle, PaseoApi } from "@getpaseo/client";
+import type { PaseoAgent, PaseoAgentHandle, PaseoAgentRunResult, PaseoApi } from "@getpaseo/client";
 import { execCommand } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import {
@@ -16,17 +16,30 @@ import {
 } from "./workflow.js";
 import { workerConfig } from "./worker-config.js";
 import { LiveSwarm } from "./swarm.js";
-import { StructuredWorkflow, WorkflowRejected } from "./structured-workflow.js";
-import { serialize, WorkflowStore } from "./workflow-store.js";
+import {
+  AgentStepFailure,
+  syncRecoveryTarget,
+  StructuredWorkflow,
+  WorkflowRejected,
+} from "./structured-workflow.js";
+import { type PublicationFailure, serialize, WorkflowStore } from "./workflow-store.js";
 import { parseWorkflowSource, type ExecutionNode } from "../shared/workflow-definition.js";
 import {
   type Execution,
   type WorkerConfig,
   findAgentTurn,
+  AgentTurnFailure,
   TurnUnavailableError,
   untilAbort,
 } from "./execution.js";
-import { canRerunWorkflow, findFailedAgentStep, sharedCleanupStep } from "../shared/contracts.js";
+import {
+  canRerunWorkflow,
+  pendingRetry,
+  reservedRetryId,
+  failedAgentSteps,
+  findFailedAgentStep,
+  sharedCleanupStep,
+} from "../shared/contracts.js";
 import type {
   ArtifactDirectory,
   BoardPost,
@@ -35,6 +48,7 @@ import type {
   ReplaceWorkflowReview,
   Result,
   Run,
+  RunOptions,
   WorkflowOpenSource,
   WorkflowRecovery,
 } from "../shared/contracts.js";
@@ -49,7 +63,7 @@ import {
 } from "./planning.js";
 
 const maxPosts = 40;
-const turnTimeout = 30 * 60 * 1000;
+const swarmTurnTimeout = 30 * 60 * 1000;
 const permissionPoll = 1000;
 const activeStatuses = new Set<Run["status"]>(["planning", "approval", "running"]);
 
@@ -83,6 +97,7 @@ interface State {
   isolated: Set<string>;
   job?: Promise<void>;
   stop?: Promise<void>;
+  closingDiagnosisTurnId?: string;
   swarm?: LiveSwarm;
   workflow?: PythonWorkflow;
   structured?: StructuredWorkflow;
@@ -94,12 +109,48 @@ interface State {
   };
 }
 
-// The durable success checkpoint precedes deletion. Followers stop at the first terminal event.
+function failPublication(run: Run, failure: PublicationFailure) {
+  run.status = "failed";
+  run.error = failure.message;
+  const entry = run.execution?.find((step) => step.key === failure.key);
+  if (entry) {
+    entry.status = "failed";
+    entry.error = failure.message;
+    const member = run.members.find((item) => item.agentId === entry.agentId);
+    if (member) {
+      member.status = "failed";
+      member.error = failure.message;
+    }
+  }
+  if (run.recovery?.status === "retrying") {
+    run.recovery.status = "failed";
+    run.recovery.error = failure.message;
+  }
+}
+
+function automaticRetryStep(run: Run, error: unknown) {
+  if (run.autoRetry !== "enabled" || run.recovery || !(error instanceof AgentStepFailure)) return;
+  const { step } = error;
+  if (findFailedAgentStep(run) === step) return step;
+}
+
+// Followers stop at the first terminal event. Diagnosis and End cleanup still have work to do.
 function publicRun(run: Run): Run {
+  if (run.status === "failed" && run.recovery?.status === "diagnosing")
+    return { ...run, status: "running", error: undefined };
   const step = sharedCleanupStep(run);
   if (run.status === "done" && step?.status === "running") return { ...run, status: "running" };
   if (step?.status === "failed" && step.error) return { ...run, error: step.error };
   return run;
+}
+
+interface DeferredRun {
+  owner: string;
+  run: Run;
+  current: boolean;
+  error: string;
+  stop?: Promise<Run | undefined>;
+  stopFailed?: boolean;
 }
 
 export class Orchestration {
@@ -109,6 +160,7 @@ export class Orchestration {
   private states = new Map<string, State>();
   private watchers = new Map<string, Set<(run: Run | null) => void>>();
   private restoring?: Promise<void>;
+  private readonly deferred = new Map<string, DeferredRun>();
   private readonly store: WorkflowStore;
 
   constructor(private readonly dataDirectory?: string) {
@@ -118,39 +170,79 @@ export class Orchestration {
   }
 
   restore(paseo: PaseoApi) {
-    return (this.restoring ??= this.restoreSaved(paseo));
+    return (this.restoring ??= this.restoreSaved(paseo).finally(() => {
+      // A later inspect or subscription can retry just the inaccessible runs.
+      if (this.deferred.size) this.restoring = undefined;
+    }));
+  }
+
+  private deferRun(owner: string, run: Run, latest: Map<string, Run>, cause: unknown) {
+    const current = latest.get(owner) === run;
+    const error = `Cannot verify workflow files for ${run.id}. Check the run directory and reconnect. ${errorText(cause)}`;
+    const pending = this.deferred.get(run.id);
+    if (pending) {
+      if (!pending.stopFailed) pending.error = error;
+      if (pending.stop) run = pending.run;
+      else pending.run = run;
+    } else this.deferred.set(run.id, { owner, run, current, error });
+    if (current) {
+      latest.delete(owner);
+      this.notify(owner, this.view(run));
+    }
+  }
+
+  private unavailable(id: string) {
+    return this.states.has(id) || this.stopping;
   }
 
   private async restoreSaved(paseo: PaseoApi) {
-    const records = await this.store.records();
-    // A newer run can own the panel while an earlier removal is still staged.
-    for (const { owner, run } of records) {
-      const step = sharedCleanupStep(run);
-      if (
-        run.status !== "done" ||
-        !step ||
-        !run.sharedDirectory ||
-        this.stopping ||
-        step.status === "done"
-      )
-        continue;
-      if (step.status === "failed") {
-        // Only resume staged files automatically. A failed check on a live directory needs review.
-        try {
-          if (!(await this.store.hasRemovalProgress(run.id))) continue;
-        } catch (error) {
-          step.error = errorText(error);
-          continue;
-        }
-      } else if (step.status !== "running") continue;
-      if (!this.stopping) await this.finishCleanup(owner, run, step);
+    const records = this.deferred.size ? [...this.deferred.values()] : await this.store.records();
+    const latest = new Map<string, Run>();
+    for (const record of records) {
+      if (!("current" in record) || record.current) latest.set(record.owner, record.run);
     }
-    const latest = new Map(records.map((record) => [record.owner, record.run]));
+    // A newer run can own the panel while an earlier removal is still staged.
+    for (const record of records) {
+      const { owner } = record;
+      let { run } = record;
+      let failure: PublicationFailure | undefined;
+      try {
+        if ("current" in record) {
+          const saved = await this.store.load(run.id);
+          if (saved?.owner !== owner) throw new Error("Cannot verify the saved workflow owner.");
+          run = saved.run;
+          if (record.current) latest.set(owner, run);
+        }
+        if (run.definition) failure = await this.store.restorePublication(run, owner);
+        if (latest.get(owner) !== run || !reservedRetryId(run) || failure)
+          this.deferred.delete(run.id);
+      } catch (cause) {
+        this.deferRun(owner, run, latest, cause);
+        continue;
+      }
+      if (failure) {
+        failPublication(run, failure);
+        // The active run checkpoints after its remaining turns have stopped.
+        if (latest.get(owner) !== run) await this.persistFailure(owner, run);
+        continue;
+      }
+      await this.resumeCleanup(owner, run);
+    }
     await Promise.all(
       [...latest].map(async ([id, run]) => {
-        if (this.states.has(id) || this.stopping) return;
+        if (this.unavailable(id)) return;
         const parent = (await paseo.agents.ref(id).refresh())?.agent;
-        if (!parent || this.states.has(id) || this.stopping) return;
+        if (!parent || this.unavailable(id)) return;
+        // A stop can arrive during the directory scan or the parent refresh.
+        // Do not dispatch from a snapshot read before that stop was saved.
+        const stop = this.deferred.get(run.id)?.stop;
+        if (stop) {
+          const canceled = await stop;
+          // cancelDeferred reports and retains the save error for another stop attempt.
+          if (!canceled) return;
+          run = canceled;
+        }
+        this.deferred.delete(run.id);
         const state: State = {
           run,
           parent,
@@ -160,17 +252,8 @@ export class Orchestration {
           isolated: new Set(),
         };
         this.states.set(id, state);
-        const recovery = run.recovery;
-        if (recovery?.status === "diagnosing") {
-          recovery.status = "failed";
-          recovery.error = "Diagnosis was interrupted. Request it again to retry.";
-        }
-        if (recovery) {
-          await this.stopDiagnosis(state).catch((error: unknown) => {
-            recovery.error = errorText(error);
-          });
-          await this.store.save(id, run);
-        }
+        const unresolved = this.store.publicationFailure(run.id);
+        if (!unresolved) await this.restoreRecovery(state);
         if (run.mode === "workflow" && run.status === "approval") {
           state.workflow = new PythonWorkflow(this.execution(state), run.args);
         } else if (run.status === "running" && run.definition && !parent.archivedAt) {
@@ -181,6 +264,7 @@ export class Orchestration {
           await state.structured.stop().catch((error: unknown) => {
             run.error = [run.error, errorText(error)].filter(Boolean).join("\n");
           });
+          if (unresolved) return this.saveFailure(state);
           await state.structured.checkpoint();
         } else if (run.status === "running") {
           run.status = "failed";
@@ -191,6 +275,61 @@ export class Orchestration {
         this.publish(state);
       }),
     );
+  }
+
+  private async resumeCleanup(owner: string, run: Run) {
+    const step = sharedCleanupStep(run);
+    if (
+      run.status !== "done" ||
+      !step ||
+      !run.sharedDirectory ||
+      this.stopping ||
+      step.status === "done"
+    )
+      return;
+    if (step.status === "failed") {
+      // Only resume staged files automatically. A failed check on a live directory needs review.
+      try {
+        if (!(await this.store.hasRemovalProgress(run.id))) return;
+      } catch (error) {
+        step.error = errorText(error);
+        return;
+      }
+    } else if (step.status !== "running") return;
+    if (!this.stopping) await this.finishCleanup(owner, run, step);
+  }
+
+  private async restoreRecovery(state: State) {
+    const { run, parent } = state;
+    const { recovery } = run;
+    if (recovery)
+      syncRecoveryTarget(
+        run,
+        run.execution?.find((step) => step.key === recovery.node),
+      );
+    // A failed step may reach disk before the run's terminal checkpoint. Only a
+    // reserved, not-yet-dispatched retry can reopen that particular step.
+    if (run.status === "running" && (run.autoRetry || recovery)) {
+      const interrupted = run.execution?.find(
+        (step) =>
+          step.kind === "agent-turn" && step.status === "failed" && !pendingRetry(run, step),
+      );
+      if (interrupted) {
+        run.status = "failed";
+        run.error = interrupted.error ?? "The workflow was interrupted after an Agent step failed.";
+        if (recovery?.status === "retrying") recovery.status = "failed";
+      }
+    }
+    if (!recovery) return;
+    if (recovery.status === "diagnosing") {
+      if (run.status === "running") run.status = "failed";
+      recovery.status = "failed";
+      recovery.error = "Diagnosis was interrupted. Request it again to retry.";
+    }
+    await this.stopDiagnosis(state).catch((error: unknown) => {
+      recovery.error = errorText(error);
+    });
+    await this.store.save(parent.id, run);
   }
 
   private currentReview(agentId: string, runId: string, digest: string) {
@@ -241,7 +380,7 @@ ${instruction}`,
 
   async diagnoseFailure(agentId: string, runId: string) {
     const { run, paseo } = this.get(agentId, runId);
-    if (run.mode !== "workflow" || run.status !== "failed")
+    if (run.mode !== "workflow" || publicRun(run).status !== "failed")
       throw new Error("Only the current failed workflow can be diagnosed.");
 
     const failedSteps = run.execution?.filter((step) => step.status === "failed").slice(-12);
@@ -267,10 +406,13 @@ ${JSON.stringify(evidence, null, 2)}`,
   }
 
   private retryTarget(state: State) {
+    this.store.assertPublicationResolved(state.run.id);
     if (this.stopping || state.run.status !== "failed" || !state.structured)
       throw new Error("Only a failed structured workflow can retry a step.");
     if (state.run.recovery?.status === "diagnosing" || state.run.recovery?.status === "retrying")
       throw new Error("This workflow is already recovering.");
+    if (failedAgentSteps(state.run).length > 1)
+      throw new Error("Multiple Agent steps failed. Review the workflow before running it again.");
     const step = findFailedAgentStep(state.run);
     if (!step) throw new Error("This workflow has no failed Agent step to retry.");
     return step;
@@ -279,10 +421,20 @@ ${JSON.stringify(evidence, null, 2)}`,
   async retryWithAi(agentId: string, runId: string) {
     const previous = this.get(agentId, runId);
     this.retryTarget(previous);
+    const workflow = previous.structured!;
+    const priorRecovery = previous.run.recovery;
     await previous.job;
+    this.retryTarget(this.get(agentId, runId));
     await this.stopDiagnosis(previous);
+    await workflow.stop();
     const state = this.get(agentId, runId);
     const step = this.retryTarget(state);
+    if (state.run.recovery !== priorRecovery)
+      throw new Error("This workflow has already retried. Review its latest failure.");
+    this.start(state, () => this.diagnoseAndResume(state, step));
+  }
+
+  private async diagnoseAndResume(state: State, step: ExecutionNode) {
     const recovery: WorkflowRecovery = {
       id: randomUUID(),
       node: step.key,
@@ -291,14 +443,12 @@ ${JSON.stringify(evidence, null, 2)}`,
     };
     state.abort = new AbortController();
     state.run.recovery = recovery;
-    this.start(state, () => this.diagnoseAndResume(state, step, recovery));
-  }
-
-  private async diagnoseAndResume(state: State, step: ExecutionNode, recovery: WorkflowRecovery) {
     const { parent, run, abort } = state;
+    run.status = "failed";
     const originalError = run.error;
     try {
       await this.store.save(parent.id, run);
+      abort.signal.throwIfAborted();
       this.publish(state);
       const evidence = {
         step: step.label,
@@ -320,35 +470,33 @@ ${JSON.stringify(evidence, null, 2)}`,
         ),
         recovery.id,
       );
+      abort.signal.throwIfAborted();
       recovery.cause = diagnosis.cause;
       if (!diagnosis.guidance)
         throw new Error(
           "AI could not retry this step with the approved workflow. Review its diagnosis.",
         );
 
-      await state.structured!.stop();
-      state.active.clear();
-      abort.signal.throwIfAborted();
       recovery.guidance = diagnosis.guidance;
       recovery.status = "retrying";
-      step.result = undefined;
-      step.turnId = undefined;
-      // Reserve a fresh identity so recovery cannot match the old prompt as a legacy attempt.
-      step.messageId = randomUUID();
+      recovery.retryAttempt = (step.attempt ?? 0) + 1;
+      // Keep the submitted attempt intact until the retry is actually dispatched.
+      recovery.retryMessageId = randomUUID();
       run.status = "running";
       run.error = undefined;
       state.structured = new StructuredWorkflow(this.execution(state), this.store);
       await state.structured.checkpoint();
-      await this.runStructured(state);
+      abort.signal.throwIfAborted();
     } catch (error) {
       if (abort.signal.aborted) return;
       recovery.status = "failed";
       recovery.error = errorText(error);
       run.status = "failed";
       run.error = originalError;
-      this.publish(state);
-      await this.store.save(parent.id, run);
+      await this.saveFailure(state);
+      return;
     }
+    await this.executeStructured(state);
   }
 
   private async diagnose(state: State, prompt: string) {
@@ -414,11 +562,15 @@ ${JSON.stringify(evidence, null, 2)}`,
     recovery.diagnosisAdmissionPending = undefined;
     if (!turnId) return;
     recovery.diagnosisTurnId = turnId;
+    // The host may report this cancellation before closeSession resolves.
+    state.closingDiagnosisTurnId = turnId;
     try {
       await coordinator.closeSession(turnId);
     } catch (error) {
       const current = (await coordinator.refresh())?.agent;
       if (current?.activeTurn?.turnId === turnId) throw error;
+    } finally {
+      state.closingDiagnosisTurnId = undefined;
     }
     if (recovery.diagnosisTurnId === turnId) recovery.diagnosisTurnId = undefined;
   }
@@ -429,7 +581,7 @@ ${JSON.stringify(evidence, null, 2)}`,
       throw new Error("No workflow source is available in this conversation.");
     return {
       base: { runId: run.id, digest: run.digest },
-      status: run.status,
+      status: publicRun(run).status,
       task: run.request,
       script: run.script,
       definition: run.definition,
@@ -501,6 +653,7 @@ ${JSON.stringify(evidence, null, 2)}`,
   }
 
   async workflowHistory(agentId: string) {
+    await this.restoring;
     const records = await this.store.records();
     const recent = records
       .filter(({ owner, run }) => owner === agentId && run.mode === "workflow" && run.script)
@@ -508,10 +661,14 @@ ${JSON.stringify(evidence, null, 2)}`,
       .toReversed();
     return Promise.all(
       recent.map(async ({ run: saved }) => {
-        const run = publicRun(saved);
+        // Storage may still reject the terminal checkpoint after a restart.
+        const failure = this.store.publicationFailure(saved.id);
+        if (failure) failPublication(saved, failure);
+        const run = this.view(saved);
         let sharedDirectory: string | undefined;
         if (
           run.status === "done" &&
+          !run.publicationIssue &&
           run.sharedDirectory &&
           sharedCleanupStep(run)?.status !== "running"
         ) {
@@ -579,7 +736,12 @@ ${JSON.stringify(evidence, null, 2)}`,
     );
   }
 
-  async rerunWorkflow(agentId: string, runId: string, paseo: PaseoApi) {
+  async rerunWorkflow(
+    agentId: string,
+    runId: string,
+    paseo: PaseoApi,
+    options: Pick<RunOptions, "autoRetry"> = {},
+  ) {
     await this.restore(paseo);
     const previous = this.get(agentId, runId);
     if (!canRerunWorkflow(previous.run))
@@ -602,7 +764,7 @@ ${JSON.stringify(evidence, null, 2)}`,
     const workflow = new PythonWorkflow(this.execution(state), args);
     state.workflow = workflow;
     try {
-      await this.startWorkflow(state, workflow);
+      await this.startWorkflow(state, workflow, options);
     } catch (error) {
       if (this.states.get(agentId) === state && !state.abort.signal.aborted) {
         this.states.set(agentId, previous);
@@ -624,18 +786,19 @@ ${JSON.stringify(evidence, null, 2)}`,
     return structured.answer(node, answer, revisions);
   }
 
-  private artifactRun(agentId: string, runId?: string) {
-    const run =
+  private artifactState(agentId: string, runId?: string) {
+    const state =
       runId === undefined
         ? [...this.states.values()].find(
             ({ run: candidate }) =>
               candidate.mode === "workflow" &&
               candidate.status === "running" &&
               candidate.members.some((member) => member.agentId === agentId),
-          )?.run
-        : this.get(agentId, runId).run;
-    if (!run?.sharedDirectory) throw new Error("No shared directory is available for this run.");
-    return run;
+          )
+        : this.get(agentId, runId);
+    if (!state?.run.sharedDirectory)
+      throw new Error("No shared directory is available for this run.");
+    return state;
   }
 
   agentProcessFile(agentId: string) {
@@ -646,11 +809,14 @@ ${JSON.stringify(evidence, null, 2)}`,
     const saved = await this.store.load(runId);
     if (saved?.owner !== agentId || saved.run.id !== runId || saved.run.mode !== "workflow")
       throw new Error("This workflow is unavailable in this conversation.");
+    const pending = this.deferred.get(runId);
+    if (pending) throw new Error(pending.error);
     return saved.run;
   }
 
   private async clientArtifactRun(agentId: string, runId: string) {
-    if (this.states.get(agentId)?.run.id === runId) return this.artifactRun(agentId, runId);
+    await this.restoring;
+    if (this.states.get(agentId)?.run.id === runId) return this.artifactState(agentId, runId).run;
     const run = await this.savedWorkflow(agentId, runId);
     if (activeStatuses.has(run.status) || !run.sharedDirectory)
       throw new Error("This workflow’s shared directory is unavailable.");
@@ -659,6 +825,13 @@ ${JSON.stringify(evidence, null, 2)}`,
 
   async artifacts(agentId: string, runId: string): Promise<ArtifactDirectory> {
     const run = await this.clientArtifactRun(agentId, runId);
+    const failure = this.store.publicationFailure(runId);
+    if (failure)
+      return {
+        files: (await this.store.describeDirectory(runId))?.files ?? [],
+        publicationIssue: "unresolved",
+        publicationError: failure.message,
+      };
     const cleanup = sharedCleanupStep(run)?.status;
     if (cleanup === "running") return { files: [], directoryDeletionPending: true as const };
     const directory = await this.store.describeDirectory(
@@ -673,6 +846,7 @@ ${JSON.stringify(evidence, null, 2)}`,
   }
 
   async deleteSharedDirectory(agentId: string, runId: string, confirmation?: string) {
+    await this.restoring;
     const state = this.states.get(agentId);
     let run: Run;
     if (state?.run.id === runId) {
@@ -747,7 +921,7 @@ ${JSON.stringify(evidence, null, 2)}`,
   }
 
   readArtifact(agentId: string, name: string, runId?: string) {
-    return this.store.read(this.artifactRun(agentId, runId).id, name);
+    return this.store.read(this.artifactState(agentId, runId).run.id, name);
   }
 
   async readVersionedArtifact(agentId: string, name: string, runId: string) {
@@ -768,8 +942,21 @@ ${JSON.stringify(evidence, null, 2)}`,
     return this.store.write(run.id, name, content, expectedRevision);
   }
 
-  writeArtifact(agentId: string, name: string, content: string, runId?: string) {
-    return this.store.write(this.artifactRun(agentId, runId).id, name, content);
+  async writeArtifact(
+    agentId: string,
+    name: string,
+    content: string,
+    source: { runId: string } | { turnId: string | null | undefined; signal?: AbortSignal },
+  ) {
+    const { run, structured } = this.artifactState(
+      agentId,
+      "runId" in source ? source.runId : undefined,
+    );
+    if ("turnId" in source && run.definition) {
+      if (!structured) throw new Error("No workflow turn is waiting for this agent.");
+      return structured.writeArtifact(agentId, name, content, source.turnId, source.signal);
+    }
+    return this.store.write(run.id, name, content);
   }
 
   observe(agentId: string, emit: (run: Run | null) => void, signal: AbortSignal) {
@@ -854,12 +1041,30 @@ ${JSON.stringify(evidence, null, 2)}`,
     });
   }
 
+  private view(run: Run): Run {
+    const current = publicRun(run);
+    const pending = this.deferred.get(run.id);
+    if (pending) return { ...current, publicationIssue: "unverified", error: pending.error };
+    if (this.store.publicationFailure(run.id))
+      return { ...current, publicationIssue: "unresolved" };
+    return current;
+  }
+
   inspect(agentId: string) {
     const own = this.states.get(agentId);
-    if (own) return publicRun(own.run);
+    if (own) return this.view(own.run);
+    for (const pending of this.deferred.values()) {
+      if (
+        pending.current &&
+        (pending.owner === agentId ||
+          (pending.run.coordinator &&
+            pending.run.members.some((member) => member.agentId === agentId)))
+      )
+        return this.view(pending.run);
+    }
     for (const { run } of this.states.values()) {
       if (run.coordinator && run.members.some((member) => member.agentId === agentId))
-        return publicRun(run);
+        return this.view(run);
     }
     return null;
   }
@@ -1016,14 +1221,20 @@ ${JSON.stringify(evidence, null, 2)}`,
     );
   }
 
-  async workflowResult(agentId: string, value: unknown, turnId?: string | null) {
+  async workflowResult(
+    agentId: string,
+    value: unknown,
+    turnId?: string | null,
+    signal?: AbortSignal,
+  ) {
+    signal?.throwIfAborted();
     for (const state of this.states.values()) {
       if (
         (state.workflow || state.structured) &&
         state.run.status === "running" &&
         state.run.members.some((m) => m.agentId === agentId)
       ) {
-        if (state.structured) return state.structured.finish(agentId, value, turnId);
+        if (state.structured) return state.structured.finish(agentId, value, turnId, signal);
         return state.workflow!.finish(agentId, value);
       }
     }
@@ -1031,12 +1242,25 @@ ${JSON.stringify(evidence, null, 2)}`,
   }
 
   async stopParent(agentId: string, canceledTurnId?: string | null) {
+    if (canceledTurnId) {
+      for (const owner of this.states.values()) {
+        const workflow = owner.structured;
+        if (!workflow || owner.abort.signal.aborted || owner.run.status !== "running") continue;
+        if (await workflow.ownsActiveTurn(agentId, canceledTurnId)) {
+          if (owner.structured === workflow && !owner.abort.signal.aborted)
+            await this.cancel(owner.parent.id, owner.run.id);
+          return;
+        }
+      }
+    }
     const state = this.states.get(agentId);
     if (!state) return;
     if (
-      state.run.recovery?.status === "diagnosing" &&
       canceledTurnId !== undefined &&
-      canceledTurnId !== state.run.recovery?.diagnosisTurnId
+      state.structured &&
+      (!canceledTurnId ||
+        canceledTurnId === state.closingDiagnosisTurnId ||
+        canceledTurnId !== state.run.recovery?.diagnosisTurnId)
     )
       return;
     await this.cancel(agentId, state.run.id);
@@ -1053,6 +1277,10 @@ ${JSON.stringify(evidence, null, 2)}`,
   }
 
   async parentTurnEnded(agentId: string, turnId: string | null, failure?: string) {
+    if (turnId && failure !== undefined) {
+      for (const owner of this.states.values())
+        owner.structured?.recordTurnFailure(agentId, turnId, failure);
+    }
     const state = this.states.get(agentId);
     if (!state) return;
     if (state.swarm && !failure) return state.swarm.coordinatorIdle();
@@ -1155,14 +1383,22 @@ ${JSON.stringify(evidence, null, 2)}`,
     };
   }
 
-  private async startWorkflow(state: State, workflow: PythonWorkflow) {
+  private async startWorkflow(
+    state: State,
+    workflow: PythonWorkflow,
+    options: Pick<RunOptions, "autoRetry">,
+  ) {
     const agentId = state.parent.id;
     const previousStatus = state.run.status;
+    state.run.autoRetry = state.run.definition && options.autoRetry ? "enabled" : undefined;
     state.run.status = "running";
     try {
       await this.store.save(agentId, state.run);
     } catch (error) {
-      if (!state.abort.signal.aborted) state.run.status = previousStatus;
+      if (!state.abort.signal.aborted) {
+        state.run.status = previousStatus;
+        state.run.autoRetry = undefined;
+      }
       throw error;
     }
     if (state.abort.signal.aborted || this.states.get(agentId) !== state) return;
@@ -1244,12 +1480,8 @@ ${JSON.stringify(evidence, null, 2)}`,
     });
   }
 
-  async approve(
-    agentId: string,
-    runId: string,
-    digest?: string,
-    remember?: "conversation" | "workspace",
-  ) {
+  async approve(agentId: string, runId: string, digest?: string, options: RunOptions = {}) {
+    const { remember } = options;
     const state = this.get(agentId, runId);
     const workflow = state.workflow;
     if (workflow) {
@@ -1265,7 +1497,7 @@ ${JSON.stringify(evidence, null, 2)}`,
         await owner.setMetadata({ ["agent-orchestration/allow-" + digest]: true });
         this.currentReview(agentId, runId, digest);
       }
-      return this.startWorkflow(state, workflow);
+      return this.startWorkflow(state, workflow, options);
     }
     const { plan } = state.run;
     if (state.run.status !== "approval" || !plan)
@@ -1327,9 +1559,64 @@ ${JSON.stringify(evidence, null, 2)}`,
     return this.cancel(agentId, runId);
   }
 
-  async cancel(agentId: string, runId: string) {
+  private async stopReservedRetry(owner: string, runId: string, retryId: string) {
+    const saved = await this.store.load(runId);
+    if (saved?.owner !== owner || !saved.run.recovery || reservedRetryId(saved.run) !== retryId)
+      throw new Error("This retry reservation is no longer current.");
+    const { run } = saved;
+    run.status = "canceled";
+    run.error = undefined;
+    saved.run.recovery.status = "failed";
+    saved.run.recovery.error = "Retry stopped.";
+    for (const member of run.members) {
+      if (["running", "starting", "permission", "waiting"].includes(member.status))
+        member.status = "canceled";
+    }
+    await this.store.save(owner, run);
+    return run;
+  }
+
+  private async cancelDeferred(pending: DeferredRun, retryId?: string) {
+    const {
+      owner: agentId,
+      run: { id: runId },
+    } = pending;
+    const id = reservedRetryId(pending.run);
+    if (!id || (retryId && retryId !== id)) throw new Error(pending.error);
+    if (!pending.stop || pending.stopFailed) {
+      pending.stopFailed = false;
+      pending.stop = this.stopReservedRetry(agentId, runId, id)
+        .then(
+          (run) => {
+            pending.run = run;
+            return run;
+          },
+          (cause: unknown) => {
+            pending.stopFailed = true;
+            pending.error = `Could not save the stop request. Retry stopping before restarting. ${errorText(cause)}`;
+            return undefined;
+          },
+        )
+        .finally(() => {
+          if (this.deferred.get(runId) === pending) this.notify(agentId, this.view(pending.run));
+        });
+    }
+    if (!(await pending.stop)) throw new Error(pending.error);
+  }
+
+  async cancel(agentId: string, runId: string, retryId?: string) {
+    const pending = this.deferred.get(runId);
+    if (pending?.current && pending.owner === agentId) return this.cancelDeferred(pending, retryId);
     const state = this.get(agentId, runId);
+    if (retryId && state.run.recovery?.id !== retryId)
+      throw new Error("This retry reservation is no longer current.");
+    return this.cancelActive(state);
+  }
+
+  private async cancelActive(state: State) {
+    const runId = state.run.id;
     if (state.stop) return state.stop;
+    if (this.store.publicationFailure(runId)) return;
     const retry =
       state.run.status === "canceled" &&
       (state.active.size > 0 || Boolean(state.structured && state.run.error));
@@ -1351,12 +1638,7 @@ ${JSON.stringify(evidence, null, 2)}`,
       recovery.error = diagnosing ? "Diagnosis stopped." : "Retry stopped.";
     }
     for (const member of state.run.members) {
-      if (
-        member.status === "running" ||
-        member.status === "starting" ||
-        member.status === "permission" ||
-        member.status === "waiting"
-      ) {
+      if (["running", "starting", "permission", "waiting"].includes(member.status)) {
         member.status = "canceled";
       }
     }
@@ -1397,31 +1679,74 @@ ${JSON.stringify(evidence, null, 2)}`,
     if (state.run.mode === "workflow") return this.store.save(state.parent.id, state.run);
   }
 
+  private async persistFailure(owner: string, run: Run) {
+    try {
+      await this.store.save(owner, run);
+    } catch (error) {
+      run.error = [run.error, errorText(error)].filter(Boolean).join("\n");
+    }
+  }
+
+  private async saveFailure(state: State) {
+    await this.persistFailure(state.parent.id, state.run);
+    this.publish(state);
+  }
+
   private async runStructured(state: State) {
+    // Only the initial execution can schedule recovery. Never wait on our own state.job.
+    const step = await this.executeStructured(state);
+    if (!step || this.stopping || state.stop || state.run.status !== "running") return;
+    if (this.states.get(state.parent.id) !== state) return;
+    state.run.autoRetry = "used";
+    await this.diagnoseAndResume(state, step);
+  }
+
+  private async executeStructured(state: State): Promise<ExecutionNode | undefined> {
     const workflow = state.structured!;
     try {
       await workflow.execute();
       state.abort.signal.throwIfAborted();
-      state.run.summary = state.run.members
+      const summary = state.run.members
         .map((member) => member.id + ": " + (member.result?.summary ?? member.status))
         .join("\n");
-      state.run.status = "done";
-      if (state.run.recovery?.status === "retrying") state.run.recovery.status = "done";
-      await workflow.checkpoint();
+      await workflow.commitSuccess(summary);
     } catch (error) {
       if (state.abort.signal.aborted) return;
-      if (error instanceof WorkflowRejected) return this.cancel(state.parent.id, state.run.id);
-      state.abort.abort();
-      state.run.status = "failed";
-      state.run.error = errorText(error);
-      if (state.run.recovery?.status === "retrying") state.run.recovery.status = "failed";
-      await workflow
-        .stop()
-        .finally(() => state.active.clear())
-        .catch((failure: unknown) => {
-          state.run.error += "\n" + errorText(failure);
-        });
-      await workflow.checkpoint();
+      if (error instanceof WorkflowRejected) {
+        await this.cancel(state.parent.id, state.run.id);
+        return;
+      }
+      state.abort.abort(error);
+      const { run } = state;
+      let cleanupFailure: string | undefined;
+      try {
+        await workflow.stop();
+      } catch (cleanupError) {
+        cleanupFailure = errorText(cleanupError);
+      } finally {
+        state.active.clear();
+      }
+      if (run.status === "canceled" || this.stopping) return;
+      const publication = this.store.publicationFailure(run.id);
+      if (publication) {
+        failPublication(run, publication);
+        if (cleanupFailure) run.error += "\n" + cleanupFailure;
+        await this.saveFailure(state);
+        return;
+      }
+      if (workflow.rejected) {
+        await this.cancel(state.parent.id, run.id);
+        return;
+      }
+      const failures = new Set([error, ...workflow.failures]);
+      const messages = [...failures].map(errorText);
+      if (cleanupFailure !== undefined) messages.push(cleanupFailure);
+      run.error = messages.join("\n");
+      const retry = messages.length === 1 && automaticRetryStep(run, error);
+      if (retry) return retry;
+      run.status = "failed";
+      if (run.recovery?.status === "retrying") run.recovery.status = "failed";
+      await this.saveFailure(state);
       return;
     }
     const step = sharedCleanupStep(state.run);
@@ -1431,6 +1756,7 @@ ${JSON.stringify(evidence, null, 2)}`,
 
   async dispose() {
     this.stopping = true;
+    await Promise.allSettled([...this.deferred.values()].map((record) => record.stop));
     await Promise.allSettled(
       [...this.states.values()].map((state) => {
         if (state.workflow && state.run.status === "approval") {
@@ -1642,42 +1968,54 @@ ${JSON.stringify(evidence, null, 2)}`,
     member?: Member,
     hasSubmittedResult?: () => boolean,
     expectedTurnId?: string,
-    timeout = turnTimeout,
+    timeout = state.run.mode === "workflow" ? 0 : swarmTurnTimeout,
   ) {
     const signal = state.abort.signal;
     signal.throwIfAborted();
     state.active.set(agent.id, agent);
     try {
-      const deadline = Date.now() + timeout;
-      let response = await untilAbort(
+      // The SDK treats zero as an indefinite wait. Keep the exact turn and abort signal.
+      const deadline = timeout > 0 ? Date.now() + timeout : Infinity;
+      // A lost response is safe to query again only for the exact same turn.
+      const workerTurn = Boolean(expectedTurnId && member && state.structured);
+      const wait = () => {
+        const request = () =>
+          untilAbort(
+            agent.waitForFinish(
+              timeout > 0 ? Math.max(1, deadline - Date.now()) : 0,
+              expectedTurnId,
+            ),
+            signal,
+          );
+        if (!expectedTurnId || !member || !state.structured) return request();
+        return waitForWorkerTurn(
+          request,
+          signal,
+          deadline,
+          () => state.structured?.turnFailure(agent.id, expectedTurnId),
+          hasSubmittedResult,
+        );
+      };
+      let response =
         prompt === null
-          ? agent.waitForFinish(timeout, expectedTurnId)
-          : agent.run(prompt, { timeoutMs: timeout }),
-        signal,
-      );
+          ? await wait()
+          : await untilAbort(agent.run(prompt, { timeoutMs: timeout }), signal);
       while (response.status === "permission") {
         if (member) member.status = "permission";
         this.publish(state);
         await waitForPermission(agent, signal, deadline, expectedTurnId);
         if (member) member.status = "running";
         this.publish(state);
-        response = await untilAbort(
-          agent.waitForFinish(Math.max(1, deadline - Date.now()), expectedTurnId),
-          signal,
-        );
+        response = await wait();
       }
       signal.throwIfAborted();
       if (response.status === "timeout") {
         if (!state.structured) await agent.archive();
-        throw new Error("The agent timed out.");
+        if (response.final?.pendingPermissions?.length)
+          throw new Error("The agent timed out waiting for a permission decision.");
+        throw new AgentTurnFailure("The agent timed out.");
       }
-      if (response.turnUnavailable)
-        throw new TurnUnavailableError(response.error ?? "The Agent turn is no longer available.");
-      const reply = response.lastMessage ?? "";
-      if (response.status !== "idle" || (!reply.trim() && !hasSubmittedResult?.())) {
-        throw new Error(response.error ?? "The agent stopped without returning a result.");
-      }
-      return reply;
+      return turnReply(response, workerTurn, hasSubmittedResult);
     } finally {
       if (!signal.aborted) state.active.delete(agent.id);
     }
@@ -1727,6 +2065,9 @@ ${JSON.stringify(evidence, null, 2)}`,
       this.currentReview(agentId, replacement.runId, replacement.digest);
       return;
     }
+    for (const pending of this.deferred.values()) {
+      if (pending.current && pending.owner === agentId) throw new Error(pending.error);
+    }
     const prior = this.states.get(agentId);
     if (
       prior &&
@@ -1738,6 +2079,8 @@ ${JSON.stringify(evidence, null, 2)}`,
 
   private get(agentId: string, runId: string) {
     const state = this.states.get(agentId);
+    const pending = this.deferred.get(runId);
+    if (pending?.owner === agentId) throw new Error(pending.error);
     if (state?.run.id !== runId) throw new Error("This run is no longer current.");
     return state;
   }
@@ -1755,12 +2098,16 @@ ${JSON.stringify(evidence, null, 2)}`,
 
   private publish(state: State) {
     if (this.states.get(state.parent.id) !== state) return;
+    this.notify(state.parent.id, this.view(state.run));
+  }
+
+  private notify(owner: string, run: Run) {
     for (const [id, listeners] of this.watchers) {
       if (
-        id === state.parent.id ||
-        (state.run.coordinator && state.run.members.some((member) => member.agentId === id))
+        id === owner ||
+        (run.coordinator && run.members.some((member) => member.agentId === id))
       ) {
-        for (const notify of listeners) notify(publicRun(state.run));
+        for (const notify of listeners) notify(run);
       }
     }
   }
@@ -1784,6 +2131,77 @@ export const workflowInstructions = [
 
 function errorText(error: unknown) {
   return (error instanceof Error ? error.message : String(error)).slice(0, 1200);
+}
+
+const canceledTurn = "The requested Agent turn was canceled.";
+
+function workerLookupError(result: PaseoAgentRunResult, hasSubmittedResult?: () => boolean) {
+  if (result.turnUnavailable || result.error === canceledTurn) return;
+  if (result.status === "error") return result.error ?? "Unknown turn outcome.";
+  if (result.status === "idle" && !result.lastMessage?.trim() && !hasSubmittedResult?.())
+    return result.error ?? "History unavailable. No saved reply for the requested turn.";
+}
+
+async function waitForWorkerTurn(
+  request: () => Promise<PaseoAgentRunResult>,
+  signal: AbortSignal,
+  deadline: number,
+  failure: () => string | undefined,
+  hasSubmittedResult?: () => boolean,
+) {
+  // A lost transport receipt and an unreadable reply each get one recheck of
+  // the original turn. The final Agent snapshot may already describe another turn.
+  let disconnected = false;
+  let lookupError: string | undefined;
+  for (;;) {
+    signal.throwIfAborted();
+    let result: PaseoAgentRunResult;
+    try {
+      result = await request();
+    } catch (error) {
+      signal.throwIfAborted();
+      if (disconnected || Date.now() >= deadline)
+        throw new TurnUnavailableError(
+          "Check the original Agent turn before retrying. " + (lookupError ?? errorText(error)),
+          { cause: error },
+        );
+      disconnected = true;
+      continue;
+    }
+    signal.throwIfAborted();
+    if (lookupError !== undefined && result.status === "timeout")
+      throw new TurnUnavailableError(
+        "Check the original Agent turn before retrying. " + lookupError,
+      );
+    const message = workerLookupError(result, hasSubmittedResult);
+    if (message === undefined) return result;
+    const confirmed = failure();
+    if (confirmed !== undefined) throw new AgentTurnFailure(confirmed);
+    if (lookupError !== undefined || Date.now() >= deadline)
+      throw new TurnUnavailableError(
+        "Check the original Agent turn before retrying. " + (lookupError ?? message),
+      );
+    lookupError = message;
+  }
+}
+
+function turnReply(
+  response: PaseoAgentRunResult,
+  workerTurn: boolean,
+  hasSubmittedResult?: () => boolean,
+) {
+  if (response.turnUnavailable)
+    throw new TurnUnavailableError(
+      (response.error ?? "The Agent turn is no longer available.") +
+        " Check the original Agent before retrying.",
+    );
+  // The turn-specific wait API currently reports cancellation as an error.
+  if (workerTurn && response.status === "error" && response.error === canceledTurn)
+    throw new WorkflowRejected(response.error);
+  const reply = response.lastMessage ?? "";
+  if (response.status !== "idle" || (!reply.trim() && !hasSubmittedResult?.()))
+    throw new AgentTurnFailure(response.error ?? "The agent stopped without returning a result.");
+  return reply;
 }
 
 async function waitForPermission(

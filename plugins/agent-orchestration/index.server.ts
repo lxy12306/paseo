@@ -173,8 +173,8 @@ export default function contribute(server: PluginServerContext) {
     description:
       "Submit this turn's JSON result against the schema supplied by the workflow. Correct validation errors and resubmit.",
     input: z.object({ value: z.json() }),
-    async execute({ value }, { agent }) {
-      await orchestration.workflowResult(agent.id, value, agent.turnId);
+    async execute({ value }, { agent, signal }) {
+      await orchestration.workflowResult(agent.id, value, agent.turnId, signal);
       return { text: "Result accepted. End this turn." };
     },
   });
@@ -190,8 +190,8 @@ export default function contribute(server: PluginServerContext) {
     name: workflowWorkerTools.write,
     description: "Publish metadata to this workflow's shared directory. Use relative paths.",
     input: z.object({ path: artifactPath, contents: z.string().max(1_000_000) }),
-    async execute({ path, contents }, { agent }) {
-      await orchestration.writeArtifact(agent.id, path, contents);
+    async execute({ path, contents }, { agent, signal }) {
+      await orchestration.writeArtifact(agent.id, path, contents, { turnId: agent.turnId, signal });
       return { text: "Artifact saved." };
     },
   });
@@ -274,8 +274,8 @@ export default function contribute(server: PluginServerContext) {
     await orchestration.openWorkflow(agentId, source, pendingReview, paseo);
     return {};
   });
-  server.handle(rerunWorkflow, async ({ agentId, runId }, { paseo }) => {
-    await orchestration.rerunWorkflow(agentId, runId, paseo);
+  server.handle(rerunWorkflow, async ({ agentId, runId, ...options }, { paseo }) => {
+    await orchestration.rerunWorkflow(agentId, runId, paseo, options);
     return {};
   });
   server.handle(listArtifacts, async ({ agentId, runId }) =>
@@ -298,13 +298,13 @@ export default function contribute(server: PluginServerContext) {
     await orchestration.prepare(agentId, mode, request, paseo);
     return {};
   });
-  server.handle(approve, async ({ agentId, runId, digest, remember }) => {
-    await orchestration.approve(agentId, runId, digest, remember);
+  server.handle(approve, async ({ agentId, runId, digest, ...options }) => {
+    await orchestration.approve(agentId, runId, digest, options);
     return {};
   });
-  server.handle(cancel, async ({ agentId, runId, waitingNode }) => {
+  server.handle(cancel, async ({ agentId, runId, waitingNode, retryId }) => {
     if (waitingNode) await orchestration.rejectInput(agentId, runId, waitingNode);
-    else await orchestration.cancel(agentId, runId);
+    else await orchestration.cancel(agentId, runId, retryId);
     return {};
   });
   server.handle(sendPost, ({ agentId, runId, ...message }) => {
