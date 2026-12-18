@@ -64,6 +64,7 @@ import {
 
 const maxPosts = 40;
 const swarmTurnTimeout = 30 * 60 * 1000;
+const workflowTurnTimeout = 12 * 60 * 60 * 1000;
 const permissionPoll = 1000;
 const activeStatuses = new Set<Run["status"]>(["planning", "approval", "running"]);
 
@@ -1968,7 +1969,7 @@ ${JSON.stringify(evidence, null, 2)}`,
     member?: Member,
     hasSubmittedResult?: () => boolean,
     expectedTurnId?: string,
-    timeout = state.run.mode === "workflow" ? 0 : swarmTurnTimeout,
+    timeout = state.run.mode === "workflow" ? workflowTurnTimeout : swarmTurnTimeout,
   ) {
     const signal = state.abort.signal;
     signal.throwIfAborted();

@@ -36,7 +36,8 @@ await workflow(r"""
       "id": "lead",
       "label": "方案与验收负责人",
       "kind": "create-agent",
-      "provider": "codex",
+      "provider": "pi",
+      "model": "local-omlx/DeepSeek-V4.1-Flash-1214-oQ4e-mtp-abliterated",
       "access": "read-only"
     },
     {
@@ -69,35 +70,39 @@ await workflow(r"""
           "id": "engineer",
           "label": "实现与验证",
           "kind": "create-agent",
-          "provider": "codex",
+          "provider": "pi",
+          "model": "local-omlx/DeepSeek-V4.1-Flash-1214-oQ4e-mtp-abliterated",
           "access": "write"
         },
         {
           "id": "logic",
           "label": "功能与数据审查员",
           "kind": "create-agent",
-          "provider": "codex",
+          "provider": "pi",
+          "model": "qwen-token-plan-individual-cn/qwen4-max",
           "access": "read-only"
         },
         {
           "id": "compat",
           "label": "交互与兼容审查员",
           "kind": "create-agent",
-          "provider": "codex",
+          "provider": "pi",
+          "model": "qwen-token-plan-individual-cn/glm-5.3",
           "access": "read-only"
         },
         {
           "id": "evidence",
           "label": "测试与回归审查员",
           "kind": "create-agent",
-          "provider": "codex",
+          "provider": "pi",
+          "model": "local-omlx/DeepSeek-V4.1-Flash-1214-oQ4e-mtp-abliterated",
           "access": "read-only"
         },
         {
           "id": "cycle",
-          "label": "实现与复审，最多 4 轮",
+          "label": "实现与复审，直到验收通过或遇到阻塞",
           "kind": "loop",
-          "maxIterations": 4,
+          "maxIterations": 100,
           "until": {
             "file": "gate.json",
             "key": "done",
@@ -243,10 +248,10 @@ await workflow(r"""
           "onLimit": [
             {
               "id": "limit",
-              "label": "汇总四轮后仍未解决的问题",
+              "label": "汇总达到循环上限时的未解决问题",
               "kind": "agent-turn",
               "agent": "lead",
-              "prompt": "先读取 baseline.json，仅在其中 root 指定且经核对的 Paseo 源码仓库中处理项目。若未能确认根目录，不得执行项目操作。所有项目命令显式定位该根目录，遵守根目录和相关子目录的 AGENTS.md。用 workflow_read_artifact 读取所有声明输入，用 workflow_write_artifact 写齐本节点声明的每个输出，文件名按声明，JSON 写原始合法 JSON，不加代码围栏。中文简报。不得重启 6767 主服务、安装或热重载插件、替换桌面版或操作用户实际会话。 只读核查，不改项目文件或 Git 状态，不启动测试套件，不派生其他 Agent。 已达四轮上限。把仍未通过的验收点、具体证据、受影响文件和建议下一步写到 limit.md，明确保留本地改动且禁止交付。不要继续修改。",
+              "prompt": "先读取 baseline.json，仅在其中 root 指定且经核对的 Paseo 源码仓库中处理项目。若未能确认根目录，不得执行项目操作。所有项目命令显式定位该根目录，遵守根目录和相关子目录的 AGENTS.md。用 workflow_read_artifact 读取所有声明输入，用 workflow_write_artifact 写齐本节点声明的每个输出，文件名按声明，JSON 写原始合法 JSON，不加代码围栏。中文简报。不得重启 6767 主服务、安装或热重载插件、替换桌面版或操作用户实际会话。 只读核查，不改项目文件或 Git 状态，不启动测试套件，不派生其他 Agent。 已达到本次循环的运行上限。把仍未通过的验收点、具体证据、受影响文件和建议下一步写到 limit.md，明确保留本地改动且禁止交付。不要继续修改。",
               "inputs": [
                 "baseline.json",
                 "summary.md",
@@ -284,7 +289,7 @@ await workflow(r"""
                   "id": "accept",
                   "label": "验收改动并选择交付方式",
                   "kind": "approval",
-                  "question": "请查看下方的改动摘要、验证结果和本次经验复盘，选择交付方式。推送目标仅限 lxy12306/paseo 的 main 分支。拒绝会停止流程，保留本地改动，不会提交或推送。",
+                  "question": "请查看下方的改动摘要、验证结果和本次经验复盘，选择交付方式。默认提交并推送到 fork/main。推送目标仅限 lxy12306/paseo 的 main 分支。拒绝会停止流程，保留本地改动，不会提交或推送。",
                   "inputs": [
                     "summary.md",
                     "checks.md",
@@ -297,9 +302,9 @@ await workflow(r"""
                       "type": "choice",
                       "required": true,
                       "options": [
-                        "仅保留本地修改",
+                        "提交并推送到 fork/main",
                         "提交到本地分支",
-                        "提交并推送到 fork/main"
+                        "仅保留本地修改"
                       ]
                     }
                   ],
@@ -354,6 +359,26 @@ await workflow(r"""
                           "kind": "agent-turn",
                           "agent": "engineer",
                           "prompt": "先读取 baseline.json，仅在其中 root 指定且经核对的 Paseo 源码仓库中处理项目。若未能确认根目录，不得执行项目操作。所有项目命令显式定位该根目录，遵守根目录和相关子目录的 AGENTS.md。用 workflow_read_artifact 读取所有声明输入，用 workflow_write_artifact 写齐本节点声明的每个输出，文件名按声明，JSON 写原始合法 JSON，不加代码围栏。中文简报。不得重启 6767 主服务、安装或热重载插件、替换桌面版或操作用户实际会话。 保留用户原有改动，禁止覆盖、回滚或暂存无关内容。不要切换分支或另开工作副本。\n只允许执行验收页已确认的“提交到本地分支”。核对 acceptance.json 中 approved 为布尔 true、values.delivery 完全匹配且备注无相反要求，gate.json.passed 和 checks.json.passed 均为布尔 true。复核轮次、仓库、分支、基线 HEAD、已审查文件摘要、暂存区和变更归属；如有漂移、用户已有暂存内容、无法拆分的重叠改动或存在未解决问题，停止并明确原因。若无本次修改，不创建空提交或推送。提交前按仓库规则运行 npm run format，确保不修改无关内容，再次核对审查版本。只按路径暂存本次已验收的变更，复核暂存差异与 git diff --cached --check，正常提交并保留钩子；禁止强推、重置、改写历史或重复提交。若本节点在恢复中，先核对仓库历史和已有结果再决定剩余步骤。\n严禁推送或发布。\n将实际结果、提交哈希、是否已推送、剩余改动与阻塞原因写入 delivery.md，并简短回复。禁止将失败报告成成功。\n\n引用 lessons.md 中与交付有关的已验证结论。交付时分别说明源码、本地提交、远端、独立构建与本机运行状态，只声明实际完成的部分。切勿把推送成功写成桌面端已更新。",
+                          "inputs": [
+                            "request.json",
+                            "baseline.json",
+                            "changes.json",
+                            "checks.json",
+                            "gate.json",
+                            "summary.md",
+                            "acceptance.json",
+                            "lessons.md"
+                          ],
+                          "outputs": [
+                            "delivery.md"
+                          ]
+                        },
+                        {
+                          "id": "push",
+                          "label": "推送本地提交到 fork/main",
+                          "kind": "agent-turn",
+                          "agent": "engineer",
+                          "prompt": "先读取 baseline.json，仅在其中 root 指定且经核对的 Paseo 源码仓库中处理项目。若未能确认根目录，不得执行项目操作。所有项目命令显式定位该根目录，遵守根目录和相关子目录的 AGENTS.md。用 workflow_read_artifact 读取所有声明输入，用 workflow_write_artifact 写齐本节点声明的每个输出，文件名按声明，JSON 写原始合法 JSON，不加代码围栏。中文简报。不得重启 6767 主服务、安装或热重载插件、替换桌面版或操作用户实际会话。 保留用户原有改动，禁止覆盖、回滚或暂存无关内容。不要切换分支或另开工作副本。\n在 commit_local 已完成本地提交后执行推送。核对本地为 main、HEAD 是本次已验收提交、待推送仅本次已验收提交且内容未变化，工作区没有混入本次交付的未提交改动。确认 fork 的读取和推送地址都指向 GitHub lxy12306/paseo，禁止推送 origin。推送前用 git ls-remote fork refs/heads/main 核对远端 main 等于本轮基线或已是目标提交；若远端已有其他新提交或无法确认，停止并说明原因，禁止强推、重置或改写历史。只允许 git push fork HEAD:refs/heads/main，若远端已是目标提交则不重复推送。\n推送后用 git ls-remote fork refs/heads/main 核对远端哈希与本地 HEAD 一致。将提交哈希、是否已推送、远端哈希、剩余改动与阻塞原因写入 delivery.md，并简短回复。禁止将失败报告成成功。\n\n引用 lessons.md 中与交付有关的已验证结论。交付时分别说明源码、本地提交、远端、独立构建与本机运行状态，只声明实际完成的部分。切勿把推送成功写成桌面端已更新。\n\n本仓库的 fork 可能通过 HTTPS 读取、SSH 推送，比较实际所有者与仓库名。区分 origin/main 与 fork/main。网络中断或推送返回不明时先读远端引用，若已是目标提交则记录已送达，未确认前不要重复提交、强推或覆盖他人的更新。",
                           "inputs": [
                             "request.json",
                             "baseline.json",
