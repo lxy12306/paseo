@@ -255,9 +255,9 @@ export default function contribute(server: PluginServerContext) {
     await orchestration.diagnoseFailure(agentId, runId);
     return {};
   });
-  server.handle(retryWorkflowWithAi, async ({ agentId, runId }, { paseo }) => {
+  server.handle(retryWorkflowWithAi, async ({ agentId, runId, skipDiagnosis }, { paseo }) => {
     await orchestration.restore(paseo);
-    await orchestration.retryWithAi(agentId, runId);
+    await orchestration.retryWithAi(agentId, runId, { skipDiagnosis });
     return {};
   });
   server.handle(answerInput, async ({ agentId, runId, node, answer, revisions }) => {

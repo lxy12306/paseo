@@ -301,7 +301,7 @@ export const diagnoseWorkflow = defineRpc({
 
 export const retryWorkflowWithAi = defineRpc({
   name: "orchestration.workflow.retry_with_ai",
-  input: diagnoseWorkflow.input,
+  input: diagnoseWorkflow.input.extend({ skipDiagnosis: z.boolean().optional() }),
   output: z.object({}),
 });
 

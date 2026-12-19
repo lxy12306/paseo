@@ -602,6 +602,7 @@ export class StructuredWorkflow {
     this.failures.add(error);
     entry.status = "failed";
     entry.error = errorText(error);
+    entry.failedAt = Date.now();
     const { recovery, members } = this.ctx.run;
     if (recovery?.node === entry.key && recovery.status === "retrying") {
       recovery.status = "failed";
@@ -855,10 +856,15 @@ export class StructuredWorkflow {
       "Call workflow_finish with your result, or end with a short summary.",
       node.prompt,
       recovery?.status === "retrying" && recovery.node === entry.key
-        ? "Recovery guidance from AI. Follow the original task and artifact contract. Keep valid outputs and publish only missing or incomplete files.\nCause: " +
-          recovery.cause +
-          "\nRetry guidance: " +
-          recovery.guidance
+        ? [
+            recovery.cause
+              ? "Recovery guidance from AI. Follow the original task and artifact contract. Keep valid outputs and publish only missing or incomplete files."
+              : "Manual retry requested by the user. Follow the original task and artifact contract. Keep valid outputs and publish only missing or incomplete files.",
+            recovery.cause ? "Cause: " + recovery.cause : "",
+            recovery.guidance ? "Retry guidance: " + recovery.guidance : "",
+          ]
+            .filter(Boolean)
+            .join("\n")
         : "",
     ]
       .filter(Boolean)
@@ -981,6 +987,7 @@ export class StructuredWorkflow {
         result: undefined,
         turnId: undefined,
         stoppedTurnId: undefined,
+        failedAt: undefined,
       };
       await this.store.save(ctx.parent.id, {
         ...ctx.run,

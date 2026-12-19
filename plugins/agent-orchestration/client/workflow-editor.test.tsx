@@ -327,6 +327,14 @@ test("automatic diagnosis offers stop and leaves manual retry available on failu
     await waitFor(() =>
       expect(invoke).toHaveBeenCalledWith(retryWorkflowWithAi.name, { agentId, runId }),
     );
+    fireEvent.click(screen.getAllByRole("button", { name: "直接重试" })[0]);
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith(retryWorkflowWithAi.name, {
+        agentId,
+        runId,
+        skipDiagnosis: true,
+      }),
+    );
   } finally {
     dispose();
   }

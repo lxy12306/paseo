@@ -319,5 +319,6 @@ export const executionNode = z.object({
   decision: z.boolean().optional(),
   iteration: z.number().int().optional(),
   error: z.string().optional(),
+  failedAt: z.number().optional(),
 });
 export type ExecutionNode = z.infer<typeof executionNode>;

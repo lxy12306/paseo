@@ -7631,3 +7631,162 @@ test("restoration identifies a diagnosis accepted before its turn ID was saved",
     await orchestration.dispose();
   }
 });
+
+test("direct retry skips coordinator diagnosis and resumes the failed worker step", async () => {
+  const root = await directory();
+  const store = new WorkflowStore(root);
+  const parent = { id: randomUUID(), cwd: root } as PaseoAgent;
+  const worker = { id: randomUUID(), cwd: root, status: "closed" } as PaseoAgent;
+  const run = agentRun(worker.id, "read-only");
+  run.status = "failed";
+  run.error = "The Agent did not publish its required workflow artifacts: changes.json";
+  run.sharedDirectory = await store.createSharedDirectory(run.id);
+  run.execution = [
+    {
+      key: "shared-directory",
+      nodeId: "shared-directory",
+      label: "Shared",
+      kind: "shared-directory",
+      status: "done",
+    },
+    {
+      key: "worker",
+      nodeId: "worker",
+      label: "Worker",
+      kind: "create-agent",
+      status: "done",
+      agentId: worker.id,
+    },
+    {
+      key: "work",
+      nodeId: "work",
+      label: "Work",
+      kind: "agent-turn",
+      status: "failed",
+      agentId: worker.id,
+      attempt: 1,
+      error: run.error,
+      result: "Individual quota reached. Resets in 1h.",
+      failedAt: Date.now() - 3_600_000,
+    },
+  ];
+  run.members = [{ id: "worker", agentId: worker.id, phase: 1, status: "failed" }];
+  run.recovery = {
+    id: randomUUID(),
+    node: "work",
+    status: "failed",
+    previousError: run.error,
+    error: "AI could not retry this step with the approved workflow. Review its diagnosis.",
+  };
+  await store.save(parent.id, run);
+  const coordinator = {
+    refresh: async () => ({ agent: parent }),
+    startTurn: vi.fn(),
+    waitForFinish: vi.fn(),
+    closeSession: vi.fn(async () => {}),
+  };
+  let receivedPrompt = "";
+  const handle = {
+    id: worker.id,
+    refresh: async () => ({ agent: worker }),
+    startTurn: vi.fn(async (prompt: string) => {
+      receivedPrompt = prompt;
+      return "retry-turn-2";
+    }),
+    waitForFinish: vi.fn(async () => ({ status: "idle", lastMessage: "Finished remaining work." })),
+    closeSession: vi.fn(async () => {}),
+  };
+  const paseo = {
+    agents: { ref: (id: string) => (id === worker.id ? handle : coordinator) },
+  } as unknown as PaseoApi;
+  const orchestration = new Orchestration(root);
+  try {
+    await orchestration.restore(paseo);
+    await orchestration.retryWithAi(parent.id, run.id, { skipDiagnosis: true });
+    await vi.waitFor(async () => {
+      expect((await store.load(run.id))?.run).toMatchObject({
+        status: "done",
+        recovery: { status: "done", retryAttempt: 2 },
+      });
+    });
+    expect(coordinator.startTurn).not.toHaveBeenCalled();
+    expect(handle.startTurn).toHaveBeenCalledTimes(1);
+    expect(receivedPrompt).toContain("Manual retry requested by the user");
+    expect(receivedPrompt).not.toContain("Cause: undefined");
+  } finally {
+    await orchestration.dispose();
+  }
+});
+
+test("manual AI retry includes trigger and failure timestamps in diagnosis evidence", async () => {
+  const root = await directory();
+  const store = new WorkflowStore(root);
+  const parent = { id: randomUUID(), cwd: root } as PaseoAgent;
+  const worker = { id: randomUUID(), cwd: root, status: "closed" } as PaseoAgent;
+  const failedAt = Date.UTC(2026, 11, 18, 17, 30, 0);
+  const run = agentRun(worker.id, "read-only");
+  run.status = "failed";
+  run.error = "Missing output";
+  run.sharedDirectory = await store.createSharedDirectory(run.id);
+  run.execution = [
+    {
+      key: "shared-directory",
+      nodeId: "shared-directory",
+      label: "Shared",
+      kind: "shared-directory",
+      status: "done",
+    },
+    {
+      key: "worker",
+      nodeId: "worker",
+      label: "Worker",
+      kind: "create-agent",
+      status: "done",
+      agentId: worker.id,
+    },
+    {
+      key: "work",
+      nodeId: "work",
+      label: "Work",
+      kind: "agent-turn",
+      status: "failed",
+      agentId: worker.id,
+      attempt: 1,
+      error: run.error,
+      failedAt,
+    },
+  ];
+  run.members = [{ id: "worker", agentId: worker.id, phase: 1, status: "failed" }];
+  await store.save(parent.id, run);
+  let diagnosisPrompt = "";
+  const coordinator = mockDiagnosisAgent(parent);
+  const baseStartTurn = coordinator.startTurn;
+  coordinator.startTurn = vi.fn(async (prompt: string, options?: { messageId?: string }) => {
+    diagnosisPrompt = prompt;
+    return baseStartTurn(prompt, options);
+  });
+  const handle = {
+    id: worker.id,
+    refresh: async () => ({ agent: worker }),
+    startTurn: vi.fn(async () => "retry-turn-2"),
+    waitForFinish: vi.fn(async () => ({ status: "idle", lastMessage: "Done." })),
+    closeSession: vi.fn(async () => {}),
+  };
+  const paseo = {
+    agents: { ref: (id: string) => (id === worker.id ? handle : coordinator) },
+  } as unknown as PaseoApi;
+  const orchestration = new Orchestration(root);
+  try {
+    await orchestration.restore(paseo);
+    await orchestration.retryWithAi(parent.id, run.id);
+    await vi.waitFor(async () => {
+      expect((await store.load(run.id))?.run.status).toBe("done");
+    });
+    expect(diagnosisPrompt).toContain('"trigger": "manual"');
+    expect(diagnosisPrompt).toContain('"failedAt": "2026-12-18T17:30:00.000Z"');
+    expect(diagnosisPrompt).toContain('"requestedAt":');
+    expect(diagnosisPrompt).toContain("manually requested by the user");
+  } finally {
+    await orchestration.dispose();
+  }
+});

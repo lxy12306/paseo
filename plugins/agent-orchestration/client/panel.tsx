@@ -681,24 +681,43 @@ function RetryWorkflowAction({
   const retry = useRpc(retryWorkflowWithAi);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const onRetry = useCallback(() => {
-    setBusy(true);
-    setError("");
-    void retry({ agentId, runId: run.id })
-      .catch((failure: unknown) =>
-        setError(failure instanceof Error ? failure.message : String(failure)),
+  const runRetry = useCallback(
+    (skipDiagnosis?: boolean) => {
+      setBusy(true);
+      setError("");
+      void retry(
+        skipDiagnosis
+          ? { agentId, runId: run.id, skipDiagnosis: true }
+          : { agentId, runId: run.id },
       )
-      .finally(() => setBusy(false));
-  }, [agentId, retry, run.id]);
+        .catch((failure: unknown) =>
+          setError(failure instanceof Error ? failure.message : String(failure)),
+        )
+        .finally(() => setBusy(false));
+    },
+    [agentId, retry, run.id],
+  );
+  const onRetryWithAi = useCallback(() => runRetry(), [runRetry]);
+  const onRetryDirect = useCallback(() => runRetry(true), [runRetry]);
+  const preferDirect = Boolean(primary && run.recovery?.status === "failed");
   return (
     <View style={styles.group}>
-      <Action
-        styles={styles}
-        label={t("retry")}
-        primary={primary}
-        onPress={onRetry}
-        disabled={disabled || busy}
-      />
+      <View style={styles.row}>
+        <Action
+          styles={styles}
+          label={t("retry")}
+          primary={primary && !preferDirect}
+          onPress={onRetryWithAi}
+          disabled={disabled || busy}
+        />
+        <Action
+          styles={styles}
+          label={t("retryDirect")}
+          primary={preferDirect}
+          onPress={onRetryDirect}
+          disabled={disabled || busy}
+        />
+      </View>
       {Boolean(error) && (
         <Text accessibilityRole="alert" style={styles.danger}>
           {error}
