@@ -36,6 +36,7 @@ export const space = z.object({
   status: spaceStatus,
   workerProvider: z.string().nullable(),
   workerModel: z.string().nullable(),
+  longTaskId: z.string().nullable().default(null),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
@@ -53,6 +54,7 @@ export const assignment = z.object({
   model: z.string().nullable(),
   summary: z.string().nullable(),
   error: z.string().nullable(),
+  attempt: z.number().int().nonnegative().default(0),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
@@ -145,9 +147,17 @@ export const enableBunny = defineRpc({
     needsReopen: z.boolean().optional(),
   }),
 });
+const workspaceWorktree = z.strictObject({
+  workspaceId: z.string().min(1),
+  action: z.enum(["branch-off", "checkout"]).optional(),
+  refName: z.string().trim().min(1).max(255).optional(),
+  branchName: z.string().trim().min(1).max(255).optional(),
+  worktreeSlug: z.string().trim().min(1).max(255).optional(),
+});
 const workspaceOptions = z.strictObject({
   title: z.string().trim().min(1).max(120),
   directory: z.string().trim().min(1).max(4096).optional(),
+  worktree: workspaceWorktree.optional(),
 });
 export const workspaceRequest = workspaceOptions.extend({
   requestId: z.string().trim().min(1).max(128),
@@ -159,6 +169,7 @@ const createdWorkspace = z.object({
 });
 export type CreatedWorkspace = z.infer<typeof createdWorkspace>;
 export type WorkspaceOptions = z.infer<typeof workspaceOptions>;
+export type WorkspaceWorktreeOptions = z.infer<typeof workspaceWorktree>;
 export const createWorkspace = defineRpc({
   name: "bunny.workspace.create",
   input: workspaceRequest.extend({
@@ -168,7 +179,13 @@ export const createWorkspace = defineRpc({
 });
 export const createSpace = defineRpc({
   name: "bunny.space.create",
-  input: z.object({ workspaceId, name, goal, projects: projects.optional() }),
+  input: z.object({
+    workspaceId,
+    name,
+    goal,
+    projects: projects.optional(),
+    requestId: z.string().trim().min(1).max(128).optional(),
+  }),
   output: space,
 });
 export const updateSpace = defineRpc({
@@ -205,6 +222,37 @@ export const createAssignment = defineRpc({
     title: z.string().trim().min(1).max(120),
     brief: z.string().trim().min(1).max(8000),
     role: role.optional(),
+  }),
+  output: assignment,
+});
+export const setLongTask = defineRpc({
+  name: "bunny.space.long_task",
+  input: z.object({
+    workspaceId,
+    spaceId,
+    assignmentId: z.string().min(1).nullable(),
+  }),
+  output: space,
+});
+export const cleanupAssignments = defineRpc({
+  name: "bunny.assignment.cleanup",
+  input: z.object({
+    workspaceId,
+    spaceId: spaceId.optional(),
+    agentId: z.string().min(1),
+  }),
+  output: z.object({
+    removedAssignmentIds: z.array(z.string()),
+    removedDeliverableIds: z.array(z.string()),
+    removedCount: z.number().int().nonnegative(),
+  }),
+});
+export const retryAssignment = defineRpc({
+  name: "bunny.assignment.retry",
+  input: z.object({
+    workspaceId,
+    agentId: z.string().min(1),
+    assignmentId: z.string().min(1),
   }),
   output: assignment,
 });

@@ -8,6 +8,7 @@ import {
   type CreatedWorkspace,
   type FleetView,
   type Role,
+  type Space,
   type WorkspaceOptions,
 } from "../shared/contracts.js";
 import { fleet, watchFleet, withWorkspaceFolder } from "./workspaces.js";
@@ -196,33 +197,73 @@ export class BunnyService {
   async createWorkspace(
     paseo: PaseoApi,
     agentId: string,
-    { title, directory }: WorkspaceOptions,
+    { title, directory, worktree }: WorkspaceOptions,
     requestId: string,
     signal?: AbortSignal,
   ): Promise<CreatedWorkspace> {
     signal?.throwIfAborted();
     await this.parent(paseo, agentId);
     signal?.throwIfAborted();
+    if (directory && worktree) throw new Error("请选择目录或 worktree 中的一种。");
     if (directory && !isAbsolute(directory) && !directory.startsWith("~/"))
       throw new Error("请填写主机上已有目录的绝对路径，或留空创建独立工作区。");
     const idempotencyKey = `bunny:workspace:${agentId}:${requestId}`;
+    const workspace = worktree
+      ? await this.createWorktreeWorkspace(paseo, title, worktree, idempotencyKey, signal)
+      : await this.createDirectoryWorkspace(paseo, title, directory, idempotencyKey, signal);
+    return {
+      workspaceId: workspace.id,
+      name: workspace.current()?.title || workspace.name || title,
+      directory: workspace.directory,
+    };
+  }
+
+  private async createWorktreeWorkspace(
+    paseo: PaseoApi,
+    title: string,
+    worktree: NonNullable<WorkspaceOptions["worktree"]>,
+    idempotencyKey: string,
+    signal?: AbortSignal,
+  ) {
+    const source = await paseo.workspaces.ref(worktree.workspaceId).refresh();
+    signal?.throwIfAborted();
+    const cwd = source?.workspaceDirectory;
+    if (!source || source.archivingAt || !cwd)
+      throw new Error("来源工作区不可用或已归档，请选择其他来源工作区。");
+    return paseo.workspaces.create({
+      title,
+      source: {
+        kind: "worktree",
+        cwd,
+        ...(worktree.action ? { action: worktree.action } : {}),
+        ...(worktree.refName ? { refName: worktree.refName } : {}),
+        ...(worktree.branchName ? { branchName: worktree.branchName } : {}),
+        ...(worktree.worktreeSlug ? { worktreeSlug: worktree.worktreeSlug } : {}),
+      },
+      idempotencyKey,
+    });
+  }
+
+  private async createDirectoryWorkspace(
+    paseo: PaseoApi,
+    title: string,
+    directory: string | undefined,
+    idempotencyKey: string,
+    signal?: AbortSignal,
+  ) {
     const submit = (folder: string) =>
       paseo.workspaces.create({
         title,
         source: { kind: "directory", path: folder },
         idempotencyKey,
       });
+    signal?.throwIfAborted();
     // A cancelled allocation must finish cleanup before a retry can reuse it.
-    const workspace = directory
-      ? await submit(directory)
-      : await this.workspaceCreates.run(idempotencyKey, () =>
+    return directory
+      ? submit(directory)
+      : this.workspaceCreates.run(idempotencyKey, () =>
           withWorkspaceFolder(idempotencyKey, signal, submit),
         );
-    return {
-      workspaceId: workspace.id,
-      name: workspace.current()?.title || workspace.name || title,
-      directory: workspace.directory,
-    };
   }
 
   async workspaceDirectory(paseo: PaseoApi, workspaceId: string) {
@@ -239,7 +280,7 @@ export class BunnyService {
   async createSpace(
     paseo: PaseoApi,
     workspaceId: string,
-    input: { name: string; goal: string; projects?: string[] },
+    input: { name: string; goal: string; projects?: string[]; requestId?: string },
   ) {
     await this.workspaceDirectory(paseo, workspaceId);
     return this.ledger.createSpace(workspaceId, input);
@@ -259,6 +300,27 @@ export class BunnyService {
       throw new Error("Name, goal, projects, or status is required.");
     }
     return this.ledger.updateSpace(workspaceId, spaceId, patch);
+  }
+
+  async setLongTask(
+    paseo: PaseoApi,
+    workspaceId: string,
+    spaceId: string,
+    assignmentId: string | null,
+  ) {
+    await this.workspaceDirectory(paseo, workspaceId);
+    return this.ledger.setLongTask(workspaceId, spaceId, assignmentId);
+  }
+
+  async cleanup(
+    paseo: PaseoApi,
+    workspaceId: string,
+    input: { spaceId?: string; agentId: string },
+  ) {
+    await this.parent(paseo, input.agentId);
+    await this.workspaceDirectory(paseo, workspaceId);
+    const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    return this.ledger.cleanup(workspaceId, { spaceId: input.spaceId, cutoff });
   }
 
   async readContext(workspaceId: string, spaceId: string) {
@@ -327,32 +389,83 @@ export class BunnyService {
       role,
       coordinatorAgentId: input.coordinatorAgentId,
     });
+    return this.launchAssignment(paseo, {
+      coordinatorAgentId: input.coordinatorAgentId,
+      parent,
+      space: found,
+      workspaceId,
+      task,
+      cwd,
+      provider: input.provider,
+      model: input.model,
+      profile: input.profile,
+    });
+  }
+
+  async retry(
+    paseo: PaseoApi,
+    input: { workspaceId: string; agentId: string; assignmentId: string },
+  ) {
+    const parent = await this.parent(paseo, input.agentId);
+    const view = await this.ledger.view(input.workspaceId);
+    const existing = view.assignments.find((item) => item.id === input.assignmentId);
+    if (!existing) throw new Error("Unknown assignment.");
+    const space = view.spaces.find((item) => item.id === existing.spaceId);
+    if (!space) throw new Error("Unknown space.");
+    const cwd = await this.workspaceDirectory(paseo, input.workspaceId);
+    const task = await this.ledger.prepareRetry(input.workspaceId, input.assignmentId);
+    return this.launchAssignment(paseo, {
+      coordinatorAgentId: input.agentId,
+      parent,
+      space,
+      workspaceId: input.workspaceId,
+      task,
+      cwd,
+    });
+  }
+
+  private async launchAssignment(
+    paseo: PaseoApi,
+    input: {
+      coordinatorAgentId: string;
+      parent: PaseoAgent;
+      space: Space;
+      workspaceId: string;
+      task: Assignment;
+      cwd: string;
+      provider?: string;
+      model?: string;
+      profile?: string;
+    },
+  ) {
+    const { task, space, workspaceId, cwd } = input;
     this.launching.add(task.id);
     try {
-      const worker = await workerConfig(paseo, parent, {
-        role,
+      const worker = await workerConfig(paseo, input.parent, {
+        role: task.role,
         provider: input.provider,
         model: input.model,
         profile: input.profile,
-        spaceProvider: found.workerProvider,
-        spaceModel: found.workerModel,
+        spaceProvider: space.workerProvider,
+        spaceModel: space.workerModel,
         cwd,
       });
       const spaceHandle = paseo.workspaces.ref(workspaceId);
       const child = await spaceHandle.agents.create({
         parent: input.coordinatorAgentId,
-        title: `Bunny · ${found.name} · ${input.title}`,
-        idempotencyKey: `bunny:${task.id}`,
+        title: `Bunny · ${space.name} · ${task.title}`,
+        idempotencyKey: `bunny:${task.id}:${task.attempt ?? 0}`,
         config: worker.config,
         labels: {
-          "bunny/role": role,
-          "bunny/space": found.id,
+          "bunny/role": task.role,
+          "bunny/space": space.id,
           "bunny/assignment": task.id,
         },
         metadata: {
-          "bunny.role": role,
-          "bunny.space": found.id,
+          "bunny.role": task.role,
+          "bunny.space": space.id,
           "bunny.assignment": task.id,
+          "bunny.attempt": task.attempt ?? 0,
         },
       });
       const running = await this.ledger.attachAgent(task.id, {
@@ -360,7 +473,7 @@ export class BunnyService {
         provider: worker.provider,
         model: worker.model,
       });
-      await child.send(assignmentPrompt(found, task));
+      await child.send(assignmentPrompt(space, task));
       return running;
     } catch (error) {
       await this.finish(
@@ -400,8 +513,16 @@ export class BunnyService {
     return this.ledger.ensureSegment(workspaceId, segmentNote);
   }
 
-  async resume(paseo: PaseoApi, assignmentId: string, turnId?: string | null) {
-    await this.publishResult(paseo, await this.ledger.resume(assignmentId, turnId));
+  async resume(
+    paseo: PaseoApi,
+    assignmentId: string,
+    turnId?: string | null,
+    source?: { agentId?: string; attempt?: number },
+  ) {
+    await this.publishResult(
+      paseo,
+      await this.ledger.resume(assignmentId, turnId, undefined, source),
+    );
   }
 
   async turnEnded(
@@ -410,6 +531,7 @@ export class BunnyService {
     outcome: PluginTurnOutcome,
     turnId?: string | null,
     agentId?: string,
+    attempt?: number,
   ) {
     if (outcome.kind === "canceled" && agentId) {
       // Interrupt-and-send cancels the previous turn while the next one is reserved.
@@ -431,7 +553,15 @@ export class BunnyService {
     let error: string | null = null;
     if (outcome.kind === "failed") error = outcome.error.message;
     if (outcome.kind === "canceled") error = outcome.reason;
-    await this.finish(paseo, assignmentId, status, error, undefined, turnId);
+    await this.finish(
+      paseo,
+      assignmentId,
+      status,
+      error,
+      undefined,
+      turnId,
+      agentId || attempt !== undefined ? { agentId, attempt } : undefined,
+    );
   }
 
   async settle(paseo: PaseoApi) {
@@ -518,10 +648,11 @@ export class BunnyService {
     error: string | null,
     expected?: Assignment,
     turnId?: string | null,
+    source?: { agentId?: string; attempt?: number },
   ) {
     await this.publishResult(
       paseo,
-      await this.ledger.finish(assignmentId, status, error, expected, turnId),
+      await this.ledger.finish(assignmentId, status, error, expected, turnId, source),
     );
   }
 

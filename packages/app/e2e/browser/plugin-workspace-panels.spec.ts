@@ -576,6 +576,178 @@ test.describe("plugin workspace panels and Command Center", () => {
     });
   });
 
+  test("Bunny creates a worktree space and toggles a long task line", async ({
+    page,
+  }, testInfo) => {
+    await withBunnyPanel(page, async ({ client, workspaceId }) => {
+      const button = (name: string) => page.getByRole("button", { name, exact: true });
+      const field = (name: string) => page.getByRole("textbox", { name, exact: true });
+      const title = "Bunny worktree project";
+      try {
+        await button("新建事项").click();
+        await button("新建 worktree").click();
+        await field("工作区名称").fill(title);
+        await field("名称").fill("Worktree docs");
+        await field("目标").fill("Ship the worktree change");
+        await capture(page, testInfo, "bunny-worktree-form");
+        await button("创建工作区并创建事项").click();
+        await expect(button("Worktree docs")).toBeVisible();
+        const created = await findBunnyWorkspace(client, title);
+        if (!created) throw new Error("Expected a new worktree workspace");
+        expect(created.id).not.toBe(workspaceId);
+        await capture(page, testInfo, "bunny-worktree-created");
+        await button("任务").click();
+        await field("标题").fill("Long task");
+        await field("说明").fill("Track this task line");
+        await button("派发任务").click();
+        await expect(page.getByText(/实现 · 进行中/)).toBeVisible();
+        await button("设为长任务线 Long task").click();
+        await expect(page.getByText("长任务线", { exact: true })).toBeVisible();
+        await capture(page, testInfo, "bunny-long-task");
+        await button("取消长任务线 Long task").click();
+        await expect(page.getByText("长任务线", { exact: true })).toHaveCount(0);
+        await expect(button("清理旧任务")).toBeVisible();
+        const { entries } = await client.fetchAgents({ scope: "active" });
+        let workerId: string | undefined;
+        for (const entry of entries) {
+          if (entry.agent.workspaceId === created.id) {
+            workerId = entry.agent.id;
+            break;
+          }
+        }
+        if (!workerId) throw new Error("Expected a worker for the long task");
+        await client.cancelAgent(workerId);
+        await expect(button("重试任务 Long task")).toBeEnabled({ timeout: 20_000 });
+        await capture(page, testInfo, "bunny-task-failed");
+        await button("重试任务 Long task").click();
+        await expect(page.getByText(/第 2 次尝试/)).toBeVisible();
+        const after = await client.fetchAgents({ scope: "active" });
+        for (const entry of after.entries) {
+          if (entry.agent.workspaceId === created.id) {
+            await client.cancelAgent(entry.agent.id);
+          }
+        }
+      } finally {
+        await cleanBunnyWorkspace(client, title);
+      }
+    });
+  });
+
+  test("Bunny keeps directory drafts when switching target modes", async ({ page }) => {
+    await withBunnyPanel(page, async () => {
+      const button = (name: string) => page.getByRole("button", { name, exact: true });
+      const field = (name: string) => page.getByRole("textbox", { name, exact: true });
+      await button("新建事项").click();
+      await button("按目录新建工作区").click();
+      await field("工作区名称").fill("Directory draft");
+      await field("项目目录").fill("/tmp/bunny-directory-draft");
+      await field("名称").fill("Directory space");
+      await field("目标").fill("Keep directory draft");
+      await button("新建 worktree").click();
+      await button("按目录新建工作区").click();
+      await expect(field("工作区名称")).toHaveValue("Directory draft");
+      await expect(field("项目目录")).toHaveValue("/tmp/bunny-directory-draft");
+      await expect(field("名称")).toHaveValue("Directory space");
+      await expect(field("目标")).toHaveValue("Keep directory draft");
+    });
+  });
+
+  test("Bunny folds old tasks, keeps long lines and cleans old closed tasks", async ({
+    page,
+  }, testInfo) => {
+    await withBunnyPanel(page, async ({ client, workspaceId, agentId, spaceId }) => {
+      const button = (name: string) => page.getByRole("button", { name, exact: true });
+      const home = process.env.E2E_PASEO_HOME;
+      if (!home) throw new Error("E2E_PASEO_HOME is required");
+      const ledgerFile = path.join(home, "plugin-settings", "bunny", "data", "ledger.json");
+      const ledger = JSON.parse(await readFile(ledgerFile, "utf8"));
+      const bucket = ledger.workspaces[workspaceId];
+      if (!bucket) throw new Error("Missing Bunny workspace bucket");
+      const old = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000).toISOString();
+      const recent = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+      const now = new Date().toISOString();
+      const make = (
+        id: string,
+        title: string,
+        status: string,
+        createdAt: string,
+        extra: Record<string, unknown> = {},
+      ) => ({
+        id,
+        spaceId,
+        title,
+        brief: "Do it",
+        role: "worker",
+        status,
+        agentId: null,
+        coordinatorAgentId: agentId,
+        provider: null,
+        model: null,
+        summary: null,
+        error: null,
+        attempt: 0,
+        createdAt,
+        updatedAt: createdAt,
+        ...extra,
+      });
+      const oldDone = make("as_old_done", "Old done", "succeeded", old, {
+        summary: "Old done summary",
+      });
+      const oldFailed = make("as_old_failed", "Old failed", "failed", old, {
+        error: "Old failure",
+      });
+      const oldOpen = make("as_old_open", "Old open", "queued", old, { updatedAt: now });
+      const recentDone = make("as_recent_done", "Recent done", "succeeded", recent, {
+        summary: "Recent done summary",
+      });
+      const longTask = make("as_long_line", "Long line", "succeeded", old, {
+        summary: "Long line summary",
+      });
+      bucket.assignments = [oldDone, oldFailed, oldOpen, recentDone, longTask];
+      bucket.deliverables = [
+        { id: "dl_old", spaceId, assignmentId: oldDone.id, path: "old.md", createdAt: old },
+        { id: "dl_long", spaceId, assignmentId: longTask.id, path: "long.md", createdAt: old },
+      ];
+      let space: { longTaskId?: string | null } | undefined;
+      for (const item of bucket.spaces) {
+        if (item.id === spaceId) {
+          space = item;
+          break;
+        }
+      }
+      if (!space) throw new Error("Missing Bunny space");
+      space.longTaskId = longTask.id;
+      await writeFile(ledgerFile, JSON.stringify(ledger));
+      expect(await client.reloadPlugin("bunny")).toMatchObject({ status: "running" });
+      await page.goto(buildAgentRoute(workspaceId, agentId));
+      await runCommand(page, "Open Bunny");
+      await button("Bunny Docs").click();
+      await button("任务").click();
+      await expect(page.getByText("Old done", { exact: true })).toHaveCount(0);
+      await expect(page.getByText("Old failed", { exact: true })).toHaveCount(0);
+      await expect(page.getByText("Old open", { exact: true })).toHaveCount(0);
+      await expect(page.getByText("Long line", { exact: true })).toBeVisible();
+      await expect(page.getByText("Recent done", { exact: true })).toBeVisible();
+      await capture(page, testInfo, "bunny-old-folded");
+      await button("展开超过一天的任务").click();
+      await expect(page.getByText("Old done", { exact: true })).toBeVisible();
+      await expect(page.getByText("Old failed", { exact: true })).toBeVisible();
+      await expect(page.getByText("Old open", { exact: true })).toBeVisible();
+      await capture(page, testInfo, "bunny-old-expanded");
+      await button("清理旧任务").click();
+      await expect(page.getByText("Old done", { exact: true })).toHaveCount(0);
+      await expect(page.getByText("Old failed", { exact: true })).toHaveCount(0);
+      await expect(page.getByText("Old open", { exact: true })).toBeVisible();
+      await expect(page.getByText("Long line", { exact: true })).toBeVisible();
+      await expect(page.getByText("Recent done", { exact: true })).toBeVisible();
+      await expect(button("收起超过一天的任务")).toBeVisible();
+      await capture(page, testInfo, "bunny-old-cleaned");
+      await button("交付物").click();
+      await expect(page.getByText("long.md", { exact: true })).toBeVisible();
+      await expect(page.getByText("old.md", { exact: true })).toHaveCount(0);
+    });
+  });
+
   test("Bunny keeps the chosen destination across removal, late creation and restore", async ({
     page,
   }) => {
@@ -761,6 +933,9 @@ test.describe("plugin workspace panels and Command Center", () => {
     await withBunnyPanel(page, async ({ client }) => {
       const button = (name: string) => page.getByRole("button", { name, exact: true });
       const field = (name: string) => page.getByRole("textbox", { name, exact: true });
+      const workspaceTabs = button("全部工作区").locator("..");
+      const workspaceTab = (name: string) =>
+        workspaceTabs.getByRole("button", { name, exact: true });
       await button("Bunny Docs").click();
       await button("任务").click();
       await field("标题").fill("Check A");
@@ -768,10 +943,10 @@ test.describe("plugin workspace panels and Command Center", () => {
       await button("核验").click();
       const other = await seedWorkspace({ repoPrefix: "bunny-other-", title: "Another workspace" });
       try {
-        await expect(button("Another workspace").last()).toBeVisible();
+        await expect(workspaceTab("Another workspace")).toBeVisible();
         await client.setWorkspaceTitle(other.workspaceId, "Renamed workspace");
-        const otherWorkspace = button("Renamed workspace").last();
-        await otherWorkspace.click();
+        await expect(workspaceTab("Renamed workspace")).toBeVisible();
+        await workspaceTab("Renamed workspace").click();
         await button("事项").click();
         await button("新建事项").click();
         await field("名称").fill("Bunny B");
@@ -944,6 +1119,7 @@ test.describe("plugin workspace panels and Command Center", () => {
       await page.getByRole("button", { name: "任务", exact: true }).click();
       await expect(page.getByText("请回到主管会话派发任务。")).toBeVisible();
       await expect(page.getByRole("button", { name: "派发任务" })).toHaveCount(0);
+      await expect(page.getByRole("button", { name: "清理旧任务" })).toHaveCount(0);
       await expect(page.getByRole("button", { name: "把这段对话设为 Bunny 主管" })).toHaveCount(0);
       await client.cancelAgent(child);
     });

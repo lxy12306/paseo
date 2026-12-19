@@ -38,6 +38,7 @@ export interface SeedDaemonClient {
     id?: string,
   ): Promise<import("@getpaseo/protocol/messages").PluginListItem>;
   removePlugin(pluginId: string): Promise<void>;
+  reloadPlugin(pluginId: string): Promise<import("@getpaseo/protocol/messages").PluginListItem>;
   invokePluginRpc(pluginId: string, method: string, input: unknown): Promise<unknown>;
   connect(): Promise<void>;
   close(): Promise<void>;

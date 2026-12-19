@@ -20,6 +20,12 @@ interface Bucket {
   spaces: Space[];
   assignments: Assignment[];
   deliverables: Deliverable[];
+  spaceRequests?: Record<string, string>;
+}
+
+interface AssignmentSource {
+  agentId?: string;
+  attempt?: number;
 }
 
 interface Root {
@@ -45,6 +51,13 @@ export class ContextConflictError extends Error {
 
 function emptyBucket(): Bucket {
   return { segments: [], spaces: [], assignments: [], deliverables: [] };
+}
+
+function matchesSource(current: Assignment, source?: AssignmentSource) {
+  if (!source) return true;
+  if (source.attempt !== undefined && (current.attempt ?? 0) !== source.attempt) return false;
+  if (source.agentId && current.agentId && current.agentId !== source.agentId) return false;
+  return true;
 }
 
 function changedSince(current: Assignment, expected: Assignment) {
@@ -105,9 +118,16 @@ export class Ledger {
 
   async createSpace(
     workspaceId: string,
-    input: { name: string; goal: string; projects?: string[] },
+    input: { name: string; goal: string; projects?: string[]; requestId?: string },
   ) {
     return this.mutate(workspaceId, (bucket) => {
+      if (input.requestId) {
+        const existingId = bucket.spaceRequests?.[input.requestId];
+        const existing = existingId
+          ? bucket.spaces.find((item) => item.id === existingId)
+          : undefined;
+        if (existing) return space.parse(existing);
+      }
       const stamp = now();
       const created = space.parse({
         id: id("sp"),
@@ -119,10 +139,17 @@ export class Ledger {
         status: "active",
         workerProvider: null,
         workerModel: null,
+        longTaskId: null,
         createdAt: stamp,
         updatedAt: stamp,
       });
       bucket.spaces.push(created);
+      if (input.requestId) {
+        bucket.spaceRequests = {
+          ...bucket.spaceRequests,
+          [input.requestId]: created.id,
+        };
+      }
       return created;
     });
   }
@@ -145,6 +172,73 @@ export class Ledger {
       if (patch.status !== undefined) current.status = patch.status;
       current.updatedAt = now();
       return space.parse(current);
+    });
+  }
+
+  async setLongTask(workspaceId: string, spaceId: string, assignmentId: string | null) {
+    return this.mutate(workspaceId, (bucket) => {
+      const current = requireSpace(bucket, spaceId);
+      if (assignmentId !== null) {
+        const task = bucket.assignments.find(
+          (item) => item.id === assignmentId && item.spaceId === spaceId,
+        );
+        if (!task) throw new Error("Unknown assignment in this space.");
+      }
+      current.longTaskId = assignmentId;
+      current.updatedAt = now();
+      return space.parse(current);
+    });
+  }
+
+  async cleanup(workspaceId: string, input: { spaceId?: string; cutoff: string }) {
+    return this.enqueue(async () => {
+      const root = await this.load();
+      const bucket = root.workspaces[workspaceId] ?? emptyBucket();
+      if (input.spaceId) requireSpace(bucket, input.spaceId);
+      const cutoff = Date.parse(input.cutoff);
+      if (Number.isNaN(cutoff)) throw new Error("Invalid cleanup cutoff.");
+      const longTasks = new Set(
+        bucket.spaces
+          .map((item) => item.longTaskId)
+          .filter((item): item is string => typeof item === "string"),
+      );
+      const removed = bucket.assignments.filter(
+        (item) =>
+          (!input.spaceId || item.spaceId === input.spaceId) &&
+          !isOpen(item) &&
+          !longTasks.has(item.id) &&
+          Date.parse(item.createdAt) < cutoff,
+      );
+      if (!removed.length)
+        return { removedAssignmentIds: [], removedDeliverableIds: [], removedCount: 0 };
+      const ids = new Set(removed.map((item) => item.id));
+      const deliverables = bucket.deliverables.filter((item) => ids.has(item.assignmentId));
+      const next = structuredClone(bucket);
+      next.assignments = bucket.assignments.filter((item) => !ids.has(item.id));
+      next.deliverables = bucket.deliverables.filter((item) => !ids.has(item.assignmentId));
+      await this.commit(root, workspaceId, next);
+      return {
+        removedAssignmentIds: removed.map((item) => item.id),
+        removedDeliverableIds: deliverables.map((item) => item.id),
+        removedCount: removed.length,
+      };
+    });
+  }
+
+  async prepareRetry(workspaceId: string, assignmentId: string) {
+    return this.mutate(workspaceId, (bucket) => {
+      const current = bucket.assignments.find((item) => item.id === assignmentId);
+      if (!current) throw new Error("Unknown assignment.");
+      if (current.status !== "failed" && current.status !== "canceled")
+        throw new Error("只有失败或已取消的任务可以重试。");
+      current.status = "queued";
+      current.agentId = null;
+      current.turnId = null;
+      current.summary = null;
+      current.error = null;
+      current.attempt = (current.attempt ?? 0) + 1;
+      current.updatedAt = now();
+      return assignment.parse(current);
     });
   }
 
@@ -220,6 +314,7 @@ export class Ledger {
         model: null,
         summary: null,
         error: null,
+        attempt: 0,
         createdAt: stamp,
         updatedAt: stamp,
       });
@@ -278,19 +373,29 @@ export class Ledger {
     });
   }
 
-  async resume(assignmentId: string, turnId?: string | null, expected?: Assignment) {
-    return this.mutateFound(assignmentId, (current) => {
-      if (expected && changedSince(current, expected)) return;
-      if (
-        current.status !== "needs_summary" &&
-        !(current.status === "running" && turnId && current.turnId !== turnId)
-      )
-        return;
-      current.turnId = turnId ?? null;
-      current.status = "running";
-      current.updatedAt = now();
-      return assignment.parse(current);
-    });
+  async resume(
+    assignmentId: string,
+    turnId?: string | null,
+    expected?: Assignment,
+    source?: AssignmentSource,
+  ) {
+    return this.mutateFound(
+      assignmentId,
+      (current) => {
+        if (!matchesSource(current, source)) return;
+        if (expected && changedSince(current, expected)) return;
+        if (
+          current.status !== "needs_summary" &&
+          !(current.status === "running" && turnId && current.turnId !== turnId)
+        )
+          return;
+        current.turnId = turnId ?? null;
+        current.status = "running";
+        current.updatedAt = now();
+        return assignment.parse(current);
+      },
+      true,
+    );
   }
 
   async finish(
@@ -299,20 +404,26 @@ export class Ledger {
     error: string | null,
     expected?: Assignment,
     turnId?: string | null,
+    source?: AssignmentSource,
   ) {
-    return this.mutateFound(assignmentId, (current) => {
-      if (!isOpen(current)) return;
-      // Recovery may discover a newer offline turn. Only adopt it if the
-      // assignment has not changed since recovery read the original snapshot.
-      if (expected && changedSince(current, expected)) return;
-      if (!expected && turnId && current.turnId && turnId !== current.turnId) return;
-      if (current.status === status && (!turnId || current.turnId === turnId)) return;
-      if (turnId) current.turnId = turnId;
-      current.status = status;
-      current.error = error;
-      current.updatedAt = now();
-      return assignment.parse(current);
-    });
+    return this.mutateFound(
+      assignmentId,
+      (current) => {
+        if (!isOpen(current)) return;
+        if (!matchesSource(current, source)) return;
+        // Recovery may discover a newer offline turn. Only adopt it if the
+        // assignment has not changed since recovery read the original snapshot.
+        if (expected && changedSince(current, expected)) return;
+        if (!expected && turnId && current.turnId && turnId !== current.turnId) return;
+        if (current.status === status && (!turnId || current.turnId === turnId)) return;
+        if (turnId) current.turnId = turnId;
+        current.status = status;
+        current.error = error;
+        current.updatedAt = now();
+        return assignment.parse(current);
+      },
+      true,
+    );
   }
 
   async openAssignments() {
@@ -345,6 +456,16 @@ export class Ledger {
   private mutateFound<T>(
     assignmentId: string,
     change: (assignment: Assignment, bucket: Bucket) => T,
+    optional: true,
+  ): Promise<T | undefined>;
+  private mutateFound<T>(
+    assignmentId: string,
+    change: (assignment: Assignment, bucket: Bucket) => T,
+  ): Promise<T>;
+  private mutateFound<T>(
+    assignmentId: string,
+    change: (assignment: Assignment, bucket: Bucket) => T,
+    optional = false,
   ) {
     return this.enqueue(async () => {
       const root = await this.load();
@@ -358,6 +479,7 @@ export class Ledger {
         if (result !== undefined) await this.commit(root, workspaceId, next);
         return result;
       }
+      if (optional) return undefined;
       throw new Error("Unknown assignment.");
     });
   }

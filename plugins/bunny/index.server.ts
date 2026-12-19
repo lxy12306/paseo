@@ -10,13 +10,16 @@ import { ContextConflictError, Ledger } from "./server/ledger.js";
 import { coordinatorPrompt, rolePrompt } from "./server/prompts.js";
 import { BunnyService } from "./server/service.js";
 import {
+  cleanupAssignments,
   createAssignment,
   createSpace,
   createWorkspace,
   enableBunny,
   isOpen,
   newSegment,
+  retryAssignment,
   role,
+  setLongTask,
   spaceStatus,
   updateSpace,
   watchBunny,
@@ -37,6 +40,14 @@ function boundAssignment(agent: PluginHookAgent, requested?: string) {
     throw new Error("This agent is bound to a different assignment.");
   }
   return assignmentId;
+}
+
+function assignmentEvent(agent: PluginHookAgent) {
+  const assignmentId = agent.metadata["bunny.assignment"];
+  if (typeof assignmentId !== "string") return null;
+  const raw = agent.metadata["bunny.attempt"];
+  const attempt = typeof raw === "number" && Number.isInteger(raw) && raw >= 0 ? raw : 0;
+  return { assignmentId, attempt };
 }
 
 function text(value: unknown) {
@@ -73,7 +84,7 @@ export default function contribute(server: PluginServerContext) {
   const makeWorkspace = defineAgentTool({
     name: "bunny_workspace_create",
     description:
-      "Create a new Paseo workspace when the user asks for one. Generate a unique requestId for each new workspace and reuse it on retries with the same inputs. Omit directory for a fresh empty workspace, or pass an existing absolute directory on this host. Use the returned workspaceId with bunny_space_create to add a 事项 there.",
+      "Create a new Paseo workspace when the user asks for one. Generate a unique requestId for each new workspace and reuse it on retries with the same inputs. Omit directory for a fresh empty workspace, or pass an existing absolute directory on this host. Pass worktree { workspaceId, action, refName?, branchName?, worktreeSlug? } to cut a worktree from an existing workspace; do not pass both directory and worktree. Use the returned workspaceId with bunny_space_create to add a 事项 there. Never fall back to the current workspace if creation fails.",
     input: workspaceRequest,
     async execute({ requestId, ...options }, { agent, paseo, signal }) {
       return text(await service.createWorkspace(paseo, agent.id, options, requestId, signal));
@@ -105,6 +116,7 @@ export default function contribute(server: PluginServerContext) {
             contextPreview: item.context.slice(0, 200),
             workerProvider: item.workerProvider,
             workerModel: item.workerModel,
+            longTaskId: item.longTaskId,
             openAssignments: workspace.assignments.filter(
               (task) => task.spaceId === item.id && isOpen(task),
             ).length,
@@ -127,12 +139,13 @@ export default function contribute(server: PluginServerContext) {
   const makeSpace = defineAgentTool({
     name: "bunny_space_create",
     description:
-      "Create a Bunny space (事项) with a name, a goal, and the projects it touches. Pass workspaceId from bunny_workspace_list to put it in another workspace. Omit workspaceId to use this conversation's workspace.",
+      "Create a Bunny space (事项) with a name, a goal, and the projects it touches. Pass workspaceId from bunny_workspace_list to put it in another workspace. Omit workspaceId to use this conversation's workspace. Generate a unique requestId for each new space and reuse it on retries with the same inputs.",
     input: z.object({
       workspaceId: z.string().min(1).optional(),
       name: z.string().trim().min(1).max(80),
       goal: z.string().trim().min(1).max(2000),
       projects: z.array(z.string().trim().min(1).max(200)).max(20).optional(),
+      requestId: z.string().trim().min(1).max(128).optional(),
     }),
     async execute(input, { agent, paseo }) {
       const { workspaceId, ...space } = input;
@@ -277,6 +290,43 @@ export default function contribute(server: PluginServerContext) {
       return text(spaceId ? files.filter((item) => item.spaceId === spaceId) : files);
     },
   });
+  const setLongTaskTool = defineAgentTool({
+    name: "bunny_space_long_task",
+    description:
+      "Mark one assignment in a space as its long task line, or pass assignmentId null to clear it. A space has at most one long task line.",
+    input: z.object({
+      workspaceId: z.string().min(1),
+      spaceId: z.string().min(1),
+      assignmentId: z.string().min(1).nullable(),
+    }),
+    async execute({ workspaceId, spaceId, assignmentId }, { paseo }) {
+      return text(await service.setLongTask(paseo, workspaceId, spaceId, assignmentId));
+    },
+  });
+  const cleanupTool = defineAgentTool({
+    name: "bunny_assignment_cleanup",
+    description:
+      "Delete closed assignments older than 24 hours in a workspace, optionally limited to one space. Keeps open tasks, recent tasks, long task lines, and their deliverables consistent.",
+    input: z.object({
+      workspaceId: z.string().min(1),
+      spaceId: z.string().min(1).optional(),
+    }),
+    async execute({ workspaceId, spaceId }, { agent, paseo }) {
+      return text(await service.cleanup(paseo, workspaceId, { spaceId, agentId: agent.id }));
+    },
+  });
+  const retryTool = defineAgentTool({
+    name: "bunny_assignment_retry",
+    description:
+      "Retry a failed or canceled assignment in its workspace. Resets it to queued and starts a new child agent; concurrent retries only dispatch once.",
+    input: z.object({
+      workspaceId: z.string().min(1),
+      assignmentId: z.string().min(1),
+    }),
+    async execute({ workspaceId, assignmentId }, { agent, paseo }) {
+      return text(await service.retry(paseo, { workspaceId, agentId: agent.id, assignmentId }));
+    },
+  });
   const summary = defineAgentTool({
     name: "bunny_assignment_summary",
     description:
@@ -313,6 +363,9 @@ export default function contribute(server: PluginServerContext) {
     delegate,
     listAssignments,
     library,
+    setLongTaskTool,
+    cleanupTool,
+    retryTool,
     summary,
   ];
 
@@ -336,18 +389,30 @@ export default function contribute(server: PluginServerContext) {
     };
   });
   server.addHook("agent.turn.before", async ({ agent, turnId }, { paseo }) => {
-    const assignmentId = agent.metadata["bunny.assignment"];
-    if (typeof assignmentId === "string") await service.resume(paseo, assignmentId, turnId);
+    const event = assignmentEvent(agent);
+    if (event)
+      await service.resume(paseo, event.assignmentId, turnId, {
+        agentId: agent.id,
+        attempt: event.attempt,
+      });
   });
   server.addHook("agent.turn.after", async ({ agent, outcome, turnId }, { paseo }) => {
-    const assignmentId = agent.metadata["bunny.assignment"];
-    if (typeof assignmentId === "string")
-      await service.turnEnded(paseo, assignmentId, outcome, turnId, agent.id);
+    const event = assignmentEvent(agent);
+    if (event)
+      await service.turnEnded(paseo, event.assignmentId, outcome, turnId, agent.id, event.attempt);
   });
   server.addHook("agent.archive.after", async ({ agent }, { paseo }) => {
-    const assignmentId = agent.metadata["bunny.assignment"];
-    if (typeof assignmentId === "string")
-      await service.finish(paseo, assignmentId, "canceled", "The agent was archived.");
+    const event = assignmentEvent(agent);
+    if (event)
+      await service.finish(
+        paseo,
+        event.assignmentId,
+        "canceled",
+        "The agent was archived.",
+        undefined,
+        undefined,
+        { agentId: agent.id, attempt: event.attempt },
+      );
   });
 
   server.handle(watchBunny, (_input, { push, paseo, signal }) =>
@@ -380,6 +445,15 @@ export default function contribute(server: PluginServerContext) {
   });
   server.handle(createAssignment, (input, { paseo }) =>
     service.createAssignment(paseo, { ...input, coordinatorAgentId: input.agentId }),
+  );
+  server.handle(setLongTask, ({ workspaceId, spaceId, assignmentId }, { paseo }) =>
+    service.setLongTask(paseo, workspaceId, spaceId, assignmentId),
+  );
+  server.handle(cleanupAssignments, ({ workspaceId, spaceId, agentId }, { paseo }) =>
+    service.cleanup(paseo, workspaceId, { spaceId, agentId }),
+  );
+  server.handle(retryAssignment, ({ workspaceId, agentId, assignmentId }, { paseo }) =>
+    service.retry(paseo, { workspaceId, agentId, assignmentId }),
   );
   server.handle(newSegment, async ({ workspaceId, agentId, note }, { paseo }) => {
     const created = await service.newSegment(paseo, workspaceId, agentId, note);

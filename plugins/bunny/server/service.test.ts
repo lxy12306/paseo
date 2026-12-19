@@ -18,6 +18,7 @@ import {
   type FleetView,
   type Role,
   applyBunnyEvent,
+  cleanupAssignments,
 } from "../shared/contracts.js";
 
 const roots: string[] = [];
@@ -57,8 +58,11 @@ async function setup() {
       { id: "b", name: "Beta" },
     ],
   }));
+  const send = vi.fn(async () => {});
+  const agentCreate = vi.fn(async () => ({ id: "child-new", send }));
   const workspaceRef = vi.fn((id: string) => ({
     refresh: async () => ({ id, name: "New", workspaceDirectory: "/" + id }),
+    agents: { create: agentCreate },
   }));
   const createWorkspace = vi.fn(async () => ({
     id: "created",
@@ -103,6 +107,8 @@ async function setup() {
     release,
     workspaceRef,
     createWorkspace,
+    agentCreate,
+    send,
     changeWorkspace: (payload: unknown) => emit({ type: "workspace_update", payload }),
     reconnect: (entries: unknown[]) => reconnect({ entries, pageInfo: { nextCursor: null } }),
   };
@@ -871,4 +877,354 @@ it("loads chief tools when the only background item is a passive heartbeat", asy
   } finally {
     service.dispose();
   }
+});
+it("creates a worktree workspace from an existing workspace directory with the stable key", async () => {
+  const { root, service, paseo, refresh, createWorkspace } = await setup();
+  vi.stubEnv("PASEO_HOME", path.join(root, "home"));
+  refresh.mockResolvedValue({ agent: { workspaceId: "a" } });
+  const worktree = {
+    workspaceId: "a",
+    action: "branch-off" as const,
+    refName: "main",
+    branchName: "feat/bunny",
+    worktreeSlug: "bunny-wt",
+  };
+  const first = await service.createWorkspace(
+    paseo,
+    "chief",
+    { title: "Worktree project", worktree },
+    "wt-1",
+  );
+  await service.createWorkspace(paseo, "chief", { title: "Worktree project", worktree }, "wt-1");
+  expect(createWorkspace.mock.calls[0]).toEqual(createWorkspace.mock.calls[1]);
+  expect(createWorkspace).toHaveBeenCalledWith({
+    title: "Worktree project",
+    source: {
+      kind: "worktree",
+      cwd: "/a",
+      action: "branch-off",
+      refName: "main",
+      branchName: "feat/bunny",
+      worktreeSlug: "bunny-wt",
+    },
+    idempotencyKey: "bunny:workspace:chief:wt-1",
+  });
+  expect(first).toEqual({ workspaceId: "created", name: "New project", directory: "/created" });
+  expect(await readdir(root)).not.toContain("home-bunny-workspaces");
+
+  createWorkspace.mockRejectedValueOnce(new Error("Not a git repository"));
+  await expect(
+    service.createWorkspace(paseo, "chief", { title: "Worktree project", worktree }, "wt-1"),
+  ).rejects.toThrow("Not a git repository");
+  await expect(
+    service.createWorkspace(
+      paseo,
+      "chief",
+      { title: "Both", directory: "/a", worktree },
+      "wt-both",
+    ),
+  ).rejects.toThrow(/目录或 worktree/);
+  expect((await service.view("a")).spaces).toHaveLength(1);
+});
+
+it("refuses an unavailable worktree source without falling back to the chief workspace", async () => {
+  const { service, paseo, refresh, createWorkspace, workspaceRef } = await setup();
+  refresh.mockResolvedValue({ agent: { workspaceId: "a" } });
+  workspaceRef.mockImplementationOnce((id) => ({
+    refresh: async () => ({ id, name: "Archived", workspaceDirectory: "/a", archivingAt: "now" }),
+    agents: { create: vi.fn() },
+  }));
+  await expect(
+    service.createWorkspace(
+      paseo,
+      "chief",
+      { title: "Worktree project", worktree: { workspaceId: "a" } },
+      "wt-missing",
+    ),
+  ).rejects.toThrow(/来源工作区不可用/);
+  expect(createWorkspace).not.toHaveBeenCalled();
+  workspaceRef.mockImplementationOnce(() => ({
+    refresh: async () => null,
+    agents: { create: vi.fn() },
+  }));
+  await expect(
+    service.createWorkspace(
+      paseo,
+      "chief",
+      { title: "Worktree project", worktree: { workspaceId: "gone" } },
+      "wt-gone",
+    ),
+  ).rejects.toThrow(/来源工作区不可用/);
+  expect(createWorkspace).not.toHaveBeenCalled();
+  expect((await service.view("a")).spaces).toHaveLength(1);
+});
+
+it("cleans old closed tasks in the target workspace only and validates availability", async () => {
+  vi.useFakeTimers();
+  try {
+    vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+    const { service, paseo, space, ledger, refresh, workspaceRef } = await setup();
+    const make = (workspaceId: string, spaceId: string, title: string) =>
+      ledger.createAssignment(workspaceId, {
+        spaceId,
+        title,
+        brief: "Do it",
+        role: "worker",
+        coordinatorAgentId: "chief",
+      });
+    const old = await make("a", space.id, "Old");
+    await ledger.summarize(old.id, { callerId: "chief", summary: "done", paths: ["a.md"] });
+    const otherSpace = await service.createSpace(paseo, "b", { name: "Other", goal: "Keep" });
+    const otherOld = await make("b", otherSpace.id, "Other old");
+    await ledger.summarize(otherOld.id, { callerId: "chief", summary: "done", paths: [] });
+
+    vi.setSystemTime(new Date("2026-01-02T01:00:00Z"));
+    expect(() => cleanupAssignments.input.parse({ workspaceId: "a", spaceId: space.id })).toThrow();
+    refresh.mockResolvedValueOnce({ agent: { metadata: { "bunny.assignment": "job" } } });
+    await expect(
+      service.cleanup(paseo, "a", { spaceId: space.id, agentId: "child" }),
+    ).rejects.toThrow(/子代理/);
+    expect((await service.view("a")).assignments).toHaveLength(1);
+    refresh.mockResolvedValueOnce({
+      agent: { id: "chief", workspaceId: "a", labels: {}, metadata: {} },
+    });
+    const removed = await service.cleanup(paseo, "a", { spaceId: space.id, agentId: "chief" });
+    expect(removed.removedAssignmentIds).toEqual([old.id]);
+    expect((await service.view("b")).assignments.map((item) => item.id)).toEqual([otherOld.id]);
+
+    refresh.mockResolvedValueOnce({
+      agent: { id: "chief", workspaceId: "b", labels: {}, metadata: {} },
+    });
+    workspaceRef.mockImplementationOnce((id) => ({
+      refresh: async () => ({ id, name: "Gone", workspaceDirectory: "", archivingAt: "now" }),
+      agents: { create: vi.fn() },
+    }));
+    await expect(service.cleanup(paseo, "b", { agentId: "chief" })).rejects.toThrow(/已归档/);
+    expect((await service.view("b")).assignments).toHaveLength(1);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("creates a space idempotently for a requestId and creates a new space for a new intent", async () => {
+  const { service, paseo } = await setup();
+  const first = await service.createSpace(paseo, "a", {
+    name: "Notes",
+    goal: "Review",
+    requestId: "space-1",
+  });
+  const retry = await service.createSpace(paseo, "a", {
+    name: "Notes",
+    goal: "Review",
+    requestId: "space-1",
+  });
+  expect(retry.id).toBe(first.id);
+  expect((await service.view("a")).spaces.map((item) => item.id)).toEqual([
+    expect.any(String),
+    first.id,
+  ]);
+  const next = await service.createSpace(paseo, "a", {
+    name: "Notes",
+    goal: "Review",
+    requestId: "space-2",
+  });
+  expect(next.id).not.toBe(first.id);
+  expect((await service.view("a")).spaces).toHaveLength(3);
+});
+
+it("sets and clears a long task line only for available workspaces", async () => {
+  const { service, paseo, space, dispatch, workspaceRef } = await setup();
+  const task = await dispatch();
+  expect((await service.setLongTask(paseo, "a", space.id, task.id)).longTaskId).toBe(task.id);
+  expect((await service.setLongTask(paseo, "a", space.id, null)).longTaskId).toBeNull();
+  workspaceRef.mockImplementationOnce((id) => ({
+    refresh: async () => ({ id, name: "Gone", workspaceDirectory: "", archivingAt: "now" }),
+    agents: { create: vi.fn() },
+  }));
+  await expect(service.setLongTask(paseo, "a", space.id, task.id)).rejects.toThrow(/已归档/);
+  expect((await service.view("a")).spaces[0]?.longTaskId).toBeNull();
+});
+
+it("retries a failed task with a new attempt key and reports launch failures as failed", async () => {
+  const { service, paseo, dispatch, refresh, agentCreate, send, ledger } = await setup();
+  const chief = {
+    id: "chief",
+    workspaceId: "a",
+    provider: "codex",
+    model: "model-a",
+    cwd: "/a",
+    availableModes: [],
+    currentModeId: null,
+    pendingPermissions: [],
+    labels: {},
+    metadata: {},
+  };
+  refresh.mockResolvedValue({ agent: chief });
+  const task = await dispatch();
+  await ledger.finish(task.id, "failed", "boom");
+  const retried = await service.retry(paseo, {
+    workspaceId: "a",
+    agentId: "chief",
+    assignmentId: task.id,
+  });
+  expect(retried).toMatchObject({
+    status: "running",
+    agentId: "child-new",
+    attempt: 1,
+    error: null,
+  });
+  expect(agentCreate).toHaveBeenCalledWith(
+    expect.objectContaining({
+      parent: "chief",
+      idempotencyKey: `bunny:${task.id}:1`,
+      labels: expect.objectContaining({ "bunny/assignment": task.id }),
+      metadata: expect.objectContaining({ "bunny.assignment": task.id }),
+    }),
+  );
+  expect(send).toHaveBeenCalledWith(expect.stringContaining("Edit"));
+
+  const second = await dispatch();
+  await ledger.finish(second.id, "failed", "boom");
+  agentCreate.mockRejectedValueOnce(new Error("spawn failed"));
+  await expect(
+    service.retry(paseo, { workspaceId: "a", agentId: "chief", assignmentId: second.id }),
+  ).rejects.toThrow("spawn failed");
+  expect((await service.view("a")).assignments.find((item) => item.id === second.id)).toMatchObject(
+    { status: "failed", error: "spawn failed", attempt: 1 },
+  );
+});
+
+it("dispatches concurrent retries once and leaves unavailable or succeeded tasks untouched", async () => {
+  const { service, paseo, dispatch, refresh, agentCreate, ledger, workspaceRef } = await setup();
+  const chief = {
+    id: "chief",
+    workspaceId: "a",
+    provider: "codex",
+    model: "model-a",
+    cwd: "/a",
+    availableModes: [],
+    currentModeId: null,
+    pendingPermissions: [],
+    labels: {},
+    metadata: {},
+  };
+  refresh.mockResolvedValue({ agent: chief });
+  const task = await dispatch();
+  await ledger.finish(task.id, "failed", "boom");
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  agentCreate.mockImplementationOnce(async () => {
+    await gate;
+    return { id: "child-retry", send: vi.fn(async () => {}) };
+  });
+  const first = service.retry(paseo, {
+    workspaceId: "a",
+    agentId: "chief",
+    assignmentId: task.id,
+  });
+  await vi.waitFor(() => expect(agentCreate).toHaveBeenCalledTimes(1));
+  await expect(
+    service.retry(paseo, { workspaceId: "a", agentId: "chief", assignmentId: task.id }),
+  ).rejects.toThrow(/失败或已取消/);
+  release();
+  await expect(first).resolves.toMatchObject({ status: "running", agentId: "child-retry" });
+  expect(agentCreate).toHaveBeenCalledTimes(1);
+
+  const succeeded = await dispatch();
+  await ledger.summarize(succeeded.id, { callerId: "chief", summary: "done", paths: [] });
+  await expect(
+    service.retry(paseo, { workspaceId: "a", agentId: "chief", assignmentId: succeeded.id }),
+  ).rejects.toThrow(/失败或已取消/);
+
+  const canceled = await dispatch();
+  await ledger.finish(canceled.id, "canceled", "stop");
+  workspaceRef.mockImplementationOnce((id) => ({
+    refresh: async () => ({ id, name: "Gone", workspaceDirectory: "", archivingAt: "now" }),
+    agents: { create: vi.fn() },
+  }));
+  await expect(
+    service.retry(paseo, { workspaceId: "a", agentId: "chief", assignmentId: canceled.id }),
+  ).rejects.toThrow(/已归档/);
+  expect(
+    (await service.view("a")).assignments.find((item) => item.id === canceled.id),
+  ).toMatchObject({ status: "canceled", attempt: 0 });
+});
+it("ignores stale child events after retry and tolerates hooks for cleaned tasks", async () => {
+  const { service, paseo, space, dispatch, refresh, agentCreate, ledger } = await setup();
+  const chief = {
+    id: "chief",
+    workspaceId: "a",
+    provider: "codex",
+    model: "model-a",
+    cwd: "/a",
+    availableModes: [],
+    currentModeId: null,
+    pendingPermissions: [],
+    labels: {},
+    metadata: {},
+  };
+  refresh.mockResolvedValue({ agent: chief });
+  const task = await dispatch();
+  await ledger.finish(task.id, "failed", "boom");
+  await service.retry(paseo, {
+    workspaceId: "a",
+    agentId: "chief",
+    assignmentId: task.id,
+  });
+  expect(agentCreate).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      metadata: expect.objectContaining({ "bunny.attempt": 1 }),
+    }),
+  );
+  await service.resume(paseo, task.id, "old-turn", { agentId: "child", attempt: 0 });
+  await service.finish(paseo, task.id, "canceled", "old archived", undefined, undefined, {
+    agentId: "child",
+    attempt: 0,
+  });
+  await service.turnEnded(
+    paseo,
+    task.id,
+    { kind: "failed", error: { message: "old" } },
+    "old-turn",
+    "child",
+    0,
+  );
+  expect((await service.view("a")).assignments.find((item) => item.id === task.id)).toMatchObject({
+    status: "running",
+    agentId: "child-new",
+    attempt: 1,
+  });
+  await service.turnEnded(paseo, task.id, { kind: "completed" }, "new-turn", "child-new", 1);
+  expect((await service.view("a")).assignments.find((item) => item.id === task.id)).toMatchObject({
+    status: "needs_summary",
+    turnId: "new-turn",
+  });
+
+  const removed = await ledger.createAssignment("a", {
+    spaceId: space.id,
+    title: "Removed",
+    brief: "Do it",
+    role: "worker",
+    coordinatorAgentId: "chief",
+  });
+  await ledger.summarize(removed.id, {
+    callerId: "chief",
+    summary: "done",
+    paths: ["removed.md"],
+  });
+  await ledger.cleanup("a", { cutoff: new Date(Date.now() + 1000).toISOString() });
+  await expect(
+    service.resume(paseo, removed.id, "late-turn", { agentId: "old-child", attempt: 0 }),
+  ).resolves.toBeUndefined();
+  await expect(
+    service.turnEnded(paseo, removed.id, { kind: "completed" }, "late-turn", "old-child", 0),
+  ).resolves.toBeUndefined();
+  await expect(
+    service.finish(paseo, removed.id, "canceled", "archived", undefined, undefined, {
+      agentId: "old-child",
+      attempt: 0,
+    }),
+  ).resolves.toBeUndefined();
 });
