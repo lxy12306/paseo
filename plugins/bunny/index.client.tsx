@@ -6,14 +6,14 @@ import { assignmentResult, enableBunny, newSegment } from "./shared/contracts.js
 
 const panel = "bunny";
 const panelParams = z.object({
-  view: z.enum(["spaces", "tasks", "library"]).optional(),
+  view: z.enum(["spaces", "tasks", "library", "decisions"]).optional(),
   notice: z.literal("reopen").optional(),
 });
 const segmentSchema = z.object({ note: z.string() });
 
 function openBunny(
   context: PluginAgentCommandContext,
-  view?: "spaces" | "tasks" | "library",
+  view?: "spaces" | "tasks" | "library" | "decisions",
   needsReopen = false,
 ) {
   context.workspaceLayout.open({

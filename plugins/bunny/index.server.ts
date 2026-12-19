@@ -10,14 +10,28 @@ import { ContextConflictError, Ledger } from "./server/ledger.js";
 import { coordinatorPrompt, rolePrompt } from "./server/prompts.js";
 import { BunnyService } from "./server/service.js";
 import {
+  ackAttention,
+  cancelDecision,
   cleanupAssignments,
   createAssignment,
+  createDecision,
   createSpace,
   createWorkspace,
+  decisionKind,
+  decisionOption,
+  decisionParseStatus,
+  decisionRisk,
+  decisionStatus,
   enableBunny,
+  expireDecision,
+  isBunnyChild,
   isOpen,
+  listAttention,
+  listDecisions,
   newSegment,
+  respondDecision,
   retryAssignment,
+  reviewBatchRpc,
   role,
   setLongTask,
   spaceStatus,
@@ -175,9 +189,9 @@ export default function contribute(server: PluginServerContext) {
     description:
       "Read a Bunny space brief and its revision. The revision is required to write the brief back.",
     input: z.object({ spaceId: z.string().min(1) }),
-    async execute({ spaceId }) {
+    async execute({ spaceId }, { paseo }) {
       const located = await service.locate(spaceId);
-      return text(await service.readContext(located.workspaceId, spaceId));
+      return text(await service.readContext(paseo, located.workspaceId, spaceId));
     },
   });
   const saveContext = defineAgentTool({
@@ -348,6 +362,131 @@ export default function contribute(server: PluginServerContext) {
       );
     },
   });
+  const makeDecision = defineAgentTool({
+    name: "bunny_decision_create",
+    description:
+      "Create a durable pending decision or confirmation for a space or assignment. A child can only ask under its own bound assignment. Include the exact action, args, risk, options, and scope preview so the user reviews what will run.",
+    input: z.object({
+      workspaceId: z.string().min(1).optional(),
+      spaceId: z.string().min(1).optional(),
+      assignmentId: z.string().min(1).optional(),
+      kind: decisionKind,
+      title: z.string().trim().min(1).max(500),
+      summary: z.string().max(8000).optional(),
+      subject: z.string().trim().min(1).max(2000),
+      args: z.record(z.string(), z.unknown()).optional(),
+      risk: decisionRisk.optional(),
+      options: z.array(decisionOption).min(1).max(20).optional(),
+      parseStatus: decisionParseStatus.optional(),
+      expiresAt: z.string().min(1).optional(),
+      provider: z.string().trim().min(1).max(80).optional(),
+      providerRequestId: z.string().trim().min(1).max(200).optional(),
+      idempotencyKey: z.string().trim().min(1).max(200).optional(),
+    }),
+    async execute(input, { agent, paseo }) {
+      return text(await service.createDecision(paseo, agent.id, input));
+    },
+  });
+  const listDecisionsTool = defineAgentTool({
+    name: "bunny_decision_list",
+    description:
+      "List durable pending and resolved decisions. Pass workspaceId, spaceId, assignmentId, or status to narrow the list. A child only sees its own assignment.",
+    input: z.object({
+      workspaceId: z.string().min(1).optional(),
+      spaceId: z.string().min(1).optional(),
+      assignmentId: z.string().min(1).optional(),
+      status: decisionStatus.optional(),
+    }),
+    async execute(input, { agent, paseo }) {
+      const assignmentId = isBunnyChild(agent)
+        ? boundAssignment(agent, input.assignmentId)
+        : input.assignmentId;
+      return text(
+        await service.listDecisions(paseo, {
+          workspaceId: input.workspaceId,
+          spaceId: input.spaceId,
+          assignmentId,
+          status: input.status,
+        }),
+      );
+    },
+  });
+  const providerDecisionTool = defineAgentTool({
+    name: "bunny_decision_from_provider",
+    description:
+      "Create a durable decision from a Codex app-server style provider event. Chief must pass spaceId (workspaceId/assignmentId optional); a child uses its bound assignment. idempotencyKey defaults to codex:providerRequestId so retries return the same decision. Real Codex event wiring can be added later.",
+    input: z.object({
+      workspaceId: z.string().min(1).optional(),
+      spaceId: z.string().min(1).optional(),
+      assignmentId: z.string().min(1).optional(),
+      agentId: z.string().min(1).optional(),
+      idempotencyKey: z.string().trim().min(1).max(200).optional(),
+      providerRequestId: z.string().trim().min(1).max(200),
+      kind: z.enum(["command", "file-change", "mcp-tool", "plan", "question", "permission"]),
+      title: z.string().trim().min(1).max(500).optional(),
+      summary: z.string().max(8000).optional(),
+      subject: z.string().trim().min(1).max(2000).optional(),
+      args: z.record(z.string(), z.unknown()).optional(),
+      command: z.union([z.string(), z.array(z.string())]).optional(),
+      paths: z.array(z.string()).optional(),
+      toolName: z.string().optional(),
+      mcpServer: z.string().optional(),
+      reason: z.string().optional(),
+      risk: z
+        .object({
+          level: z.enum(["low", "medium", "high", "critical"]).optional(),
+          reasons: z.array(z.string()).optional(),
+          source: z.string().optional(),
+        })
+        .optional(),
+      options: z.array(decisionOption).min(1).max(20).optional(),
+      rawInput: z.string().optional(),
+      expiresAt: z.string().optional(),
+    }),
+    async execute(input, { agent, paseo }) {
+      return text(await service.createDecisionFromProvider(paseo, agent.id, input));
+    },
+  });
+  const respondDecisionTool = defineAgentTool({
+    name: "bunny_decision_respond",
+    description:
+      "Approve or reject one pending Bunny decision by option id with an optional note. Agent self-approval is recorded with source=agent, not as human confirmation. Repeat the same idempotencyKey to replay the original result safely.",
+    input: z.object({
+      workspaceId: z.string().min(1),
+      decisionId: z.string().min(1),
+      optionId: z.string().min(1),
+      note: z.string().max(4000).optional(),
+      idempotencyKey: z.string().trim().min(1).max(200).optional(),
+    }),
+    async execute(input, { agent, paseo }) {
+      return text(
+        await service.respondDecision(paseo, {
+          ...input,
+          decidedBy: agent.id,
+          source: "agent",
+        }),
+      );
+    },
+  });
+  const cancelDecisionTool = defineAgentTool({
+    name: "bunny_decision_cancel",
+    description:
+      "Cancel one pending Bunny decision without overwriting an already approved or rejected decision.",
+    input: z.object({
+      workspaceId: z.string().min(1),
+      decisionId: z.string().min(1),
+      reason: z.string().max(4000).optional(),
+    }),
+    async execute(input, { agent, paseo }) {
+      return text(
+        await service.cancelDecision(paseo, {
+          ...input,
+          actor: agent.id,
+          source: "agent",
+        }),
+      );
+    },
+  });
 
   const chiefTools = [
     listWorkspaces,
@@ -367,6 +506,11 @@ export default function contribute(server: PluginServerContext) {
     cleanupTool,
     retryTool,
     summary,
+    makeDecision,
+    listDecisionsTool,
+    providerDecisionTool,
+    respondDecisionTool,
+    cancelDecisionTool,
   ];
 
   server.addHook("agent.open.before", async ({ request }) => {
@@ -376,7 +520,9 @@ export default function contribute(server: PluginServerContext) {
     const chief = request.metadata["bunny.enabled"] === true;
     const assigned = child === "worker" || child === "explore" || child === "verifier";
     if (!chief && !assigned) return;
-    const availableTools = assigned ? [summary] : chiefTools;
+    const availableTools = assigned
+      ? [summary, makeDecision, listDecisionsTool, providerDecisionTool]
+      : chiefTools;
     const prompts = request.capabilities.appendSystemPrompt
       ? [assigned ? rolePrompt(child) : coordinatorPrompt]
       : [];
@@ -470,6 +616,20 @@ export default function contribute(server: PluginServerContext) {
     }
     return created;
   });
+  server.handle(createDecision, ({ agentId, ...input }, { paseo }) =>
+    service.createDecision(paseo, agentId, input),
+  );
+  server.handle(listDecisions, async (input, { paseo }) => ({
+    decisions: await service.listDecisions(paseo, input),
+  }));
+  server.handle(respondDecision, (input, { paseo }) => service.respondDecision(paseo, input));
+  server.handle(cancelDecision, (input, { paseo }) => service.cancelDecision(paseo, input));
+  server.handle(expireDecision, (input, { paseo }) => service.expireDecision(paseo, input));
+  server.handle(listAttention, async (input, { paseo }) => ({
+    attention: await service.listAttention(paseo, input),
+  }));
+  server.handle(ackAttention, (input, { paseo }) => service.ackAttention(paseo, input));
+  server.handle(reviewBatchRpc, (input, { paseo }) => service.reviewBatch(paseo, input));
 
   return () => service.dispose();
 }

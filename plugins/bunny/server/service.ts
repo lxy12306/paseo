@@ -4,8 +4,16 @@ import type { PluginTurnOutcome } from "@getpaseo/plugin/server";
 import {
   isBunnyChild,
   type Assignment,
+  type AttentionItem,
+  type AttentionState,
   type BunnyEvent,
   type CreatedWorkspace,
+  type Decision,
+  type DecisionKind,
+  type DecisionOption,
+  type DecisionParseStatus,
+  type DecisionRisk,
+  type DecisionStatus,
   type FleetView,
   type Role,
   type Space,
@@ -14,10 +22,14 @@ import {
 import { fleet, watchFleet, withWorkspaceFolder } from "./workspaces.js";
 import { Ledger } from "./ledger.js";
 import { assignmentPrompt } from "./prompts.js";
+import { codexDecisionAdapter, type ProviderDecisionEvent } from "./decision-adapter.js";
 import { listModels, workerConfig } from "./worker.js";
 
 const segmentNote = "新的规划片段";
 const startTimeout = 120_000;
+const decisionPublishRetryBase = 1_000;
+const decisionPublishRetryMax = 30_000;
+const decisionPublishRetryAttempts = 5;
 
 function stillWorking(agent: PaseoAgent) {
   return (
@@ -67,8 +79,88 @@ async function appendResult(paseo: PaseoApi, task: Assignment) {
   }
 }
 
+interface DecisionServiceInput {
+  workspaceId?: string;
+  spaceId?: string;
+  assignmentId?: string;
+  agentId?: string;
+  provider?: string;
+  providerRequestId?: string;
+  kind: DecisionKind;
+  title: string;
+  summary?: string;
+  subject: string;
+  args?: Record<string, unknown>;
+  risk?: { level?: DecisionRisk["level"]; reasons?: string[]; source?: string };
+  options?: DecisionOption[];
+  parseStatus?: DecisionParseStatus;
+  expiresAt?: string;
+  idempotencyKey?: string;
+}
+
+interface DecisionBinding {
+  child: boolean;
+  workspaceId: string;
+  spaceId: string;
+  assignmentId?: string;
+  agentId?: string;
+  coordinatorAgentId: string;
+}
+
+const TIMELINE_DATA_BUDGET = 60 * 1024;
+
+function timelineDecisionData(item: Decision) {
+  const decision = item.decision
+    ? {
+        optionId: item.decision.optionId,
+        note: item.decision.note.slice(0, 2000),
+        decidedBy: item.decision.decidedBy,
+        decidedAt: item.decision.decidedAt,
+        source: item.decision.source,
+        idempotencyKey: item.decision.idempotencyKey,
+      }
+    : null;
+  let data = {
+    title: item.title.slice(0, 500),
+    summary: item.summary.slice(0, 4000),
+    kind: item.kind,
+    status: item.status,
+    risk: {
+      level: item.risk.level,
+      reasons: item.risk.reasons.slice(0, 10).map((reason) => reason.slice(0, 300)),
+      source: item.risk.source.slice(0, 200),
+    },
+    options: item.options.slice(0, 20).map((option) => ({
+      id: option.id.slice(0, 120),
+      kind: option.kind.slice(0, 40),
+      label: option.label.slice(0, 200),
+      scopePreview: option.scopePreview.slice(0, 500),
+    })),
+    parseStatus: item.parseStatus,
+    decision,
+  };
+  if (Buffer.byteLength(JSON.stringify(data), "utf8") > TIMELINE_DATA_BUDGET) {
+    data = {
+      ...data,
+      summary: data.summary.slice(0, 1000),
+      risk: { ...data.risk, reasons: data.risk.reasons.slice(0, 5) },
+      options: data.options.map((option) => ({
+        id: option.id.slice(0, 80),
+        kind: option.kind.slice(0, 30),
+        label: option.label.slice(0, 80),
+        scopePreview: option.scopePreview.slice(0, 120),
+      })),
+    };
+  }
+  if (Buffer.byteLength(JSON.stringify(data), "utf8") > TIMELINE_DATA_BUDGET) {
+    data = { ...data, summary: data.summary.slice(0, 500), options: data.options.slice(0, 5) };
+  }
+  return data;
+}
+
 export class BunnyService {
   private readonly resultWrites = new OrderedWrites();
+  private readonly decisionNotifications = new OrderedWrites();
   private readonly chiefChanges = new OrderedWrites();
   private readonly workspaceCreates = new OrderedWrites();
   private readonly needsReopen = new Set<string>();
@@ -77,6 +169,10 @@ export class BunnyService {
   private readonly pendingChanges = new Map<string, ReturnType<typeof setTimeout>>();
   private recoveryTimer?: ReturnType<typeof setTimeout>;
   private recoveryDue = Infinity;
+  private decisionExpiryTimer?: ReturnType<typeof setTimeout>;
+  private readonly decisionPublishTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly decisionPublishAttempts = new Map<string, number>();
+  private paseo?: PaseoApi;
   private disposed = false;
   constructor(private readonly ledger: Ledger) {}
 
@@ -86,6 +182,10 @@ export class BunnyService {
     this.pendingChanges.clear();
     this.needsReopen.clear();
     clearTimeout(this.recoveryTimer);
+    clearTimeout(this.decisionExpiryTimer);
+    for (const timer of this.decisionPublishTimers.values()) clearTimeout(timer);
+    this.decisionPublishTimers.clear();
+    this.decisionPublishAttempts.clear();
   }
 
   private publishResult(paseo: PaseoApi, task: Assignment | undefined) {
@@ -178,10 +278,18 @@ export class BunnyService {
 
   async watch(paseo: PaseoApi, push: (event: BunnyEvent) => Promise<void>, signal: AbortSignal) {
     if (signal.aborted) return;
+    this.paseo = paseo;
     // Recovery may wait on another agent. Stream the saved view immediately,
     // then let ledger change events update any recovered tasks.
     void this.settle(paseo).catch((error) => console.error("Bunny recovery failed", error));
-    await watchFleet(paseo, this.ledger, push, signal);
+    await watchFleet(
+      paseo,
+      this.ledger,
+      push,
+      signal,
+      (id) => this.expireDecisions(paseo, id),
+      async (_id, expired) => this.publishExpiredDecisions(paseo, expired),
+    );
   }
 
   async locate(spaceId: string) {
@@ -191,7 +299,14 @@ export class BunnyService {
   }
 
   async fleet(paseo: PaseoApi): Promise<FleetView> {
-    return fleet(paseo, this.ledger);
+    this.paseo = paseo;
+    return fleet(
+      paseo,
+      this.ledger,
+      undefined,
+      (id) => this.expireDecisions(paseo, id),
+      async (_id, expired) => this.publishExpiredDecisions(paseo, expired),
+    );
   }
 
   async createWorkspace(
@@ -267,14 +382,478 @@ export class BunnyService {
   }
 
   async workspaceDirectory(paseo: PaseoApi, workspaceId: string) {
+    this.paseo = paseo;
     const workspace = await paseo.workspaces.ref(workspaceId).refresh();
     if (!workspace?.workspaceDirectory || workspace.archivingAt)
       throw new Error("工作区不可用或已归档，历史记录仅供查看。");
     return workspace.workspaceDirectory;
   }
 
-  view(workspaceId: string) {
+  private async freshView(paseo: PaseoApi, workspaceId: string) {
+    await this.retryPendingPublications(paseo, workspaceId);
+    const publish = async (expired: Decision[]) => {
+      await this.publishExpiredDecisions(paseo, expired);
+    };
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const view = await this.ledger.view(workspaceId, publish);
+      const due = view.decisions.some(
+        (item) =>
+          item.status === "pending" &&
+          item.expiresAt !== null &&
+          Date.parse(item.expiresAt) <= Date.now(),
+      );
+      if (!due) return view;
+      await this.expireDecisions(paseo, workspaceId);
+    }
+    return this.ledger.readView(workspaceId);
+  }
+
+  async view(workspaceId: string) {
+    if (this.paseo) return this.freshView(this.paseo, workspaceId);
     return this.ledger.view(workspaceId);
+  }
+
+  async createDecision(paseo: PaseoApi, actorId: string, input: DecisionServiceInput) {
+    const snapshot = await paseo.agents.ref(actorId).refresh();
+    const agent = snapshot?.agent;
+    if (!agent || agent.archivedAt) throw new Error("主管会话不可用。");
+    const binding = isBunnyChild(agent)
+      ? await this.childDecisionBinding(agent, input)
+      : await this.chiefDecisionBinding(paseo, agent, input);
+    await this.workspaceDirectory(paseo, binding.workspaceId);
+    const created = await this.ledger.createDecision(binding.workspaceId, {
+      spaceId: binding.spaceId,
+      assignmentId: binding.assignmentId,
+      agentId: binding.agentId ?? null,
+      provider: input.provider ?? agent.provider ?? "bunny",
+      providerRequestId: input.providerRequestId,
+      kind: input.kind,
+      title: input.title,
+      summary: input.summary,
+      subject: input.subject,
+      args: input.args,
+      risk: input.risk,
+      options: input.options,
+      parseStatus: input.parseStatus,
+      expiresAt: input.expiresAt,
+      idempotencyKey: input.idempotencyKey,
+      createdBy: actorId,
+      source: binding.child ? "child" : "chief",
+    });
+    await this.notifyDecision(paseo, binding.coordinatorAgentId, created);
+    const view = await this.freshView(paseo, binding.workspaceId);
+    await this.scheduleDecisionExpiry(paseo);
+    return view.decisions.find((item) => item.id === created.id) ?? created;
+  }
+
+  async createDecisionFromProvider(paseo: PaseoApi, actorId: string, event: ProviderDecisionEvent) {
+    return this.createDecision(paseo, actorId, codexDecisionAdapter.toDecisionInput(event));
+  }
+
+  private async childDecisionBinding(
+    agent: PaseoAgent,
+    input: DecisionServiceInput,
+  ): Promise<DecisionBinding> {
+    const bound = agent.metadata?.["bunny.assignment"];
+    if (typeof bound !== "string") throw new Error("Missing assignment id.");
+    if (input.assignmentId && input.assignmentId !== bound)
+      throw new Error("子代理只能为自身绑定的任务请求确认。");
+    const located = await this.ledger.locateAssignment(bound);
+    if (!located) throw new Error("Unknown assignment.");
+    if (input.workspaceId && input.workspaceId !== located.workspaceId)
+      throw new Error("事项与目标工作区不一致，请重新选择。");
+    if (input.spaceId && input.spaceId !== located.spaceId)
+      throw new Error("事项与目标工作区不一致，请重新选择。");
+    return {
+      child: true,
+      workspaceId: located.workspaceId,
+      spaceId: located.spaceId,
+      assignmentId: bound,
+      agentId: agent.id,
+      coordinatorAgentId: located.assignment.coordinatorAgentId,
+    };
+  }
+
+  private async chiefDecisionBinding(
+    paseo: PaseoApi,
+    agent: PaseoAgent,
+    input: DecisionServiceInput,
+  ): Promise<DecisionBinding> {
+    if (!input.spaceId) throw new Error("Missing space id.");
+    const located = await this.locate(input.spaceId);
+    if (input.workspaceId && input.workspaceId !== located.workspaceId)
+      throw new Error("事项与目标工作区不一致，请重新选择。");
+    const binding: DecisionBinding = {
+      child: false,
+      workspaceId: located.workspaceId,
+      spaceId: input.spaceId,
+      assignmentId: input.assignmentId,
+      agentId: input.agentId ?? agent.id,
+      coordinatorAgentId: agent.id,
+    };
+    if (!input.assignmentId) return binding;
+    const view = await this.freshView(paseo, located.workspaceId);
+    const task = view.assignments.find(
+      (item) => item.id === input.assignmentId && item.spaceId === input.spaceId,
+    );
+    if (!task) throw new Error("Unknown assignment in this space.");
+    binding.coordinatorAgentId = task.coordinatorAgentId;
+    binding.agentId = input.agentId ?? task.agentId ?? agent.id;
+    return binding;
+  }
+
+  private async decisionTargets(item: Decision) {
+    const targets = new Set<string>();
+    if (item.assignmentId) {
+      const located = await this.ledger.locateAssignment(item.assignmentId);
+      if (located) targets.add(located.assignment.coordinatorAgentId);
+    }
+    if (item.agentId) targets.add(item.agentId);
+    return [...targets];
+  }
+
+  private async targetArchived(paseo: PaseoApi, target: string) {
+    try {
+      const snapshot = await paseo.agents.ref(target).refresh();
+      return Boolean(snapshot?.agent?.archivedAt);
+    } catch {
+      return false;
+    }
+  }
+
+  private async appendDecisionTimeline(paseo: PaseoApi, item: Decision, targets: string[]) {
+    let ok = true;
+    for (const target of targets) {
+      try {
+        await paseo.agents.ref(target).timeline.append({
+          type: "plugin",
+          id: item.id,
+          kind: "bunny-decision",
+          version: 1,
+          data: timelineDecisionData(item),
+        });
+      } catch (error) {
+        const archived =
+          (await this.targetArchived(paseo, target)) ||
+          (error instanceof Error && /archived|archiving|agent deleted/i.test(error.message));
+        if (archived) continue;
+        ok = false;
+        console.error("Could not display Bunny decision", item.id, target, error);
+      }
+    }
+    return ok;
+  }
+
+  private async notifyDecision(paseo: PaseoApi, coordinatorAgentId: string, item: Decision) {
+    await this.freshView(paseo, item.workspaceId);
+    await this.decisionNotifications.run(item.id, async () => {
+      try {
+        const view = await this.ledger.readView(item.workspaceId);
+        const current = view.decisions.find((entry) => entry.id === item.id) ?? item;
+        const pending = view.attention.filter(
+          (attention) => attention.decisionId === item.id && !attention.lastNotifiedAt,
+        );
+        const needsPublish = current.lastPublishedStatus !== current.status;
+        if (!pending.length && !needsPublish) return;
+        if (needsPublish) {
+          const targets = [
+            ...new Set([coordinatorAgentId, ...(await this.decisionTargets(current))]),
+          ];
+          const ok = await this.appendDecisionTimeline(paseo, current, targets);
+          if (!ok) {
+            this.scheduleDecisionPublishRetry(paseo, item.workspaceId, item.id);
+            return;
+          }
+          await this.ledger.markDecisionPublished(item.workspaceId, item.id, current.status);
+          this.decisionPublishAttempts.delete(item.id);
+        }
+        for (const attention of pending) {
+          await this.ledger.markNotified(item.workspaceId, attention.id);
+        }
+      } catch (error) {
+        // Notification is best-effort; the committed decision remains recoverable.
+        console.error("Could not display Bunny decision", item.id, error);
+      }
+    });
+  }
+
+  private async publishDecisionStatus(paseo: PaseoApi, item: Decision) {
+    return this.decisionNotifications.run(item.id, async () => {
+      const targets = await this.decisionTargets(item);
+      if (!targets.length) {
+        await this.ledger.markDecisionPublished(item.workspaceId, item.id, item.status);
+        this.decisionPublishAttempts.delete(item.id);
+        return true;
+      }
+      const ok = await this.appendDecisionTimeline(paseo, item, targets);
+      if (!ok) {
+        this.scheduleDecisionPublishRetry(paseo, item.workspaceId, item.id);
+        return false;
+      }
+      await this.ledger.markDecisionPublished(item.workspaceId, item.id, item.status);
+      this.decisionPublishAttempts.delete(item.id);
+      return true;
+    });
+  }
+
+  private async retryPendingPublications(
+    paseo: PaseoApi,
+    workspaceId?: string,
+    includeInitialPending = false,
+  ) {
+    let failed = false;
+    const ids = workspaceId ? [workspaceId] : await this.ledger.workspaceIds();
+    for (const id of ids) {
+      const view = await this.ledger.readView(id);
+      for (const item of view.decisions) {
+        const initialPending = item.status === "pending" && item.lastPublishedStatus === null;
+        if (initialPending && !includeInitialPending) continue;
+        if (item.lastPublishedStatus === item.status) {
+          this.decisionPublishAttempts.delete(item.id);
+          continue;
+        }
+        const attention = initialPending
+          ? view.attention.filter((entry) => entry.decisionId === item.id && !entry.lastNotifiedAt)
+          : [];
+        const ok = await this.publishDecisionStatus(paseo, item);
+        if (!ok) {
+          failed = true;
+          continue;
+        }
+        for (const entry of attention) {
+          await this.ledger.markNotified(item.workspaceId, entry.id);
+        }
+      }
+    }
+    return failed;
+  }
+
+  private async retryDecisionPublication(paseo: PaseoApi, workspaceId: string, decisionId: string) {
+    const view = await this.ledger.readView(workspaceId);
+    const item = view.decisions.find((entry) => entry.id === decisionId);
+    if (!item) {
+      this.decisionPublishAttempts.delete(decisionId);
+      return;
+    }
+    const initialPending = item.status === "pending" && item.lastPublishedStatus === null;
+    if (item.lastPublishedStatus === item.status) {
+      this.decisionPublishAttempts.delete(decisionId);
+      return;
+    }
+    const attention = initialPending
+      ? view.attention.filter((entry) => entry.decisionId === item.id && !entry.lastNotifiedAt)
+      : [];
+    const ok = await this.publishDecisionStatus(paseo, item);
+    if (!ok) return;
+    for (const entry of attention) {
+      await this.ledger.markNotified(item.workspaceId, entry.id);
+    }
+  }
+
+  private scheduleDecisionPublishRetry(paseo: PaseoApi, workspaceId: string, decisionId: string) {
+    if (this.disposed || this.decisionPublishTimers.has(decisionId)) return;
+    const attempt = this.decisionPublishAttempts.get(decisionId) ?? 0;
+    if (attempt >= decisionPublishRetryAttempts) return;
+    this.paseo = paseo;
+    const delay = Math.min(decisionPublishRetryMax, decisionPublishRetryBase * 2 ** attempt);
+    this.decisionPublishAttempts.set(decisionId, attempt + 1);
+    const timer = setTimeout(() => {
+      if (this.decisionPublishTimers.get(decisionId) === timer) {
+        this.decisionPublishTimers.delete(decisionId);
+      }
+      void this.retryDecisionPublication(paseo, workspaceId, decisionId).catch((error) =>
+        console.error("Bunny decision publish retry failed", error),
+      );
+    }, delay);
+    timer.unref?.();
+    this.decisionPublishTimers.set(decisionId, timer);
+  }
+
+  private async publishExpiredDecisions(paseo: PaseoApi, expired: Decision[]) {
+    for (const item of expired) await this.publishDecisionStatus(paseo, item);
+  }
+
+  private async expireDecisions(paseo: PaseoApi, workspaceId?: string) {
+    this.paseo = paseo;
+    await this.retryPendingPublications(paseo, workspaceId);
+    const ids = workspaceId ? [workspaceId] : await this.ledger.workspaceIds();
+    for (const id of ids) {
+      const expired = await this.ledger.expireDueDecisions(id);
+      await this.publishExpiredDecisions(paseo, expired);
+    }
+  }
+
+  private async scheduleDecisionExpiry(paseo: PaseoApi) {
+    if (this.disposed) return;
+    this.paseo = paseo;
+    clearTimeout(this.decisionExpiryTimer);
+    this.decisionExpiryTimer = undefined;
+    const next = await this.ledger.nextDecisionExpiry();
+    if (next === undefined) return;
+    const delay = Math.min(2_147_483_647, Math.max(1, next - Date.now()));
+    const timer = setTimeout(() => {
+      if (this.decisionExpiryTimer === timer) this.decisionExpiryTimer = undefined;
+      void this.expireDecisions(paseo)
+        .then(() => this.scheduleDecisionExpiry(paseo))
+        .catch((error) => console.error("Bunny decision expiry failed", error));
+    }, delay);
+    timer.unref?.();
+    this.decisionExpiryTimer = timer;
+  }
+
+  async listDecisions(
+    paseo: PaseoApi,
+    filter: {
+      workspaceId?: string;
+      spaceId?: string;
+      assignmentId?: string;
+      agentId?: string;
+      status?: DecisionStatus;
+    } = {},
+  ) {
+    await this.expireDecisions(paseo, filter.workspaceId);
+    const decisions = filter.workspaceId
+      ? (await this.freshView(paseo, filter.workspaceId)).decisions
+      : (await this.fleet(paseo)).workspaces.flatMap((workspace) => workspace.decisions);
+    return decisions.filter(
+      (item) =>
+        (!filter.spaceId || item.spaceId === filter.spaceId) &&
+        (!filter.assignmentId || item.assignmentId === filter.assignmentId) &&
+        (!filter.agentId || item.agentId === filter.agentId) &&
+        (!filter.status || item.status === filter.status),
+    );
+  }
+
+  async respondDecision(
+    paseo: PaseoApi,
+    input: {
+      workspaceId: string;
+      decisionId: string;
+      optionId: string;
+      note?: string;
+      decidedBy?: string;
+      source?: string;
+      idempotencyKey?: string;
+    },
+  ) {
+    const result = await this.ledger.respondDecision(input.workspaceId, input.decisionId, {
+      optionId: input.optionId,
+      note: input.note,
+      decidedBy: input.decidedBy ?? "user",
+      source: input.source ?? "panel",
+      idempotencyKey: input.idempotencyKey,
+    });
+    await this.publishDecisionStatus(paseo, result.decision);
+    await this.scheduleDecisionExpiry(paseo);
+    return result;
+  }
+
+  async cancelDecision(
+    paseo: PaseoApi,
+    input: {
+      workspaceId: string;
+      decisionId: string;
+      actor?: string;
+      source?: string;
+      reason?: string;
+      idempotencyKey?: string;
+    },
+  ) {
+    const result = await this.ledger.cancelDecision(input.workspaceId, input.decisionId, {
+      actor: input.actor ?? "user",
+      source: input.source ?? "panel",
+      reason: input.reason,
+      idempotencyKey: input.idempotencyKey,
+    });
+    await this.publishDecisionStatus(paseo, result.decision);
+    await this.scheduleDecisionExpiry(paseo);
+    return result;
+  }
+
+  async expireDecision(
+    paseo: PaseoApi,
+    input: {
+      workspaceId: string;
+      decisionId: string;
+      actor?: string;
+      source?: string;
+      reason?: string;
+      idempotencyKey?: string;
+    },
+  ) {
+    const result = await this.ledger.expireDecision(input.workspaceId, input.decisionId, {
+      actor: input.actor ?? "system",
+      source: input.source ?? "expiry",
+      reason: input.reason,
+      idempotencyKey: input.idempotencyKey,
+    });
+    await this.publishDecisionStatus(paseo, result.decision);
+    await this.scheduleDecisionExpiry(paseo);
+    return result;
+  }
+
+  async listAttention(
+    paseo: PaseoApi,
+    filter: {
+      workspaceId?: string;
+      spaceId?: string;
+      decisionId?: string;
+      state?: AttentionState;
+      unackedOnly?: boolean;
+    } = {},
+  ) {
+    await this.expireDecisions(paseo, filter.workspaceId);
+    const attention: AttentionItem[] = filter.workspaceId
+      ? (await this.freshView(paseo, filter.workspaceId)).attention
+      : (await this.fleet(paseo)).workspaces.flatMap((workspace) => workspace.attention);
+    return attention.filter(
+      (item) =>
+        (!filter.spaceId || item.spaceId === filter.spaceId) &&
+        (!filter.decisionId || item.decisionId === filter.decisionId) &&
+        (!filter.state || item.state === filter.state) &&
+        (!filter.unackedOnly || !item.ackedAt),
+    );
+  }
+
+  async ackAttention(
+    paseo: PaseoApi,
+    input: {
+      workspaceId: string;
+      attentionId: string;
+      ackedBy?: string;
+      source?: string;
+    },
+  ) {
+    void paseo;
+    return this.ledger.ackAttention(input.workspaceId, input.attentionId, {
+      ackedBy: input.ackedBy ?? "user",
+      source: input.source ?? "panel",
+    });
+  }
+
+  async reviewBatch(
+    paseo: PaseoApi,
+    input: {
+      workspaceId: string;
+      decisionIds: string[];
+      action: "approve" | "reject";
+      note?: string;
+      decidedBy?: string;
+      source?: string;
+      idempotencyKey?: string;
+    },
+  ) {
+    const result = await this.ledger.reviewBatch(input.workspaceId, {
+      decisionIds: input.decisionIds,
+      action: input.action,
+      note: input.note,
+      decidedBy: input.decidedBy ?? "user",
+      source: input.source ?? "batch",
+      idempotencyKey: input.idempotencyKey,
+    });
+    for (const item of result.decisions) await this.publishDecisionStatus(paseo, item);
+    await this.scheduleDecisionExpiry(paseo);
+    return result;
   }
 
   async createSpace(
@@ -323,8 +902,8 @@ export class BunnyService {
     return this.ledger.cleanup(workspaceId, { spaceId: input.spaceId, cutoff });
   }
 
-  async readContext(workspaceId: string, spaceId: string) {
-    const view = await this.ledger.view(workspaceId);
+  async readContext(paseo: PaseoApi, workspaceId: string, spaceId: string) {
+    const view = await this.freshView(paseo, workspaceId);
     const found = view.spaces.find((item) => item.id === spaceId);
     if (!found) throw new Error("Unknown space.");
     return { revision: found.revision, context: found.context };
@@ -342,10 +921,10 @@ export class BunnyService {
     fallbackProvider: string,
     paseo: PaseoApi,
   ) {
+    const view = await this.freshView(paseo, workspaceId);
     if (input.model === "inherit") {
       return this.ledger.setWorkerModel(workspaceId, spaceId, { provider: null, model: null });
     }
-    const view = await this.ledger.view(workspaceId);
     const found = view.spaces.find((item) => item.id === spaceId);
     if (!found) throw new Error("Unknown space.");
     const provider = input.provider ?? found.workerProvider ?? fallbackProvider;
@@ -407,7 +986,7 @@ export class BunnyService {
     input: { workspaceId: string; agentId: string; assignmentId: string },
   ) {
     const parent = await this.parent(paseo, input.agentId);
-    const view = await this.ledger.view(input.workspaceId);
+    const view = await this.freshView(paseo, input.workspaceId);
     const existing = view.assignments.find((item) => item.id === input.assignmentId);
     if (!existing) throw new Error("Unknown assignment.");
     const space = view.spaces.find((item) => item.id === existing.spaceId);
@@ -565,6 +1144,10 @@ export class BunnyService {
   }
 
   async settle(paseo: PaseoApi) {
+    if (this.disposed) return;
+    this.paseo = paseo;
+    await this.expireDecisions(paseo);
+    await this.scheduleDecisionExpiry(paseo);
     for (const task of await this.ledger.openAssignments()) {
       if (this.disposed) return;
       if (this.launching.has(task.id) || this.recovering.has(task.id)) continue;
@@ -657,6 +1240,7 @@ export class BunnyService {
   }
 
   private async parent(paseo: PaseoApi, agentId: string) {
+    this.paseo = paseo;
     const snap = await paseo.agents.ref(agentId).refresh();
     if (!snap?.agent || snap.agent.archivedAt) throw new Error("主管会话不可用。");
     if (isBunnyChild(snap.agent)) throw new Error("子代理不能代替主管，请回到原会话操作。");

@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -7,9 +7,14 @@ import { ContextConflictError, Ledger } from "./ledger.js";
 const directories: string[] = [];
 
 async function createLedger() {
+  return (await createLedgerWithFile()).ledger;
+}
+
+async function createLedgerWithFile() {
   const directory = await mkdtemp(path.join(tmpdir(), "bunny-"));
   directories.push(directory);
-  return new Ledger(path.join(directory, "ledger.json"));
+  const file = path.join(directory, "ledger.json");
+  return { ledger: new Ledger(file), file };
 }
 
 afterEach(async () => {
@@ -259,6 +264,10 @@ describe("Bunny ledger", () => {
     const view = await ledger.view("ws");
     expect(view.spaces[0]).toMatchObject({ longTaskId: null });
     expect(view.assignments[0]).toMatchObject({ attempt: 0 });
+    expect(view.decisions).toEqual([]);
+    expect(view.attention).toEqual([]);
+    expect(view.audit).toEqual([]);
+    expect(view.reviewBatches).toEqual([]);
     await ledger.setLongTask("ws", "sp_old", "as_old");
     const retried = await ledger.prepareRetry("ws", "as_old");
     expect(retried).toMatchObject({ status: "queued", attempt: 1 });
@@ -543,5 +552,865 @@ describe("Bunny ledger", () => {
         attempt: 0,
       }),
     ).resolves.toBeUndefined();
+  });
+
+  it("persists decisions, attention and audit across reloads and create retries", async () => {
+    const { ledger, file } = await createLedgerWithFile();
+    const space = await ledger.createSpace("ws", { name: "Main", goal: "Decide" });
+    const input = {
+      spaceId: space.id,
+      kind: "permission" as const,
+      title: "Run cleanup",
+      summary: "Delete temporary files",
+      subject: "shell",
+      args: { command: "rm -rf tmp", paths: ["tmp"] },
+      risk: { level: "high" as const, reasons: ["destructive"], source: "rule" },
+      options: [
+        { id: "yes", kind: "approve", label: "Run", scopePreview: "rm -rf tmp" },
+        { id: "no", kind: "reject", label: "Skip", scopePreview: "" },
+      ],
+      createdBy: "chief",
+      source: "test",
+      idempotencyKey: "create-1",
+    };
+    const created = await ledger.createDecision("ws", input);
+    expect(created).toMatchObject({
+      workspaceId: "ws",
+      spaceId: space.id,
+      status: "pending",
+      provider: "bunny",
+      parseStatus: "ok",
+      version: 1,
+      risk: { level: "high" },
+      decision: null,
+    });
+    expect(created.actionHash).toMatch(/^[0-9a-f]{64}$/);
+    expect((await ledger.createDecision("ws", input)).id).toBe(created.id);
+    const view = await ledger.view("ws");
+    expect(view.decisions).toHaveLength(1);
+    expect(view.attention).toHaveLength(1);
+    expect(view.attention[0]).toMatchObject({
+      decisionId: created.id,
+      state: "needs-you",
+      priority: "high",
+      dedupeKey: `decision:${created.id}`,
+    });
+    expect(view.audit).toMatchObject([
+      {
+        action: "decision.create",
+        decisionId: created.id,
+        actionHash: created.actionHash,
+        providerRequestId: created.providerRequestId,
+        result: "pending",
+      },
+    ]);
+    const reloaded = await new Ledger(file).view("ws");
+    expect(reloaded.decisions).toEqual(view.decisions);
+    expect(reloaded.attention).toEqual(view.attention);
+    expect(reloaded.audit).toEqual(view.audit);
+  });
+
+  it("commits only the first decision response and replays idempotency keys", async () => {
+    const { ledger, file } = await createLedgerWithFile();
+    const space = await ledger.createSpace("ws", { name: "Main", goal: "Decide" });
+    const task = await ledger.createAssignment("ws", {
+      spaceId: space.id,
+      title: "Deploy",
+      brief: "Deploy it",
+      role: "worker",
+      coordinatorAgentId: "chief",
+    });
+    await ledger.attachAgent(task.id, { id: "child", provider: "codex", model: "m" });
+    const created = await ledger.createDecision("ws", {
+      spaceId: space.id,
+      assignmentId: task.id,
+      agentId: "child",
+      kind: "permission",
+      title: "Deploy",
+      subject: "shell",
+      args: { command: "deploy" },
+      risk: { level: "medium" },
+      options: [
+        { id: "approve", kind: "approve", label: "Approve", scopePreview: "deploy" },
+        { id: "reject", kind: "reject", label: "Reject", scopePreview: "" },
+      ],
+      createdBy: "child",
+      source: "child",
+    });
+    expect((await ledger.view("ws")).attention.map((item) => item.state).sort()).toEqual([
+      "needs-you",
+      "waiting",
+    ]);
+    const first = await ledger.respondDecision("ws", created.id, {
+      optionId: "approve",
+      note: "ship it",
+      decidedBy: "user",
+      source: "panel",
+      idempotencyKey: "key-1",
+    });
+    expect(first).toMatchObject({
+      outcome: "decided",
+      applied: true,
+      decision: {
+        status: "approved",
+        version: 2,
+        decision: {
+          optionId: "approve",
+          note: "ship it",
+          decidedBy: "user",
+          source: "panel",
+          idempotencyKey: "key-1",
+        },
+      },
+    });
+    const replay = await ledger.respondDecision("ws", created.id, {
+      optionId: "approve",
+      note: "ship it",
+      decidedBy: "user",
+      source: "panel",
+      idempotencyKey: "key-1",
+    });
+    expect(replay).toMatchObject({
+      outcome: "replayed",
+      applied: false,
+      decision: { status: "approved" },
+    });
+    const other = await ledger.respondDecision("ws", created.id, {
+      optionId: "reject",
+      decidedBy: "other",
+      source: "panel",
+      idempotencyKey: "key-2",
+    });
+    expect(other).toMatchObject({
+      outcome: "already_decided",
+      applied: false,
+      decision: { status: "approved", decision: { optionId: "approve" } },
+    });
+    const cancel = await ledger.cancelDecision("ws", created.id, {
+      actor: "user",
+      source: "panel",
+      reason: "late",
+    });
+    expect(cancel).toMatchObject({
+      outcome: "already_decided",
+      applied: false,
+      decision: { status: "approved" },
+    });
+    const view = await new Ledger(file).view("ws");
+    expect(view.attention.every((item) => item.state === "done")).toBe(true);
+    expect(view.audit.map((item) => item.action)).toEqual(["decision.create", "decision.respond"]);
+  });
+
+  it("accepts one concurrent response and returns already_decided to the other", async () => {
+    const ledger = await createLedger();
+    const space = await ledger.createSpace("ws", { name: "Main", goal: "Decide" });
+    const created = await ledger.createDecision("ws", {
+      spaceId: space.id,
+      kind: "confirmation",
+      title: "Proceed",
+      subject: "task",
+      createdBy: "chief",
+    });
+    const results = await Promise.all([
+      ledger.respondDecision("ws", created.id, {
+        optionId: "approve",
+        decidedBy: "client-a",
+        source: "panel",
+        idempotencyKey: "a",
+      }),
+      ledger.respondDecision("ws", created.id, {
+        optionId: "reject",
+        decidedBy: "client-b",
+        source: "panel",
+        idempotencyKey: "b",
+      }),
+    ]);
+    expect(results.filter((item) => item.applied)).toHaveLength(1);
+    expect(
+      results.filter((item) => !item.applied && item.outcome === "already_decided"),
+    ).toHaveLength(1);
+    const view = await ledger.view("ws");
+    expect(view.decisions[0]?.status).toMatch(/approved|rejected/);
+    expect(view.audit.filter((item) => item.action === "decision.respond")).toHaveLength(1);
+  });
+
+  it("keeps cancelled, expired and superseded decisions terminal and ignores late responses", async () => {
+    const { ledger, file } = await createLedgerWithFile();
+    const space = await ledger.createSpace("ws", { name: "Main", goal: "Decide" });
+    const make = (title: string, expiresAt?: string) =>
+      ledger.createDecision("ws", {
+        spaceId: space.id,
+        kind: "confirmation",
+        title,
+        subject: title,
+        expiresAt,
+        createdBy: "chief",
+      });
+    const cancelled = await make("Cancel me");
+    expect(
+      await ledger.cancelDecision("ws", cancelled.id, {
+        actor: "user",
+        source: "panel",
+        reason: "changed",
+      }),
+    ).toMatchObject({ outcome: "closed", applied: true, decision: { status: "cancelled" } });
+    expect(
+      await ledger.cancelDecision("ws", cancelled.id, { actor: "user", source: "panel" }),
+    ).toMatchObject({ outcome: "already_closed", applied: false });
+    expect(
+      await ledger.respondDecision("ws", cancelled.id, {
+        optionId: "approve",
+        decidedBy: "user",
+        source: "panel",
+        idempotencyKey: "late",
+      }),
+    ).toMatchObject({
+      outcome: "not_pending",
+      applied: false,
+      decision: { status: "cancelled", decision: null },
+    });
+    const expired = await make("Expire me", new Date(Date.now() - 1000).toISOString());
+    expect(
+      await ledger.respondDecision("ws", expired.id, {
+        optionId: "approve",
+        decidedBy: "user",
+        source: "panel",
+      }),
+    ).toMatchObject({ outcome: "not_pending", applied: false, decision: { status: "expired" } });
+    const superseded = await make("Supersede me");
+    expect(
+      await ledger.supersedeDecision("ws", superseded.id, {
+        actor: "chief",
+        source: "agent",
+        reason: "newer",
+      }),
+    ).toMatchObject({ outcome: "closed", applied: true, decision: { status: "superseded" } });
+    const view = await new Ledger(file).view("ws");
+    expect(view.attention.find((item) => item.decisionId === cancelled.id)).toMatchObject({
+      state: "cancelled",
+    });
+    expect(view.attention.find((item) => item.decisionId === expired.id)).toMatchObject({
+      state: "expired",
+    });
+    expect(
+      view.audit.filter((item) => item.decisionId === cancelled.id).map((item) => item.action),
+    ).toEqual(["decision.create", "decision.cancel"]);
+    expect(
+      view.audit.filter((item) => item.decisionId === expired.id).map((item) => item.action),
+    ).toEqual(["decision.create", "decision.expire"]);
+  });
+
+  it("persists attention ack and notification state without duplicate acks", async () => {
+    const { ledger, file } = await createLedgerWithFile();
+    const space = await ledger.createSpace("ws", { name: "Main", goal: "Decide" });
+    await ledger.createDecision("ws", {
+      spaceId: space.id,
+      kind: "confirmation",
+      title: "Check",
+      subject: "check",
+      createdBy: "chief",
+    });
+    const [attention] = (await ledger.view("ws")).attention;
+    expect(attention).toBeDefined();
+    const ack = await ledger.ackAttention("ws", attention!.id, {
+      ackedBy: "user-a",
+      source: "panel",
+    });
+    expect(ack).toMatchObject({
+      applied: true,
+      attention: { ackedBy: "user-a", ackedAt: expect.any(String) },
+    });
+    const second = await ledger.ackAttention("ws", attention!.id, {
+      ackedBy: "user-b",
+      source: "panel",
+    });
+    expect(second).toMatchObject({ applied: false, attention: { ackedBy: "user-a" } });
+    const notified = await ledger.markNotified("ws", attention!.id, "2026-01-01T00:00:00.000Z");
+    expect(notified).toMatchObject({
+      applied: true,
+      attention: { lastNotifiedAt: "2026-01-01T00:00:00.000Z" },
+    });
+    expect(
+      (await ledger.markNotified("ws", attention!.id, "2025-01-01T00:00:00.000Z")).applied,
+    ).toBe(false);
+    const reloaded = await new Ledger(file).view("ws");
+    expect(reloaded.attention[0]).toMatchObject({
+      ackedBy: "user-a",
+      lastNotifiedAt: "2026-01-01T00:00:00.000Z",
+    });
+    expect(reloaded.audit.filter((item) => item.action === "attention.ack")).toHaveLength(1);
+  });
+
+  it("applies review batches per item and records partial results with one batch id", async () => {
+    const { ledger, file } = await createLedgerWithFile();
+    const space = await ledger.createSpace("ws", { name: "Main", goal: "Decide" });
+    const make = (title: string, level: "low" | "high" = "low") =>
+      ledger.createDecision("ws", {
+        spaceId: space.id,
+        kind: "confirmation",
+        title,
+        subject: title,
+        risk: { level },
+        createdBy: "chief",
+      });
+    const first = await make("First", "high");
+    const second = await make("Second");
+    const decided = await make("Already");
+    await ledger.respondDecision("ws", decided.id, {
+      optionId: "approve",
+      decidedBy: "user",
+      source: "panel",
+      idempotencyKey: "early",
+    });
+    const input = {
+      decisionIds: [first.id, second.id, decided.id, "missing"],
+      action: "approve" as const,
+      note: "batch ok",
+      decidedBy: "user",
+      source: "panel",
+      idempotencyKey: "batch-1",
+    };
+    const batch = await ledger.reviewBatch("ws", input);
+    expect(batch.batch).toMatchObject({
+      status: "partial",
+      action: "approve",
+      note: "batch ok",
+      idempotencyKey: "batch-1",
+      summary: "2 of 4 approved",
+      risk: { level: "high" },
+    });
+    expect(batch.batch.results).toEqual([
+      expect.objectContaining({
+        decisionId: first.id,
+        outcome: "decided",
+        applied: true,
+        decisionStatus: "approved",
+      }),
+      expect.objectContaining({
+        decisionId: second.id,
+        outcome: "decided",
+        applied: true,
+        decisionStatus: "approved",
+      }),
+      expect.objectContaining({
+        decisionId: decided.id,
+        outcome: "already_decided",
+        applied: false,
+        decisionStatus: "approved",
+      }),
+      expect.objectContaining({
+        decisionId: "missing",
+        outcome: "not_found",
+        applied: false,
+        decisionStatus: null,
+      }),
+    ]);
+    const retry = await ledger.reviewBatch("ws", input);
+    expect(retry.batch.id).toBe(batch.batch.id);
+    const rejected = await ledger.reviewBatch("ws", {
+      decisionIds: [second.id],
+      action: "reject",
+      decidedBy: "user",
+      source: "panel",
+      idempotencyKey: "batch-2",
+    });
+    expect(rejected.batch.status).toBe("noop");
+    expect(rejected.batch.results[0]).toMatchObject({
+      decisionId: second.id,
+      outcome: "already_decided",
+      applied: false,
+      decisionStatus: "approved",
+    });
+    const rejectable = await make("Rejectable");
+    const rejectedPending = await ledger.reviewBatch("ws", {
+      decisionIds: [rejectable.id],
+      action: "reject",
+      decidedBy: "user",
+      source: "panel",
+      idempotencyKey: "batch-3",
+    });
+    expect(rejectedPending.batch.status).toBe("completed");
+    expect(rejectedPending.batch.results[0]).toMatchObject({
+      decisionId: rejectable.id,
+      outcome: "decided",
+      applied: true,
+      decisionStatus: "rejected",
+      optionId: "reject",
+    });
+    expect(rejectedPending.decisions[0]?.status).toBe("rejected");
+    const view = await new Ledger(file).view("ws");
+    expect(view.reviewBatches).toHaveLength(3);
+    const respondAudits = view.audit.filter((item) => item.action === "decision.respond");
+    expect(respondAudits).toHaveLength(4);
+    expect(respondAudits.filter((item) => item.batchId === batch.batch.id)).toHaveLength(2);
+    expect(view.audit.filter((item) => item.action === "review.batch")).toHaveLength(3);
+    expect(
+      view.audit.find((item) => item.action === "review.batch" && item.batchId === batch.batch.id)
+        ?.result,
+    ).toBe("partial");
+  });
+
+  it("matches batch options by kind side and reports invalid options explicitly", async () => {
+    const ledger = await createLedger();
+    const space = await ledger.createSpace("ws", { name: "Main", goal: "Decide" });
+    const make = (title: string, options: { id: string; kind: string; label: string }[]) =>
+      ledger.createDecision("ws", {
+        spaceId: space.id,
+        kind: "confirmation",
+        title,
+        subject: title,
+        options: options.map((item) => ({ ...item, scopePreview: "" })),
+        createdBy: "chief",
+      });
+    const reversed = await make("Reversed", [
+      { id: "no", kind: "deny", label: "No" },
+      { id: "yes", kind: "allow", label: "Yes" },
+    ]);
+    const onlyReject = await make("Only reject", [{ id: "no", kind: "reject", label: "No" }]);
+    const custom = await make("Custom", [
+      { id: "confirm", kind: "confirm", label: "Confirm" },
+      { id: "no", kind: "reject", label: "No" },
+    ]);
+    const customAllow = await make("Custom allow", [
+      { id: "always", kind: "always-allow", label: "Always" },
+      { id: "deny", kind: "deny", label: "Deny" },
+    ]);
+    const batch = await ledger.reviewBatch("ws", {
+      decisionIds: [reversed.id, onlyReject.id, custom.id, customAllow.id],
+      action: "approve",
+      decidedBy: "user",
+      source: "panel",
+      idempotencyKey: "batch-options",
+    });
+    expect(batch.batch.results).toEqual([
+      expect.objectContaining({
+        decisionId: reversed.id,
+        outcome: "decided",
+        applied: true,
+        decisionStatus: "approved",
+        optionId: "yes",
+      }),
+      expect.objectContaining({
+        decisionId: onlyReject.id,
+        outcome: "invalid_option",
+        applied: false,
+        decisionStatus: "pending",
+        optionId: null,
+      }),
+      expect.objectContaining({
+        decisionId: custom.id,
+        outcome: "decided",
+        applied: true,
+        decisionStatus: "approved",
+        optionId: "confirm",
+      }),
+      expect.objectContaining({
+        decisionId: customAllow.id,
+        outcome: "decided",
+        applied: true,
+        decisionStatus: "approved",
+        optionId: "always",
+      }),
+    ]);
+    expect(batch.batch.status).toBe("partial");
+    expect(batch.batch.summary).toBe("3 of 4 approved, 1 invalid_option");
+    expect(batch.decisions.find((item) => item.id === onlyReject.id)?.status).toBe("pending");
+    const onlyApprove = await make("Only approve", [{ id: "yes", kind: "approve", label: "Yes" }]);
+    const rejected = await ledger.reviewBatch("ws", {
+      decisionIds: [onlyApprove.id],
+      action: "reject",
+      decidedBy: "user",
+      source: "panel",
+      idempotencyKey: "batch-options-reject",
+    });
+    expect(rejected.batch.results[0]).toMatchObject({
+      decisionId: onlyApprove.id,
+      outcome: "invalid_option",
+      applied: false,
+      decisionStatus: "pending",
+      optionId: null,
+    });
+    expect(rejected.batch.summary).toBe("0 of 1 rejected, 1 invalid_option");
+  });
+
+  it("tracks the last published decision status and defaults it for legacy snapshots", async () => {
+    const { ledger, file } = await createLedgerWithFile();
+    const space = await ledger.createSpace("ws", { name: "Main", goal: "Decide" });
+    const created = await ledger.createDecision("ws", {
+      spaceId: space.id,
+      kind: "confirmation",
+      title: "Publish status",
+      subject: "publish status",
+      createdBy: "chief",
+    });
+    expect(created.lastPublishedStatus).toBeNull();
+    await ledger.markDecisionPublished("ws", created.id, "pending");
+    expect(
+      (await new Ledger(file).view("ws")).decisions.find((item) => item.id === created.id)
+        ?.lastPublishedStatus,
+    ).toBe("pending");
+    const raw = JSON.parse(await readFile(file, "utf8")) as {
+      workspaces: { ws: { decisions: Record<string, unknown>[] } };
+    };
+    delete raw.workspaces.ws.decisions[0]!.lastPublishedStatus;
+    await writeFile(file, JSON.stringify(raw));
+    expect(
+      (await new Ledger(file).view("ws")).decisions.find((item) => item.id === created.id)
+        ?.lastPublishedStatus,
+    ).toBeNull();
+  });
+
+  it("records custom option selections as resolved and keeps legacy statuses readable", async () => {
+    const { ledger, file } = await createLedgerWithFile();
+    const space = await ledger.createSpace("ws", { name: "Main", goal: "Decide" });
+    const make = (title: string, kind: "choice" | "edit" | "retry" | "approve" | "reject") =>
+      ledger.createDecision("ws", {
+        spaceId: space.id,
+        kind: "question",
+        title,
+        subject: title,
+        options: [{ id: kind, kind, label: kind, scopePreview: "" }],
+        createdBy: "chief",
+      });
+    const custom = await make("Custom", "edit");
+    const batch = await ledger.reviewBatch("ws", {
+      decisionIds: [custom.id],
+      action: "approve",
+      decidedBy: "user",
+      source: "panel",
+      idempotencyKey: "custom-batch",
+    });
+    expect(batch.batch).toMatchObject({
+      status: "noop",
+      summary: "0 of 1 approved, 1 invalid_option",
+    });
+    expect(batch.batch.results[0]).toMatchObject({
+      outcome: "invalid_option",
+      applied: false,
+      decisionStatus: "pending",
+      optionId: null,
+    });
+    const responded = await ledger.respondDecision("ws", custom.id, {
+      optionId: "edit",
+      note: "custom choice",
+      decidedBy: "user",
+      source: "panel",
+      idempotencyKey: "custom-1",
+    });
+    expect(responded).toMatchObject({
+      outcome: "decided",
+      applied: true,
+      decision: { status: "resolved", decision: { optionId: "edit" } },
+    });
+    expect(
+      await ledger.respondDecision("ws", custom.id, {
+        optionId: "edit",
+        decidedBy: "user",
+        source: "panel",
+        idempotencyKey: "custom-1",
+      }),
+    ).toMatchObject({
+      outcome: "replayed",
+      applied: false,
+      decision: { status: "resolved" },
+    });
+    expect(
+      await ledger.respondDecision("ws", custom.id, {
+        optionId: "retry",
+        decidedBy: "other",
+        source: "panel",
+        idempotencyKey: "custom-2",
+      }),
+    ).toMatchObject({
+      outcome: "already_decided",
+      applied: false,
+      decision: { status: "resolved" },
+    });
+    expect(
+      await ledger.cancelDecision("ws", custom.id, { actor: "user", source: "panel" }),
+    ).toMatchObject({
+      outcome: "already_decided",
+      applied: false,
+      decision: { status: "resolved" },
+    });
+
+    const approved = await make("Approved", "approve");
+    const rejected = await make("Rejected", "reject");
+    await ledger.respondDecision("ws", approved.id, {
+      optionId: "approve",
+      decidedBy: "user",
+      source: "panel",
+    });
+    await ledger.respondDecision("ws", rejected.id, {
+      optionId: "reject",
+      decidedBy: "user",
+      source: "panel",
+    });
+    const view = await new Ledger(file).view("ws");
+    expect(view.decisions.find((item) => item.id === custom.id)?.status).toBe("resolved");
+    expect(
+      view.audit.find(
+        (item) => item.decisionId === custom.id && item.action === "decision.respond",
+      ),
+    ).toMatchObject({ result: "resolved", optionId: "edit" });
+    expect(
+      view.attention
+        .filter((item) => item.decisionId === custom.id)
+        .every((item) => item.state === "done"),
+    ).toBe(true);
+    expect(view.decisions.find((item) => item.id === approved.id)?.status).toBe("approved");
+    expect(view.decisions.find((item) => item.id === rejected.id)?.status).toBe("rejected");
+  });
+
+  it("expires due decisions on view and keeps close idempotency keys", async () => {
+    const { ledger, file } = await createLedgerWithFile();
+    const space = await ledger.createSpace("ws", { name: "Main", goal: "Decide" });
+    const make = (title: string, expiresAt?: string) =>
+      ledger.createDecision("ws", {
+        spaceId: space.id,
+        kind: "confirmation",
+        title,
+        subject: title,
+        expiresAt,
+        createdBy: "chief",
+      });
+    await expect(make("Bad date", "in 1 hour")).rejects.toThrow(/expiresAt/);
+    const future = await make("Future", new Date(Date.now() + 60_000).toISOString());
+    const past = await make("Past", new Date(Date.now() - 1000).toISOString());
+    const view = await ledger.view("ws");
+    expect(view.decisions.find((item) => item.id === past.id)).toMatchObject({ status: "expired" });
+    expect(view.decisions.find((item) => item.id === future.id)).toMatchObject({
+      status: "pending",
+    });
+    expect(
+      view.attention.filter((item) => item.decisionId === past.id).map((item) => item.state),
+    ).toEqual(["expired"]);
+    expect(
+      view.audit.filter((item) => item.decisionId === past.id).map((item) => item.action),
+    ).toEqual(["decision.create", "decision.expire"]);
+
+    const pastCancel = await make("Cancel after expiry", new Date(Date.now() - 1000).toISOString());
+    const closed = await ledger.cancelDecision("ws", pastCancel.id, {
+      actor: "user",
+      source: "panel",
+      idempotencyKey: "close-1",
+    });
+    expect(closed).toMatchObject({
+      outcome: "closed",
+      applied: true,
+      decision: { status: "expired", closeIdempotencyKey: "close-1" },
+    });
+    expect(
+      await ledger.cancelDecision("ws", pastCancel.id, {
+        actor: "user",
+        source: "panel",
+        idempotencyKey: "close-1",
+      }),
+    ).toMatchObject({ outcome: "closed", applied: false, decision: { status: "expired" } });
+    expect(
+      await ledger.cancelDecision("ws", pastCancel.id, {
+        actor: "user",
+        source: "panel",
+        idempotencyKey: "close-2",
+      }),
+    ).toMatchObject({ outcome: "already_closed", applied: false, decision: { status: "expired" } });
+
+    const pastViewed = await make("Expired by view", new Date(Date.now() - 1000).toISOString());
+    await ledger.view("ws");
+    expect(
+      await ledger.cancelDecision("ws", pastViewed.id, { actor: "user", source: "panel" }),
+    ).toMatchObject({ outcome: "already_closed", applied: false, decision: { status: "expired" } });
+    expect(
+      await ledger.expireDecision("ws", pastViewed.id, { actor: "user", source: "panel" }),
+    ).toMatchObject({ outcome: "already_closed", applied: false, decision: { status: "expired" } });
+
+    const pending = await make("Cancel pending");
+    expect(
+      await ledger.cancelDecision("ws", pending.id, {
+        actor: "user",
+        source: "panel",
+        idempotencyKey: "cancel-key",
+      }),
+    ).toMatchObject({ outcome: "closed", applied: true, decision: { status: "cancelled" } });
+    expect(
+      await ledger.cancelDecision("ws", pending.id, {
+        actor: "user",
+        source: "panel",
+        idempotencyKey: "cancel-key",
+      }),
+    ).toMatchObject({ outcome: "closed", applied: false, decision: { status: "cancelled" } });
+    expect(
+      await ledger.cancelDecision("ws", pending.id, {
+        actor: "user",
+        source: "panel",
+        idempotencyKey: "cancel-other",
+      }),
+    ).toMatchObject({ outcome: "already_closed", applied: false });
+    expect(
+      (await new Ledger(file).view("ws")).decisions.find((item) => item.id === pending.id)?.status,
+    ).toBe("cancelled");
+  });
+
+  it("scopes decision create idempotency keys by space assignment and agent binding", async () => {
+    const ledger = await createLedger();
+    const firstSpace = await ledger.createSpace("ws", { name: "First", goal: "One" });
+    const secondSpace = await ledger.createSpace("ws", { name: "Second", goal: "Two" });
+    const makeTask = (spaceId: string, title: string) =>
+      ledger.createAssignment("ws", {
+        spaceId,
+        title,
+        brief: title,
+        role: "worker",
+        coordinatorAgentId: "chief",
+      });
+    const firstTask = await makeTask(firstSpace.id, "First task");
+    const secondTask = await makeTask(firstSpace.id, "Second task");
+    const base = {
+      kind: "confirmation" as const,
+      title: "Ask",
+      subject: "ask",
+      createdBy: "chief",
+      idempotencyKey: "same-key",
+    };
+    const first = await ledger.createDecision("ws", {
+      ...base,
+      spaceId: firstSpace.id,
+      assignmentId: firstTask.id,
+      agentId: "child-1",
+    });
+    const retry = await ledger.createDecision("ws", {
+      ...base,
+      spaceId: firstSpace.id,
+      assignmentId: firstTask.id,
+      agentId: "child-1",
+    });
+    expect(retry.id).toBe(first.id);
+    const otherSpace = await ledger.createDecision("ws", { ...base, spaceId: secondSpace.id });
+    expect(otherSpace.id).not.toBe(first.id);
+    expect(otherSpace).toMatchObject({ spaceId: secondSpace.id, assignmentId: null });
+    const otherAssignment = await ledger.createDecision("ws", {
+      ...base,
+      spaceId: firstSpace.id,
+      assignmentId: secondTask.id,
+      agentId: "child-1",
+    });
+    expect(otherAssignment.id).not.toBe(first.id);
+    expect(otherAssignment.assignmentId).toBe(secondTask.id);
+    const otherAgent = await ledger.createDecision("ws", {
+      ...base,
+      spaceId: firstSpace.id,
+      assignmentId: firstTask.id,
+      agentId: "child-2",
+    });
+    expect(otherAgent.id).not.toBe(first.id);
+    expect(otherAgent.agentId).toBe("child-2");
+    expect((await ledger.view("ws")).decisions).toHaveLength(4);
+  });
+
+  it("rejects batch on an unknown workspace without creating a bucket", async () => {
+    const { ledger, file } = await createLedgerWithFile();
+    await expect(
+      ledger.reviewBatch("missing", {
+        decisionIds: ["missing-decision"],
+        action: "approve",
+        decidedBy: "user",
+        source: "panel",
+      }),
+    ).rejects.toThrow("Unknown workspace.");
+    expect(await ledger.workspaceIds()).toEqual([]);
+    expect(await new Ledger(file).workspaceIds()).toEqual([]);
+  });
+
+  it("expires before batch option matching and supports expire idempotency keys", async () => {
+    const ledger = await createLedger();
+    const space = await ledger.createSpace("ws", { name: "Main", goal: "Decide" });
+    const expired = await ledger.createDecision("ws", {
+      spaceId: space.id,
+      kind: "confirmation",
+      title: "Expired no match",
+      subject: "expired",
+      expiresAt: new Date(Date.now() - 1000).toISOString(),
+      options: [{ id: "no", kind: "reject", label: "No", scopePreview: "" }],
+      createdBy: "chief",
+    });
+    const batch = await ledger.reviewBatch("ws", {
+      decisionIds: [expired.id],
+      action: "approve",
+      decidedBy: "user",
+      source: "panel",
+      idempotencyKey: "expired-batch",
+    });
+    expect(batch.batch.results[0]).toMatchObject({
+      decisionId: expired.id,
+      outcome: "not_pending",
+      applied: false,
+      decisionStatus: "expired",
+      optionId: null,
+    });
+    expect(batch.decisions[0]?.status).toBe("expired");
+    const view = await ledger.view("ws");
+    expect(
+      view.audit.filter((item) => item.decisionId === expired.id).map((item) => item.action),
+    ).toEqual(["decision.create", "decision.expire"]);
+
+    const pending = await ledger.createDecision("ws", {
+      spaceId: space.id,
+      kind: "confirmation",
+      title: "Expire key",
+      subject: "expire key",
+      createdBy: "chief",
+    });
+    expect(
+      await ledger.expireDecision("ws", pending.id, {
+        actor: "user",
+        source: "panel",
+        idempotencyKey: "expire-key",
+      }),
+    ).toMatchObject({
+      outcome: "closed",
+      applied: true,
+      decision: { status: "expired", closeIdempotencyKey: "expire-key" },
+    });
+    expect(
+      await ledger.expireDecision("ws", pending.id, {
+        actor: "user",
+        source: "panel",
+        idempotencyKey: "expire-key",
+      }),
+    ).toMatchObject({ outcome: "closed", applied: false, decision: { status: "expired" } });
+    expect(
+      await ledger.expireDecision("ws", pending.id, {
+        actor: "user",
+        source: "panel",
+        idempotencyKey: "expire-other",
+      }),
+    ).toMatchObject({ outcome: "already_closed", applied: false, decision: { status: "expired" } });
+  });
+
+  it("does not clone or emit when no decisions are due", async () => {
+    const ledger = await createLedger();
+    const space = await ledger.createSpace("ws", { name: "Main", goal: "Decide" });
+    const future = await ledger.createDecision("ws", {
+      spaceId: space.id,
+      kind: "confirmation",
+      title: "Future",
+      subject: "future",
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      createdBy: "chief",
+    });
+    await ledger.createDecision("ws", {
+      spaceId: space.id,
+      kind: "confirmation",
+      title: "No expiry",
+      subject: "no expiry",
+      createdBy: "chief",
+    });
+    let events = 0;
+    ledger.subscribeAll(() => events++);
+    expect(await ledger.expireDueDecisions("ws")).toEqual([]);
+    const view = await ledger.view("ws");
+    expect(events).toBe(0);
+    expect(view.decisions.find((item) => item.id === future.id)?.status).toBe("pending");
+    expect(view.decisions).toHaveLength(2);
   });
 });

@@ -24,9 +24,11 @@ import {
 import { workflowSource } from "../../../../plugins/agent-orchestration/shared/workflow-definition";
 import {
   createAssignment,
+  createDecision,
   createSpace,
   createWorkspace as createBunnyWorkspace,
   enableBunny,
+  listDecisions,
   newSegment,
   writeContext,
 } from "../../../../plugins/bunny/shared/contracts";
@@ -410,6 +412,10 @@ async function swipeFittedCanvas(page: Page) {
     await input.detach();
     await scroller.dispose();
   }
+}
+
+function decisionStatusOf(decisions: { id: string; status: string }[], id: string) {
+  return decisions.find((item) => item.id === id)?.status;
 }
 
 async function findBunnyWorkspace(client: SeededWorkspace["client"], title: string) {
@@ -1205,6 +1211,156 @@ test.describe("plugin workspace panels and Command Center", () => {
       await page.getByRole("button", { name: "任务", exact: true }).click();
       await expect(page.getByText(/探查 · 已取消/)).toBeVisible();
       await expect(page.getByText(/探查 · 待补总结/)).toBeVisible();
+    });
+  });
+
+  test("Bunny reviews decisions, batch results and attention in the panel", async ({
+    page,
+  }, testInfo) => {
+    test.setTimeout(60_000);
+    await withBunnyPanel(page, async ({ client, workspaceId, spaceId, agentId }) => {
+      const button = (name: string) => page.getByRole("button", { name, exact: true });
+      const field = (name: string) => page.getByRole("textbox", { name, exact: true });
+      const create = async (input: Record<string, unknown>) =>
+        createDecision.output.parse(
+          await client.invokePluginRpc("bunny", createDecision.name, input),
+        );
+      const deploy = await create({
+        workspaceId,
+        agentId,
+        spaceId,
+        kind: "permission",
+        title: "Deploy to prod",
+        summary: "Deploy the build",
+        subject: "shell",
+        args: { command: "deploy --prod", paths: ["dist"], network: ["registry.npmjs.org"] },
+        risk: { level: "high", reasons: ["production"], source: "rule" },
+        options: [
+          { id: "reject", kind: "reject", label: "Reject", scopePreview: "" },
+          { id: "approve", kind: "approve", label: "Approve", scopePreview: "deploy --prod" },
+        ],
+        idempotencyKey: "e2e-decision-1",
+      });
+      const rollout = await create({
+        workspaceId,
+        agentId,
+        spaceId,
+        kind: "elicitation",
+        title: "Choose rollout",
+        summary: "Pick a rollout mode",
+        subject: "rollout",
+        args: { scope: "canary" },
+        risk: { level: "medium", reasons: ["scope change"], source: "rule" },
+        parseStatus: "failed",
+        idempotencyKey: "e2e-decision-2",
+      });
+      const custom = await create({
+        workspaceId,
+        agentId,
+        spaceId,
+        kind: "question",
+        title: "Pick custom",
+        summary: "Choose a custom option",
+        subject: "custom",
+        args: { scope: "custom" },
+        options: [
+          { id: "choice-a", kind: "choice", label: "A", scopePreview: "A" },
+          { id: "edit", kind: "edit", label: "Edit", scopePreview: "edit" },
+          { id: "retry", kind: "retry", label: "Retry", scopePreview: "retry" },
+        ],
+        idempotencyKey: "e2e-decision-custom",
+      });
+      const reject = await create({
+        workspaceId,
+        agentId,
+        spaceId,
+        kind: "confirmation",
+        title: "Reject me",
+        subject: "reject",
+        idempotencyKey: "e2e-decision-reject",
+      });
+      const cancel = await create({
+        workspaceId,
+        agentId,
+        spaceId,
+        kind: "confirmation",
+        title: "Cancel me",
+        subject: "cancel",
+        idempotencyKey: "e2e-decision-cancel",
+      });
+      const batchCustom = await create({
+        workspaceId,
+        agentId,
+        spaceId,
+        kind: "question",
+        title: "Batch custom",
+        subject: "batch-custom",
+        options: [
+          { id: "choice-a", kind: "choice", label: "A", scopePreview: "A" },
+          { id: "edit", kind: "edit", label: "Edit", scopePreview: "edit" },
+        ],
+        idempotencyKey: "e2e-decision-batch-custom",
+      });
+      await button("决策").click();
+      await expect(page.getByText("决策队列", { exact: true })).toBeVisible();
+      await expect(page.getByText("Deploy to prod", { exact: true })).toBeVisible();
+      await expect(page.getByText("命令：deploy --prod", { exact: true })).toBeVisible();
+      await expect(page.getByText("路径：dist", { exact: true })).toBeVisible();
+      await expect(page.getByText("网络：registry.npmjs.org", { exact: true })).toBeVisible();
+      await expect(page.getByText(/风险原因：production/)).toBeVisible();
+      await expect(page.getByText("解析状态：failed", { exact: true })).toBeVisible();
+      await expect(
+        page.getByText(/选项 approve（approve）：Approve · 范围：deploy --prod/),
+      ).toBeVisible();
+      await expect(page.getByText(/批量仅匹配 approve\/reject 侧选项/)).toBeVisible();
+      await capture(page, testInfo, "bunny-decisions-queue");
+      await button("确认注意力 Deploy to prod").click();
+      await expect(page.getByText(/已确认 user/).first()).toBeVisible();
+      await field("备注 Deploy to prod").fill("ship it");
+      await capture(page, testInfo, "bunny-decisions-note");
+      await button("批准 Deploy to prod").click();
+      await expect(page.getByText(/decided · approved/)).toBeVisible();
+      await expect(page.getByText(/已批准/).first()).toBeVisible();
+      await button("选项 Edit Pick custom").click();
+      await expect(button("选项 Edit Pick custom")).toHaveCount(0);
+      await button("拒绝 Reject me").click();
+      await expect(button("拒绝 Reject me")).toHaveCount(0);
+      await button("取消决策 Cancel me").click();
+      await expect(button("取消决策 Cancel me")).toHaveCount(0);
+      await button("选择决策 Choose rollout").click();
+      await field("批量备注").fill("batch ok");
+      await button("批量批准 1 项").click();
+      await expect(page.getByText(/Choose rollout：decided · 已批准/)).toBeVisible();
+      await button("选择决策 Batch custom").click();
+      await field("批量备注").fill("custom batch");
+      await button("批量批准 1 项").click();
+      await expect(page.getByText(/Batch custom：invalid_option · 待决策/)).toBeVisible();
+      const listed = listDecisions.output.parse(
+        await client.invokePluginRpc("bunny", listDecisions.name, { workspaceId }),
+      );
+      expect(decisionStatusOf(listed.decisions, deploy.id)).toBe("approved");
+      expect(decisionStatusOf(listed.decisions, rollout.id)).toBe("approved");
+      expect(decisionStatusOf(listed.decisions, custom.id)).toBe("resolved");
+      await expect(page.getByText(/已回应/).first()).toBeVisible();
+      expect(decisionStatusOf(listed.decisions, reject.id)).toBe("rejected");
+      expect(decisionStatusOf(listed.decisions, cancel.id)).toBe("cancelled");
+      expect(decisionStatusOf(listed.decisions, batchCustom.id)).toBe("pending");
+      await capture(page, testInfo, "bunny-decisions-resolved");
+      await create({
+        workspaceId,
+        agentId,
+        spaceId,
+        kind: "confirmation",
+        title: "Short lived",
+        subject: "short-lived",
+        expiresAt: new Date(Date.now() + 2500).toISOString(),
+        idempotencyKey: "e2e-decision-short",
+      });
+      await expect(page.getByText("Short lived", { exact: true })).toBeVisible();
+      await expect(page.getByText(/已过期/).first()).toBeVisible({ timeout: 10_000 });
+      await page.setViewportSize(COMPACT_VIEWPORT);
+      await page.emulateMedia({ colorScheme: "dark" });
+      await capture(page, testInfo, "bunny-decisions-compact-dark");
     });
   });
 

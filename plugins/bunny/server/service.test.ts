@@ -472,7 +472,12 @@ it("lets the chief create a workspace and use its returned ID in the space tools
     };
     const chief = await toolsFor({});
     const child = await toolsFor({ "bunny/role": "worker" });
-    expect(child.map((tool) => tool.name)).toEqual(["bunny_assignment_summary"]);
+    expect(child.map((tool) => tool.name)).toEqual([
+      "bunny_assignment_summary",
+      "bunny_decision_create",
+      "bunny_decision_list",
+      "bunny_decision_from_provider",
+    ]);
     const agent = { id: "chief", workspaceId: "a" };
     refresh.mockResolvedValue({ agent });
     const invoke = async (name: string, input: unknown, signal?: AbortSignal) => {
@@ -1227,4 +1232,1848 @@ it("ignores stale child events after retry and tolerates hooks for cleaned tasks
       attempt: 0,
     }),
   ).resolves.toBeUndefined();
+});
+
+it("creates, lists and notifies decisions with workspace binding and idempotency", async () => {
+  const { root, service, paseo, space, dispatch, refresh, append } = await setup();
+  const chief = {
+    id: "chief",
+    workspaceId: "a",
+    provider: "codex",
+    model: "m",
+    cwd: "/a",
+    labels: {},
+    metadata: {},
+  };
+  refresh.mockResolvedValue({ agent: chief });
+  const task = await dispatch();
+  const input = {
+    spaceId: space.id,
+    assignmentId: task.id,
+    kind: "permission" as const,
+    title: "Run deploy",
+    summary: "Deploy to production",
+    subject: "shell",
+    args: { command: "deploy" },
+    risk: { level: "high" as const, reasons: ["production"], source: "rule" },
+    options: [
+      { id: "approve", kind: "approve", label: "Approve", scopePreview: "deploy" },
+      { id: "reject", kind: "reject", label: "Reject", scopePreview: "" },
+    ],
+    idempotencyKey: "dec-1",
+  };
+  const created = await service.createDecision(paseo, "chief", input);
+  expect(created).toMatchObject({
+    workspaceId: "a",
+    spaceId: space.id,
+    assignmentId: task.id,
+    agentId: "child",
+    provider: "codex",
+    status: "pending",
+    risk: { level: "high" },
+  });
+  expect(append).toHaveBeenCalledWith(
+    expect.objectContaining({
+      type: "plugin",
+      id: created.id,
+      kind: "bunny-decision",
+      data: expect.objectContaining({
+        title: "Run deploy",
+        risk: expect.objectContaining({ level: "high" }),
+      }),
+    }),
+  );
+  const notified = await service.view("a");
+  expect(
+    notified.attention
+      .filter((item) => item.decisionId === created.id)
+      .every((item) => item.lastNotifiedAt),
+  ).toBe(true);
+  const retry = await service.createDecision(paseo, "chief", input);
+  expect(retry.id).toBe(created.id);
+  expect(append).toHaveBeenCalledTimes(2);
+  await expect(
+    service.createDecision(paseo, "chief", {
+      ...input,
+      workspaceId: "b",
+      idempotencyKey: "dec-2",
+    }),
+  ).rejects.toThrow(/工作区不一致/);
+  expect(
+    (await service.listDecisions(paseo, { workspaceId: "a", assignmentId: task.id })).map(
+      (item) => item.id,
+    ),
+  ).toEqual([created.id]);
+  expect(
+    (await service.listAttention(paseo, { workspaceId: "a", decisionId: created.id }))
+      .map((item) => item.state)
+      .sort(),
+  ).toEqual(["needs-you", "waiting"]);
+  const reloaded = await new Ledger(path.join(root, "ledger.json")).view("a");
+  expect(reloaded.decisions.map((item) => item.id)).toEqual([created.id]);
+});
+
+it("lets a child request confirmation only under its bound assignment", async () => {
+  const { service, paseo, space, dispatch, refresh } = await setup();
+  const first = await dispatch();
+  const second = await dispatch();
+  const child = {
+    id: "child",
+    workspaceId: "a",
+    provider: "codex",
+    model: "example",
+    cwd: "/a",
+    labels: { "bunny/role": "worker" },
+    metadata: { "bunny.assignment": first.id },
+  };
+  refresh.mockResolvedValue({ agent: child });
+  const created = await service.createDecision(paseo, "child", {
+    kind: "permission",
+    title: "Ask the user",
+    subject: "shell",
+    args: { command: "ls" },
+  });
+  expect(created).toMatchObject({
+    workspaceId: "a",
+    spaceId: space.id,
+    assignmentId: first.id,
+    agentId: "child",
+    provider: "codex",
+  });
+  await expect(
+    service.createDecision(paseo, "child", {
+      assignmentId: second.id,
+      kind: "permission",
+      title: "Wrong task",
+      subject: "shell",
+    }),
+  ).rejects.toThrow(/绑定/);
+  await expect(
+    service.createDecision(paseo, "child", {
+      workspaceId: "b",
+      kind: "permission",
+      title: "Wrong workspace",
+      subject: "shell",
+    }),
+  ).rejects.toThrow(/工作区不一致/);
+});
+
+it("responds, cancels and batches decisions without changing the task state", async () => {
+  const { service, paseo, space, dispatch, refresh } = await setup();
+  const chief = {
+    id: "chief",
+    workspaceId: "a",
+    provider: "codex",
+    model: "m",
+    labels: {},
+    metadata: {},
+  };
+  refresh.mockResolvedValue({ agent: chief });
+  const task = await dispatch();
+  const base = {
+    spaceId: space.id,
+    assignmentId: task.id,
+    kind: "confirmation" as const,
+    subject: "task",
+  };
+  const first = await service.createDecision(paseo, "chief", { ...base, title: "One" });
+  const second = await service.createDecision(paseo, "chief", { ...base, title: "Two" });
+  const third = await service.createDecision(paseo, "chief", { ...base, title: "Three" });
+  const response = await service.respondDecision(paseo, {
+    workspaceId: "a",
+    decisionId: first.id,
+    optionId: "approve",
+    note: "ok",
+    decidedBy: "user",
+    source: "panel",
+    idempotencyKey: "resp-1",
+  });
+  expect(response).toMatchObject({
+    outcome: "decided",
+    applied: true,
+    decision: { status: "approved" },
+  });
+  expect(
+    (
+      await service.respondDecision(paseo, {
+        workspaceId: "a",
+        decisionId: first.id,
+        optionId: "approve",
+        note: "ok",
+        decidedBy: "user",
+        source: "panel",
+        idempotencyKey: "resp-1",
+      })
+    ).outcome,
+  ).toBe("replayed");
+  expect(
+    await service.respondDecision(paseo, {
+      workspaceId: "a",
+      decisionId: first.id,
+      optionId: "reject",
+      decidedBy: "other",
+      source: "panel",
+      idempotencyKey: "resp-2",
+    }),
+  ).toMatchObject({ outcome: "already_decided", applied: false });
+  const batch = await service.reviewBatch(paseo, {
+    workspaceId: "a",
+    decisionIds: [second.id, third.id, first.id],
+    action: "approve",
+    note: "batch",
+    decidedBy: "user",
+    source: "panel",
+    idempotencyKey: "batch-1",
+  });
+  expect(batch.batch).toMatchObject({ status: "partial", summary: "2 of 3 approved" });
+  expect(batch.decisions.find((item) => item.id === second.id)?.status).toBe("approved");
+  const attention = await service.listAttention(paseo, {
+    workspaceId: "a",
+    decisionId: second.id,
+  });
+  expect(attention.every((item) => item.state === "done")).toBe(true);
+  expect(
+    (
+      await service.ackAttention(paseo, {
+        workspaceId: "a",
+        attentionId: attention[0]!.id,
+        ackedBy: "user",
+      })
+    ).applied,
+  ).toBe(true);
+  expect(
+    await service.cancelDecision(paseo, {
+      workspaceId: "a",
+      decisionId: third.id,
+      actor: "user",
+      source: "panel",
+    }),
+  ).toMatchObject({ outcome: "already_decided", applied: false, decision: { status: "approved" } });
+  const view = await service.view("a");
+  expect(view.assignments.find((item) => item.id === task.id)).toMatchObject({
+    status: "running",
+    agentId: "child",
+  });
+  expect(view.assignments.find((item) => item.id === task.id)?.summary).toContain("One");
+  expect(view.deliverables).toEqual([]);
+});
+
+it("registers decision RPCs and exposes chief and child decision tools", async () => {
+  const { root, paseo, refresh, space } = await setup();
+  const addHook = vi.fn();
+  const handle = vi.fn();
+  const dispose = contribute({
+    dataDirectory: root,
+    addHook,
+    handle,
+  } as unknown as PluginServerContext);
+  try {
+    const names = handle.mock.calls.map(([contract]) => contract.name);
+    expect(names).toEqual(
+      expect.arrayContaining([
+        "bunny.decision.create",
+        "bunny.decision.list",
+        "bunny.decision.respond",
+        "bunny.decision.cancel",
+        "bunny.attention.list",
+        "bunny.attention.ack",
+        "bunny.review.batch",
+      ]),
+    );
+    const open = addHook.mock.calls.find(([name]) => name === "agent.open.before")![1];
+    const toolsFor = async (labels: Record<string, string>): Promise<AgentToolDefinition[]> => {
+      const result = await open({
+        request: {
+          agentId: "chief",
+          labels,
+          metadata: { "bunny.enabled": true },
+          tools: [],
+          capabilities: { tools: true, appendSystemPrompt: true },
+        },
+      });
+      return result.tools;
+    };
+    const chief = await toolsFor({});
+    const child = await toolsFor({ "bunny/role": "worker" });
+    expect(chief.map((tool) => tool.name)).toEqual(
+      expect.arrayContaining([
+        "bunny_decision_create",
+        "bunny_decision_list",
+        "bunny_decision_from_provider",
+        "bunny_decision_respond",
+        "bunny_decision_cancel",
+      ]),
+    );
+    expect(child.map((tool) => tool.name)).toEqual([
+      "bunny_assignment_summary",
+      "bunny_decision_create",
+      "bunny_decision_list",
+      "bunny_decision_from_provider",
+    ]);
+    const chiefAgent = {
+      id: "chief",
+      workspaceId: "a",
+      provider: "codex",
+      model: "m",
+      labels: {},
+      metadata: {},
+    };
+    refresh.mockResolvedValue({ agent: chiefAgent });
+    const createCall = handle.mock.calls.find(
+      ([contract]) => contract.name === "bunny.decision.create",
+    )!;
+    const created = await createCall[1](
+      createCall[0].input.parse({
+        agentId: "chief",
+        workspaceId: "a",
+        spaceId: space.id,
+        kind: "confirmation",
+        title: "RPC decision",
+        subject: "rpc",
+      }),
+      { paseo },
+    );
+    expect(created).toMatchObject({ workspaceId: "a", spaceId: space.id, status: "pending" });
+    const listCall = handle.mock.calls.find(
+      ([contract]) => contract.name === "bunny.decision.list",
+    )!;
+    const listed = await listCall[1](listCall[0].input.parse({ workspaceId: "a" }), { paseo });
+    expect(listed.decisions.map((item: { id: string }) => item.id)).toContain(created.id);
+    const respondCall = handle.mock.calls.find(
+      ([contract]) => contract.name === "bunny.decision.respond",
+    )!;
+    const responded = await respondCall[1](
+      respondCall[0].input.parse({
+        workspaceId: "a",
+        decisionId: created.id,
+        optionId: "approve",
+        decidedBy: "user",
+        idempotencyKey: "rpc-1",
+      }),
+      { paseo },
+    );
+    expect(responded).toMatchObject({
+      outcome: "decided",
+      applied: true,
+      decision: { status: "approved" },
+    });
+  } finally {
+    dispose();
+  }
+});
+
+it("deduplicates concurrent decision notifications and retries failed timeline appends", async () => {
+  const { service, paseo, space, dispatch, refresh, append } = await setup();
+  const chief = {
+    id: "chief",
+    workspaceId: "a",
+    provider: "codex",
+    model: "m",
+    labels: {},
+    metadata: {},
+  };
+  refresh.mockResolvedValue({ agent: chief });
+  const task = await dispatch();
+  const input = {
+    spaceId: space.id,
+    assignmentId: task.id,
+    kind: "permission" as const,
+    title: "Deploy",
+    subject: "shell",
+    args: { command: "deploy" },
+    idempotencyKey: "concurrent-1",
+  };
+  const [first, second] = await Promise.all([
+    service.createDecision(paseo, "chief", input),
+    service.createDecision(paseo, "chief", input),
+  ]);
+  expect(first.id).toBe(second.id);
+  expect(append).toHaveBeenCalledTimes(2);
+  append.mockRejectedValueOnce(new Error("timeline offline"));
+  const failed = await service.createDecision(paseo, "chief", {
+    ...input,
+    title: "Retry notify",
+    idempotencyKey: "concurrent-2",
+  });
+  expect(append).toHaveBeenCalledTimes(4);
+  const retried = await service.createDecision(paseo, "chief", {
+    ...input,
+    title: "Retry notify",
+    idempotencyKey: "concurrent-2",
+  });
+  expect(retried.id).toBe(failed.id);
+  expect(append).toHaveBeenCalledTimes(6);
+  const notified = await service.view("a");
+  expect(
+    notified.attention
+      .filter((item) => item.decisionId === failed.id)
+      .every((item) => item.lastNotifiedAt),
+  ).toBe(true);
+  await service.respondDecision(paseo, {
+    workspaceId: "a",
+    decisionId: first.id,
+    optionId: "approve",
+    decidedBy: "user",
+    source: "panel",
+    idempotencyKey: "respond-1",
+  });
+  expect(append).toHaveBeenCalledWith(
+    expect.objectContaining({
+      id: first.id,
+      kind: "bunny-decision",
+      data: expect.objectContaining({ status: "approved" }),
+    }),
+  );
+});
+
+it("lets a child list only its bound assignment decisions", async () => {
+  const { root, service, paseo, space, dispatch, refresh } = await setup();
+  const chief = {
+    id: "chief",
+    workspaceId: "a",
+    provider: "codex",
+    model: "m",
+    labels: {},
+    metadata: {},
+  };
+  refresh.mockResolvedValue({ agent: chief });
+  const first = await dispatch();
+  const second = await dispatch();
+  const firstDecision = await service.createDecision(paseo, "chief", {
+    spaceId: space.id,
+    assignmentId: first.id,
+    kind: "confirmation",
+    title: "First decision",
+    subject: "first",
+  });
+  await service.createDecision(paseo, "chief", {
+    spaceId: space.id,
+    assignmentId: second.id,
+    kind: "confirmation",
+    title: "Second decision",
+    subject: "second",
+  });
+  const addHook = vi.fn();
+  const handle = vi.fn();
+  const dispose = contribute({
+    dataDirectory: root,
+    addHook,
+    handle,
+  } as unknown as PluginServerContext);
+  try {
+    const open = addHook.mock.calls.find(([name]) => name === "agent.open.before")![1];
+    const opened = await open({
+      request: {
+        agentId: "child",
+        labels: { "bunny/role": "worker" },
+        metadata: {},
+        tools: [],
+        capabilities: { tools: true, appendSystemPrompt: true },
+      },
+    });
+    const tool = opened.tools.find(
+      (item: AgentToolDefinition) => item.name === "bunny_decision_list",
+    )!;
+    const child = {
+      id: "child",
+      workspaceId: "a",
+      labels: { "bunny/role": "worker" },
+      metadata: { "bunny.assignment": first.id },
+    };
+    const context = {
+      agent: child,
+      paseo,
+      signal: new AbortController().signal,
+    } as AgentToolContext;
+    const result = await tool.execute(tool.input.parse({}), context);
+    const listed = JSON.parse(result.text!) as { id: string }[];
+    expect(listed.map((item) => item.id)).toEqual([firstDecision.id]);
+    await expect(
+      tool.execute(tool.input.parse({ assignmentId: second.id }), context),
+    ).rejects.toThrow(/assignment/);
+    const providerTool = opened.tools.find(
+      (item: AgentToolDefinition) => item.name === "bunny_decision_from_provider",
+    )!;
+    refresh.mockResolvedValue({ agent: child });
+    const event = {
+      providerRequestId: "child-provider-1",
+      kind: "command",
+      command: "echo hi",
+    };
+    const fromProvider = JSON.parse(
+      (await providerTool.execute(providerTool.input.parse(event), context)).text!,
+    ) as { id: string; assignmentId: string; agentId: string; provider: string };
+    expect(fromProvider).toMatchObject({
+      assignmentId: first.id,
+      agentId: "child",
+      provider: "codex",
+    });
+    const providerRetry = JSON.parse(
+      (await providerTool.execute(providerTool.input.parse(event), context)).text!,
+    ) as { id: string };
+    expect(providerRetry.id).toBe(fromProvider.id);
+  } finally {
+    dispose();
+  }
+});
+
+it("updates linked task summaries and timeline status after decisions resolve", async () => {
+  const { service, paseo, space, dispatch, refresh, append } = await setup();
+  const chief = {
+    id: "chief",
+    workspaceId: "a",
+    provider: "codex",
+    model: "m",
+    labels: {},
+    metadata: {},
+  };
+  refresh.mockResolvedValue({ agent: chief });
+  const task = await dispatch();
+  const base = {
+    spaceId: space.id,
+    assignmentId: task.id,
+    kind: "confirmation" as const,
+    subject: "task",
+  };
+  const approved = await service.createDecision(paseo, "chief", { ...base, title: "Approve me" });
+  await service.respondDecision(paseo, {
+    workspaceId: "a",
+    decisionId: approved.id,
+    optionId: "approve",
+    note: "ship",
+    decidedBy: "user",
+    source: "panel",
+    idempotencyKey: "approve-1",
+  });
+  let view = await service.view("a");
+  expect(view.assignments.find((item) => item.id === task.id)).toMatchObject({
+    status: "running",
+    agentId: "child",
+  });
+  expect(view.assignments.find((item) => item.id === task.id)?.summary).toContain("approved");
+  expect(append).toHaveBeenCalledWith(
+    expect.objectContaining({
+      id: approved.id,
+      data: expect.objectContaining({ status: "approved" }),
+    }),
+  );
+  const cancelled = await service.createDecision(paseo, "chief", { ...base, title: "Cancel me" });
+  await service.cancelDecision(paseo, {
+    workspaceId: "a",
+    decisionId: cancelled.id,
+    actor: "user",
+    source: "panel",
+    reason: "stop",
+  });
+  view = await service.view("a");
+  expect(view.assignments.find((item) => item.id === task.id)?.summary).toContain("cancelled");
+  expect(append).toHaveBeenCalledWith(
+    expect.objectContaining({
+      id: cancelled.id,
+      data: expect.objectContaining({ status: "cancelled" }),
+    }),
+  );
+  vi.useFakeTimers();
+  try {
+    vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+    const expiring = await service.createDecision(paseo, "chief", {
+      ...base,
+      title: "Expire me",
+      expiresAt: "2026-01-01T00:01:00Z",
+    });
+    vi.setSystemTime(new Date("2026-01-01T00:02:00Z"));
+    const listed = await service.listDecisions(paseo, { workspaceId: "a" });
+    expect(listed.find((item) => item.id === expiring.id)?.status).toBe("expired");
+    view = await service.view("a");
+    expect(view.assignments.find((item) => item.id === task.id)?.summary).toContain("expired");
+    expect(append).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: expiring.id,
+        data: expect.objectContaining({ status: "expired" }),
+      }),
+    );
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("keeps archived workspace decisions closable and resolves pending attention", async () => {
+  const { service, paseo, space, refresh, workspaceRef } = await setup();
+  const chief = {
+    id: "chief",
+    workspaceId: "a",
+    provider: "codex",
+    model: "m",
+    labels: {},
+    metadata: {},
+  };
+  refresh.mockResolvedValue({ agent: chief });
+  const base = { spaceId: space.id, kind: "confirmation" as const, subject: "archive" };
+  const respond = await service.createDecision(paseo, "chief", { ...base, title: "Respond" });
+  const cancel = await service.createDecision(paseo, "chief", { ...base, title: "Cancel" });
+  const expire = await service.createDecision(paseo, "chief", { ...base, title: "Expire" });
+  const batch = await service.createDecision(paseo, "chief", { ...base, title: "Batch" });
+  workspaceRef.mockImplementation((id: string) => ({
+    refresh: async () => ({ id, name: "Archived", workspaceDirectory: "/a", archivingAt: "now" }),
+    agents: { create: vi.fn() },
+  }));
+  expect(
+    await service.respondDecision(paseo, {
+      workspaceId: "a",
+      decisionId: respond.id,
+      optionId: "approve",
+      decidedBy: "user",
+      source: "panel",
+      idempotencyKey: "archived-respond",
+    }),
+  ).toMatchObject({ outcome: "decided", applied: true, decision: { status: "approved" } });
+  expect(
+    await service.cancelDecision(paseo, {
+      workspaceId: "a",
+      decisionId: cancel.id,
+      actor: "user",
+      source: "panel",
+    }),
+  ).toMatchObject({ outcome: "closed", applied: true, decision: { status: "cancelled" } });
+  expect(
+    await service.expireDecision(paseo, {
+      workspaceId: "a",
+      decisionId: expire.id,
+      actor: "system",
+      source: "expiry",
+    }),
+  ).toMatchObject({ outcome: "closed", applied: true, decision: { status: "expired" } });
+  const reviewed = await service.reviewBatch(paseo, {
+    workspaceId: "a",
+    decisionIds: [batch.id],
+    action: "approve",
+    decidedBy: "user",
+    source: "panel",
+    idempotencyKey: "archived-batch",
+  });
+  expect(reviewed.batch.status).toBe("completed");
+  const view = await service.view("a");
+  for (const id of [respond.id, cancel.id, expire.id, batch.id]) {
+    expect(
+      view.attention
+        .filter((item) => item.decisionId === id)
+        .every((item) => !["needs-you", "waiting"].includes(item.state)),
+    ).toBe(true);
+  }
+});
+
+it("records agent self-approval with agent source instead of human confirmation", async () => {
+  const { service, paseo, space, refresh } = await setup();
+  const chief = {
+    id: "chief",
+    workspaceId: "a",
+    provider: "codex",
+    model: "m",
+    labels: {},
+    metadata: {},
+  };
+  refresh.mockResolvedValue({ agent: chief });
+  const decision = await service.createDecision(paseo, "chief", {
+    spaceId: space.id,
+    kind: "confirmation",
+    title: "Self approval",
+    subject: "self",
+  });
+  const response = await service.respondDecision(paseo, {
+    workspaceId: "a",
+    decisionId: decision.id,
+    optionId: "approve",
+    note: "agent decided",
+    decidedBy: "chief",
+    source: "agent",
+    idempotencyKey: "self-1",
+  });
+  expect(response.decision).toMatchObject({
+    status: "approved",
+    decision: {
+      decidedBy: "chief",
+      source: "agent",
+      note: "agent decided",
+    },
+  });
+  const view = await service.view("a");
+  expect(view.audit.find((item) => item.action === "decision.respond")).toMatchObject({
+    actor: "chief",
+    source: "agent",
+    result: "approved",
+  });
+});
+
+it("creates provider decisions through the reachable adapter path with binding and idempotency", async () => {
+  const { service, paseo, space, dispatch, refresh, append } = await setup();
+  const chief = {
+    id: "chief",
+    workspaceId: "a",
+    provider: "codex",
+    model: "m",
+    labels: {},
+    metadata: {},
+  };
+  refresh.mockResolvedValue({ agent: chief });
+  const event = {
+    workspaceId: "a",
+    spaceId: space.id,
+    providerRequestId: "codex-req-1",
+    kind: "command" as const,
+    command: "npm test && npm run build",
+    risk: { level: "medium" as const },
+  };
+  const created = await service.createDecisionFromProvider(paseo, "chief", event);
+  expect(created).toMatchObject({
+    workspaceId: "a",
+    spaceId: space.id,
+    provider: "codex",
+    providerRequestId: "codex-req-1",
+    subject: "shell",
+    risk: { level: "medium" },
+    parseStatus: "ok",
+  });
+  expect(created.actionHash).toMatch(/^[0-9a-f]{64}$/);
+  expect(append).toHaveBeenCalledWith(
+    expect.objectContaining({
+      id: created.id,
+      kind: "bunny-decision",
+      data: expect.objectContaining({ status: "pending" }),
+    }),
+  );
+  const retry = await service.createDecisionFromProvider(paseo, "chief", event);
+  expect(retry.id).toBe(created.id);
+  expect(append).toHaveBeenCalledTimes(1);
+
+  const task = await dispatch();
+  const child = {
+    id: "child",
+    workspaceId: "a",
+    provider: "codex",
+    model: "example",
+    cwd: "/a",
+    labels: { "bunny/role": "worker" },
+    metadata: { "bunny.assignment": task.id },
+  };
+  refresh.mockResolvedValue({ agent: child });
+  const childEvent = {
+    providerRequestId: "codex-req-child",
+    kind: "mcp-tool" as const,
+    mcpServer: "github",
+    toolName: "create_issue",
+    args: { title: "bug" },
+  };
+  const childDecision = await service.createDecisionFromProvider(paseo, "child", childEvent);
+  expect(childDecision).toMatchObject({
+    workspaceId: "a",
+    spaceId: space.id,
+    assignmentId: task.id,
+    agentId: "child",
+    provider: "codex",
+    providerRequestId: "codex-req-child",
+  });
+  expect((await service.createDecisionFromProvider(paseo, "child", childEvent)).id).toBe(
+    childDecision.id,
+  );
+  const attention = await service.listAttention(paseo, {
+    workspaceId: "a",
+    decisionId: childDecision.id,
+  });
+  expect(attention.length).toBeGreaterThan(0);
+  expect(attention.every((item) => item.lastNotifiedAt)).toBe(true);
+});
+
+it("retries a missing decision timeline after notification and status publish failures", async () => {
+  const { service, paseo, space, refresh, append } = await setup();
+  const chief = {
+    id: "chief",
+    workspaceId: "a",
+    provider: "codex",
+    model: "m",
+    labels: {},
+    metadata: {},
+  };
+  refresh.mockResolvedValue({ agent: chief });
+  vi.useFakeTimers();
+  try {
+    vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+    const input = {
+      spaceId: space.id,
+      kind: "confirmation" as const,
+      title: "Retry timeline",
+      subject: "retry timeline",
+      expiresAt: "2026-01-01T00:01:00Z",
+      idempotencyKey: "timeline-retry",
+    };
+    append.mockRejectedValueOnce(new Error("timeline offline"));
+    const decision = await service.createDecision(paseo, "chief", input);
+    expect(decision.status).toBe("pending");
+    expect(append).toHaveBeenCalledTimes(1);
+    let view = await service.view("a");
+    expect(
+      view.attention
+        .filter((item) => item.decisionId === decision.id)
+        .every((item) => !item.lastNotifiedAt),
+    ).toBe(true);
+
+    vi.setSystemTime(new Date("2026-01-01T00:02:00Z"));
+    append.mockRejectedValueOnce(new Error("timeline still offline"));
+    view = await service.view("a");
+    expect(view.decisions.find((item) => item.id === decision.id)?.status).toBe("expired");
+    expect(append).toHaveBeenCalledTimes(2);
+    expect(
+      view.attention
+        .filter((item) => item.decisionId === decision.id)
+        .every((item) => !item.lastNotifiedAt),
+    ).toBe(true);
+
+    append.mockResolvedValue(undefined);
+    const retried = await service.createDecision(paseo, "chief", input);
+    expect(retried.id).toBe(decision.id);
+    expect(retried.status).toBe("expired");
+    const calls = append.mock.calls.filter(([arg]) => arg.id === decision.id);
+    expect(calls.at(-1)?.[0]).toMatchObject({
+      id: decision.id,
+      kind: "bunny-decision",
+      data: { status: "expired" },
+    });
+    view = await service.view("a");
+    expect(
+      view.attention
+        .filter((item) => item.decisionId === decision.id)
+        .every((item) => item.lastNotifiedAt),
+    ).toBe(true);
+    expect(
+      view.audit
+        .filter((item) => item.decisionId === decision.id)
+        .map((item) => item.action)
+        .filter((action) => action.startsWith("decision.")),
+    ).toEqual(["decision.create", "decision.expire"]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("publishes expiry when time crosses between the expiry check and the view read", async () => {
+  const { service, paseo, space, refresh, append, ledger } = await setup();
+  const chief = {
+    id: "chief",
+    workspaceId: "a",
+    provider: "codex",
+    model: "m",
+    labels: {},
+    metadata: {},
+  };
+  refresh.mockResolvedValue({ agent: chief });
+  vi.useFakeTimers();
+  const realView = ledger.view.bind(ledger);
+  const viewSpy = vi.spyOn(ledger, "view");
+  try {
+    vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+    const decision = await service.createDecision(paseo, "chief", {
+      spaceId: space.id,
+      kind: "confirmation",
+      title: "Race expiry",
+      subject: "race expiry",
+      expiresAt: "2026-01-01T00:01:00Z",
+    });
+    expect(append.mock.calls.filter(([arg]) => arg.id === decision.id)).toHaveLength(1);
+    viewSpy.mockImplementation(async (workspaceId, onExpired) => {
+      vi.setSystemTime(new Date("2026-01-01T00:02:00Z"));
+      return realView(workspaceId, onExpired);
+    });
+    const view = await service.view("a");
+    expect(view.decisions.find((item) => item.id === decision.id)?.status).toBe("expired");
+    const calls = append.mock.calls.filter(([arg]) => arg.id === decision.id);
+    expect(calls.at(-1)?.[0]).toMatchObject({
+      id: decision.id,
+      kind: "bunny-decision",
+      data: { status: "expired" },
+    });
+    const stored = await ledger.readView("a");
+    expect(
+      stored.attention
+        .filter((item) => item.decisionId === decision.id)
+        .every((item) => item.state === "expired"),
+    ).toBe(true);
+    expect(
+      stored.audit
+        .filter((item) => item.decisionId === decision.id)
+        .map((item) => item.action)
+        .filter((action) => action.startsWith("decision.")),
+    ).toEqual(["decision.create", "decision.expire"]);
+  } finally {
+    viewSpy.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
+it("republishes a failed status update after the initial notification succeeded", async () => {
+  const { service, paseo, space, refresh, append, ledger } = await setup();
+  const chief = {
+    id: "chief",
+    workspaceId: "a",
+    provider: "codex",
+    model: "m",
+    labels: {},
+    metadata: {},
+  };
+  refresh.mockResolvedValue({ agent: chief });
+  const decision = await service.createDecision(paseo, "chief", {
+    spaceId: space.id,
+    kind: "confirmation",
+    title: "Republish status",
+    subject: "republish status",
+  });
+  expect(append.mock.calls.filter(([arg]) => arg.id === decision.id)).toHaveLength(1);
+  let view = await service.view("a");
+  expect(view.decisions.find((item) => item.id === decision.id)?.lastPublishedStatus).toBe(
+    "pending",
+  );
+  expect(
+    view.attention
+      .filter((item) => item.decisionId === decision.id)
+      .every((item) => item.lastNotifiedAt),
+  ).toBe(true);
+
+  append.mockRejectedValueOnce(new Error("timeline offline"));
+  const responded = await service.respondDecision(paseo, {
+    workspaceId: "a",
+    decisionId: decision.id,
+    optionId: "approve",
+    decidedBy: "user",
+    source: "panel",
+    idempotencyKey: "e1-approved",
+  });
+  expect(responded.decision.status).toBe("approved");
+  expect(append.mock.calls.filter(([arg]) => arg.id === decision.id)).toHaveLength(2);
+  expect((await ledger.readView("a")).decisions[0]?.lastPublishedStatus).toBe("pending");
+
+  view = await service.view("a");
+  expect(view.decisions.find((item) => item.id === decision.id)?.lastPublishedStatus).toBe(
+    "approved",
+  );
+  const calls = append.mock.calls.filter(([arg]) => arg.id === decision.id);
+  expect(calls).toHaveLength(3);
+  expect(calls.at(-1)?.[0]).toMatchObject({
+    id: decision.id,
+    kind: "bunny-decision",
+    data: { status: "approved" },
+  });
+  await service.view("a");
+  expect(append.mock.calls.filter(([arg]) => arg.id === decision.id)).toHaveLength(3);
+});
+
+it("retries a failed automatic expiry publish on the publication timer", async () => {
+  const { service, paseo, space, refresh, append, ledger } = await setup();
+  const chief = {
+    id: "chief",
+    workspaceId: "a",
+    provider: "codex",
+    model: "m",
+    labels: {},
+    metadata: {},
+  };
+  refresh.mockResolvedValue({ agent: chief });
+  vi.useFakeTimers();
+  try {
+    vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+    const decision = await service.createDecision(paseo, "chief", {
+      spaceId: space.id,
+      kind: "confirmation",
+      title: "Auto retry",
+      subject: "auto retry",
+      expiresAt: "2026-01-01T00:01:00Z",
+    });
+    expect(append.mock.calls.filter(([arg]) => arg.id === decision.id)).toHaveLength(1);
+    append.mockRejectedValueOnce(new Error("timeline offline"));
+    await vi.advanceTimersByTimeAsync(60_000);
+    await vi.waitFor(async () => {
+      const stored = await ledger.readView("a");
+      expect(stored.decisions.find((item) => item.id === decision.id)).toMatchObject({
+        status: "expired",
+        lastPublishedStatus: "pending",
+      });
+    });
+    expect(append.mock.calls.filter(([arg]) => arg.id === decision.id)).toHaveLength(2);
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    await vi.waitFor(async () => {
+      const stored = await ledger.readView("a");
+      expect(stored.decisions.find((item) => item.id === decision.id)?.lastPublishedStatus).toBe(
+        "expired",
+      );
+    });
+    const calls = append.mock.calls.filter(([arg]) => arg.id === decision.id);
+    expect(calls).toHaveLength(3);
+    expect(calls.at(-1)?.[0]).toMatchObject({
+      id: decision.id,
+      kind: "bunny-decision",
+      data: { status: "expired" },
+    });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(append.mock.calls.filter(([arg]) => arg.id === decision.id)).toHaveLength(3);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("automatically retries the initial pending notification on the publish timer", async () => {
+  const { service, paseo, space, refresh, append, ledger } = await setup();
+  const chief = {
+    id: "chief",
+    workspaceId: "a",
+    provider: "codex",
+    model: "m",
+    labels: {},
+    metadata: {},
+  };
+  refresh.mockResolvedValue({ agent: chief });
+  vi.useFakeTimers();
+  try {
+    vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+    append.mockRejectedValueOnce(new Error("timeline offline"));
+    const decision = await service.createDecision(paseo, "chief", {
+      spaceId: space.id,
+      kind: "confirmation",
+      title: "Initial retry",
+      subject: "initial retry",
+    });
+    expect(append.mock.calls.filter(([arg]) => arg.id === decision.id)).toHaveLength(1);
+    let stored = await ledger.readView("a");
+    expect(
+      stored.decisions.find((item) => item.id === decision.id)?.lastPublishedStatus,
+    ).toBeNull();
+    expect(
+      stored.attention
+        .filter((item) => item.decisionId === decision.id)
+        .every((item) => !item.lastNotifiedAt),
+    ).toBe(true);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await vi.waitFor(async () => {
+      const current = await ledger.readView("a");
+      expect(current.decisions.find((item) => item.id === decision.id)?.lastPublishedStatus).toBe(
+        "pending",
+      );
+      expect(
+        current.attention
+          .filter((item) => item.decisionId === decision.id)
+          .every((item) => item.lastNotifiedAt),
+      ).toBe(true);
+    });
+    const calls = append.mock.calls.filter(([arg]) => arg.id === decision.id);
+    expect(calls).toHaveLength(2);
+    expect(calls.at(-1)?.[0]).toMatchObject({
+      id: decision.id,
+      kind: "bunny-decision",
+      data: { status: "pending" },
+    });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(append.mock.calls.filter(([arg]) => arg.id === decision.id)).toHaveLength(2);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("backs off and stops publication retries after repeated failures", async () => {
+  const { service, paseo, space, refresh, append, ledger } = await setup();
+  const chief = {
+    id: "chief",
+    workspaceId: "a",
+    provider: "codex",
+    model: "m",
+    labels: {},
+    metadata: {},
+  };
+  refresh.mockResolvedValue({ agent: chief });
+  const realSetImmediate = setImmediate;
+  vi.useFakeTimers();
+  const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+  try {
+    vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+    const decision = await service.createDecision(paseo, "chief", {
+      spaceId: space.id,
+      kind: "confirmation",
+      title: "Backoff",
+      subject: "backoff",
+    });
+    const count = () => append.mock.calls.filter(([arg]) => arg.id === decision.id).length;
+    expect(count()).toBe(1);
+    append.mockRejectedValue(new Error("timeline offline"));
+    await service.respondDecision(paseo, {
+      workspaceId: "a",
+      decisionId: decision.id,
+      optionId: "approve",
+      decidedBy: "user",
+      source: "panel",
+      idempotencyKey: "f2-backoff",
+    });
+    expect(count()).toBe(2);
+    const expectCalls = async (expected: number) => {
+      for (let index = 0; index < 100 && count() !== expected; index++) {
+        await new Promise<void>((resolve) => realSetImmediate(resolve));
+      }
+      expect(count()).toBe(expected);
+    };
+    await vi.advanceTimersByTimeAsync(1_000);
+    await expectCalls(3);
+    await vi.advanceTimersByTimeAsync(1_999);
+    expect(count()).toBe(3);
+    await vi.advanceTimersByTimeAsync(1);
+    await expectCalls(4);
+    await vi.advanceTimersByTimeAsync(3_999);
+    expect(count()).toBe(4);
+    await vi.advanceTimersByTimeAsync(1);
+    await expectCalls(5);
+    await vi.advanceTimersByTimeAsync(7_999);
+    expect(count()).toBe(5);
+    await vi.advanceTimersByTimeAsync(1);
+    await expectCalls(6);
+    await vi.advanceTimersByTimeAsync(15_999);
+    expect(count()).toBe(6);
+    await vi.advanceTimersByTimeAsync(1);
+    await expectCalls(7);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(count()).toBe(7);
+    expect(
+      (await ledger.readView("a")).decisions.find((item) => item.id === decision.id)
+        ?.lastPublishedStatus,
+    ).toBe("pending");
+  } finally {
+    errorSpy.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
+it("treats archived targets as handled instead of retrying forever", async () => {
+  const { service, paseo, space, refresh, append, ledger } = await setup();
+  const chief = {
+    id: "chief",
+    workspaceId: "a",
+    provider: "codex",
+    model: "m",
+    labels: {},
+    metadata: {},
+  };
+  refresh.mockResolvedValue({ agent: chief });
+  vi.useFakeTimers();
+  try {
+    vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+    const decision = await service.createDecision(paseo, "chief", {
+      spaceId: space.id,
+      kind: "confirmation",
+      title: "Archived target",
+      subject: "archived target",
+    });
+    const count = () => append.mock.calls.filter(([arg]) => arg.id === decision.id).length;
+    expect(count()).toBe(1);
+    append.mockRejectedValue(new Error("timeline offline"));
+    refresh.mockResolvedValue({ agent: { ...chief, archivedAt: "now" } });
+    await service.respondDecision(paseo, {
+      workspaceId: "a",
+      decisionId: decision.id,
+      optionId: "approve",
+      decidedBy: "user",
+      source: "panel",
+      idempotencyKey: "f2-archived",
+    });
+    expect(count()).toBe(2);
+    expect(
+      (await ledger.readView("a")).decisions.find((item) => item.id === decision.id)
+        ?.lastPublishedStatus,
+    ).toBe("approved");
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(count()).toBe(2);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("publishes to every decision target and retries a failed child target", async () => {
+  const { service, paseo, space, dispatch, refresh, append, ledger } = await setup();
+  const chief = {
+    id: "chief",
+    workspaceId: "a",
+    provider: "codex",
+    model: "m",
+    labels: {},
+    metadata: {},
+  };
+  refresh.mockResolvedValue({ agent: chief });
+  const task = await dispatch();
+  const baseRef = paseo.agents.ref.bind(paseo.agents);
+  const lastByTarget = new Map<string, { data?: { status?: string } }>();
+  let failChild = true;
+  const agents = paseo.agents as unknown as {
+    ref: (id: string) => {
+      timeline: {
+        append: (input: { data?: { status?: string } }) => Promise<unknown>;
+      };
+      [key: string]: unknown;
+    };
+  };
+  agents.ref = (id: string) => {
+    const handle = baseRef(id) as unknown as {
+      timeline: {
+        append: (input: { data?: { status?: string } }) => Promise<unknown>;
+      };
+      [key: string]: unknown;
+    };
+    return {
+      ...handle,
+      timeline: {
+        ...handle.timeline,
+        append: async (input: { data?: { status?: string } }) => {
+          if (id === "child" && failChild) throw new Error("child timeline offline");
+          lastByTarget.set(id, input);
+          return append(input);
+        },
+      },
+    };
+  };
+  vi.useFakeTimers();
+  try {
+    vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+    const decision = await service.createDecision(paseo, "chief", {
+      spaceId: space.id,
+      assignmentId: task.id,
+      kind: "confirmation",
+      title: "Every target",
+      subject: "every target",
+    });
+    expect(lastByTarget.get("chief")?.data?.status).toBe("pending");
+    expect(lastByTarget.get("child")).toBeUndefined();
+    let stored = await ledger.readView("a");
+    expect(
+      stored.decisions.find((item) => item.id === decision.id)?.lastPublishedStatus,
+    ).toBeNull();
+    expect(
+      stored.attention
+        .filter((item) => item.decisionId === decision.id)
+        .every((item) => !item.lastNotifiedAt),
+    ).toBe(true);
+
+    failChild = false;
+    await vi.advanceTimersByTimeAsync(1_000);
+    await vi.waitFor(async () => {
+      const current = await ledger.readView("a");
+      expect(current.decisions.find((item) => item.id === decision.id)?.lastPublishedStatus).toBe(
+        "pending",
+      );
+      expect(
+        current.attention
+          .filter((item) => item.decisionId === decision.id)
+          .every((item) => item.lastNotifiedAt),
+      ).toBe(true);
+    });
+    expect(lastByTarget.get("chief")?.data?.status).toBe("pending");
+    expect(lastByTarget.get("child")?.data?.status).toBe("pending");
+
+    failChild = true;
+    await service.respondDecision(paseo, {
+      workspaceId: "a",
+      decisionId: decision.id,
+      optionId: "approve",
+      decidedBy: "user",
+      source: "panel",
+      idempotencyKey: "f3-1",
+    });
+    stored = await ledger.readView("a");
+    expect(stored.decisions.find((item) => item.id === decision.id)?.lastPublishedStatus).toBe(
+      "pending",
+    );
+    expect(lastByTarget.get("chief")?.data?.status).toBe("approved");
+    expect(lastByTarget.get("child")?.data?.status).toBe("pending");
+
+    failChild = false;
+    const view = await service.view("a");
+    expect(view.decisions.find((item) => item.id === decision.id)?.lastPublishedStatus).toBe(
+      "approved",
+    );
+    expect(lastByTarget.get("chief")?.data?.status).toBe("approved");
+    expect(lastByTarget.get("child")?.data?.status).toBe("approved");
+    const calls = append.mock.calls.filter(([arg]) => arg.id === decision.id);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(append.mock.calls.filter(([arg]) => arg.id === decision.id)).toHaveLength(calls.length);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("retries transient append errors instead of treating active targets as archived", async () => {
+  const { service, paseo, space, refresh, append, ledger } = await setup();
+  const chief = {
+    id: "chief",
+    workspaceId: "a",
+    provider: "codex",
+    model: "m",
+    labels: {},
+    metadata: {},
+  };
+  refresh.mockResolvedValue({ agent: chief });
+  vi.useFakeTimers();
+  const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+  try {
+    vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+    for (const [title, message] of [
+      ["Service unavailable", "Service unavailable"],
+      ["Not found", "not found"],
+    ] as const) {
+      const decision = await service.createDecision(paseo, "chief", {
+        spaceId: space.id,
+        kind: "confirmation",
+        title,
+        subject: title,
+      });
+      const count = () => append.mock.calls.filter(([arg]) => arg.id === decision.id).length;
+      expect(count()).toBe(1);
+      append.mockRejectedValueOnce(new Error(message));
+      await service.respondDecision(paseo, {
+        workspaceId: "a",
+        decisionId: decision.id,
+        optionId: "approve",
+        decidedBy: "user",
+        source: "panel",
+        idempotencyKey: `g1-${title}`,
+      });
+      expect(count()).toBe(2);
+      expect(
+        (await ledger.readView("a")).decisions.find((item) => item.id === decision.id)
+          ?.lastPublishedStatus,
+      ).toBe("pending");
+      await vi.advanceTimersByTimeAsync(1_000);
+      await vi.waitFor(async () => {
+        const stored = await ledger.readView("a");
+        expect(stored.decisions.find((item) => item.id === decision.id)?.lastPublishedStatus).toBe(
+          "approved",
+        );
+      });
+      expect(count()).toBe(3);
+    }
+  } finally {
+    errorSpy.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
+it("keeps publication retry budgets isolated per decision", async () => {
+  const { service, paseo, space, refresh, append, ledger } = await setup();
+  const chief = {
+    id: "chief",
+    workspaceId: "a",
+    provider: "codex",
+    model: "m",
+    labels: {},
+    metadata: {},
+  };
+  refresh.mockResolvedValue({ agent: chief });
+  const realSetImmediate = setImmediate;
+  vi.useFakeTimers();
+  const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+  try {
+    vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+    const first = await service.createDecision(paseo, "chief", {
+      spaceId: space.id,
+      kind: "confirmation",
+      title: "Budget A",
+      subject: "budget a",
+    });
+    const second = await service.createDecision(paseo, "chief", {
+      spaceId: space.id,
+      kind: "confirmation",
+      title: "Budget B",
+      subject: "budget b",
+    });
+    const count = (id: string) => append.mock.calls.filter(([arg]) => arg.id === id).length;
+    const flush = async () => {
+      for (let index = 0; index < 20; index++) {
+        await new Promise<void>((resolve) => realSetImmediate(resolve));
+      }
+    };
+    append.mockRejectedValue(new Error("timeline offline"));
+    await service.respondDecision(paseo, {
+      workspaceId: "a",
+      decisionId: first.id,
+      optionId: "approve",
+      decidedBy: "user",
+      source: "panel",
+      idempotencyKey: "g2-a",
+    });
+    let expected = 2;
+    for (const delay of [1_000, 2_000, 4_000, 8_000, 16_000]) {
+      await vi.advanceTimersByTimeAsync(delay);
+      await flush();
+      expected += 1;
+      expect(count(first.id)).toBe(expected);
+    }
+    expect(count(first.id)).toBe(7);
+    await vi.advanceTimersByTimeAsync(60_000);
+    await flush();
+    expect(count(first.id)).toBe(7);
+
+    await service.respondDecision(paseo, {
+      workspaceId: "a",
+      decisionId: second.id,
+      optionId: "approve",
+      decidedBy: "user",
+      source: "panel",
+      idempotencyKey: "g2-b",
+    });
+    expect(count(second.id)).toBe(2);
+    append.mockResolvedValue(undefined);
+    await vi.advanceTimersByTimeAsync(999);
+    await flush();
+    expect(count(second.id)).toBe(2);
+    await vi.advanceTimersByTimeAsync(1);
+    await flush();
+    expect(count(second.id)).toBe(3);
+    expect(
+      (await ledger.readView("a")).decisions.find((item) => item.id === second.id)
+        ?.lastPublishedStatus,
+    ).toBe("approved");
+  } finally {
+    errorSpy.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
+it("does not reset another decision's retry backoff when one decision publishes", async () => {
+  const { service, paseo, space, refresh, append, ledger } = await setup();
+  const chief = {
+    id: "chief",
+    workspaceId: "a",
+    provider: "codex",
+    model: "m",
+    labels: {},
+    metadata: {},
+  };
+  refresh.mockResolvedValue({ agent: chief });
+  const realSetImmediate = setImmediate;
+  vi.useFakeTimers();
+  const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+  try {
+    vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+    const first = await service.createDecision(paseo, "chief", {
+      spaceId: space.id,
+      kind: "confirmation",
+      title: "Backoff A",
+      subject: "backoff a",
+    });
+    const second = await service.createDecision(paseo, "chief", {
+      spaceId: space.id,
+      kind: "confirmation",
+      title: "Backoff B",
+      subject: "backoff b",
+    });
+    const count = (id: string) => append.mock.calls.filter(([arg]) => arg.id === id).length;
+    const flush = async () => {
+      for (let index = 0; index < 20; index++) {
+        await new Promise<void>((resolve) => realSetImmediate(resolve));
+      }
+    };
+    let failFirst = true;
+    let failSecond = true;
+    append.mockImplementation(async (input: { id?: string }) => {
+      if (failFirst && input.id === first.id) throw new Error("first offline");
+      if (failSecond && input.id === second.id) throw new Error("second offline");
+    });
+    await service.respondDecision(paseo, {
+      workspaceId: "a",
+      decisionId: first.id,
+      optionId: "approve",
+      decidedBy: "user",
+      source: "panel",
+      idempotencyKey: "g2-backoff-a",
+    });
+    await service.respondDecision(paseo, {
+      workspaceId: "a",
+      decisionId: second.id,
+      optionId: "approve",
+      decidedBy: "user",
+      source: "panel",
+      idempotencyKey: "g2-backoff-b",
+    });
+    expect(count(first.id)).toBe(2);
+    expect(count(second.id)).toBe(2);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await flush();
+    expect(count(first.id)).toBe(3);
+    expect(count(second.id)).toBe(3);
+
+    failFirst = false;
+    await service.view("a");
+    expect(
+      (await ledger.readView("a")).decisions.find((item) => item.id === first.id)
+        ?.lastPublishedStatus,
+    ).toBe("approved");
+    const afterViewSecond = count(second.id);
+    expect(afterViewSecond).toBe(4);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await flush();
+    expect(count(second.id)).toBe(4);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await flush();
+    expect(count(second.id)).toBe(5);
+    await vi.advanceTimersByTimeAsync(3_999);
+    await flush();
+    expect(count(second.id)).toBe(5);
+    await vi.advanceTimersByTimeAsync(1);
+    await flush();
+    expect(count(second.id)).toBe(6);
+  } finally {
+    errorSpy.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
+it("caps long decision expiry timers and still expires at the deadline", async () => {
+  const { service, paseo, space, refresh, append, ledger } = await setup();
+  const chief = {
+    id: "chief",
+    workspaceId: "a",
+    provider: "codex",
+    model: "m",
+    labels: {},
+    metadata: {},
+  };
+  refresh.mockResolvedValue({ agent: chief });
+  vi.useFakeTimers();
+  const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+  try {
+    vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+    const expiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+    const decision = await service.createDecision(paseo, "chief", {
+      spaceId: space.id,
+      kind: "confirmation",
+      title: "Long expiry",
+      subject: "long expiry",
+      expiresAt,
+    });
+    expect(decision.status).toBe("pending");
+    const delays = setTimeoutSpy.mock.calls
+      .map((call) => call[1])
+      .filter((delay): delay is number => typeof delay === "number");
+    expect(delays.every((delay) => delay <= 2_147_483_647)).toBe(true);
+    expect(delays).toContain(2_147_483_647);
+    expect(append.mock.calls.filter(([arg]) => arg.id === decision.id)).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(2_147_483_647);
+    expect(
+      (await service.view("a")).decisions.find((item) => item.id === decision.id)?.status,
+    ).toBe("pending");
+    expect(append.mock.calls.filter(([arg]) => arg.id === decision.id)).toHaveLength(1);
+    const remaining = Date.parse(expiresAt) - Date.now();
+    expect(remaining).toBeGreaterThan(0);
+    await vi.advanceTimersByTimeAsync(remaining + 1);
+    await vi.waitFor(async () => {
+      const stored = await ledger.readView("a");
+      expect(stored.decisions.find((item) => item.id === decision.id)).toMatchObject({
+        status: "expired",
+        lastPublishedStatus: "expired",
+      });
+    });
+    const view = await service.view("a");
+    expect(view.decisions.find((item) => item.id === decision.id)?.status).toBe("expired");
+    const calls = append.mock.calls.filter(([arg]) => arg.id === decision.id);
+    expect(calls.at(-1)?.[0]).toMatchObject({
+      id: decision.id,
+      kind: "bunny-decision",
+      data: { status: "expired" },
+    });
+  } finally {
+    setTimeoutSpy.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
+it("publishes expired decision timelines when service reads trigger expiry", async () => {
+  const { service, paseo, space, dispatch, refresh, append, ledger } = await setup();
+  const chief = {
+    id: "chief",
+    workspaceId: "a",
+    provider: "codex",
+    model: "m",
+    labels: {},
+    metadata: {},
+  };
+  refresh.mockResolvedValue({ agent: chief });
+  vi.useFakeTimers();
+  try {
+    vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+    const task = await dispatch();
+    const make = (title: string, expiresAt: string, withTask = true) =>
+      service.createDecision(paseo, "chief", {
+        spaceId: space.id,
+        ...(withTask ? { assignmentId: task.id } : {}),
+        kind: "confirmation",
+        title,
+        subject: title,
+        expiresAt,
+      });
+    const assertExpiredTimeline = (id: string) => {
+      const calls = append.mock.calls.filter(([arg]) => arg.id === id);
+      expect(calls.at(-1)?.[0]).toMatchObject({
+        id,
+        kind: "bunny-decision",
+        data: { status: "expired" },
+      });
+    };
+
+    const bindingExpired = await make("Binding expiry", "2026-01-01T00:01:00Z");
+    vi.setSystemTime(new Date("2026-01-01T00:02:00Z"));
+    await make("After binding expiry", "2026-01-01T00:05:00Z");
+    assertExpiredTimeline(bindingExpired.id);
+    let view = await ledger.view("a");
+    expect(view.decisions.find((item) => item.id === bindingExpired.id)?.status).toBe("expired");
+    expect(
+      view.attention
+        .filter((item) => item.decisionId === bindingExpired.id)
+        .every((item) => item.state === "expired"),
+    ).toBe(true);
+    expect(
+      view.audit
+        .filter((item) => item.decisionId === bindingExpired.id)
+        .map((item) => item.action)
+        .filter((action) => action.startsWith("decision.")),
+    ).toEqual(["decision.create", "decision.expire"]);
+
+    const notifyExpired = await make("Notify expiry", "2026-01-01T00:03:00Z", false);
+    vi.setSystemTime(new Date("2026-01-01T00:04:00Z"));
+    await make("After notify expiry", "2026-01-01T00:08:00Z", false);
+    assertExpiredTimeline(notifyExpired.id);
+
+    const contextExpired = await make("Context expiry", "2026-01-01T00:05:00Z");
+    vi.setSystemTime(new Date("2026-01-01T00:06:00Z"));
+    await service.readContext(paseo, "a", space.id);
+    assertExpiredTimeline(contextExpired.id);
+
+    const failedTask = await dispatch();
+    await ledger.finish(failedTask.id, "failed", "boom");
+    const retryExpired = await make("Retry expiry", "2026-01-01T00:07:00Z");
+    vi.setSystemTime(new Date("2026-01-01T00:08:00Z"));
+    await service.retry(paseo, {
+      workspaceId: "a",
+      agentId: "chief",
+      assignmentId: failedTask.id,
+    });
+    assertExpiredTimeline(retryExpired.id);
+
+    Object.assign(paseo, {
+      providers: {
+        listModels: async () => ({ models: [{ id: "model-x", isSelectable: true }] }),
+      },
+    });
+    const modelExpired = await make("Model expiry", "2026-01-01T00:09:00Z");
+    vi.setSystemTime(new Date("2026-01-01T00:10:00Z"));
+    await service.setWorkerModel("a", space.id, { model: "model-x" }, "/a", "codex", paseo);
+    assertExpiredTimeline(modelExpired.id);
+    view = await service.view("a");
+    expect(view.decisions.find((item) => item.id === modelExpired.id)?.status).toBe("expired");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("returns expired state when a decision is created already due", async () => {
+  const { service, paseo, space, refresh, append } = await setup();
+  const chief = {
+    id: "chief",
+    workspaceId: "a",
+    provider: "codex",
+    model: "m",
+    labels: {},
+    metadata: {},
+  };
+  refresh.mockResolvedValue({ agent: chief });
+  vi.useFakeTimers();
+  try {
+    vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+    const created = await service.createDecision(paseo, "chief", {
+      spaceId: space.id,
+      kind: "confirmation",
+      title: "Already due",
+      subject: "already due",
+      expiresAt: "2026-01-01T00:00:00.000Z",
+    });
+    expect(created.status).toBe("expired");
+    const createdCall = append.mock.calls.findLast(([arg]) => arg.id === created.id);
+    expect(createdCall?.[0]).toMatchObject({
+      id: created.id,
+      kind: "bunny-decision",
+      data: { status: "expired" },
+    });
+    const view = await service.view("a");
+    expect(view.decisions.find((item) => item.id === created.id)?.status).toBe("expired");
+    expect(
+      view.attention
+        .filter((item) => item.decisionId === created.id)
+        .every((item) => item.state === "expired"),
+    ).toBe(true);
+    expect(
+      view.attention
+        .filter((item) => item.decisionId === created.id)
+        .every((item) => item.lastNotifiedAt),
+    ).toBe(true);
+    expect(
+      view.audit
+        .filter((item) => item.decisionId === created.id)
+        .map((item) => item.action)
+        .filter((action) => action.startsWith("decision.")),
+    ).toEqual(["decision.create", "decision.expire"]);
+
+    const provider = await service.createDecisionFromProvider(paseo, "chief", {
+      spaceId: space.id,
+      providerRequestId: "past-provider",
+      kind: "command",
+      command: "echo hi",
+      expiresAt: "2026-01-01T00:00:00.000Z",
+    });
+    expect(provider.status).toBe("expired");
+    const providerCall = append.mock.calls.findLast(([arg]) => arg.id === provider.id);
+    expect(providerCall?.[0]).toMatchObject({
+      id: provider.id,
+      kind: "bunny-decision",
+      data: { status: "expired" },
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("expires due decisions through view and fleet with timeline updates", async () => {
+  const { service, paseo, space, refresh, append } = await setup();
+  const chief = {
+    id: "chief",
+    workspaceId: "a",
+    provider: "codex",
+    model: "m",
+    labels: {},
+    metadata: {},
+  };
+  refresh.mockResolvedValue({ agent: chief });
+  vi.useFakeTimers();
+  try {
+    vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+    const viewExpired = await service.createDecision(paseo, "chief", {
+      spaceId: space.id,
+      kind: "confirmation",
+      title: "View expiry",
+      subject: "view expiry",
+      expiresAt: "2026-01-01T00:01:00Z",
+    });
+    vi.setSystemTime(new Date("2026-01-01T00:02:00Z"));
+    const view = await service.view("a");
+    expect(view.decisions.find((item) => item.id === viewExpired.id)?.status).toBe("expired");
+    expect(append).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: viewExpired.id,
+        data: expect.objectContaining({ status: "expired" }),
+      }),
+    );
+
+    const fleetExpired = await service.createDecision(paseo, "chief", {
+      spaceId: space.id,
+      kind: "confirmation",
+      title: "Fleet expiry",
+      subject: "fleet expiry",
+      expiresAt: "2026-01-01T00:03:00Z",
+    });
+    vi.setSystemTime(new Date("2026-01-01T00:04:00Z"));
+    const fleet = await service.fleet(paseo);
+    expect(
+      fleet.workspaces
+        .find((item) => item.id === "a")
+        ?.decisions.find((item) => item.id === fleetExpired.id)?.status,
+    ).toBe("expired");
+    expect(append).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: fleetExpired.id,
+        data: expect.objectContaining({ status: "expired" }),
+      }),
+    );
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("keeps oversized decision timeline payloads under 64KB", async () => {
+  const { service, paseo, space, refresh, append } = await setup();
+  const chief = {
+    id: "chief",
+    workspaceId: "a",
+    provider: "codex",
+    model: "m",
+    labels: {},
+    metadata: {},
+  };
+  refresh.mockResolvedValue({ agent: chief });
+  const options = Array.from({ length: 20 }, (_, index) => ({
+    id: `opt-${index}`,
+    kind: "approve",
+    label: `L${index}`.padEnd(500, "x"),
+    scopePreview: "S".repeat(4000),
+  }));
+  const decision = await service.createDecision(paseo, "chief", {
+    spaceId: space.id,
+    kind: "permission",
+    title: "T".repeat(500),
+    summary: "M".repeat(8000),
+    subject: "shell",
+    args: { command: "deploy" },
+    risk: {
+      level: "critical",
+      reasons: Array.from({ length: 20 }, () => "R".repeat(1000)),
+      source: "rule",
+    },
+    options,
+    idempotencyKey: "huge-1",
+  });
+  const call = append.mock.calls.find(([arg]) => arg.id === decision.id);
+  expect(call).toBeDefined();
+  expect(Buffer.byteLength(JSON.stringify(call![0].data), "utf8")).toBeLessThan(64 * 1024);
+  const view = await service.view("a");
+  expect(
+    view.attention
+      .filter((item) => item.decisionId === decision.id)
+      .every((item) => item.lastNotifiedAt),
+  ).toBe(true);
+  expect(view.decisions[0]?.options).toHaveLength(20);
+});
+
+it("passes expire idempotency keys through the service", async () => {
+  const { service, paseo, space, refresh } = await setup();
+  const chief = {
+    id: "chief",
+    workspaceId: "a",
+    provider: "codex",
+    model: "m",
+    labels: {},
+    metadata: {},
+  };
+  refresh.mockResolvedValue({ agent: chief });
+  const decision = await service.createDecision(paseo, "chief", {
+    spaceId: space.id,
+    kind: "confirmation",
+    title: "Expire service",
+    subject: "expire service",
+  });
+  const input = {
+    workspaceId: "a",
+    decisionId: decision.id,
+    actor: "user",
+    source: "panel",
+    idempotencyKey: "svc-expire",
+  };
+  expect(await service.expireDecision(paseo, input)).toMatchObject({
+    outcome: "closed",
+    applied: true,
+    decision: { status: "expired" },
+  });
+  expect(await service.expireDecision(paseo, input)).toMatchObject({
+    outcome: "closed",
+    applied: false,
+    decision: { status: "expired" },
+  });
+  expect(
+    await service.expireDecision(paseo, { ...input, idempotencyKey: "svc-expire-other" }),
+  ).toMatchObject({ outcome: "already_closed", applied: false });
 });

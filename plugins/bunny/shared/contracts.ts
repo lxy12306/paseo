@@ -65,11 +65,204 @@ export const deliverable = z.object({
   path: relativePath,
   createdAt: z.string(),
 });
+export const decisionStatus = z.enum([
+  "pending",
+  "approved",
+  "rejected",
+  "resolved",
+  "expired",
+  "cancelled",
+  "superseded",
+]);
+export const decisionKind = z.enum([
+  "permission",
+  "elicitation",
+  "plan",
+  "question",
+  "confirmation",
+]);
+export const decisionParseStatus = z.enum(["ok", "failed", "missing"]);
+export const decisionRisk = z.object({
+  level: z.enum(["low", "medium", "high", "critical"]),
+  reasons: z.array(z.string().max(1000)).max(20).default([]),
+  source: z.string().trim().min(1).max(200).default("provider"),
+});
+export const decisionOption = z.object({
+  id: z.string().trim().min(1).max(120),
+  kind: z.string().trim().min(1).max(40),
+  label: z.string().trim().min(1).max(500),
+  scopePreview: z.string().max(4000).default(""),
+});
+export function decisionOptionSide(kind: string): "approve" | "reject" | "other" {
+  const tokens = kind
+    .trim()
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+  const has = (values: string[]) => tokens.some((token) => values.includes(token));
+  if (
+    has([
+      "reject",
+      "rejected",
+      "deny",
+      "denied",
+      "decline",
+      "declined",
+      "no",
+      "disallow",
+      "disallowed",
+    ])
+  )
+    return "reject";
+  if (has(["not", "never", "non"])) return "reject";
+  if (
+    has([
+      "approve",
+      "approved",
+      "accept",
+      "accepted",
+      "allow",
+      "allowed",
+      "confirm",
+      "confirmed",
+      "yes",
+    ])
+  )
+    return "approve";
+  return "other";
+}
+export const decisionResult = z.object({
+  optionId: z.string(),
+  note: z.string().max(4000).default(""),
+  decidedBy: z.string(),
+  decidedAt: z.string(),
+  source: z.string(),
+  idempotencyKey: z.string().nullable().default(null),
+});
+export const decision = z.object({
+  id: z.string(),
+  workspaceId: z.string().min(1),
+  spaceId: z.string().min(1),
+  assignmentId: z.string().min(1).nullable().default(null),
+  agentId: z.string().min(1).nullable().default(null),
+  provider: z.string().min(1),
+  providerRequestId: z.string().min(1),
+  kind: decisionKind,
+  title: z.string(),
+  summary: z.string().default(""),
+  subject: z.string(),
+  args: z.record(z.string(), z.unknown()).default({}),
+  actionHash: z.string(),
+  risk: decisionRisk,
+  options: z.array(decisionOption).min(1),
+  parseStatus: decisionParseStatus,
+  status: decisionStatus,
+  decision: decisionResult.nullable().default(null),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  expiresAt: z.string().nullable().default(null),
+  closeIdempotencyKey: z.string().nullable().default(null),
+  version: z.number().int().nonnegative().default(1),
+  lastPublishedStatus: decisionStatus.nullable().default(null),
+  auditRef: z.string(),
+});
+export const attentionState = z.enum([
+  "needs-you",
+  "waiting",
+  "blocked",
+  "done",
+  "failed",
+  "expired",
+  "cancelled",
+]);
+export const attentionItem = z.object({
+  id: z.string(),
+  workspaceId: z.string().min(1),
+  spaceId: z.string().min(1),
+  decisionId: z.string().nullable().default(null),
+  assignmentId: z.string().nullable().default(null),
+  agentId: z.string().nullable().default(null),
+  state: attentionState,
+  priority: z.enum(["low", "medium", "high", "critical"]),
+  reason: z.string(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  ackedBy: z.string().nullable().default(null),
+  ackedAt: z.string().nullable().default(null),
+  lastNotifiedAt: z.string().nullable().default(null),
+  dedupeKey: z.string(),
+  escalation: z.number().int().nonnegative().default(0),
+});
+export const auditAction = z.enum([
+  "decision.create",
+  "decision.respond",
+  "decision.cancel",
+  "decision.expire",
+  "decision.supersede",
+  "attention.ack",
+  "attention.notify",
+  "review.batch",
+]);
+export const auditEvent = z.object({
+  id: z.string(),
+  workspaceId: z.string().min(1),
+  spaceId: z.string().nullable().default(null),
+  decisionId: z.string().nullable().default(null),
+  attentionId: z.string().nullable().default(null),
+  batchId: z.string().nullable().default(null),
+  action: auditAction,
+  actor: z.string(),
+  source: z.string(),
+  optionId: z.string().nullable().default(null),
+  note: z.string().nullable().default(null),
+  actionHash: z.string().nullable().default(null),
+  providerRequestId: z.string().nullable().default(null),
+  timestamp: z.string(),
+  result: z.string(),
+  reason: z.string().nullable().default(null),
+});
+export const reviewBatchStatus = z.enum(["completed", "partial", "noop"]);
+export const reviewBatchItemOutcome = z.enum([
+  "decided",
+  "replayed",
+  "already_decided",
+  "not_pending",
+  "not_found",
+  "invalid_option",
+]);
+export const reviewBatchItemResult = z.object({
+  decisionId: z.string(),
+  outcome: reviewBatchItemOutcome,
+  applied: z.boolean(),
+  decisionStatus: decisionStatus.nullable(),
+  optionId: z.string().nullable().default(null),
+});
+export const reviewBatch = z.object({
+  id: z.string(),
+  workspaceId: z.string().min(1),
+  spaceId: z.string().nullable().default(null),
+  assignmentId: z.string().nullable().default(null),
+  decisionIds: z.array(z.string()),
+  action: z.enum(["approve", "reject"]),
+  note: z.string().default(""),
+  diffRef: z.string().nullable().default(null),
+  summary: z.string(),
+  risk: decisionRisk,
+  status: reviewBatchStatus,
+  createdBy: z.string(),
+  createdAt: z.string(),
+  idempotencyKey: z.string().nullable().default(null),
+  results: z.array(reviewBatchItemResult),
+});
 export const bunnyView = z.object({
   segment: segment.nullable(),
   spaces: z.array(space),
   assignments: z.array(assignment),
   deliverables: z.array(deliverable),
+  decisions: z.array(decision).default([]),
+  attention: z.array(attentionItem).default([]),
+  audit: z.array(auditEvent).default([]),
+  reviewBatches: z.array(reviewBatch).default([]),
 });
 export const fleetWorkspace = bunnyView.extend({
   id: z.string(),
@@ -105,6 +298,20 @@ export type BunnyView = z.infer<typeof bunnyView>;
 export type FleetView = z.infer<typeof fleetView>;
 export type FleetWorkspace = z.infer<typeof fleetWorkspace>;
 export type Segment = z.infer<typeof segment>;
+export type DecisionStatus = z.infer<typeof decisionStatus>;
+export type DecisionKind = z.infer<typeof decisionKind>;
+export type DecisionParseStatus = z.infer<typeof decisionParseStatus>;
+export type DecisionRisk = z.infer<typeof decisionRisk>;
+export type DecisionOption = z.infer<typeof decisionOption>;
+export type DecisionResult = z.infer<typeof decisionResult>;
+export type Decision = z.infer<typeof decision>;
+export type AttentionState = z.infer<typeof attentionState>;
+export type AttentionItem = z.infer<typeof attentionItem>;
+export type AuditAction = z.infer<typeof auditAction>;
+export type AuditEvent = z.infer<typeof auditEvent>;
+export type ReviewBatchStatus = z.infer<typeof reviewBatchStatus>;
+export type ReviewBatchItemResult = z.infer<typeof reviewBatchItemResult>;
+export type ReviewBatch = z.infer<typeof reviewBatch>;
 
 const workspaceId = z.string().min(1);
 const spaceId = z.string().min(1);
@@ -264,4 +471,132 @@ export const newSegment = defineRpc({
     note: z.string().trim().max(500).optional(),
   }),
   output: segment,
+});
+export const decisionRespondResult = z.object({
+  outcome: z.enum(["decided", "replayed", "already_decided", "not_pending"]),
+  applied: z.boolean(),
+  decision,
+});
+export const decisionCloseResult = z.object({
+  outcome: z.enum(["closed", "already_closed", "already_decided"]),
+  applied: z.boolean(),
+  decision,
+});
+export const attentionAckResult = z.object({
+  applied: z.boolean(),
+  attention: attentionItem,
+});
+export const reviewBatchResult = z.object({
+  batch: reviewBatch,
+  decisions: z.array(decision),
+});
+const decisionTitle = z.string().trim().min(1).max(500);
+const decisionSummary = z.string().max(8000);
+const decisionSubject = z.string().trim().min(1).max(2000);
+const decisionArgs = z.record(z.string(), z.unknown());
+const decisionOptions = z.array(decisionOption).min(1).max(20);
+const decisionKey = z.string().trim().min(1).max(200);
+export const createDecision = defineRpc({
+  name: "bunny.decision.create",
+  input: z.object({
+    workspaceId: workspaceId.optional(),
+    agentId: z.string().min(1),
+    spaceId: spaceId.optional(),
+    assignmentId: z.string().min(1).optional(),
+    provider: z.string().trim().min(1).max(80).optional(),
+    providerRequestId: z.string().trim().min(1).max(200).optional(),
+    kind: decisionKind,
+    title: decisionTitle,
+    summary: decisionSummary.optional(),
+    subject: decisionSubject,
+    args: decisionArgs.optional(),
+    risk: decisionRisk.optional(),
+    options: decisionOptions.optional(),
+    parseStatus: decisionParseStatus.optional(),
+    expiresAt: z.string().min(1).optional(),
+    idempotencyKey: decisionKey.optional(),
+  }),
+  output: decision,
+});
+export const listDecisions = defineRpc({
+  name: "bunny.decision.list",
+  input: z.object({
+    workspaceId: workspaceId.optional(),
+    spaceId: spaceId.optional(),
+    assignmentId: z.string().min(1).optional(),
+    agentId: z.string().min(1).optional(),
+    status: decisionStatus.optional(),
+  }),
+  output: z.object({ decisions: z.array(decision) }),
+});
+export const respondDecision = defineRpc({
+  name: "bunny.decision.respond",
+  input: z.object({
+    workspaceId,
+    decisionId: z.string().min(1),
+    optionId: z.string().min(1),
+    note: z.string().max(4000).optional(),
+    decidedBy: z.string().trim().min(1).max(200).optional(),
+    source: z.string().trim().min(1).max(80).optional(),
+    idempotencyKey: decisionKey.optional(),
+  }),
+  output: decisionRespondResult,
+});
+export const cancelDecision = defineRpc({
+  name: "bunny.decision.cancel",
+  input: z.object({
+    workspaceId,
+    decisionId: z.string().min(1),
+    actor: z.string().trim().min(1).max(200).optional(),
+    source: z.string().trim().min(1).max(80).optional(),
+    reason: z.string().max(4000).optional(),
+    idempotencyKey: decisionKey.optional(),
+  }),
+  output: decisionCloseResult,
+});
+export const expireDecision = defineRpc({
+  name: "bunny.decision.expire",
+  input: z.object({
+    workspaceId,
+    decisionId: z.string().min(1),
+    actor: z.string().trim().min(1).max(200).optional(),
+    source: z.string().trim().min(1).max(80).optional(),
+    reason: z.string().max(4000).optional(),
+    idempotencyKey: decisionKey.optional(),
+  }),
+  output: decisionCloseResult,
+});
+export const listAttention = defineRpc({
+  name: "bunny.attention.list",
+  input: z.object({
+    workspaceId: workspaceId.optional(),
+    spaceId: spaceId.optional(),
+    decisionId: z.string().min(1).optional(),
+    state: attentionState.optional(),
+    unackedOnly: z.boolean().optional(),
+  }),
+  output: z.object({ attention: z.array(attentionItem) }),
+});
+export const ackAttention = defineRpc({
+  name: "bunny.attention.ack",
+  input: z.object({
+    workspaceId,
+    attentionId: z.string().min(1),
+    ackedBy: z.string().trim().min(1).max(200).optional(),
+    source: z.string().trim().min(1).max(80).optional(),
+  }),
+  output: attentionAckResult,
+});
+export const reviewBatchRpc = defineRpc({
+  name: "bunny.review.batch",
+  input: z.object({
+    workspaceId,
+    decisionIds: z.array(z.string().min(1)).min(1).max(100),
+    action: z.enum(["approve", "reject"]),
+    note: z.string().max(4000).optional(),
+    decidedBy: z.string().trim().min(1).max(200).optional(),
+    source: z.string().trim().min(1).max(80).optional(),
+    idempotencyKey: decisionKey.optional(),
+  }),
+  output: reviewBatchResult,
 });

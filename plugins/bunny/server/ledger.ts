@@ -1,15 +1,32 @@
 import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import {
   assignment,
+  attentionItem,
+  auditEvent,
   bunnyView,
+  decision,
+  decisionOption,
+  decisionOptionSide,
+  decisionResult,
+  decisionRisk,
   relativePath,
+  reviewBatch,
   space,
   type Assignment,
+  type AttentionItem,
+  type AuditEvent,
+  type Decision,
+  type DecisionKind,
+  type DecisionOption,
+  type DecisionParseStatus,
+  type DecisionRisk,
   isOpen,
   type BunnyView,
   type Deliverable,
+  type ReviewBatch,
+  type ReviewBatchItemResult,
   type Role,
   type Segment,
   type Space,
@@ -20,12 +37,62 @@ interface Bucket {
   spaces: Space[];
   assignments: Assignment[];
   deliverables: Deliverable[];
+  decisions: Decision[];
+  attention: AttentionItem[];
+  audit: AuditEvent[];
+  reviewBatches: ReviewBatch[];
   spaceRequests?: Record<string, string>;
+  decisionRequests?: Record<string, string>;
 }
 
 interface AssignmentSource {
   agentId?: string;
   attempt?: number;
+}
+
+export interface CreateDecisionInput {
+  spaceId: string;
+  assignmentId?: string | null;
+  agentId?: string | null;
+  provider?: string;
+  providerRequestId?: string;
+  kind: DecisionKind;
+  title: string;
+  summary?: string;
+  subject: string;
+  args?: Record<string, unknown>;
+  actionHash?: string;
+  risk?: { level?: DecisionRisk["level"]; reasons?: string[]; source?: string };
+  options?: DecisionOption[];
+  parseStatus?: DecisionParseStatus;
+  expiresAt?: string | null;
+  idempotencyKey?: string;
+  createdBy?: string;
+  source?: string;
+}
+
+export interface DecisionRespondInput {
+  optionId: string;
+  note?: string;
+  decidedBy: string;
+  source?: string;
+  idempotencyKey?: string;
+}
+
+export interface DecisionCloseInput {
+  actor: string;
+  source?: string;
+  reason?: string;
+  idempotencyKey?: string;
+}
+
+export interface ReviewBatchInput {
+  decisionIds: string[];
+  action: "approve" | "reject";
+  note?: string;
+  decidedBy: string;
+  source?: string;
+  idempotencyKey?: string;
 }
 
 interface Root {
@@ -50,7 +117,466 @@ export class ContextConflictError extends Error {
 }
 
 function emptyBucket(): Bucket {
-  return { segments: [], spaces: [], assignments: [], deliverables: [] };
+  return {
+    segments: [],
+    spaces: [],
+    assignments: [],
+    deliverables: [],
+    decisions: [],
+    attention: [],
+    audit: [],
+    reviewBatches: [],
+  };
+}
+
+function normalizeBucket(bucket: Bucket) {
+  bucket.decisions ??= [];
+  for (const item of bucket.decisions) item.lastPublishedStatus ??= null;
+  bucket.attention ??= [];
+  bucket.audit ??= [];
+  bucket.reviewBatches ??= [];
+  return bucket;
+}
+
+const riskRank: Record<DecisionRisk["level"], number> = {
+  low: 0,
+  medium: 1,
+  high: 2,
+  critical: 3,
+};
+
+function defaultOptions(): DecisionOption[] {
+  return [
+    { id: "approve", kind: "approve", label: "Approve", scopePreview: "" },
+    { id: "reject", kind: "reject", label: "Reject", scopePreview: "" },
+  ];
+}
+
+function stableStringify(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(stableStringify).join(",")}]`;
+  const entries = Object.entries(value as Record<string, unknown>).sort(([a], [b]) =>
+    a.localeCompare(b),
+  );
+  return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${stableStringify(item)}`).join(",")}}`;
+}
+
+function actionHashFor(kind: DecisionKind, subject: string, args: Record<string, unknown>) {
+  return createHash("sha256").update(stableStringify({ kind, subject, args })).digest("hex");
+}
+
+function appendAudit(
+  bucket: Bucket,
+  workspaceId: string,
+  input: {
+    spaceId?: string | null;
+    decisionId?: string | null;
+    attentionId?: string | null;
+    batchId?: string | null;
+    action: AuditEvent["action"];
+    actor: string;
+    source: string;
+    optionId?: string | null;
+    note?: string | null;
+    actionHash?: string | null;
+    providerRequestId?: string | null;
+    timestamp?: string;
+    result: string;
+    reason?: string | null;
+  },
+) {
+  const event = auditEvent.parse({
+    id: id("au"),
+    workspaceId,
+    spaceId: input.spaceId ?? null,
+    decisionId: input.decisionId ?? null,
+    attentionId: input.attentionId ?? null,
+    batchId: input.batchId ?? null,
+    action: input.action,
+    actor: input.actor,
+    source: input.source,
+    optionId: input.optionId ?? null,
+    note: input.note ?? null,
+    actionHash: input.actionHash ?? null,
+    providerRequestId: input.providerRequestId ?? null,
+    timestamp: input.timestamp ?? now(),
+    result: input.result,
+    reason: input.reason ?? null,
+  });
+  bucket.audit.push(event);
+  return event;
+}
+
+function updateAttentionForDecision(
+  bucket: Bucket,
+  current: Decision,
+  state: AttentionItem["state"],
+  reason: string,
+  stamp: string,
+) {
+  for (const item of bucket.attention) {
+    if (item.decisionId !== current.id) continue;
+    item.state = state;
+    item.reason = reason;
+    item.updatedAt = stamp;
+  }
+}
+
+function updateAssignmentForDecision(
+  bucket: Bucket,
+  current: Decision,
+  status: Decision["status"],
+  note: string | undefined,
+  stamp: string,
+) {
+  if (!current.assignmentId) return;
+  const task = bucket.assignments.find(
+    (item) => item.id === current.assignmentId && item.spaceId === current.spaceId,
+  );
+  if (!task) return;
+  const line = `决策「${current.title}」：${status}${note ? `（${note}）` : ""}`;
+  task.summary = task.summary ? `${task.summary}\n${line}` : line;
+  task.updatedAt = stamp;
+}
+
+function closePendingDecision(
+  bucket: Bucket,
+  workspaceId: string,
+  current: Decision,
+  status: "cancelled" | "expired" | "superseded",
+  input: DecisionCloseInput,
+  stamp: string,
+) {
+  current.status = status;
+  current.updatedAt = stamp;
+  current.version += 1;
+  if (input.idempotencyKey) current.closeIdempotencyKey = input.idempotencyKey;
+  updateAttentionForDecision(
+    bucket,
+    current,
+    status === "expired" ? "expired" : "cancelled",
+    `${current.title} · ${status}`,
+    stamp,
+  );
+  updateAssignmentForDecision(bucket, current, status, input.reason, stamp);
+  let action: AuditEvent["action"] = "decision.cancel";
+  if (status === "expired") action = "decision.expire";
+  else if (status === "superseded") action = "decision.supersede";
+  appendAudit(bucket, workspaceId, {
+    spaceId: current.spaceId,
+    decisionId: current.id,
+    action,
+    actor: input.actor,
+    source: input.source ?? "bunny",
+    actionHash: current.actionHash,
+    providerRequestId: current.providerRequestId,
+    result: status,
+    reason: input.reason ?? null,
+    timestamp: stamp,
+  });
+}
+
+function closedDecisionResponse(
+  current: Decision,
+  idempotencyKey?: string,
+): {
+  outcome: "replayed" | "already_decided" | "not_pending";
+  applied: false;
+  optionId: string | null;
+} | null {
+  if (current.status === "pending") return null;
+  if (current.decision && idempotencyKey && current.decision.idempotencyKey === idempotencyKey)
+    return { outcome: "replayed", applied: false, optionId: current.decision.optionId };
+  if (
+    current.status === "approved" ||
+    current.status === "rejected" ||
+    current.status === "resolved"
+  )
+    return {
+      outcome: "already_decided",
+      applied: false,
+      optionId: current.decision?.optionId ?? null,
+    };
+  return {
+    outcome: "not_pending",
+    applied: false,
+    optionId: current.decision?.optionId ?? null,
+  };
+}
+
+function respondInBucket(
+  bucket: Bucket,
+  workspaceId: string,
+  current: Decision,
+  input: DecisionRespondInput & { batchId?: string | null },
+  stamp: string,
+): {
+  outcome: "decided" | "replayed" | "already_decided" | "not_pending" | "invalid_option";
+  applied: boolean;
+  optionId: string | null;
+} {
+  const closed = closedDecisionResponse(current, input.idempotencyKey);
+  if (closed) return closed;
+  if (current.expiresAt && Date.parse(current.expiresAt) <= Date.parse(stamp)) {
+    closePendingDecision(
+      bucket,
+      workspaceId,
+      current,
+      "expired",
+      { actor: "system", source: "expiry", reason: "Decision expired before response." },
+      stamp,
+    );
+    return { outcome: "not_pending", applied: false, optionId: null };
+  }
+  const option = current.options.find((item) => item.id === input.optionId);
+  if (!option) return { outcome: "invalid_option", applied: false, optionId: null };
+  const side = decisionOptionSide(option.kind);
+  let status: Decision["status"] = "resolved";
+  if (side === "reject") status = "rejected";
+  else if (side === "approve") status = "approved";
+  current.status = status;
+  current.decision = decisionResult.parse({
+    optionId: option.id,
+    note: input.note ?? "",
+    decidedBy: input.decidedBy,
+    decidedAt: stamp,
+    source: input.source ?? "bunny",
+    idempotencyKey: input.idempotencyKey ?? null,
+  });
+  current.updatedAt = stamp;
+  current.version += 1;
+  updateAttentionForDecision(bucket, current, "done", `${current.title} · ${status}`, stamp);
+  updateAssignmentForDecision(bucket, current, status, input.note, stamp);
+  appendAudit(bucket, workspaceId, {
+    spaceId: current.spaceId,
+    decisionId: current.id,
+    batchId: input.batchId ?? null,
+    action: "decision.respond",
+    actor: input.decidedBy,
+    source: input.source ?? "bunny",
+    optionId: option.id,
+    note: input.note ?? "",
+    actionHash: current.actionHash,
+    providerRequestId: current.providerRequestId,
+    timestamp: stamp,
+    result: status,
+  });
+  return { outcome: "decided", applied: true, optionId: option.id };
+}
+
+function decisionRiskFor(input?: CreateDecisionInput["risk"]): DecisionRisk {
+  return decisionRisk.parse({
+    level: input?.level ?? "low",
+    reasons: input?.reasons ?? [],
+    source: input?.source ?? "bunny",
+  });
+}
+
+function decisionOptionsFor(input?: DecisionOption[]): DecisionOption[] {
+  const options = input?.length ? input : defaultOptions();
+  return options.map((item) => decisionOption.parse(item));
+}
+
+function addDecisionAttention(
+  bucket: Bucket,
+  workspaceId: string,
+  created: Decision,
+  stamp: string,
+) {
+  const base = {
+    workspaceId,
+    spaceId: created.spaceId,
+    decisionId: created.id,
+    assignmentId: created.assignmentId,
+    agentId: created.agentId,
+    priority: created.risk.level,
+    createdAt: stamp,
+    updatedAt: stamp,
+    escalation: 0,
+  };
+  bucket.attention.push(
+    attentionItem.parse({
+      ...base,
+      id: id("at"),
+      state: "needs-you",
+      reason: created.title,
+      dedupeKey: `decision:${created.id}`,
+    }),
+  );
+  if (!created.assignmentId) return;
+  bucket.attention.push(
+    attentionItem.parse({
+      ...base,
+      id: id("at"),
+      state: "waiting",
+      reason: `Waiting on decision: ${created.title}`,
+      dedupeKey: `assignment:${created.assignmentId}:decision:${created.id}`,
+    }),
+  );
+}
+
+function decisionRequestScope(input: CreateDecisionInput) {
+  return `${input.spaceId}|${input.assignmentId ?? ""}|${input.agentId ?? ""}`;
+}
+
+function decisionRequestKey(input: CreateDecisionInput) {
+  return input.idempotencyKey ? `${decisionRequestScope(input)}|${input.idempotencyKey}` : null;
+}
+
+function findDecisionByRequest(bucket: Bucket, input: CreateDecisionInput) {
+  if (!input.idempotencyKey) return undefined;
+  const scopedKey = decisionRequestKey(input);
+  const scopedId = scopedKey ? bucket.decisionRequests?.[scopedKey] : undefined;
+  if (scopedId) return bucket.decisions.find((item) => item.id === scopedId);
+  // Read legacy unscoped keys only when the saved binding still matches.
+  const legacyId = bucket.decisionRequests?.[input.idempotencyKey];
+  const legacy = legacyId ? bucket.decisions.find((item) => item.id === legacyId) : undefined;
+  if (!legacy) return undefined;
+  if (
+    legacy.spaceId !== input.spaceId ||
+    (legacy.assignmentId ?? null) !== (input.assignmentId ?? null) ||
+    (legacy.agentId ?? null) !== (input.agentId ?? null)
+  )
+    return undefined;
+  return legacy;
+}
+
+function reviewOneDecision(
+  bucket: Bucket,
+  workspaceId: string,
+  decisionId: string,
+  input: ReviewBatchInput,
+  batchId: string,
+  stamp: string,
+): { result: ReviewBatchItemResult; decision?: Decision; risk?: DecisionRisk } {
+  const current = bucket.decisions.find((item) => item.id === decisionId);
+  if (!current)
+    return {
+      result: {
+        decisionId,
+        outcome: "not_found",
+        applied: false,
+        decisionStatus: null,
+        optionId: null,
+      },
+    };
+  if (
+    current.status === "pending" &&
+    current.expiresAt &&
+    Date.parse(current.expiresAt) <= Date.parse(stamp)
+  ) {
+    closePendingDecision(
+      bucket,
+      workspaceId,
+      current,
+      "expired",
+      { actor: "system", source: "expiry", reason: "Decision expired before review." },
+      stamp,
+    );
+    return {
+      result: {
+        decisionId,
+        outcome: "not_pending",
+        applied: false,
+        decisionStatus: current.status,
+        optionId: null,
+      },
+      decision: structuredClone(current),
+      risk: current.risk,
+    };
+  }
+  const option = current.options.find((item) => decisionOptionSide(item.kind) === input.action);
+  if (!option)
+    return {
+      result: {
+        decisionId,
+        outcome: "invalid_option",
+        applied: false,
+        decisionStatus: current.status,
+        optionId: null,
+      },
+      decision: structuredClone(current),
+      risk: current.risk,
+    };
+  const outcome = respondInBucket(
+    bucket,
+    workspaceId,
+    current,
+    {
+      optionId: option.id,
+      note: input.note,
+      decidedBy: input.decidedBy,
+      source: input.source ?? "batch",
+      idempotencyKey: input.idempotencyKey ? `${input.idempotencyKey}:${decisionId}` : undefined,
+      batchId,
+    },
+    stamp,
+  );
+  return {
+    result: {
+      decisionId,
+      outcome: outcome.outcome,
+      applied: outcome.applied,
+      decisionStatus: current.status,
+      optionId: outcome.optionId,
+    },
+    decision: structuredClone(current),
+    risk: current.risk,
+  };
+}
+
+function existingReviewBatch(bucket: Bucket, key?: string) {
+  if (!key) return null;
+  const existing = bucket.reviewBatches.find((item) => item.idempotencyKey === key);
+  if (!existing) return null;
+  const decisions = existing.decisionIds
+    .map((decisionId) => bucket.decisions.find((item) => item.id === decisionId))
+    .filter((item): item is Decision => Boolean(item))
+    .map((item) => structuredClone(item));
+  return { batch: structuredClone(existing), decisions };
+}
+
+function batchSummary(
+  results: ReviewBatchItemResult[],
+  action: "approve" | "reject",
+  total: number,
+) {
+  const approved = results.filter(
+    (item) => item.applied && item.decisionStatus === "approved",
+  ).length;
+  const rejected = results.filter(
+    (item) => item.applied && item.decisionStatus === "rejected",
+  ).length;
+  const matched = action === "approve" ? approved : rejected;
+  let summary = `${matched} of ${total} ${action === "approve" ? "approved" : "rejected"}`;
+  const invalid = results.filter((item) => item.outcome === "invalid_option").length;
+  if (invalid) summary += `, ${invalid} invalid_option`;
+  return summary;
+}
+
+function batchStatus(applied: number, total: number): ReviewBatch["status"] {
+  if (applied === total) return "completed";
+  if (applied > 0) return "partial";
+  return "noop";
+}
+
+function collectBatch(
+  bucket: Bucket,
+  workspaceId: string,
+  input: ReviewBatchInput,
+  batchId: string,
+  stamp: string,
+) {
+  const results: ReviewBatchItemResult[] = [];
+  const decisions: Decision[] = [];
+  let maxRisk: DecisionRisk = { level: "low", reasons: [], source: "batch" };
+  for (const decisionId of input.decisionIds) {
+    const item = reviewOneDecision(bucket, workspaceId, decisionId, input, batchId, stamp);
+    results.push(item.result);
+    if (item.decision) decisions.push(item.decision);
+    if (item.risk && riskRank[item.risk.level] > riskRank[maxRisk.level]) maxRisk = item.risk;
+  }
+  return { results, decisions, maxRisk };
 }
 
 function matchesSource(current: Assignment, source?: AssignmentSource) {
@@ -97,6 +623,20 @@ export class Ledger {
     return Object.keys(root.workspaces);
   }
 
+  async nextDecisionExpiry() {
+    const root = await this.load();
+    let next: number | undefined;
+    for (const bucket of Object.values(root.workspaces)) {
+      for (const item of bucket.decisions) {
+        if (item.status !== "pending" || !item.expiresAt) continue;
+        const at = Date.parse(item.expiresAt);
+        if (Number.isNaN(at)) continue;
+        if (next === undefined || at < next) next = at;
+      }
+    }
+    return next;
+  }
+
   async locateSpace(spaceId: string) {
     const root = await this.load();
     for (const [workspaceId, bucket] of Object.entries(root.workspaces)) {
@@ -106,14 +646,44 @@ export class Ledger {
     return undefined;
   }
 
-  async view(workspaceId: string): Promise<BunnyView> {
-    const bucket = await this.readBucket(workspaceId);
+  async locateAssignment(assignmentId: string) {
+    const root = await this.load();
+    for (const [workspaceId, bucket] of Object.entries(root.workspaces)) {
+      const found = bucket.assignments.find((item) => item.id === assignmentId);
+      if (found)
+        return {
+          workspaceId,
+          spaceId: found.spaceId,
+          assignment: assignment.parse(found),
+        };
+    }
+    return undefined;
+  }
+
+  private parseView(bucket: Bucket): BunnyView {
     return bunnyView.parse({
       segment: bucket.segments.at(-1) ?? null,
       spaces: bucket.spaces,
       assignments: bucket.assignments,
       deliverables: bucket.deliverables,
+      decisions: bucket.decisions ?? [],
+      attention: bucket.attention ?? [],
+      audit: bucket.audit ?? [],
+      reviewBatches: bucket.reviewBatches ?? [],
     });
+  }
+
+  async readView(workspaceId: string): Promise<BunnyView> {
+    return this.parseView(await this.readBucket(workspaceId));
+  }
+
+  async view(
+    workspaceId: string,
+    onExpired?: (expired: Decision[]) => Promise<void> | void,
+  ): Promise<BunnyView> {
+    const expired = await this.expireDueDecisions(workspaceId);
+    if (expired.length && onExpired) await onExpired(expired);
+    return this.readView(workspaceId);
   }
 
   async createSpace(
@@ -187,6 +757,368 @@ export class Ledger {
       current.longTaskId = assignmentId;
       current.updatedAt = now();
       return space.parse(current);
+    });
+  }
+
+  async createDecision(workspaceId: string, input: CreateDecisionInput) {
+    return this.enqueue(async () => {
+      const root = await this.load();
+      const bucket = root.workspaces[workspaceId] ?? emptyBucket();
+      const next = structuredClone(bucket);
+      const existing = findDecisionByRequest(next, input);
+      if (existing) return structuredClone(existing);
+      let expiresAt: string | null = null;
+      if (input.expiresAt) {
+        const parsed = Date.parse(input.expiresAt);
+        if (Number.isNaN(parsed)) throw new Error("Invalid expiresAt.");
+        expiresAt = new Date(parsed).toISOString();
+      }
+      requireSpace(next, input.spaceId);
+      if (input.assignmentId) {
+        const task = next.assignments.find(
+          (item) => item.id === input.assignmentId && item.spaceId === input.spaceId,
+        );
+        if (!task) throw new Error("Unknown assignment in this space.");
+      }
+      const stamp = now();
+      const decisionId = id("dc");
+      const providerRequestId = input.providerRequestId ?? id("req");
+      const args = input.args ?? {};
+      const actionHash = input.actionHash ?? actionHashFor(input.kind, input.subject, args);
+      const risk = decisionRiskFor(input.risk);
+      const options = decisionOptionsFor(input.options);
+      const audit = appendAudit(next, workspaceId, {
+        spaceId: input.spaceId,
+        decisionId,
+        action: "decision.create",
+        actor: input.createdBy ?? "chief",
+        source: input.source ?? "bunny",
+        note: input.summary ?? null,
+        actionHash,
+        providerRequestId,
+        timestamp: stamp,
+        result: "pending",
+      });
+      const created = decision.parse({
+        id: decisionId,
+        workspaceId,
+        spaceId: input.spaceId,
+        assignmentId: input.assignmentId ?? null,
+        agentId: input.agentId ?? null,
+        provider: input.provider ?? "bunny",
+        providerRequestId,
+        kind: input.kind,
+        title: input.title,
+        summary: input.summary ?? "",
+        subject: input.subject,
+        args,
+        actionHash,
+        risk,
+        options,
+        parseStatus: input.parseStatus ?? "ok",
+        status: "pending",
+        decision: null,
+        createdAt: stamp,
+        updatedAt: stamp,
+        expiresAt,
+        closeIdempotencyKey: null,
+        version: 1,
+        lastPublishedStatus: null,
+        auditRef: audit.id,
+      });
+      next.decisions.push(created);
+      const requestKey = decisionRequestKey(input);
+      if (requestKey) {
+        next.decisionRequests = { ...next.decisionRequests, [requestKey]: created.id };
+      }
+      addDecisionAttention(next, workspaceId, created, stamp);
+      await this.commit(root, workspaceId, next);
+      return structuredClone(created);
+    });
+  }
+
+  async expireDueDecisions(workspaceId: string, at = Date.now()) {
+    return this.enqueue(async () => {
+      const root = await this.load();
+      const bucket = root.workspaces[workspaceId];
+      if (!bucket) return [];
+      const hasDue = bucket.decisions.some(
+        (item) =>
+          item.status === "pending" && item.expiresAt !== null && Date.parse(item.expiresAt) <= at,
+      );
+      if (!hasDue) return [];
+      const next = structuredClone(bucket);
+      const stamp = new Date(at).toISOString();
+      const expired: Decision[] = [];
+      for (const current of next.decisions) {
+        if (current.status !== "pending" || !current.expiresAt) continue;
+        if (Date.parse(current.expiresAt) > at) continue;
+        closePendingDecision(
+          next,
+          workspaceId,
+          current,
+          "expired",
+          { actor: "system", source: "expiry", reason: "Decision expired." },
+          stamp,
+        );
+        expired.push(structuredClone(current));
+      }
+      if (expired.length) await this.commit(root, workspaceId, next);
+      return expired;
+    });
+  }
+
+  async markDecisionPublished(workspaceId: string, decisionId: string, status: Decision["status"]) {
+    return this.enqueue(async () => {
+      const root = await this.load();
+      const bucket = root.workspaces[workspaceId];
+      if (!bucket) return undefined;
+      const index = bucket.decisions.findIndex((item) => item.id === decisionId);
+      if (index < 0) return undefined;
+      const current = bucket.decisions[index];
+      if (!current) return undefined;
+      if (current.lastPublishedStatus === status) return structuredClone(current);
+      const next = structuredClone(bucket);
+      const updated = next.decisions[index];
+      if (!updated) return undefined;
+      updated.lastPublishedStatus = status;
+      await this.commit(root, workspaceId, next);
+      return structuredClone(updated);
+    });
+  }
+
+  async respondDecision(workspaceId: string, decisionId: string, input: DecisionRespondInput) {
+    return this.enqueue(async () => {
+      const root = await this.load();
+      const bucket = root.workspaces[workspaceId];
+      if (!bucket) throw new Error("Unknown decision.");
+      const index = bucket.decisions.findIndex((item) => item.id === decisionId);
+      if (index < 0) throw new Error("Unknown decision.");
+      const next = structuredClone(bucket);
+      const current = next.decisions[index];
+      if (!current) throw new Error("Unknown decision.");
+      const beforeStatus = current.status;
+      const beforeDecision = current.decision;
+      const outcome = respondInBucket(next, workspaceId, current, input, now());
+      if (outcome.outcome === "invalid_option") throw new Error("Unknown decision option.");
+      const resolved = outcome.outcome;
+      const changed =
+        current.status !== beforeStatus ||
+        current.decision !== beforeDecision ||
+        outcome.applied ||
+        (beforeStatus === "pending" && current.status === "expired");
+      if (changed) await this.commit(root, workspaceId, next);
+      return {
+        outcome: resolved,
+        applied: outcome.applied,
+        decision: structuredClone(current),
+      };
+    });
+  }
+
+  async closeDecision(
+    workspaceId: string,
+    decisionId: string,
+    status: "cancelled" | "expired" | "superseded",
+    input: DecisionCloseInput,
+  ) {
+    return this.enqueue(async () => {
+      const root = await this.load();
+      const bucket = root.workspaces[workspaceId];
+      if (!bucket) throw new Error("Unknown decision.");
+      const index = bucket.decisions.findIndex((item) => item.id === decisionId);
+      if (index < 0) throw new Error("Unknown decision.");
+      const next = structuredClone(bucket);
+      const current = next.decisions[index];
+      if (!current) throw new Error("Unknown decision.");
+      if (input.idempotencyKey && current.closeIdempotencyKey === input.idempotencyKey)
+        return {
+          outcome: "closed" as const,
+          applied: false,
+          decision: structuredClone(current),
+        };
+      const stamp = now();
+      if (
+        current.status === "pending" &&
+        current.expiresAt &&
+        Date.parse(current.expiresAt) <= Date.parse(stamp)
+      ) {
+        closePendingDecision(
+          next,
+          workspaceId,
+          current,
+          "expired",
+          {
+            actor: "system",
+            source: "expiry",
+            reason: "Decision expired before close.",
+            idempotencyKey: input.idempotencyKey,
+          },
+          stamp,
+        );
+        await this.commit(root, workspaceId, next);
+        return { outcome: "closed" as const, applied: true, decision: structuredClone(current) };
+      }
+      if (current.status === status)
+        return {
+          outcome: "already_closed" as const,
+          applied: false,
+          decision: structuredClone(current),
+        };
+      if (
+        current.status === "approved" ||
+        current.status === "rejected" ||
+        current.status === "resolved"
+      )
+        return {
+          outcome: "already_decided" as const,
+          applied: false,
+          decision: structuredClone(current),
+        };
+      if (current.status !== "pending")
+        return {
+          outcome: "already_closed" as const,
+          applied: false,
+          decision: structuredClone(current),
+        };
+      closePendingDecision(next, workspaceId, current, status, input, stamp);
+      await this.commit(root, workspaceId, next);
+      return { outcome: "closed" as const, applied: true, decision: structuredClone(current) };
+    });
+  }
+
+  cancelDecision(workspaceId: string, decisionId: string, input: DecisionCloseInput) {
+    return this.closeDecision(workspaceId, decisionId, "cancelled", input);
+  }
+
+  expireDecision(workspaceId: string, decisionId: string, input: DecisionCloseInput) {
+    return this.closeDecision(workspaceId, decisionId, "expired", input);
+  }
+
+  supersedeDecision(workspaceId: string, decisionId: string, input: DecisionCloseInput) {
+    return this.closeDecision(workspaceId, decisionId, "superseded", input);
+  }
+
+  async ackAttention(
+    workspaceId: string,
+    attentionId: string,
+    input: { ackedBy: string; source?: string },
+  ) {
+    return this.enqueue(async () => {
+      const root = await this.load();
+      const bucket = root.workspaces[workspaceId];
+      if (!bucket) throw new Error("Unknown attention item.");
+      const index = bucket.attention.findIndex((item) => item.id === attentionId);
+      if (index < 0) throw new Error("Unknown attention item.");
+      const next = structuredClone(bucket);
+      const current = next.attention[index];
+      if (!current) throw new Error("Unknown attention item.");
+      if (current.ackedAt) return { applied: false, attention: structuredClone(current) };
+      const stamp = now();
+      current.ackedBy = input.ackedBy;
+      current.ackedAt = stamp;
+      current.updatedAt = stamp;
+      appendAudit(next, workspaceId, {
+        spaceId: current.spaceId,
+        decisionId: current.decisionId,
+        attentionId: current.id,
+        action: "attention.ack",
+        actor: input.ackedBy,
+        source: input.source ?? "panel",
+        timestamp: stamp,
+        result: "acked",
+      });
+      await this.commit(root, workspaceId, next);
+      return { applied: true, attention: structuredClone(current) };
+    });
+  }
+
+  async markNotified(workspaceId: string, attentionId: string, at?: string) {
+    return this.enqueue(async () => {
+      const root = await this.load();
+      const bucket = root.workspaces[workspaceId];
+      if (!bucket) throw new Error("Unknown attention item.");
+      const index = bucket.attention.findIndex((item) => item.id === attentionId);
+      if (index < 0) throw new Error("Unknown attention item.");
+      const next = structuredClone(bucket);
+      const current = next.attention[index];
+      if (!current) throw new Error("Unknown attention item.");
+      const stamp = at ?? now();
+      if (current.lastNotifiedAt && Date.parse(current.lastNotifiedAt) >= Date.parse(stamp))
+        return { applied: false, attention: structuredClone(current) };
+      current.lastNotifiedAt = stamp;
+      current.updatedAt = stamp;
+      appendAudit(next, workspaceId, {
+        spaceId: current.spaceId,
+        decisionId: current.decisionId,
+        attentionId: current.id,
+        action: "attention.notify",
+        actor: "bunny",
+        source: "timeline",
+        timestamp: stamp,
+        result: "notified",
+      });
+      await this.commit(root, workspaceId, next);
+      return { applied: true, attention: structuredClone(current) };
+    });
+  }
+
+  async reviewBatch(workspaceId: string, input: ReviewBatchInput) {
+    return this.enqueue(async () => {
+      const root = await this.load();
+      const bucket = root.workspaces[workspaceId];
+      if (!bucket) throw new Error("Unknown workspace.");
+      const next = structuredClone(bucket);
+      const existing = existingReviewBatch(next, input.idempotencyKey);
+      if (existing) return existing;
+      const stamp = now();
+      const batchId = id("rb");
+      const { results, decisions, maxRisk } = collectBatch(
+        next,
+        workspaceId,
+        input,
+        batchId,
+        stamp,
+      );
+      const applied = results.filter((item) => item.applied).length;
+      const status = batchStatus(applied, input.decisionIds.length);
+      const summary = batchSummary(results, input.action, input.decisionIds.length);
+      const spaces = new Set(decisions.map((item) => item.spaceId));
+      const assignments = new Set(decisions.map((item) => item.assignmentId));
+      const batch = reviewBatch.parse({
+        id: batchId,
+        workspaceId,
+        spaceId: spaces.size === 1 ? [...spaces][0] : null,
+        assignmentId: assignments.size === 1 && !assignments.has(null) ? [...assignments][0] : null,
+        decisionIds: [...input.decisionIds],
+        action: input.action,
+        note: input.note ?? "",
+        diffRef: null,
+        summary,
+        risk: maxRisk,
+        status,
+        createdBy: input.decidedBy,
+        createdAt: stamp,
+        idempotencyKey: input.idempotencyKey ?? null,
+        results,
+      });
+      next.reviewBatches.push(batch);
+      appendAudit(next, workspaceId, {
+        spaceId: batch.spaceId,
+        batchId,
+        action: "review.batch",
+        actor: input.decidedBy,
+        source: input.source ?? "batch",
+        note: input.note ?? null,
+        timestamp: stamp,
+        result: status,
+        reason: summary,
+      });
+      await this.commit(root, workspaceId, next);
+      return {
+        batch: structuredClone(batch),
+        decisions: decisions.map((item) => structuredClone(item)),
+      };
     });
   }
 
@@ -510,6 +1442,7 @@ export class Ledger {
       const parsed = JSON.parse(await readFile(this.file, "utf8")) as Root;
       if (parsed.version !== 1 || !parsed.workspaces)
         throw new Error("Bunny ledger is not version 1.");
+      for (const bucket of Object.values(parsed.workspaces)) normalizeBucket(bucket);
       this.root = parsed;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;

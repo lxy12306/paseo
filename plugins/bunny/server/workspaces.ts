@@ -3,7 +3,7 @@ import { lstat, mkdir, rmdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import type { PaseoApi, PaseoWorkspace, PaseoWorkspaceListResult } from "@getpaseo/client";
-import type { BunnyEvent, FleetView, FleetWorkspace } from "../shared/contracts.js";
+import type { BunnyEvent, Decision, FleetView, FleetWorkspace } from "../shared/contracts.js";
 import type { Ledger } from "./ledger.js";
 
 type Location = Pick<FleetWorkspace, "name" | "directory">;
@@ -48,10 +48,18 @@ function describe(workspace: PaseoWorkspace): Location {
   };
 }
 
+function isEmptyWorkspace(meta: Location | null, view: Awaited<ReturnType<Ledger["view"]>>) {
+  return !meta && !view.spaces.length && !view.segment;
+}
+
+type ExpiredPublisher = (workspaceId: string, expired: Decision[]) => Promise<void> | void;
+
 export async function fleet(
   paseo: PaseoApi,
   ledger: Ledger,
   first?: PaseoWorkspaceListResult,
+  beforeView?: (workspaceId: string) => Promise<void>,
+  onExpired?: ExpiredPublisher,
 ): Promise<FleetView> {
   const names = new Map<string, Location>();
   let page = first ?? (await paseo.workspaces.list());
@@ -65,7 +73,11 @@ export async function fleet(
   const workspaces = [];
   for (const id of ids) {
     const location = names.get(id) ?? { name: id, directory: null };
-    workspaces.push({ id, ...location, ...(await ledger.view(id)) });
+    await beforeView?.(id);
+    const view = await ledger.view(id, async (expired) => {
+      await onExpired?.(id, expired);
+    });
+    workspaces.push({ id, ...location, ...view });
   }
   return { workspaces: workspaces.sort((a, b) => a.name.localeCompare(b.name)) };
 }
@@ -75,6 +87,8 @@ export async function watchFleet(
   ledger: Ledger,
   push: (event: BunnyEvent) => Promise<void>,
   signal: AbortSignal,
+  beforeView?: (workspaceId: string) => Promise<void>,
+  onExpired?: ExpiredPublisher,
 ) {
   const listing = await paseo.workspaces.list({ subscribe: {} });
   const dirty = new Set<string>();
@@ -136,7 +150,7 @@ export async function watchFleet(
         snapshot = undefined;
         // The old names cannot be used to deduplicate events during pagination.
         names.clear();
-        const { workspaces } = await fleet(paseo, ledger, first);
+        const { workspaces } = await fleet(paseo, ledger, first, beforeView, onExpired);
         if (snapshot || signal.aborted) continue;
         for (const { id, name, directory } of workspaces) names.set(id, { name, directory });
         await push({ type: "snapshot", workspaces });
@@ -159,10 +173,13 @@ export async function watchFleet(
         const workspace = await paseo.workspaces.ref(id).refresh();
         meta = workspace ? describe(workspace) : null;
       }
-      const view = await ledger.view(id);
+      await beforeView?.(id);
+      const view = await ledger.view(id, async (expired) => {
+        await onExpired?.(id, expired);
+      });
       updating = undefined;
       if (snapshot || signal.aborted || changes.has(id)) continue;
-      if (!meta && !view.spaces.length && !view.segment) {
+      if (isEmptyWorkspace(meta, view)) {
         names.delete(id);
         await push({ type: "remove", id });
         continue;

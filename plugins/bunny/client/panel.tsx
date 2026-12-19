@@ -10,31 +10,45 @@ import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } fro
 import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
 import { useFormDraft } from "./form-drafts.js";
 import { useBriefDrafts } from "./brief-drafts.js";
+import {
+  scheduleDecisionExpiry,
+  shouldScheduleDecisionExpiry,
+  visibleDecisionExpiryError,
+} from "./decision-expiry.js";
 import { taskStatus } from "./segment.js";
 import {
+  ackAttention,
   applyBunnyEvent,
+  cancelDecision,
   isBunnyChild,
+  listDecisions,
   cleanupAssignments,
   createAssignment,
   createSpace,
   createWorkspace,
+  decisionOptionSide,
   enableBunny,
   newSegment,
+  respondDecision,
   retryAssignment,
+  reviewBatchRpc,
   setLongTask,
   updateSpace,
   watchBunny,
+  type AttentionItem,
+  type Decision,
   type FleetWorkspace,
   type CreatedWorkspace,
   type Assignment,
   type Deliverable,
   type FleetView,
+  type ReviewBatchItemResult,
   type Role,
   type Space,
 } from "../shared/contracts.js";
 
 interface BunnyParams {
-  view?: "spaces" | "tasks" | "library";
+  view?: "spaces" | "tasks" | "library" | "decisions";
   notice?: "reopen";
 }
 type ViewName = NonNullable<BunnyParams["view"]>;
@@ -71,11 +85,13 @@ const blankTask: { title: string; brief: string; role: Role } = {
   brief: "",
   role: "worker",
 };
+const emptyAttention: AttentionItem[] = [];
 
 const views: { id: ViewName; label: string }[] = [
   { id: "spaces", label: "事项" },
   { id: "tasks", label: "任务" },
   { id: "library", label: "交付物" },
+  { id: "decisions", label: "决策" },
 ];
 const roles: { id: Role; label: string }[] = [
   { id: "worker", label: "实现" },
@@ -121,6 +137,754 @@ function useBunnyFleet() {
   const notice = stopped && created ? `工作区「${created.name}」已创建，重新连接后即可查看。` : "";
   const failure = subscription.status === "error" ? problem(subscription.error) : "";
   return { snapshot, stopped, live, reconnect, setCreated, notice, failure };
+}
+
+function withMapValue<T>(previous: Map<string, T>, id: string, value: T | null) {
+  const next = new Map(previous);
+  if (value === null) next.delete(id);
+  else next.set(id, value);
+  return next;
+}
+
+function withSetValue(previous: Set<string>, id: string, selected: boolean) {
+  const next = new Set(previous);
+  if (selected) next.add(id);
+  else next.delete(id);
+  return next;
+}
+
+function useDecisionQueue() {
+  const respond = useRpc(respondDecision);
+  const cancel = useRpc(cancelDecision);
+  const batch = useRpc(reviewBatchRpc);
+  const ack = useRpc(ackAttention);
+  const [notes, setNotes] = useState<Map<string, string>>(() => new Map());
+  const [selected, setSelected] = useState<Set<string>>(() => new Set());
+  const [pending, setPending] = useState<Set<string>>(() => new Set());
+  const [outcomes, setOutcomes] = useState<Map<string, string>>(() => new Map());
+  const [errors, setErrors] = useState<Map<string, string>>(() => new Map());
+  const [batchNote, setBatchNote] = useState("");
+  const [batchPending, setBatchPending] = useState(false);
+  const [batchResults, setBatchResults] = useState<ReviewBatchItemResult[]>([]);
+  const [batchError, setBatchError] = useState("");
+  const batchKeys = useRef(new Map<string, string>());
+  const setNote = (id: string, value: string) =>
+    setNotes((previous) => withMapValue(previous, id, value));
+  const toggleSelected = (id: string) =>
+    setSelected((previous) => withSetValue(previous, id, !previous.has(id)));
+  const clearSelection = () => setSelected(new Set());
+  const selectAll = (ids: string[]) => setSelected(new Set(ids));
+  const setPendingFor = (id: string, value: boolean) =>
+    setPending((previous) => withSetValue(previous, id, value));
+  const setOutcomeFor = (id: string, value: string | null) =>
+    setOutcomes((previous) => withMapValue(previous, id, value));
+  const setErrorFor = (id: string, value: string | null) =>
+    setErrors((previous) => withMapValue(previous, id, value));
+  async function runRespond(decision: Decision, optionId: string) {
+    const id = decision.id;
+    setPendingFor(id, true);
+    setErrorFor(id, null);
+    try {
+      const result = await respond({
+        workspaceId: decision.workspaceId,
+        decisionId: id,
+        optionId,
+        note: notes.get(id) ?? "",
+        decidedBy: "user",
+        source: "panel",
+        idempotencyKey: newRequestId(),
+      });
+      setOutcomeFor(id, `${result.outcome} · ${result.decision.status}`);
+      if (result.applied) setNotes((previous) => withMapValue(previous, id, null));
+    } catch (reason) {
+      setErrorFor(id, problem(reason));
+    } finally {
+      setPendingFor(id, false);
+    }
+  }
+  async function runCancel(decision: Decision) {
+    const id = decision.id;
+    setPendingFor(id, true);
+    setErrorFor(id, null);
+    try {
+      const result = await cancel({
+        workspaceId: decision.workspaceId,
+        decisionId: id,
+        actor: "user",
+        source: "panel",
+        reason: notes.get(id) || "面板取消",
+        idempotencyKey: newRequestId(),
+      });
+      setOutcomeFor(id, `${result.outcome} · ${result.decision.status}`);
+      if (result.applied) setNotes((previous) => withMapValue(previous, id, null));
+    } catch (reason) {
+      setErrorFor(id, problem(reason));
+    } finally {
+      setPendingFor(id, false);
+    }
+  }
+  async function runAck(attention: AttentionItem) {
+    const id = attention.id;
+    setPendingFor(id, true);
+    setErrorFor(id, null);
+    try {
+      const result = await ack({
+        workspaceId: attention.workspaceId,
+        attentionId: id,
+        ackedBy: "user",
+        source: "panel",
+      });
+      setOutcomeFor(id, result.applied ? "已确认" : "已确认（重复）");
+    } catch (reason) {
+      setErrorFor(id, problem(reason));
+    } finally {
+      setPendingFor(id, false);
+    }
+  }
+  async function runBatch(items: Decision[], action: "approve" | "reject") {
+    if (!items.length) return;
+    setBatchPending(true);
+    setBatchError("");
+    const signature = `${action}|${batchNote}|${items
+      .map((item) => item.id)
+      .sort()
+      .join(",")}`;
+    let baseKey = batchKeys.current.get(signature);
+    if (!baseKey) {
+      baseKey = newRequestId();
+      batchKeys.current.set(signature, baseKey);
+    }
+    const groups = new Map<string, Decision[]>();
+    for (const item of items) {
+      const group = groups.get(item.workspaceId) ?? [];
+      group.push(item);
+      groups.set(item.workspaceId, group);
+    }
+    const collected: ReviewBatchItemResult[] = [];
+    try {
+      for (const [workspaceId, group] of groups) {
+        const result = await batch({
+          workspaceId,
+          decisionIds: group.map((item) => item.id),
+          action,
+          note: batchNote,
+          decidedBy: "user",
+          source: "panel",
+          idempotencyKey: `${baseKey}:${workspaceId}`,
+        });
+        collected.push(...result.batch.results);
+        setBatchResults([...collected]);
+        setOutcomes((previous) => {
+          const next = new Map(previous);
+          for (const item of result.batch.results)
+            next.set(item.decisionId, `${item.outcome} · ${item.decisionStatus ?? "not_found"}`);
+          return next;
+        });
+      }
+      batchKeys.current.delete(signature);
+      setSelected(new Set());
+      setBatchNote("");
+    } catch (reason) {
+      setBatchError(problem(reason));
+    } finally {
+      setBatchPending(false);
+    }
+  }
+  return {
+    notes,
+    selected,
+    pending,
+    outcomes,
+    errors,
+    batchNote,
+    batchPending,
+    batchResults,
+    batchError,
+    setBatchNote,
+    setNote,
+    toggleSelected,
+    clearSelection,
+    selectAll,
+    runRespond,
+    runCancel,
+    runAck,
+    runBatch,
+    modified:
+      Array.from(notes.values()).some((value) => value.trim().length > 0) ||
+      batchNote.trim().length > 0,
+  };
+}
+
+type DecisionWithContext = Decision & {
+  workspaceName: string;
+  spaceName: string;
+  taskTitle: string | null;
+};
+
+function riskValue(level: Decision["risk"]["level"]) {
+  switch (level) {
+    case "critical":
+      return 3;
+    case "high":
+      return 2;
+    case "medium":
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+function decisionStatusLabel(status: Decision["status"]) {
+  switch (status) {
+    case "pending":
+      return "待决策";
+    case "approved":
+      return "已批准";
+    case "rejected":
+      return "已拒绝";
+    case "resolved":
+      return "已回应";
+    case "expired":
+      return "已过期";
+    case "cancelled":
+      return "已取消";
+    default:
+      return "已替代";
+  }
+}
+
+function waitLabel(ms: number) {
+  if (ms < 60_000) return `${Math.max(0, Math.floor(ms / 1000))} 秒`;
+  if (ms < 3_600_000) return `${Math.floor(ms / 60_000)} 分钟`;
+  if (ms < DAY_MS) return `${Math.floor(ms / 3_600_000)} 小时`;
+  return `${Math.floor(ms / DAY_MS)} 天`;
+}
+
+function materialLines(decision: Decision) {
+  const lines: string[] = [];
+  const args = decision.args;
+  if (typeof args.command === "string") lines.push(`命令：${args.command}`);
+  else if (Array.isArray(args.command)) lines.push(`命令：${args.command.join(" ")}`);
+  if (args.paths !== undefined)
+    lines.push(`路径：${Array.isArray(args.paths) ? args.paths.join(", ") : String(args.paths)}`);
+  const network = args.network ?? args.url ?? args.host ?? args.hosts;
+  if (network !== undefined)
+    lines.push(`网络：${Array.isArray(network) ? network.join(", ") : String(network)}`);
+  const scope = args.model ?? args.provider ?? args.scope ?? args.target ?? args.toolName;
+  if (scope !== undefined) lines.push(`范围：${String(scope)}`);
+  if (!lines.length && Object.keys(args).length)
+    lines.push(`参数：${JSON.stringify(args).slice(0, 500)}`);
+  lines.push(`动作：${decision.subject} · hash ${decision.actionHash.slice(0, 12)}`);
+  return lines;
+}
+
+function buildDecisionGroups(entries: DecisionWithContext[], sortMode: "risk" | "waiting") {
+  const groups = new Map<
+    string,
+    {
+      key: string;
+      workspaceName: string;
+      spaceName: string;
+      taskTitle: string | null;
+      items: DecisionWithContext[];
+    }
+  >();
+  for (const item of entries) {
+    const key = `${item.workspaceId}|${item.spaceId}|${item.assignmentId ?? ""}`;
+    const existing = groups.get(key) ?? {
+      key,
+      workspaceName: item.workspaceName,
+      spaceName: item.spaceName,
+      taskTitle: item.taskTitle,
+      items: [],
+    };
+    existing.items.push(item);
+    groups.set(key, existing);
+  }
+  const compare = (a: DecisionWithContext, b: DecisionWithContext) => {
+    const pendingA = a.status === "pending" ? 0 : 1;
+    const pendingB = b.status === "pending" ? 0 : 1;
+    if (pendingA !== pendingB) return pendingA - pendingB;
+    if (sortMode === "risk") {
+      const risk = riskValue(b.risk.level) - riskValue(a.risk.level);
+      if (risk) return risk;
+    }
+    return Date.parse(a.createdAt) - Date.parse(b.createdAt);
+  };
+  const result = [...groups.values()];
+  for (const group of result) group.items.sort(compare);
+  result.sort((a, b) => compare(a.items[0]!, b.items[0]!));
+  return result;
+}
+
+function buildDecisionEntries(
+  visible: FleetWorkspace[],
+  selected: Placed<Space> | null,
+): DecisionWithContext[] {
+  const entries: DecisionWithContext[] = [];
+  for (const workspace of visible) {
+    for (const item of workspace.decisions) {
+      if (selected && item.spaceId !== selected.id) continue;
+      entries.push({
+        ...item,
+        workspaceName: workspace.name,
+        spaceName:
+          workspace.spaces.find((space) => space.id === item.spaceId)?.name ?? item.spaceId,
+        taskTitle: item.assignmentId
+          ? (workspace.assignments.find((task) => task.id === item.assignmentId)?.title ?? null)
+          : null,
+      });
+    }
+  }
+  return entries;
+}
+
+function visibleDecisionAttention(
+  visible: FleetWorkspace[],
+  entries: DecisionWithContext[],
+  selected: Placed<Space> | null,
+) {
+  const entryIds = new Set(entries.map((item) => item.id));
+  return visible
+    .flatMap((workspace) => workspace.attention)
+    .filter(
+      (item) =>
+        (item.decisionId && entryIds.has(item.decisionId)) ||
+        !selected ||
+        item.spaceId === selected.id,
+    );
+}
+
+function pendingSummary(pending: Decision[]) {
+  const oldest = pending.reduce(
+    (value, item) => Math.min(value, Date.parse(item.createdAt)),
+    Date.now(),
+  );
+  const highRisk = pending.filter(
+    (item) => item.risk.level === "high" || item.risk.level === "critical",
+  ).length;
+  return { oldest, highRisk };
+}
+
+function AttentionRow({
+  styles,
+  item,
+  queue,
+  live,
+}: {
+  styles: Styles;
+  item: AttentionItem;
+  queue: ReturnType<typeof useDecisionQueue>;
+  live: boolean;
+}) {
+  const onAck = useCallback(() => queue.runAck(item), [queue, item]);
+  return (
+    <View>
+      <Text style={styles.meta}>
+        注意力：{item.state} · {item.priority} · {item.reason}
+        {item.ackedBy ? ` · 已确认 ${item.ackedBy} ${stamp(item.ackedAt!)}` : ""}
+        {item.lastNotifiedAt ? ` · 已通知 ${stamp(item.lastNotifiedAt)}` : ""}
+      </Text>
+      {!item.ackedAt ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`确认注意力 ${item.reason}`}
+          disabled={!live || queue.pending.has(item.id)}
+          onPress={onAck}
+          style={styles.secondary}
+        >
+          <Text style={styles.secondaryText}>确认收到</Text>
+        </Pressable>
+      ) : null}
+      {queue.outcomes.get(item.id) ? (
+        <Text style={styles.meta}>{queue.outcomes.get(item.id)}</Text>
+      ) : null}
+      {queue.errors.get(item.id) ? (
+        <Text style={styles.error}>{queue.errors.get(item.id)}</Text>
+      ) : null}
+    </View>
+  );
+}
+
+function Decisions({
+  styles,
+  workspaces,
+  filter,
+  selected,
+  live,
+  queue,
+}: {
+  styles: Styles;
+  workspaces: FleetWorkspace[];
+  filter: string;
+  selected: Placed<Space> | null;
+  live: boolean;
+  queue: ReturnType<typeof useDecisionQueue>;
+}) {
+  const [sortMode, setSortMode] = useState<"risk" | "waiting">("risk");
+  const visible = filter === "all" ? workspaces : workspaces.filter((item) => item.id === filter);
+  const entries = buildDecisionEntries(visible, selected);
+  const entryIds = new Set(entries.map((item) => item.id));
+  const attention = visibleDecisionAttention(visible, entries, selected);
+  const attentionByDecision = useMemo(() => {
+    const map = new Map<string, AttentionItem[]>();
+    for (const item of attention) {
+      if (!item.decisionId) continue;
+      const list = map.get(item.decisionId) ?? [];
+      list.push(item);
+      map.set(item.decisionId, list);
+    }
+    return map;
+  }, [attention]);
+  const pending = entries.filter((item) => item.status === "pending");
+  const selectedItems = pending.filter((item) => queue.selected.has(item.id));
+  const { oldest, highRisk } = pendingSummary(pending);
+  const groups = buildDecisionGroups(entries, sortMode);
+  const orphanAttention = attention.filter(
+    (item) => !item.decisionId || !entryIds.has(item.decisionId),
+  );
+  const selectAllPending = useCallback(
+    () => queue.selectAll(pending.map((item) => item.id)),
+    [queue, pending],
+  );
+  const batchApprove = useCallback(
+    () => queue.runBatch(selectedItems, "approve"),
+    [queue, selectedItems],
+  );
+  const batchReject = useCallback(
+    () => queue.runBatch(selectedItems, "reject"),
+    [queue, selectedItems],
+  );
+  const refreshDecisions = useRpc(listDecisions);
+  const [expiryError, setExpiryError] = useState("");
+  const nextExpiry = pending.reduce((value, item) => {
+    if (!item.expiresAt) return value;
+    const at = Date.parse(item.expiresAt);
+    return Number.isNaN(at) ? value : Math.min(value, at);
+  }, Infinity);
+  const workspaceKey = visible.map((item) => item.id).join("|");
+  const expiryScheduled = shouldScheduleDecisionExpiry(live, pending.length, nextExpiry);
+  const shownExpiryError = visibleDecisionExpiryError(expiryError, live, pending.length);
+  useEffect(() => {
+    if (!expiryScheduled) {
+      setExpiryError("");
+      return;
+    }
+    const ids = workspaceKey.split("|").filter(Boolean);
+    if (!ids.length) return;
+    setExpiryError("");
+    return scheduleDecisionExpiry({
+      nextExpiry,
+      refresh: async () => {
+        await Promise.all(ids.map((id) => refreshDecisions({ workspaceId: id })));
+      },
+      onSuccess: () => setExpiryError(""),
+      onError: (reason) => setExpiryError(problem(reason)),
+    });
+  }, [expiryScheduled, live, nextExpiry, workspaceKey, refreshDecisions, pending.length]);
+  return (
+    <View>
+      <View style={styles.card}>
+        <Text style={styles.title}>决策队列</Text>
+        <Text style={styles.meta}>
+          待决策 {pending.length} · 高风险 {highRisk} · 最长等待{" "}
+          {pending.length ? waitLabel(Date.now() - oldest) : "—"}
+          {live ? "" : " · 离线快照，重新连接后可操作"}
+        </Text>
+        {shownExpiryError ? (
+          <Text style={styles.error}>到期刷新失败：{shownExpiryError}</Text>
+        ) : null}
+        <View style={styles.createActions}>
+          <Choice
+            styles={styles}
+            value="risk"
+            current={sortMode}
+            label="风险优先"
+            onSelect={setSortMode}
+          />
+          <Choice
+            styles={styles}
+            value="waiting"
+            current={sortMode}
+            label="等待最久"
+            onSelect={setSortMode}
+          />
+        </View>
+      </View>
+      <View style={styles.card}>
+        <Text style={styles.title}>批量评审</Text>
+        <Text style={styles.meta}>
+          已选择 {selectedItems.length} / {pending.length} 项。批量仅匹配 approve/reject
+          侧选项；其他选项请逐项选择。
+        </Text>
+        <View style={styles.createActions}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="全选待决策"
+            disabled={!live || !pending.length}
+            onPress={selectAllPending}
+            style={styles.secondary}
+          >
+            <Text style={styles.secondaryText}>全选待决策</Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="清除选择"
+            disabled={!queue.selected.size}
+            onPress={queue.clearSelection}
+            style={styles.secondary}
+          >
+            <Text style={styles.secondaryText}>清除选择</Text>
+          </Pressable>
+        </View>
+        <TextInput
+          accessibilityLabel="批量备注"
+          value={queue.batchNote}
+          editable={!queue.batchPending}
+          onChangeText={queue.setBatchNote}
+          placeholder="批量批准/拒绝备注"
+          placeholderTextColor={styles.placeholder.color}
+          style={styles.input}
+        />
+        <View style={styles.createActions}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`批量批准 ${selectedItems.length} 项`}
+            disabled={!live || queue.batchPending || !selectedItems.length}
+            onPress={batchApprove}
+            style={styles.primary}
+          >
+            <Text style={styles.primaryText}>
+              {queue.batchPending ? "批量处理中…" : `批量批准 (${selectedItems.length})`}
+            </Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`批量拒绝 ${selectedItems.length} 项`}
+            disabled={!live || queue.batchPending || !selectedItems.length}
+            onPress={batchReject}
+            style={styles.secondary}
+          >
+            <Text style={styles.secondaryText}>批量拒绝 ({selectedItems.length})</Text>
+          </Pressable>
+        </View>
+        {queue.batchError ? <Text style={styles.error}>{queue.batchError}</Text> : null}
+        {queue.batchResults.length ? (
+          <View>
+            <Text style={styles.meta}>批量结果</Text>
+            {queue.batchResults.map((result) => {
+              const item = entries.find((entry) => entry.id === result.decisionId);
+              return (
+                <Text key={result.decisionId} style={styles.body}>
+                  {item?.title ?? result.decisionId}：{result.outcome} ·{" "}
+                  {result.decisionStatus ? decisionStatusLabel(result.decisionStatus) : "未找到"}
+                </Text>
+              );
+            })}
+          </View>
+        ) : null}
+      </View>
+      {orphanAttention.map((item) => (
+        <View key={item.id} style={styles.card}>
+          <Text style={styles.title}>注意力 · {item.state}</Text>
+          <AttentionRow styles={styles} item={item} queue={queue} live={live} />
+        </View>
+      ))}
+      {entries.length === 0 ? <Text style={styles.meta}>还没有决策。</Text> : null}
+      {groups.map((group) => (
+        <View key={group.key}>
+          <Text style={styles.title}>
+            {group.workspaceName} · {group.spaceName} · {group.taskTitle ?? "未关联任务"}
+          </Text>
+          <Text style={styles.meta}>
+            {group.items.filter((item) => item.status === "pending").length} 待处理 /{" "}
+            {group.items.length} 项
+          </Text>
+          {group.items.map((item) => (
+            <DecisionCard
+              key={item.id}
+              styles={styles}
+              item={item}
+              attention={attentionByDecision.get(item.id) ?? emptyAttention}
+              queue={queue}
+              live={live}
+              now={Date.now()}
+            />
+          ))}
+        </View>
+      ))}
+    </View>
+  );
+}
+
+function DecisionOptionButton({
+  styles,
+  item,
+  option,
+  approveOptionId,
+  rejectOptionId,
+  queue,
+  live,
+  busy,
+}: {
+  styles: Styles;
+  item: DecisionWithContext;
+  option: DecisionWithContext["options"][number];
+  approveOptionId: string | undefined;
+  rejectOptionId: string | undefined;
+  queue: ReturnType<typeof useDecisionQueue>;
+  live: boolean;
+  busy: boolean;
+}) {
+  const onPress = useCallback(() => queue.runRespond(item, option.id), [queue, item, option.id]);
+  let label = option.label;
+  let accessibilityLabel = `选项 ${option.label} ${item.title}`;
+  let primary = false;
+  if (option.id === approveOptionId) {
+    label = "批准";
+    accessibilityLabel = `批准 ${item.title}`;
+    primary = true;
+  } else if (option.id === rejectOptionId) {
+    label = "拒绝";
+    accessibilityLabel = `拒绝 ${item.title}`;
+  }
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel}
+      disabled={!live || busy}
+      onPress={onPress}
+      style={primary ? styles.primary : styles.secondary}
+    >
+      <Text style={primary ? styles.primaryText : styles.secondaryText}>
+        {busy ? "提交中…" : label}
+      </Text>
+    </Pressable>
+  );
+}
+
+function DecisionCard({
+  styles,
+  item,
+  attention,
+  queue,
+  live,
+  now,
+}: {
+  styles: Styles;
+  item: DecisionWithContext;
+  attention: AttentionItem[];
+  queue: ReturnType<typeof useDecisionQueue>;
+  live: boolean;
+  now: number;
+}) {
+  const pending = item.status === "pending";
+  const busy = queue.pending.has(item.id);
+  const selected = queue.selected.has(item.id);
+  const approveOption = item.options.find(
+    (option) => decisionOptionSide(option.kind) === "approve",
+  );
+  const rejectOption = item.options.find((option) => decisionOptionSide(option.kind) === "reject");
+  const materials = materialLines(item);
+  const selectionState = useMemo(() => ({ selected }), [selected]);
+  const onChangeNote = useCallback(
+    (value: string) => queue.setNote(item.id, value),
+    [queue, item.id],
+  );
+  const onCancel = useCallback(() => queue.runCancel(item), [queue, item]);
+  const onToggle = useCallback(() => queue.toggleSelected(item.id), [queue, item.id]);
+  return (
+    <View style={selected ? styles.cardSelected : styles.card}>
+      <Text style={styles.title}>{item.title}</Text>
+      <Text style={styles.meta}>
+        {item.workspaceName} · {item.spaceName} · {item.taskTitle ?? "未关联任务"} ·{" "}
+        {decisionStatusLabel(item.status)} · 风险 {item.risk.level} · {item.kind}
+        {pending ? ` · 已等待 ${waitLabel(Math.max(0, now - Date.parse(item.createdAt)))}` : ""}
+      </Text>
+      {item.summary ? <Text style={styles.body}>{item.summary}</Text> : null}
+      {item.parseStatus !== "ok" ? (
+        <Text style={styles.error}>解析状态：{item.parseStatus}</Text>
+      ) : null}
+      {materials.map((line) => (
+        <Text key={line} selectable style={styles.body}>
+          {line}
+        </Text>
+      ))}
+      {item.risk.reasons.length ? (
+        <Text style={styles.meta}>
+          风险原因：{item.risk.reasons.join("；")} · 来源 {item.risk.source}
+        </Text>
+      ) : null}
+      {item.options.map((option) => (
+        <Text key={option.id} style={styles.meta}>
+          选项 {option.id}（{option.kind}）：{option.label}
+          {option.scopePreview ? ` · 范围：${option.scopePreview}` : ""}
+        </Text>
+      ))}
+      {item.decision ? (
+        <Text style={styles.body}>
+          结果：{item.decision.optionId} · {item.decision.note || "无备注"} · 来源{" "}
+          {item.decision.source} · {item.decision.decidedBy} · {stamp(item.decision.decidedAt)}
+        </Text>
+      ) : null}
+      {attention.map((entry) => (
+        <AttentionRow key={entry.id} styles={styles} item={entry} queue={queue} live={live} />
+      ))}
+      {pending ? (
+        <View>
+          <TextInput
+            accessibilityLabel={`备注 ${item.title}`}
+            value={queue.notes.get(item.id) ?? ""}
+            editable={!busy}
+            onChangeText={onChangeNote}
+            placeholder="批准/拒绝备注"
+            placeholderTextColor={styles.placeholder.color}
+            style={styles.input}
+          />
+          <View style={styles.createActions}>
+            {item.options.map((option) => (
+              <DecisionOptionButton
+                key={option.id}
+                styles={styles}
+                item={item}
+                option={option}
+                approveOptionId={approveOption?.id}
+                rejectOptionId={rejectOption?.id}
+                queue={queue}
+                live={live}
+                busy={busy}
+              />
+            ))}
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`取消决策 ${item.title}`}
+              disabled={!live || busy}
+              onPress={onCancel}
+              style={styles.secondary}
+            >
+              <Text style={styles.secondaryText}>取消</Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`选择决策 ${item.title}`}
+              accessibilityState={selectionState}
+              disabled={!live}
+              onPress={onToggle}
+              style={styles.secondary}
+            >
+              <Text style={styles.secondaryText}>{selected ? "已选择" : "选择"}</Text>
+            </Pressable>
+          </View>
+        </View>
+      ) : null}
+      {queue.outcomes.get(item.id) ? (
+        <Text style={styles.meta}>{queue.outcomes.get(item.id)}</Text>
+      ) : null}
+      {queue.errors.get(item.id) ? (
+        <Text style={styles.error}>{queue.errors.get(item.id)}</Text>
+      ) : null}
+    </View>
+  );
 }
 
 export function BunnyPanel({
@@ -362,6 +1126,7 @@ function PanelContent({
   const [error, setError] = useState("");
   const addSpace = useRpc(createSpace);
   const addAssignment = useRpc(createAssignment);
+  const decisionQueue = useDecisionQueue();
   const clearSelection = useCallback(() => setSelectedId(null), [setSelectedId]);
   const chooseSpace = useCallback(
     (id: string) => setSelectedId((current) => (current === id ? null : id)),
@@ -411,7 +1176,9 @@ function PanelContent({
       ...values,
     });
   });
-  const modified = [drafts, newSpace, workspace, task, newTarget].some((draft) => draft.modified);
+  const modified =
+    [drafts, newSpace, workspace, task, newTarget].some((draft) => draft.modified) ||
+    decisionQueue.modified;
   useEffect(() => setModified(modified), [modified, setModified]);
   const selectCreated = useRef(false);
   useEffect(() => {
@@ -568,6 +1335,16 @@ function PanelContent({
           onOpen={openFile}
           onAgent={openAgent}
           assignments={tasks}
+        />
+      ) : null}
+      {view === "decisions" ? (
+        <Decisions
+          styles={styles}
+          workspaces={workspaces}
+          filter={filter}
+          selected={selected}
+          live={live}
+          queue={decisionQueue}
         />
       ) : null}
       {selected && view === "spaces" ? (
