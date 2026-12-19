@@ -3,7 +3,12 @@ import { realpath } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import type { PaseoAgent, PaseoAgentHandle } from "@getpaseo/client";
-import { pendingRetry, type Member, type Run } from "../shared/contracts.js";
+import {
+  pendingRetry,
+  type Member,
+  type Run,
+  type WorkflowOptimization,
+} from "../shared/contracts.js";
 import { z } from "zod";
 import {
   checkParallelOutputs,
@@ -497,13 +502,19 @@ export class StructuredWorkflow {
   }
 
   // Inspect and new observers can read the live run while a save is still in flight.
-  commitSuccess(summary: string) {
+  commitSuccess(summary: string, optimization?: WorkflowOptimization) {
     return this.enqueueWrite(async () => {
       const { run, parent } = this.ctx;
       this.assertRunning();
-      await this.store.save(parent.id, { ...run, status: "done", summary });
+      await this.store.save(parent.id, {
+        ...run,
+        status: "done",
+        summary,
+        ...(optimization ? { optimization } : {}),
+      });
       this.assertRunning();
       run.summary = summary;
+      if (optimization) run.optimization = optimization;
       run.status = "done";
       this.ctx.publish();
     });
@@ -841,6 +852,9 @@ export class StructuredWorkflow {
   private turnPrompt(entry: ExecutionNode, node: AgentTurn, recovering: boolean) {
     const { ctx } = this;
     const recovery = ctx.run.recovery;
+    const optimization = ctx.run.autoOptimize
+      ? ctx.optimizationContext?.({ nodeId: node.id, agentId: node.agent })
+      : undefined;
     return [
       this.turnHeader(entry),
       "Read and publish metadata in this run with workflow_read_artifact and workflow_write_artifact.",
@@ -853,6 +867,7 @@ export class StructuredWorkflow {
         ? "Resume the interrupted task in this same conversation. Check its history, the workspace diff and existing artifacts, then complete the remaining work."
         : "",
       "Call workflow_finish with your result, or end with a short summary.",
+      optimization ?? "",
       node.prompt,
       recovery?.status === "retrying" && recovery.node === entry.key
         ? "Recovery guidance from AI. Follow the original task and artifact contract. Keep valid outputs and publish only missing or incomplete files.\nCause: " +

@@ -107,6 +107,20 @@ const workflowRecovery = z.object({
 });
 export type WorkflowRecovery = z.infer<typeof workflowRecovery>;
 
+export const workflowOptimization = z.object({
+  status: z.enum(["pending", "running", "done", "failed", "canceled"]),
+  workflowKey: z.string().min(1),
+  agentId: z.string().optional(),
+  revision: z.number().int().nonnegative().optional(),
+  summary: z.string().optional(),
+  error: z.string().optional(),
+  lessonsAdded: z.number().int().nonnegative().optional(),
+  lessonsUpdated: z.number().int().nonnegative().optional(),
+  scriptsAdded: z.number().int().nonnegative().optional(),
+  scriptsUpdated: z.number().int().nonnegative().optional(),
+});
+export type WorkflowOptimization = z.infer<typeof workflowOptimization>;
+
 export const run = z.object({
   id: z.string(),
   startedAt: z.number().optional(),
@@ -115,6 +129,8 @@ export const run = z.object({
   execution: z.array(executionNode).optional(),
   recovery: workflowRecovery.optional(),
   autoRetry: z.enum(["enabled", "used"]).optional(),
+  autoOptimize: z.boolean().optional(),
+  optimization: workflowOptimization.optional(),
   publicationIssue: z.enum(["unverified", "unresolved"]).optional(),
   mode,
   request: z.string(),
@@ -186,6 +202,11 @@ export function sharedCleanupStep(workflow: Run) {
   if (end) return workflow.execution?.find((step) => step.kind === "end" && step.key === end.id);
 }
 
+export function isOptimizing(workflow: Run) {
+  const status = workflow.optimization?.status;
+  return status === "pending" || status === "running";
+}
+
 export function canRerunWorkflow(
   workflow: Run,
 ): workflow is Run & { script: string; digest: string } {
@@ -193,6 +214,7 @@ export function canRerunWorkflow(
     workflow.mode === "workflow" &&
     workflow.status === "done" &&
     !workflow.publicationIssue &&
+    !isOptimizing(workflow) &&
     Boolean(workflow.script && workflow.digest)
   );
 }
@@ -218,7 +240,10 @@ export const prepare = defineRpc({
   input: agent.extend({ mode, request: z.string().trim().min(1).max(6000) }),
   output: z.object({}),
 });
-const runOptions = runRef.extend({ autoRetry: z.boolean().optional() });
+const runOptions = runRef.extend({
+  autoRetry: z.boolean().optional(),
+  autoOptimize: z.boolean().optional(),
+});
 export const approve = defineRpc({
   name: "orchestration.approve",
   input: runOptions.extend({
@@ -227,7 +252,10 @@ export const approve = defineRpc({
   }),
   output: z.object({}),
 });
-export type RunOptions = Pick<z.infer<typeof approve.input>, "autoRetry" | "remember">;
+export type RunOptions = Pick<
+  z.infer<typeof approve.input>,
+  "autoRetry" | "autoOptimize" | "remember"
+>;
 export const launchInput = z.object({
   mode,
   request: z.string().trim().min(1),

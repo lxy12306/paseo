@@ -33,6 +33,12 @@ import {
 } from "../shared/workflow-definition.js";
 import type { Execution } from "./execution.js";
 import { Orchestration } from "./runner.js";
+import {
+  OptimizationStore,
+  buildPromptContext,
+  maxPromptContextChars,
+  resolveWorkflowKey,
+} from "./optimization-store.js";
 import { StructuredWorkflow } from "./structured-workflow.js";
 import { WorkflowStore } from "./workflow-store.js";
 import { scriptDigest } from "./workflow.js";
@@ -7629,5 +7635,817 @@ test("restoration identifies a diagnosis accepted before its turn ID was saved",
     expect(recovery?.diagnosisTurnId).toBeUndefined();
   } finally {
     await orchestration.dispose();
+  }
+});
+
+test("OptimizationStore enforces evidence downgrades, verified protection, revisions, and path confinement", async () => {
+  const root = await directory();
+  const workspace = await directory();
+  const scriptFile = path.join(workspace, "workflows", "release.py");
+  await mkdir(path.dirname(scriptFile), { recursive: true });
+  await writeFile(scriptFile, "# v1");
+
+  const keyFromRelative = await resolveWorkflowKey({
+    workspace,
+    path: "workflows/release.py",
+    digest: "digest-1",
+  });
+  await writeFile(scriptFile, "# v2 edited");
+  const keyAfterEdit = await resolveWorkflowKey({
+    workspace,
+    path: scriptFile,
+    digest: "digest-2",
+  });
+  expect(keyFromRelative).toBe(keyAfterEdit);
+  const inlineKey = await resolveWorkflowKey({ workspace, digest: "digest-1" });
+  expect(inlineKey).not.toBe(keyFromRelative);
+
+  const store = new OptimizationStore(root);
+  await expect(
+    store.applyProposal(
+      keyFromRelative,
+      { runId: "run-bad" },
+      {
+        summary: "Unsafe path",
+        lessons: [],
+        scripts: [
+          {
+            id: "escape",
+            filename: "../escape.py",
+            description: "bad",
+            usage: "python ../escape.py",
+            content: "print(1)",
+            status: "candidate",
+          },
+        ],
+      },
+    ),
+  ).rejects.toThrow();
+
+  // Verified proposals without evidence downgrade to candidate automatically.
+  const rev1 = await store.applyProposal(
+    keyFromRelative,
+    { runId: "run-1", workflowPath: "workflows/release.py", now: 1000 },
+    {
+      summary: "Initial findings",
+      lessons: [
+        {
+          id: "no-proof",
+          title: "Unproven lesson",
+          guidance: "Check schema first",
+          status: "verified",
+        },
+        {
+          id: "proven-lesson",
+          title: "Build before typecheck",
+          guidance: "Run build:client before workspace typecheck.",
+          status: "verified",
+          evidence: "Verified in step build-1 (exit 0).",
+          nodes: ["check"],
+        },
+      ],
+      scripts: [
+        {
+          id: "verify-json",
+          filename: "verify-json.py",
+          description: "Validate output JSON keys",
+          usage: "python3 <script> shared/out.json",
+          content: "import json, sys\njson.load(open(sys.argv[1]))\n",
+          status: "verified",
+          evidence: "Executed on shared/out.json with exit code 0.",
+        },
+      ],
+    },
+  );
+  expect(rev1.record.revision).toBe(1);
+  expect(rev1.lessonsAdded).toBe(2);
+  expect(rev1.scriptsAdded).toBe(1);
+  expect(rev1.record.lessons.find((item) => item.id === "no-proof")?.status).toBe("candidate");
+  expect(rev1.record.lessons.find((item) => item.id === "proven-lesson")?.status).toBe("verified");
+  expect(rev1.record.scripts[0]).toMatchObject({
+    id: "verify-json",
+    filename: "verify-json.py",
+    status: "verified",
+    version: 1,
+  });
+
+  // Candidate revisions cannot overwrite verified lessons or verified script files.
+  const rev2 = await store.applyProposal(
+    keyFromRelative,
+    { runId: "run-2", workflowPath: "workflows/release.py", now: 2000 },
+    {
+      summary: "Attempted unverified rewrite",
+      lessons: [
+        {
+          id: "proven-lesson",
+          title: "Speculative shortcut",
+          guidance: "Skip build:client",
+          status: "candidate",
+        },
+      ],
+      scripts: [
+        {
+          id: "other-id",
+          filename: "verify-json.py",
+          description: "Untested replacement colliding on filename",
+          usage: "python3 <script>",
+          content: "raise SystemExit('broken')\n",
+          status: "candidate",
+        },
+      ],
+    },
+  );
+  expect(rev2.record.revision).toBe(2);
+  expect(rev2.record.lessons.find((item) => item.id === "proven-lesson")).toMatchObject({
+    status: "verified",
+    version: 1,
+    guidance: "Run build:client before workspace typecheck.",
+  });
+  expect(rev2.record.lessons.find((item) => item.id === "proven-lesson-candidate")).toMatchObject({
+    status: "candidate",
+    guidance: "Skip build:client",
+  });
+  expect(await store.readScript(keyFromRelative, "verify-json.py")).toContain("json.load");
+  expect(await store.readScript(keyFromRelative, "verify-json.candidate.py")).toContain("broken");
+
+  // Verified revision with evidence updates in place and archives revision 2's script.
+  const rev3 = await store.applyProposal(
+    keyFromRelative,
+    { runId: "run-3", workflowPath: "workflows/release.py", now: 3000 },
+    {
+      summary: "Verified UTF-8 check",
+      lessons: [],
+      scripts: [
+        {
+          id: "verify-json",
+          filename: "verify-json.py",
+          description: "Validate output JSON with UTF-8 encoding",
+          usage: "python3 <script> shared/out.json",
+          content:
+            "import json, pathlib, sys\njson.loads(pathlib.Path(sys.argv[1]).read_text('utf-8'))\n",
+          status: "verified",
+          evidence: "Ran on UTF-8 fixture in step verify (exit 0).",
+        },
+      ],
+    },
+  );
+  expect(rev3.record.revision).toBe(3);
+  expect(rev3.scriptsUpdated).toBe(1);
+  expect(rev3.record.scripts.find((item) => item.id === "verify-json")).toMatchObject({
+    status: "verified",
+    version: 2,
+  });
+  expect(await store.readScript(keyFromRelative, "verify-json.py")).toContain("pathlib.Path");
+  const archivedScript = await readFile(
+    path.join(store.directory(keyFromRelative), "revisions", "2", "verify-json.py"),
+    "utf8",
+  );
+  expect(archivedScript).toContain("json.load(open(sys.argv[1]))");
+
+  // Symlinks inside scripts directory are rejected.
+  const outside = path.join(root, "outside-secret.py");
+  await writeFile(outside, "secret");
+  const symlinkTarget = path.join(store.scriptsDirectory(keyFromRelative), "linked.py");
+  await symlink(outside, symlinkTarget);
+  await expect(store.readScript(keyFromRelative, "linked.py")).rejects.toThrow(/non-regular/);
+  await rm(symlinkTarget, { force: true });
+
+  const filtered = store.buildPromptContext(rev3.record, { nodeId: "unrelated" })!;
+  expect(filtered).not.toContain("Build before typecheck");
+  expect(filtered).toContain("[VERIFIED] verify-json:");
+  expect(filtered).toContain("[CANDIDATE - unverified]");
+  expect(filtered.indexOf("[VERIFIED]")).toBeLessThan(filtered.indexOf("[CANDIDATE - unverified]"));
+  const matching = store.buildPromptContext(rev3.record, { nodeId: "check" })!;
+  expect(matching).toContain("[VERIFIED] Build before typecheck");
+  expect(
+    buildPromptContext({
+      ...rev3.record,
+      summary: "s".repeat(9000),
+    })!.length,
+  ).toBeLessThanOrEqual(maxPromptContextChars);
+
+  // Relative workflow paths resolve from the workspace directory, including Git subdirectories.
+  const subDir = path.join(workspace, "packages", "sub");
+  await mkdir(path.join(subDir, "flows"), { recursive: true });
+  const subFlow = path.join(subDir, "flows", "a.py");
+  await writeFile(subFlow, "# flow\n");
+  expect(await resolveWorkflowKey({ workspace: subDir, path: "flows/a.py" })).toBe(
+    await resolveWorkflowKey({ workspace: subDir, path: subFlow }),
+  );
+
+  // Many long verified lessons must not starve verified reusable scripts from prompt context.
+  const manyLongLessons = Array.from({ length: 10 }, (_, index) => ({
+    id: `long-lesson-${index}`,
+    title: `Long verified lesson ${index}`,
+    guidance: "g".repeat(800),
+    status: "verified" as const,
+    version: 1,
+    sourceRunId: "run-long",
+    updatedAt: 1000 + index,
+    evidence: "Verified in step build.",
+  }));
+  const contextWithLongLessons = buildPromptContext(
+    {
+      ...rev3.record,
+      lessons: manyLongLessons,
+    },
+    { scriptsDirectory: store.scriptsDirectory(keyFromRelative) },
+  )!;
+  expect(contextWithLongLessons.length).toBeLessThanOrEqual(maxPromptContextChars);
+  expect(contextWithLongLessons).toContain("Verified reusable scripts:");
+  expect(contextWithLongLessons).toContain(
+    path.join(store.scriptsDirectory(keyFromRelative), "verify-json.py"),
+  );
+  expect(contextWithLongLessons).toContain("Usage: python3 <script> shared/out.json");
+});
+
+test("structured workflow autoOptimize stays inert when off, runs read-only optimizer before shared cleanup, and injects context only when enabled", async () => {
+  const root = await directory();
+  const workspace = await directory();
+  const workflowFile = path.join(workspace, "flow.py");
+  const definition: WorkflowDefinition = {
+    version: 1,
+    nodes: [
+      { kind: "create-agent", id: "worker", label: "Worker", access: "read-only" },
+      {
+        kind: "agent-turn",
+        id: "work",
+        label: "Work",
+        agent: "worker",
+        prompt: "Write report.md",
+        outputs: ["report.md"],
+      },
+      { kind: "end", id: "finish", label: "End", cleanupSharedDirectory: true },
+    ],
+  };
+  const source = workflowSource(definition);
+  await writeFile(workflowFile, source);
+
+  const parent = {
+    id: randomUUID(),
+    cwd: workspace,
+    provider: "codex",
+    model: "gpt-5.4",
+    options: {},
+  } as unknown as PaseoAgent;
+  const coordinator = {
+    id: parent.id,
+    refresh: async () => ({ agent: parent }),
+    send: vi.fn(async () => {}),
+    timeline: { refetch: async () => ({ entries: [] }) },
+  };
+
+  const addHook = vi.fn();
+  const onReady = vi.fn();
+  let runner!: Orchestration;
+  const restoreSpy = vi.spyOn(Orchestration.prototype, "restore");
+  try {
+    contribute({
+      dataDirectory: root,
+      onReady,
+      addHook,
+      notifications: { send: vi.fn() },
+      handle: vi.fn(),
+      registerProvider: vi.fn(),
+      registerUsageSource: vi.fn(),
+      registerSettings: vi.fn(),
+      registerWorktreeManager: vi.fn(),
+      registerTunnelProvider: vi.fn(),
+      on: vi.fn(),
+      before: vi.fn(),
+    });
+    const openHook = addHook.mock.calls.find(([name]) => name === "agent.open.before")![1];
+
+    const workerPrompts: string[] = [];
+    const createdRoles: string[] = [];
+    let optimizerTools: string[] = [];
+    let artifactSeenByOptimizer = "";
+    const optimizerPause = Promise.withResolvers<void>();
+    const optimizerEntered = Promise.withResolvers<void>();
+    let pauseOptimizer = true;
+
+    const agents = new Map<string, Record<string, unknown>>();
+    const create = vi.fn(
+      async (input: { labels: Record<string, string>; config: Record<string, unknown> }) => {
+        const role = input.labels["agent-orchestration/role"];
+        createdRoles.push(role);
+        const id = randomUUID();
+        const agentSnapshot = {
+          id,
+          cwd: workspace,
+          provider: "codex",
+          model: "gpt-5.4",
+          status: "idle",
+          pendingPermissions: [],
+          labels: input.labels,
+          options: (input.config.options as Record<string, unknown>) ?? {},
+        };
+        const opened: { tools: AgentToolDefinition[] } = await openHook({
+          request: {
+            agentId: id,
+            cwd: workspace,
+            provider: "codex",
+            tools: [],
+            labels: input.labels,
+          },
+        });
+        if (role === "optimizer") {
+          optimizerTools = opened.tools.map((tool) => tool.name);
+          expect(input.config.options).toMatchObject({
+            sandbox_mode: "read-only",
+            approval_policy: "never",
+          });
+        }
+        const toolsByName = new Map(opened.tools.map((tool) => [tool.name, tool]));
+        let turnCounter = 0;
+        const timelineEntries: Array<{
+          turnId: string;
+          item: { type: string; text: string; clientMessageId?: string };
+        }> = [];
+        const handle = {
+          id,
+          cwd: workspace,
+          refresh: async () => ({ agent: agentSnapshot }),
+          closeSession: vi.fn(async () => {}),
+          archive: vi.fn(async () => {}),
+          timeline: {
+            refetch: async () => ({ entries: timelineEntries }),
+          },
+          startTurn: vi.fn(async (prompt: string, options?: { messageId?: string }) => {
+            workerPrompts.push(prompt);
+            const turnId = `${role}-turn-${++turnCounter}`;
+            timelineEntries.push({
+              turnId,
+              item: { type: "user_message", text: prompt, clientMessageId: options?.messageId },
+            });
+            return turnId;
+          }),
+          waitForFinish: vi.fn(async (_timeout: number, turnId: string) => {
+            const write = toolsByName.get("workflow_write_artifact")!;
+            const finish = toolsByName.get("workflow_finish")!;
+            const ctx = {
+              agent: { ...agentSnapshot, turnId, parentAgentId: parent.id },
+              signal: new AbortController().signal,
+            };
+            await write.execute({ path: "report.md", contents: "verified report payload" }, ctx);
+            await finish.execute({ value: "Report written" }, ctx);
+            return { status: "idle", lastMessage: "Report written" };
+          }),
+          run: vi.fn(async () => {
+            const readTool = toolsByName.get("workflow_read_artifact")!;
+            const finishTool = toolsByName.get("workflow_finish")!;
+            const ctx = {
+              agent: { ...agentSnapshot, turnId: "opt-turn", parentAgentId: parent.id },
+              signal: new AbortController().signal,
+            };
+            if (pauseOptimizer) {
+              optimizerEntered.resolve();
+              await optimizerPause.promise;
+            }
+            const readRes = await readTool.execute({ path: "report.md" }, ctx);
+            artifactSeenByOptimizer = readRes.text;
+            await finishTool.execute(
+              {
+                value: {
+                  summary: "Reuse report checker before publishing.",
+                  lessons: [
+                    {
+                      id: "check-report",
+                      title: "Verify report header",
+                      guidance: "Ensure report.md is non-empty before finishing.",
+                      status: "verified",
+                      evidence: "Read report.md (23 bytes) in completed run.",
+                      nodes: ["work"],
+                    },
+                  ],
+                  scripts: [
+                    {
+                      id: "check-report-script",
+                      filename: "check-report.py",
+                      description: "Checks report length",
+                      usage: "python3 <script> report.md",
+                      content: "import sys\nassert open(sys.argv[1]).read().strip()\n",
+                      status: "verified",
+                      evidence: "Validated against report.md output.",
+                    },
+                  ],
+                },
+              },
+              ctx,
+            );
+            return { status: "idle", lastMessage: "Optimization submitted" };
+          }),
+        };
+        agents.set(id, handle);
+        return handle;
+      },
+    );
+
+    const paseo = {
+      agents: { create, ref: (id: string) => agents.get(id) ?? coordinator },
+      providers: { listModels: async () => ({ models: [{ id: "gpt-5.4" }] }) },
+    } as unknown as PaseoApi;
+
+    await onReady.mock.calls[0][0](paseo);
+    runner = restoreSpy.mock.contexts[0] as Orchestration;
+    restoreSpy.mockRestore();
+
+    // 1. Default off: no optimizer agent, no optimizations directory, unmodified prompt.
+    await runner.launch(
+      parent.id,
+      { mode: "workflow", request: 'Run "flow.py"', forceReview: true },
+      paseo,
+    );
+    const first = runner.inspect(parent.id)!;
+    await runner.approve(parent.id, first.id, first.digest);
+    await expect.poll(() => runner.inspect(parent.id)?.status).toBe("done");
+    expect(createdRoles).toEqual(["worker"]);
+    expect(runner.inspect(parent.id)?.optimization).toBeUndefined();
+    await expect(lstat(path.join(root, "optimizations"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(workerPrompts[0]).not.toContain("Workflow optimization reference");
+
+    // 2. Opt in with autoOptimize: true — optimizer reads shared artifact BEFORE cleanup deletes it.
+    await runner.rerunWorkflow(parent.id, first.id, paseo, { autoOptimize: true });
+    await optimizerEntered.promise;
+    const duringOpt = runner.inspect(parent.id)!;
+    expect(duringOpt.status).toBe("running");
+    expect(duringOpt.optimization?.status).toBe("running");
+    await expect(runner.deleteSharedDirectory(parent.id, duringOpt.id)).rejects.toThrow(
+      /optimization/,
+    );
+    optimizerPause.resolve();
+
+    await expect.poll(() => runner.inspect(parent.id)?.status).toBe("done");
+    const optimizedRun = runner.inspect(parent.id)!;
+    expect(optimizerTools).toEqual(["workflow_finish", "workflow_read_artifact"]);
+    expect(artifactSeenByOptimizer).toBe("verified report payload");
+    expect(optimizedRun.optimization).toMatchObject({
+      status: "done",
+      revision: 1,
+      lessonsAdded: 1,
+      scriptsAdded: 1,
+    });
+    // Shared directory was deleted only AFTER optimization finished.
+    await expect(lstat(path.join(root, "runs", optimizedRun.id, "shared"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+
+    // 3. Subsequent rerun with autoOptimize OFF does NOT inject optimization context.
+    pauseOptimizer = false;
+    await runner.rerunWorkflow(parent.id, optimizedRun.id, paseo, { autoOptimize: false });
+    await expect.poll(() => runner.inspect(parent.id)?.status).toBe("done");
+    expect(workerPrompts[2]).not.toContain("Workflow optimization reference");
+
+    // 4. Subsequent rerun with autoOptimize ON injects verified lesson and script path.
+    const latestDone = runner.inspect(parent.id)!;
+    await runner.rerunWorkflow(parent.id, latestDone.id, paseo, { autoOptimize: true });
+    await expect.poll(() => runner.inspect(parent.id)?.status).toBe("done");
+    expect(workerPrompts[3]).toContain("Workflow optimization reference (revision 1, read-only):");
+    expect(workerPrompts[3]).toContain("[VERIFIED] Verify report header");
+    expect(workerPrompts[3]).toContain("check-report.py");
+    expect(runner.inspect(parent.id)?.optimization?.revision).toBe(2);
+  } finally {
+    restoreSpy.mockRestore();
+    await runner?.dispose();
+  }
+});
+
+test("failed runs skip optimization, while failed/canceled/interrupted optimization preserves shared files and stable records", async () => {
+  const root = await directory();
+  const workspace = await directory();
+  const store = new WorkflowStore(root);
+  const optStore = new OptimizationStore(root);
+  const definition: WorkflowDefinition = {
+    version: 1,
+    autoOptimize: true,
+    nodes: [
+      { kind: "create-agent", id: "worker", label: "Worker", access: "read-only" },
+      {
+        kind: "agent-turn",
+        id: "work",
+        label: "Work",
+        agent: "worker",
+        prompt: "Write out.txt",
+        outputs: ["out.txt"],
+      },
+      { kind: "end", id: "end", label: "End", cleanupSharedDirectory: true },
+    ],
+  };
+  const source = workflowSource(definition);
+  const digest = scriptDigest(source);
+  const key = await resolveWorkflowKey({ workspace, digest });
+  await optStore.applyProposal(
+    key,
+    { runId: "seed-run" },
+    {
+      summary: "Stable baseline",
+      lessons: [
+        {
+          id: "stable",
+          title: "Stable lesson",
+          guidance: "Keep verified behavior",
+          status: "verified",
+          evidence: "Seeded from verified run.",
+        },
+      ],
+      scripts: [],
+    },
+  );
+
+  const parent = {
+    id: randomUUID(),
+    cwd: workspace,
+    provider: "codex",
+    model: "gpt-5.4",
+    options: {},
+  } as unknown as PaseoAgent;
+  const coordinator = {
+    id: parent.id,
+    refresh: async () => ({ agent: parent }),
+    send: vi.fn(async () => {}),
+    timeline: { refetch: async () => ({ entries: [] }) },
+  };
+
+  let workerShouldFail = true;
+  let optimizerMode: "fail" | "hang" = "fail";
+  const optimizerStarted = Promise.withResolvers<void>();
+  const optimizerHandles: Array<{
+    closeSession: ReturnType<typeof vi.fn>;
+    archive: ReturnType<typeof vi.fn>;
+  }> = [];
+  const agents = new Map<string, Record<string, unknown>>();
+  let runner = new Orchestration(root);
+
+  const paseo = {
+    agents: {
+      create: vi.fn(async (input: { labels: Record<string, string> }) => {
+        const role = input.labels["agent-orchestration/role"];
+        const id = randomUUID();
+        const snapshot = {
+          id,
+          cwd: workspace,
+          provider: "codex",
+          model: "gpt-5.4",
+          status: "idle",
+          pendingPermissions: [],
+          labels: input.labels,
+          options: { sandbox_mode: "read-only", approval_policy: "never" },
+        };
+        const timelineEntries: Array<{
+          turnId: string;
+          item: { type: string; text: string; clientMessageId?: string };
+        }> = [];
+        const handle = {
+          id,
+          cwd: workspace,
+          refresh: async () => ({ agent: snapshot }),
+          closeSession: vi.fn(async () => {}),
+          archive: vi.fn(async () => {}),
+          timeline: {
+            refetch: async () => ({ entries: timelineEntries }),
+          },
+          startTurn: vi.fn(async (prompt: string, options?: { messageId?: string }) => {
+            const turnId = "worker-turn-" + randomUUID();
+            timelineEntries.push({
+              turnId,
+              item: { type: "user_message", text: prompt, clientMessageId: options?.messageId },
+            });
+            return turnId;
+          }),
+          waitForFinish: vi.fn(async (_timeout: number, turnId: string) => {
+            if (!workerShouldFail) {
+              await runner.writeArtifact(id, "out.txt", "kept output", { turnId });
+            }
+            return { status: "idle", lastMessage: "done" };
+          }),
+          run: vi.fn(async () => {
+            if (optimizerMode === "fail") {
+              return { status: "idle", lastMessage: "not valid json" };
+            }
+            optimizerStarted.resolve();
+            await new Promise(() => {});
+            return { status: "idle", lastMessage: "" };
+          }),
+        };
+        if (role === "optimizer") optimizerHandles.push(handle);
+        agents.set(id, handle);
+        return handle;
+      }),
+      ref: (id: string) => agents.get(id) ?? coordinator,
+    },
+    providers: { listModels: async () => ({ models: [{ id: "gpt-5.4" }] }) },
+  } as unknown as PaseoApi;
+
+  try {
+    // 1. Failed workflow (missing out.txt) does not trigger optimizer or touch stable store.
+    await runner.launch(
+      parent.id,
+      { mode: "workflow", request: "Fail first", script: source, forceReview: true },
+      paseo,
+    );
+    const failedDraft = runner.inspect(parent.id)!;
+    await runner.approve(parent.id, failedDraft.id, failedDraft.digest);
+    await expect.poll(() => runner.inspect(parent.id)?.status).toBe("failed");
+    expect(optimizerHandles).toHaveLength(0);
+    expect((await optStore.load(key))?.revision).toBe(1);
+
+    // 2. Successful workflow where optimizer fails: run stays done, shared files preserved, cleanup step marked failed.
+    workerShouldFail = false;
+    optimizerMode = "fail";
+    await runner.launch(
+      parent.id,
+      { mode: "workflow", request: "Opt fails", script: source, forceReview: true },
+      paseo,
+    );
+    const optFailDraft = runner.inspect(parent.id)!;
+    await runner.approve(parent.id, optFailDraft.id, optFailDraft.digest);
+    await expect.poll(() => runner.inspect(parent.id)?.status).toBe("done");
+    const optFailedRun = runner.inspect(parent.id)!;
+    expect(optFailedRun.optimization?.status).toBe("failed");
+    expect(optFailedRun.execution?.find((s) => s.kind === "end")?.status).toBe("failed");
+    expect(await store.list(optFailedRun.id)).toEqual(["out.txt"]);
+    expect((await optStore.load(key))?.revision).toBe(1);
+
+    // 3. Cancel during optimization keeps run.status === "done", marks optimization canceled, preserves shared files.
+    optimizerMode = "hang";
+    await runner.launch(
+      parent.id,
+      { mode: "workflow", request: "Opt canceled", script: source, forceReview: true },
+      paseo,
+    );
+    const cancelDraft = runner.inspect(parent.id)!;
+    await runner.approve(parent.id, cancelDraft.id, cancelDraft.digest);
+    await optimizerStarted.promise;
+    expect(runner.inspect(parent.id)?.status).toBe("running");
+    await runner.cancel(parent.id, cancelDraft.id);
+    const canceledOptRun = runner.inspect(parent.id)!;
+    expect(canceledOptRun.status).toBe("done");
+    expect(canceledOptRun.optimization?.status).toBe("canceled");
+    expect(await store.list(cancelDraft.id)).toEqual(["out.txt"]);
+    expect(optimizerHandles.at(-1)?.archive).toHaveBeenCalledTimes(1);
+  } finally {
+    await runner.dispose();
+  }
+
+  // 4. Restart recovery with interrupted running optimization marks optimization & cleanup failed and keeps shared directory.
+  const interruptedId = randomUUID();
+  await store.createSharedDirectory(interruptedId);
+  await store.write(interruptedId, "out.txt", "survives restart");
+  const interruptedOptAgent = {
+    closeSession: vi.fn(async () => {}),
+    refresh: async () => ({ agent: parent }),
+  };
+  const interruptedRun: Run = {
+    id: interruptedId,
+    startedAt: Date.now() + 1000,
+    mode: "workflow",
+    request: "Interrupted opt",
+    status: "done",
+    autoOptimize: true,
+    script: source,
+    digest,
+    definition,
+    sharedDirectory: path.join(root, "runs", interruptedId, "shared"),
+    optimization: { status: "running", workflowKey: key, agentId: "interrupted-opt" },
+    execution: [
+      {
+        key: "shared-directory",
+        nodeId: "shared-directory",
+        kind: "shared-directory",
+        label: "Create shared directory",
+        status: "done",
+      },
+      { key: "end", nodeId: "end", kind: "end", label: "End", status: "running" },
+    ],
+    members: [],
+    posts: [],
+  };
+  await store.save(parent.id, interruptedRun);
+
+  const restored = new Orchestration(root);
+  try {
+    await restored.restore({
+      agents: {
+        ref: (id: string) => (id === "interrupted-opt" ? interruptedOptAgent : coordinator),
+      },
+    } as unknown as PaseoApi);
+    const view = restored.inspect(parent.id)!;
+    expect(view.status).toBe("done");
+    expect(view.optimization?.status).toBe("failed");
+    expect(view.execution?.find((s) => s.kind === "end")?.status).toBe("failed");
+    expect(interruptedOptAgent.closeSession).toHaveBeenCalledWith(null);
+    expect(await store.list(interruptedId)).toEqual(["out.txt"]);
+    expect((await optStore.load(key))?.revision).toBe(1);
+  } finally {
+    await restored.dispose();
+  }
+});
+
+test("free-form Python workflows optimize on success and expose WORKFLOW_OPTIMIZATION_DIR only when enabled", async () => {
+  const root = await directory();
+  const workspace = await directory();
+  const parent = {
+    id: randomUUID(),
+    cwd: workspace,
+    provider: "codex",
+    model: "gpt-5.4",
+    options: {},
+  };
+  const workerPrompts: string[] = [];
+  const pythonDirs: Array<string | null> = [];
+  const proposalJson = JSON.stringify({
+    summary: "Use cached parser script",
+    lessons: [
+      {
+        id: "parse-fast",
+        title: "Use helper script",
+        guidance: "Run parse.py instead of re-deriving regexes.",
+        status: "verified",
+        evidence: "Confirmed in Python phase 0.",
+      },
+    ],
+    scripts: [
+      {
+        id: "parse-helper",
+        filename: "parse.py",
+        description: "Fast log parser",
+        usage: "python3 <script>",
+        content: "print('parsed')\n",
+        status: "verified",
+        evidence: "Ran cleanly.",
+      },
+    ],
+  });
+  const paseo = {
+    agents: {
+      create: vi.fn(async (input: { labels: Record<string, string> }) => {
+        const role = input.labels["agent-orchestration/role"];
+        return {
+          id: randomUUID(),
+          cwd: workspace,
+          closeSession: vi.fn(async () => {}),
+          archive: vi.fn(async () => {}),
+          run: vi.fn(async (prompt: string) => {
+            if (role === "optimizer") {
+              return {
+                status: "idle",
+                lastMessage: "Review complete:\n\n```json\n" + proposalJson + "\n```",
+              };
+            }
+            workerPrompts.push(prompt);
+            return { status: "idle", lastMessage: JSON.stringify("ok") };
+          }),
+        };
+      }),
+      ref: () => ({
+        refresh: async () => ({ agent: parent }),
+        timeline: { refetch: async () => ({ entries: [] }) },
+        send: async (text: string) => {
+          const match = /OPT_DIR=(.+)/.exec(text);
+          if (match) pythonDirs.push(match[1] === "None" ? null : match[1]!);
+        },
+      }),
+    },
+  } as unknown as PaseoApi;
+
+  const script = [
+    'res = await agent("Inspect workspace", schema={"type": "string"}, role="Analyzer")',
+    'log("OPT_DIR=" + str(WORKFLOW_OPTIMIZATION_DIR))',
+  ].join("\n");
+
+  const runner = new Orchestration(root);
+  try {
+    await runner.launch(
+      parent.id,
+      { mode: "workflow", request: "Python opt", script, forceReview: true },
+      paseo,
+    );
+    const first = runner.inspect(parent.id)!;
+    await runner.approve(parent.id, first.id, first.digest, { autoOptimize: true });
+    await expect.poll(() => runner.inspect(parent.id)?.status).toBe("done");
+    expect(runner.inspect(parent.id)?.optimization).toMatchObject({
+      status: "done",
+      revision: 1,
+      lessonsAdded: 1,
+      scriptsAdded: 1,
+    });
+    expect(pythonDirs[0]).toBeNull();
+
+    // Second run with autoOptimize ON gets WORKFLOW_OPTIMIZATION_DIR and worker prompt context.
+    const afterFirst = runner.inspect(parent.id)!;
+    await runner.rerunWorkflow(parent.id, afterFirst.id, paseo, { autoOptimize: true });
+    await expect.poll(() => runner.inspect(parent.id)?.status).toBe("done");
+    expect(pythonDirs[1]).toContain(path.join(root, "optimizations"));
+    expect(workerPrompts[1]).toContain("Workflow optimization reference (revision 1, read-only):");
+    expect(workerPrompts[1]).toContain("parse.py");
+
+    // Third run with autoOptimize OFF gets None and no prompt injection.
+    const afterSecond = runner.inspect(parent.id)!;
+    await runner.rerunWorkflow(parent.id, afterSecond.id, paseo, { autoOptimize: false });
+    await expect.poll(() => runner.inspect(parent.id)?.status).toBe("done");
+    expect(pythonDirs[2]).toBeNull();
+    expect(workerPrompts[2]).not.toContain("Workflow optimization reference");
+  } finally {
+    await runner.dispose();
   }
 });

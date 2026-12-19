@@ -133,6 +133,7 @@ export default function contribute(server: PluginServerContext) {
       definition: z
         .object({
           version: z.literal(1),
+          autoOptimize: z.boolean().optional(),
           nodes: z.array(z.record(z.string(), z.json())),
         })
         .optional(),
@@ -200,14 +201,18 @@ export default function contribute(server: PluginServerContext) {
     const child = request.labels["agent-orchestration/role"];
     if (child === "planner") return request;
     let tools = [startSwarm, readBoard, post, add, remove, model, finish, draft, propose, runFile];
-    if (child === "worker")
+    if (child === "optimizer") tools = [result, readShared];
+    else if (child === "worker")
       tools =
         request.labels["agent-orchestration/mode"] === "swarm"
           ? [readBoard, post, review]
           : [result, readShared, writeShared];
     let env = request.env;
     let wrap = request.wrap;
-    if (request.labels["agent-orchestration/structured"] === "true" && request.provider === "pi") {
+    if (
+      (request.labels["agent-orchestration/structured"] === "true" || child === "optimizer") &&
+      request.provider === "pi"
+    ) {
       env = {
         ...env,
         PASEO_WORKFLOW_PROCESS_FILE: await orchestration.agentProcessFile(request.agentId),

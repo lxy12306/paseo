@@ -161,6 +161,10 @@ function panelFixture(locale: string) {
     get: vi.fn(),
     subscribe: vi.fn(),
   };
+  const openAgent = vi.fn();
+  const navigation = { openAgent } as unknown as NonNullable<
+    Parameters<typeof OrchestrationPanel>[0]["navigation"]
+  >;
   const props = {
     workspaceId: layout.workspaceId,
     theme: { colors },
@@ -168,6 +172,7 @@ function panelFixture(locale: string) {
     layout: { compact: locale === "zh-CN", platform: "web" as const },
     revision: 1,
     openScreen: vi.fn(),
+    navigation,
     tab: {
       id: "panel",
       state: undefined,
@@ -216,7 +221,7 @@ function panelFixture(locale: string) {
   const panel = (
     <OrchestrationPanel {...props} context="agent" agentId="agent" params={agentParams} />
   );
-  return { props, panel, mount, publish, invoke, dispose, observers };
+  return { props, panel, mount, publish, invoke, dispose, observers, openAgent };
 }
 
 test("the run and rerun controls opt in separately and only for structured workflows", async () => {
@@ -273,7 +278,14 @@ test("the run and rerun controls opt in separately and only for structured workf
     publish({ ...run, status: "done", id: crypto.randomUUID() });
     expect(checkbox().getAttribute("aria-checked")).toBe("false");
     publish({ ...run, status: "done", script: "print(42)", definition: undefined });
-    expect(screen.queryByRole("checkbox")).toBeNull();
+    expect(
+      screen.queryByRole("checkbox", { name: "Automatically diagnose and retry with AI" }),
+    ).toBeNull();
+    expect(
+      screen
+        .getByRole("checkbox", { name: "Automatically optimize workflow after run" })
+        .getAttribute("aria-checked"),
+    ).toBe("false");
     expect(screen.getByText(/Free-form Python/)).toBeTruthy();
   } finally {
     dispose();
@@ -1422,6 +1434,361 @@ test("end placement diagnostics follow locale without changing the rejected sour
     expect(save).not.toHaveBeenCalled();
   } finally {
     cleanup();
+    runtime.dispose();
+  }
+});
+
+test("canvas default autoOptimize toggle writes clean JSON and omits false when unchecked", () => {
+  const runtime = new PluginTranslationRuntime({
+    getLocale: () => "en",
+    subscribe: () => () => {},
+  });
+  const save = vi.fn<(script: string, digest: string) => void>();
+  const initialSource = workflowSource(definition);
+  try {
+    render(
+      <PluginTranslationProvider runtime={runtime}>
+        <WorkflowEditor
+          agentId="agent"
+          runId="run"
+          definition={definition}
+          initialSource={initialSource}
+          digest="reviewed"
+          theme={colors}
+          disabled={false}
+          save={save}
+          askAi={vi.fn()}
+          dirty={vi.fn()}
+          onOpeningChange={vi.fn()}
+        />
+      </PluginTranslationProvider>,
+    );
+    const toggle = () =>
+      screen.getByRole("checkbox", { name: "Enable automatic optimization by default" });
+    expect(toggle().getAttribute("aria-checked")).toBe("false");
+    fireEvent.click(toggle());
+    expect(toggle().getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(screen.getByRole("button", { name: "Apply changes" }));
+    const enabledSource = save.mock.lastCall![0];
+    expect(parseWorkflowSource(enabledSource)).toEqual({
+      version: 1,
+      nodes: [],
+      autoOptimize: true,
+    });
+
+    // Unchecking removes autoOptimize key completely so output matches baseline.
+    fireEvent.click(toggle());
+    expect(toggle().getAttribute("aria-checked")).toBe("false");
+    expect(screen.getByRole("button", { name: "Apply changes" }).hasAttribute("disabled")).toBe(
+      true,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Python" }));
+    expect(input("Python source").value).toBe(initialSource);
+    expect(input("Python source").value).not.toContain("autoOptimize");
+  } finally {
+    cleanup();
+    runtime.dispose();
+  }
+});
+
+test("autoOptimize run control supports structured and Python runs and renders OptimizationDetails states", async () => {
+  const { panel, mount, publish, invoke, dispose, openAgent } = panelFixture("en");
+  const agentId = "agent";
+  const optDefinition = { version: 1 as const, autoOptimize: true, nodes: [] };
+  const run: Run = {
+    id: crypto.randomUUID(),
+    request: "Optimize pipeline",
+    mode: "workflow",
+    status: "approval",
+    script: workflowSource(optDefinition),
+    definition: optDefinition,
+    digest: "digest-opt",
+    members: [],
+    posts: [],
+  };
+  const checkbox = () =>
+    screen.getByRole("checkbox", { name: "Automatically optimize workflow after run" });
+  const button = (name: string) => screen.getByRole("button", { name });
+  try {
+    await mount(panel);
+    publish(run);
+    await waitFor(() => expect(button("Approve and run").hasAttribute("disabled")).toBe(false));
+    // Inherits definition.autoOptimize === true by default, and allows per-run uncheck override.
+    expect(checkbox().getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(checkbox());
+    expect(checkbox().getAttribute("aria-checked")).toBe("false");
+    await act(async () => {
+      fireEvent.click(button("Approve and run"));
+    });
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith(approve.name, {
+        agentId,
+        runId: run.id,
+        digest: run.digest,
+        autoRetry: false,
+        autoOptimize: false,
+      }),
+    );
+
+    // Free-form Python completion can opt in to autoOptimize on rerun.
+    const pythonDone: Run = {
+      ...run,
+      id: crypto.randomUUID(),
+      status: "done",
+      script: "print('hi')",
+      definition: undefined,
+    };
+    publish(pythonDone);
+    expect(checkbox().getAttribute("aria-checked")).toBe("false");
+    fireEvent.click(checkbox());
+    expect(checkbox().getAttribute("aria-checked")).toBe("true");
+    await act(async () => {
+      fireEvent.click(button("Run from start"));
+    });
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith(rerunWorkflow.name, {
+        agentId,
+        runId: pythonDone.id,
+        autoRetry: undefined,
+        autoOptimize: true,
+      }),
+    );
+
+    // Running optimization state keeps Stop run available and renders optimizer link.
+    publish({
+      ...run,
+      status: "running",
+      autoOptimize: true,
+      optimization: {
+        status: "running",
+        workflowKey: "a".repeat(64),
+        agentId: "optimizer-agent-1",
+      },
+    });
+    expect(screen.getByText("Optimizing workflow…")).toBeTruthy();
+    expect(button("Stop run").hasAttribute("disabled")).toBe(false);
+    fireEvent.click(button("Open optimizer"));
+    expect(openAgent).toHaveBeenCalledWith({ agentId: "optimizer-agent-1" });
+
+    // Done optimization state renders revision, counts, and summary.
+    publish({
+      ...run,
+      status: "done",
+      autoOptimize: true,
+      optimization: {
+        status: "done",
+        workflowKey: "a".repeat(64),
+        agentId: "optimizer-agent-1",
+        revision: 3,
+        summary: "Extracted schema validator and build lesson.",
+        lessonsAdded: 1,
+        lessonsUpdated: 2,
+        scriptsAdded: 1,
+        scriptsUpdated: 0,
+      },
+    });
+    expect(screen.getByText("Workflow optimization updated")).toBeTruthy();
+    expect(screen.getByText("Revision 3")).toBeTruthy();
+    expect(screen.getByText("Lessons: +1 / 2 updated · Scripts: +1 / 0 updated")).toBeTruthy();
+    expect(screen.getByText("Extracted schema validator and build lesson.")).toBeTruthy();
+
+    // Failed optimization state renders alert error.
+    publish({
+      ...run,
+      status: "done",
+      autoOptimize: true,
+      optimization: {
+        status: "failed",
+        workflowKey: "a".repeat(64),
+        agentId: "optimizer-agent-1",
+        error: "Optimizer did not return valid JSON.",
+      },
+    });
+    expect(screen.getByText("Workflow optimization failed")).toBeTruthy();
+    expect(screen.getByText("Optimizer did not return valid JSON.")).toBeTruthy();
+  } finally {
+    dispose();
+  }
+});
+
+function optimizationArtifactFixture() {
+  const runId = crypto.randomUUID();
+  const end = {
+    id: "end",
+    kind: "end" as const,
+    label: "End",
+    cleanupSharedDirectory: true,
+  };
+  const optimizingRun: Run = {
+    id: runId,
+    mode: "workflow",
+    request: "Review",
+    status: "running",
+    autoOptimize: true,
+    optimization: {
+      status: "running",
+      workflowKey: "a".repeat(64),
+      agentId: "optimizer-1",
+    },
+    members: [],
+    posts: [],
+    definition: { version: 1, nodes: [end] },
+    execution: [
+      { key: end.id, nodeId: end.id, kind: end.kind, label: end.label, status: "running" },
+    ],
+  };
+  const cleanedRun: Run = {
+    ...optimizingRun,
+    status: "done",
+    optimization: {
+      status: "done",
+      workflowKey: "a".repeat(64),
+      agentId: "optimizer-1",
+      revision: 1,
+      summary: "Saved lesson.",
+      lessonsAdded: 1,
+      lessonsUpdated: 0,
+      scriptsAdded: 0,
+      scriptsUpdated: 0,
+    },
+    execution: [{ key: end.id, nodeId: end.id, kind: end.kind, label: end.label, status: "done" }],
+  };
+  const selection = { agentId: "agent", runId, path: "draft.md" };
+  const draft = {
+    agentId: "agent",
+    runId,
+    path: "draft.md",
+    name: "",
+    contents: "unsaved edit",
+    revision: "a".repeat(64),
+  };
+  const invoke = vi.fn(async (method: string) =>
+    method === listArtifacts.name
+      ? { files: ["draft.md"] }
+      : { contents: "saved contents", revision: "a".repeat(64) },
+  );
+  const observers = new Set<PluginSubscriptionObserver>();
+  function subscribe(_method: string, _input: unknown, next: PluginSubscriptionObserver) {
+    observers.add(next);
+    return Object.assign(() => observers.delete(next), {
+      ready: Promise.resolve(),
+      release: async () => {},
+    });
+  }
+  function emitRun(run: Run) {
+    act(() => {
+      for (const observer of observers) observer.event({ run });
+    });
+  }
+  return {
+    optimizingRun,
+    cleanedRun,
+    selection,
+    draft,
+    invoke,
+    subscribe,
+    emitRun,
+    openArtifact: vi.fn(),
+    onClose: vi.fn(),
+    onDraftChange: vi.fn(),
+  };
+}
+
+test("shared artifacts remain readable and read-only while optimization runs before End cleanup", async () => {
+  const client = new QueryClient();
+  const runtime = new PluginTranslationRuntime({
+    getLocale: () => "en-US",
+    subscribe: () => () => {},
+  });
+  const {
+    optimizingRun,
+    cleanedRun,
+    selection,
+    draft,
+    invoke,
+    subscribe,
+    emitRun,
+    openArtifact,
+    onClose,
+    onDraftChange,
+  } = optimizationArtifactFixture();
+  try {
+    const view = render(
+      <PluginTranslationProvider runtime={runtime}>
+        <PluginRpcProvider invoke={invoke} subscribe={subscribe}>
+          <QueryClientProvider client={client}>
+            <SharedArtifacts
+              agentId="agent"
+              run={optimizingRun}
+              colors={colors}
+              openArtifact={openArtifact}
+            />
+            <ArtifactViewer
+              selection={selection}
+              savedDraft={null}
+              colors={colors}
+              onClose={onClose}
+              onDraftChange={onDraftChange}
+            />
+            <ArtifactViewer
+              selection={selection}
+              savedDraft={draft}
+              colors={colors}
+              onClose={onClose}
+              onDraftChange={onDraftChange}
+            />
+          </QueryClientProvider>
+        </PluginRpcProvider>
+      </PluginTranslationProvider>,
+    );
+    emitRun(optimizingRun);
+    await screen.findByRole("button", { name: "draft.md" });
+    await screen.findByText("saved contents");
+    expect(screen.queryByText("Deleting shared files…")).toBeNull();
+    expect(screen.queryByText("Shared directory cleanup was interrupted.")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Edit artifact" })).toBeNull();
+    expect(screen.getByRole("button", { name: "New artifact" }).hasAttribute("disabled")).toBe(
+      true,
+    );
+    expect(screen.getByRole("button", { name: "Save artifact" }).hasAttribute("disabled")).toBe(
+      true,
+    );
+
+    view.rerender(
+      <PluginTranslationProvider runtime={runtime}>
+        <PluginRpcProvider invoke={invoke} subscribe={subscribe}>
+          <QueryClientProvider client={client}>
+            <SharedArtifacts
+              agentId="agent"
+              run={cleanedRun}
+              colors={colors}
+              openArtifact={openArtifact}
+            />
+            <ArtifactViewer
+              selection={selection}
+              savedDraft={null}
+              colors={colors}
+              onClose={onClose}
+              onDraftChange={onDraftChange}
+            />
+            <ArtifactViewer
+              selection={selection}
+              savedDraft={draft}
+              colors={colors}
+              onClose={onClose}
+              onDraftChange={onDraftChange}
+            />
+          </QueryClientProvider>
+        </PluginRpcProvider>
+      </PluginTranslationProvider>,
+    );
+    emitRun(cleanedRun);
+    await waitFor(() =>
+      expect(screen.getAllByText("Shared directory deleted.").length).toBeGreaterThanOrEqual(2),
+    );
+  } finally {
+    cleanup();
+    client.clear();
     runtime.dispose();
   }
 });

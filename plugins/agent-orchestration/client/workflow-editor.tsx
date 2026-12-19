@@ -840,6 +840,41 @@ function editorError(t: WorkflowTranslate, error: EditorError) {
   return typeof error === "string" ? error : [t(error.key), error.detail].filter(Boolean).join(" ");
 }
 
+function DefaultAutoOptimizeToggle({
+  graph,
+  disabled,
+  styles,
+  onChange,
+}: {
+  graph: WorkflowDefinition;
+  disabled: boolean;
+  styles: Styles;
+  onChange(next: WorkflowDefinition): void;
+}) {
+  const { t } = useWorkflowTranslation();
+  return (
+    <>
+      <Pressable
+        accessibilityRole="checkbox"
+        accessibilityLabel={t("defaultAutoOptimize")}
+        aria-checked={Boolean(graph.autoOptimize)}
+        disabled={disabled}
+        style={[styles.button, graph.autoOptimize && styles.selected]}
+        onPress={() => {
+          const { autoOptimize: current, ...rest } = graph;
+          onChange(current ? rest : { ...rest, autoOptimize: true });
+        }}
+      >
+        <Text style={styles.text}>
+          {graph.autoOptimize ? "☑ " : "☐ "}
+          {t("defaultAutoOptimize")}
+        </Text>
+      </Pressable>
+      <Text style={styles.muted}>{t("autoOptimizeHint")}</Text>
+    </>
+  );
+}
+
 export function WorkflowEditor({
   agentId,
   runId,
@@ -878,6 +913,7 @@ export function WorkflowEditor({
   const styles = stylesFor(theme);
   const changed = source !== base.source;
   const conflict = base.digest !== digest && changed && source !== initialSource;
+  const locked = disabled || requesting || conflict;
 
   useEffect(() => {
     dirty(changed);
@@ -945,7 +981,7 @@ export function WorkflowEditor({
         />
         <Button
           label={t("apply")}
-          disabled={!changed || conflict || disabled || requesting}
+          disabled={!changed || locked}
           onPress={() => save(source, base.digest)}
           styles={styles}
         />
@@ -953,7 +989,7 @@ export function WorkflowEditor({
       <WorkflowLibrary
         agentId={agentId}
         colors={theme}
-        disabled={disabled || requesting || conflict}
+        disabled={locked}
         review={{ runId, digest: base.digest, script: changed ? source : undefined }}
         onOpeningChange={onOpeningChange}
       />
@@ -996,20 +1032,31 @@ export function WorkflowEditor({
         />
       ) : (
         graph && (
-          <CanvasEditor
-            nodes={graph.nodes}
-            selected={selected}
-            revision={base.digest}
-            select={select}
-            styles={styles}
-            theme={theme}
-            disabled={disabled || requesting || conflict}
-            update={(nodes) => {
-              const next = { ...graph, nodes };
-              setGraph(next);
-              changeSource(workflowSource(next));
-            }}
-          />
+          <>
+            <DefaultAutoOptimizeToggle
+              graph={graph}
+              disabled={locked}
+              styles={styles}
+              onChange={(next) => {
+                setGraph(next);
+                changeSource(workflowSource(next));
+              }}
+            />
+            <CanvasEditor
+              nodes={graph.nodes}
+              selected={selected}
+              revision={base.digest}
+              select={select}
+              styles={styles}
+              theme={theme}
+              disabled={locked}
+              update={(nodes) => {
+                const next = { ...graph, nodes };
+                setGraph(next);
+                changeSource(workflowSource(next));
+              }}
+            />
+          </>
         )
       )}
       <Field
@@ -1024,7 +1071,7 @@ export function WorkflowEditor({
         <Button
           label={t("askAi")}
           styles={styles}
-          disabled={disabled || requesting || conflict || !instruction.trim()}
+          disabled={locked || !instruction.trim()}
           onPress={requestEdit}
         />
         {sent && (

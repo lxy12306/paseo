@@ -275,6 +275,7 @@ export class PythonWorkflow {
       }
     });
     try {
+      const optimizationDirectory = this.ctx.optimizationDirectory;
       reply({
         source,
         filename: run.path || "<workflow>",
@@ -282,6 +283,7 @@ export class PythonWorkflow {
         args: this.args,
         workspaces: [parent.cwd],
         shared_directory: run.sharedDirectory,
+        ...(optimizationDirectory ? { optimization_directory: optimizationDirectory } : {}),
         conversation: parent.id,
         step: history.length,
       });
@@ -360,9 +362,13 @@ export class PythonWorkflow {
           ctx.run.sharedDirectory +
           ". Exchange metadata with workflow_read_artifact and workflow_write_artifact. Edit project code in your workspace.\n\n"
         : "";
+      const optimization = ctx.run.autoOptimize
+        ? ctx.optimizationContext?.({ role: input.role })
+        : undefined;
+      const optimizationInstruction = optimization ? optimization + "\n\n" : "";
       const reply = await ctx.turn(
         handle,
-        artifactInstruction + instruction + "\n\n" + input.prompt,
+        artifactInstruction + instruction + "\n\n" + optimizationInstruction + input.prompt,
         member,
         () => call.submitted !== undefined,
       );

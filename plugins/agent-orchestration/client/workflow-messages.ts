@@ -36,6 +36,15 @@ export const workflowMessages = defineTranslations({
         "Free-form Python cannot resume a failed step automatically. Review the script before running it again.",
       autoRetryEnabled: "Automatic retry is on for this run. One attempt available.",
       autoRetryUsed: "Automatic retry used (1 of 1).",
+      autoOptimize: "Automatically optimize workflow after run",
+      autoOptimizeHint:
+        "After a successful run, a read-only Agent summarizes reusable lessons and verified helper scripts for future runs.",
+      defaultAutoOptimize: "Enable automatic optimization by default",
+      autoOptimizeEnabled: "Automatic optimization will run after this workflow succeeds.",
+      openOptimizer: "Open optimizer",
+      optimizationRevision: "Revision {{revision}}",
+      optimizationCounts:
+        "Lessons: +{{lessonsAdded}} / {{lessonsUpdated}} updated · Scripts: +{{scriptsAdded}} / {{scriptsUpdated}} updated",
       reviewMultipleFailures:
         "Multiple Agent steps failed. Review the workflow before running it again.",
       unresolvedPublication:
@@ -92,6 +101,13 @@ export const workflowMessages = defineTranslations({
         retrying: "Retrying",
         done: "Retried successfully",
         failed: "Recovery stopped",
+      },
+      optimization: {
+        pending: "Queued workflow optimization",
+        running: "Optimizing workflow…",
+        done: "Workflow optimization updated",
+        failed: "Workflow optimization failed",
+        canceled: "Workflow optimization stopped",
       },
       node: {
         "create-agent": "Create Agent",
@@ -265,6 +281,15 @@ export const workflowMessages = defineTranslations({
       pythonRetryHint: "自由编写的 Python 脚本无法自动从失败步骤续跑，请审查后重新运行。",
       autoRetryEnabled: "本次运行已开启自动重试，还可使用一次。",
       autoRetryUsed: "已用完本次自动重试次数（1/1）。",
+      autoOptimize: "运行完成后自动优化工作流",
+      autoOptimizeHint:
+        "运行成功后，由只读智能体复盘总结可复用经验与已验证脚本，供后续运行参考复用。",
+      defaultAutoOptimize: "默认开启工作流自动优化",
+      autoOptimizeEnabled: "本次工作流运行成功后将自动执行复盘优化。",
+      openOptimizer: "打开优化智能体",
+      optimizationRevision: "第 {{revision}} 版",
+      optimizationCounts:
+        "经验：新增 {{lessonsAdded}} / 更新 {{lessonsUpdated}} · 脚本：新增 {{scriptsAdded}} / 更新 {{scriptsUpdated}}",
       reviewMultipleFailures: "多个智能体步骤失败，请先重新审查工作流再运行。",
       unresolvedPublication: "暂时无法重试。请核对错误信息中列出的文件和暂存目录。",
       unverifiedPublication: "无法核实工作流文件。请检查运行目录后重新连接。",
@@ -318,6 +343,13 @@ export const workflowMessages = defineTranslations({
         retrying: "重试中",
         done: "重试成功",
         failed: "恢复已停止",
+      },
+      optimization: {
+        pending: "等待复盘优化",
+        running: "正在复盘优化工作流…",
+        done: "已完成工作流复盘优化",
+        failed: "工作流复盘优化失败",
+        canceled: "工作流复盘优化已停止",
       },
       node: {
         "create-agent": "创建智能体",

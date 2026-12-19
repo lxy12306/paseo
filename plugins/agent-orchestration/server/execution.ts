@@ -21,10 +21,18 @@ export interface WorkerConfig {
   key: string;
 }
 
+export interface OptimizationContextQuery {
+  nodeId?: string;
+  agentId?: string;
+  role?: string;
+}
+
 export interface Execution {
   run: Run;
   parent: PaseoAgent;
   signal: AbortSignal;
+  readonly optimizationDirectory?: string;
+  optimizationContext?(query?: OptimizationContextQuery): string | undefined;
   publish(): void;
   ref(agentId: string): PaseoAgentHandle;
   create(title: string, config: WorkerConfig): Promise<PaseoAgentHandle>;
