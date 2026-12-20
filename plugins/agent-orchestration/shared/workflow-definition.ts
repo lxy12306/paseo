@@ -243,7 +243,11 @@ function reviewConflict(node: WorkflowNode) {
 }
 
 export const workflowDefinition = z
-  .strictObject({ version: z.literal(1), nodes: z.array(nodeSchema) })
+  .strictObject({
+    version: z.literal(1),
+    nodes: z.array(nodeSchema),
+    autoOptimize: z.boolean().optional(),
+  })
   .superRefine(({ nodes }, context) => {
     const visited = new Set<string>(["shared-directory"]);
     const agents = new Set<string>();

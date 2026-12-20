@@ -14,6 +14,7 @@ import { skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/reac
 import { z } from "zod";
 import {
   deleteSharedDirectory,
+  isOptimizing,
   listArtifacts,
   sharedCleanupStep,
   readArtifact,
@@ -117,26 +118,54 @@ export function useDirectory(agentId: string, runId: string, enabled = true) {
   });
 }
 
+function runDirectoryNotice(
+  run: Run,
+  data: ArtifactDirectory | undefined,
+  cleanup: string | undefined,
+  t: ReturnType<typeof useWorkflowTranslation>["t"],
+) {
+  if (run.publicationIssue || data?.publicationIssue) {
+    return run.error || data?.publicationError || t("unverifiedPublication");
+  }
+  if (cleanup === "running") return t("cleaning");
+  if (cleanup === "done" || data?.directoryDeleted) return t("deleted");
+  return undefined;
+}
+
+function runDirectoryDeleteLabel(
+  run: Run,
+  data: ArtifactDirectory | undefined,
+  cleanup: string | undefined,
+  optimizing: boolean,
+  notice: string | undefined,
+  t: ReturnType<typeof useWorkflowTranslation>["t"],
+) {
+  if (run.status !== "done" || notice || optimizing) return undefined;
+  if (cleanup === "failed" || data?.directoryDeletionPending) return t("retryDelete");
+  return data ? t("delete") : undefined;
+}
+
 function useRunDirectory(agentId: string, run: Run) {
   const { t } = useWorkflowTranslation();
   const query = useDirectory(agentId, run.id, !run.publicationIssue);
   const { data, refetch } = query;
-  const cleanup = sharedCleanupStep(run)?.status;
+  const optimizing = isOptimizing(run);
+  const cleanup = optimizing ? undefined : sharedCleanupStep(run)?.status;
   useEffect(() => {
     if (!run.publicationIssue) void refetch();
-  }, [refetch, run.status, run.execution?.length, cleanup, run.publicationIssue]);
+  }, [refetch, run.status, run.execution?.length, cleanup, optimizing, run.publicationIssue]);
 
-  let notice: string | undefined;
-  if (run.publicationIssue || data?.publicationIssue)
-    notice = run.error || data?.publicationError || t("unverifiedPublication");
-  else if (cleanup === "running") notice = t("cleaning");
-  else if (cleanup === "done" || data?.directoryDeleted) notice = t("deleted");
-  let deleteLabel: string | undefined;
-  if (run.status === "done" && !notice) {
-    if (cleanup === "failed" || data?.directoryDeletionPending) deleteLabel = t("retryDelete");
-    else if (data) deleteLabel = t("delete");
-  }
-  return { data, refetch, isFetching: query.isFetching, error: query.error, notice, deleteLabel };
+  const notice = runDirectoryNotice(run, data, cleanup, t);
+  const deleteLabel = runDirectoryDeleteLabel(run, data, cleanup, optimizing, notice, t);
+  return {
+    data,
+    refetch,
+    isFetching: query.isFetching,
+    error: query.error,
+    notice,
+    deleteLabel,
+    optimizing,
+  };
 }
 
 export function SharedArtifacts({
@@ -154,7 +183,10 @@ export function SharedArtifacts({
   const styles = useMemo(() => createStyles(colors), [colors]);
   const [confirmDelete, setConfirmDelete] = useState<string>();
   const runId = run.id;
-  const { data, error, isFetching, refetch, notice, deleteLabel } = useRunDirectory(agentId, run);
+  const { data, error, isFetching, refetch, notice, deleteLabel, optimizing } = useRunDirectory(
+    agentId,
+    run,
+  );
 
   const refresh = useCallback(() => void refetch(), [refetch]);
   const showConfirmation = useCallback(() => setConfirmDelete(runId), [runId]);
@@ -193,7 +225,7 @@ export function SharedArtifacts({
               styles={styles}
               label={t("newArtifact")}
               onPress={openFile}
-              disabled={!data || data.directoryDeletionPending}
+              disabled={!data || optimizing || data.directoryDeletionPending}
             />
             <Button
               styles={styles}
@@ -389,6 +421,7 @@ function useArtifactAvailability(agentId: string, runId: string, online: boolean
   const directory = useDirectory(agentId, runId, !blocked);
   const client = useQueryClient();
   const [cleanup, setCleanup] = useState<"running" | "done">();
+  const [optimizing, setOptimizing] = useState(false);
   const generation = useRef(0);
   const key = useMemo(() => ["workflow-artifacts", agentId, runId], [agentId, runId]);
   // The installation's QueryClient is shared by all open file tabs. Canceling a
@@ -426,7 +459,9 @@ function useArtifactAvailability(agentId: string, runId: string, online: boolean
       if (needsCheck || !previous || previous !== lastRun.current) void recheck();
       return;
     }
-    const status = sharedCleanupStep(run)?.status;
+    const currentlyOptimizing = isOptimizing(run);
+    setOptimizing(currentlyOptimizing);
+    const status = currentlyOptimizing ? undefined : sharedCleanupStep(run)?.status;
     if (status === "running" || status === "done") {
       generation.current++;
       setCleanup(status);
@@ -454,23 +489,28 @@ function useArtifactAvailability(agentId: string, runId: string, online: boolean
     );
   }, [check, client, key]);
   const notice = availabilityNotice(t, directory, cleanup, blocked, online, live && isConfirmed());
-  const readOnly = !notice && directory.data?.directoryDeletionPending;
+  const deletionInterrupted = Boolean(
+    !notice && !optimizing && directory.data?.directoryDeletionPending,
+  );
+  const readOnly = Boolean(!notice && (optimizing || directory.data?.directoryDeletionPending));
   const canSave = useCallback(() => {
     const data = client.getQueryData<ArtifactDirectory>(key);
     return (
       !notice &&
+      !optimizing &&
       isConfirmed() &&
       !data?.publicationIssue &&
       !data?.directoryDeleted &&
       !data?.directoryDeletionPending
     );
-  }, [notice, isConfirmed, client, key]);
+  }, [notice, optimizing, isConfirmed, client, key]);
   let retry;
   if (online && (disconnected || blocked)) retry = reconnect;
   else if (online && directory.error && !isFetching) retry = recheck;
   return {
     notice,
     readOnly,
+    deletionInterrupted,
     files: directory.data?.files,
     canSave,
     retry,
@@ -487,11 +527,8 @@ function useArtifactPreview(
 ) {
   const { t } = useWorkflowTranslation();
   const read = useRpc(readArtifact);
-  const { notice, readOnly, files, canSave, retry, recheck, deleted } = useArtifactAvailability(
-    agentId,
-    runId,
-    online,
-  );
+  const { notice, readOnly, deletionInterrupted, files, canSave, retry, recheck, deleted } =
+    useArtifactAvailability(agentId, runId, online);
   const unavailable = Boolean(notice || (readOnly && (path === null || !files?.includes(path))));
   const key = ["workflow-artifact", agentId, runId, path];
   const preview = useQuery({
@@ -522,7 +559,8 @@ function useArtifactPreview(
     preview,
     current,
     refresh,
-    notice: readOnly ? t("deletionInterrupted") : notice,
+    notice: deletionInterrupted ? t("deletionInterrupted") : notice,
+    readOnly,
     canPreview: !unavailable,
     canEdit: !readOnly && Boolean(current),
     canSave,
@@ -578,9 +616,9 @@ export function ArtifactViewer({
     },
     [onDraftChange, selection],
   );
-  const { key, preview, refresh, current, notice, canEdit, canPreview, canSave, retry } =
+  const { key, preview, refresh, current, notice, readOnly, canEdit, canPreview, canSave, retry } =
     useArtifactPreview(selection, online, Boolean(draft), openRevision);
-  const locked = Boolean(notice || discard);
+  const locked = Boolean(notice || discard || readOnly);
   const {
     mutate: saveDraft,
     reset: resetSave,

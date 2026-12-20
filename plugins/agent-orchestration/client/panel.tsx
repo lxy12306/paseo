@@ -19,6 +19,7 @@ import {
   diagnoseWorkflow,
   failedAgentSteps,
   findFailedAgentStep,
+  isOptimizing,
   reservedRetryId,
   retryWorkflowWithAi,
   launch,
@@ -103,7 +104,8 @@ export function WorkflowLibraryPanel({
     run &&
     (run.publicationIssue === "unverified" ||
       ["planning", "approval", "running"].includes(run.status) ||
-      run.recovery?.status === "diagnosing");
+      run.recovery?.status === "diagnosing" ||
+      isOptimizing(run));
   return (
     <ScrollView
       style={styles.surface}
@@ -136,7 +138,9 @@ export function WorkflowLibraryPanel({
 function canStartWorkflow(run: Run | null) {
   return (
     !run ||
-    (run.publicationIssue !== "unverified" && ["done", "failed", "canceled"].includes(run.status))
+    (run.publicationIssue !== "unverified" &&
+      !isOptimizing(run) &&
+      ["done", "failed", "canceled"].includes(run.status))
   );
 }
 
@@ -311,14 +315,16 @@ interface RunDetailsProps {
   openReview(step: ExecutionNode): void;
 }
 function getStopLabel(run: Run, t: WorkflowTranslate) {
-  if (sharedCleanupStep(run)?.status === "running") return;
+  if (sharedCleanupStep(run)?.status === "running" && !isOptimizing(run)) return;
   if (
     ["planning", "approval", "running"].includes(run.status) ||
-    run.recovery?.status === "diagnosing"
+    run.recovery?.status === "diagnosing" ||
+    isOptimizing(run)
   )
     return t("stopRun");
   if (
     (run.status === "canceled" && run.error) ||
+    (run.optimization?.status === "canceled" && Boolean(run.optimization.error)) ||
     run.recovery?.diagnosisTurnId ||
     run.recovery?.diagnosisAdmissionPending
   )
@@ -434,6 +440,7 @@ function RunDetails({
           styles={styles}
           act={act}
           disabled={disabled}
+          openAgent={navigation ? openAgent : undefined}
         />
         <CleanupWarning run={run} styles={styles} />
         <RunControls
@@ -540,9 +547,21 @@ function RunControls({
   const rerun = useRpc(rerunWorkflow);
   const [checked, setChecked] = useState(false);
   const toggle = useCallback(() => setChecked((value) => !value), []);
+  const defaultOptimize = Boolean(run.definition?.autoOptimize);
+  const [optimizeChoice, setOptimizeChoice] = useState<boolean>();
+  const autoOptimize = optimizeChoice ?? defaultOptimize;
+  const toggleOptimize = useCallback(
+    () => setOptimizeChoice((choice) => !(choice ?? defaultOptimize)),
+    [defaultOptimize],
+  );
   const approval = run.status === "approval";
   const start = useCallback(() => {
-    const ref = { agentId, runId: run.id, autoRetry: run.definition && checked };
+    const ref = {
+      agentId,
+      runId: run.id,
+      autoRetry: run.definition && checked,
+      ...(autoOptimize || defaultOptimize ? { autoOptimize } : {}),
+    };
     void act(() => (approval ? approveRun({ ...ref, digest: run.digest, remember }) : rerun(ref)));
   }, [
     act,
@@ -550,6 +569,8 @@ function RunControls({
     run.id,
     run.definition,
     checked,
+    autoOptimize,
+    defaultOptimize,
     approval,
     approveRun,
     run.digest,
@@ -581,6 +602,24 @@ function RunControls({
       {run.mode === "workflow" && run.script && !run.definition && (
         <Text style={styles.muted}>{t("pythonRetryHint")}</Text>
       )}
+      {run.mode === "workflow" && Boolean(run.script) && (
+        <>
+          <Pressable
+            accessibilityRole="checkbox"
+            accessibilityLabel={t("autoOptimize")}
+            aria-checked={autoOptimize}
+            disabled={disabled}
+            style={styles.button}
+            onPress={toggleOptimize}
+          >
+            <Text style={styles.text}>
+              {autoOptimize ? "☑ " : "☐ "}
+              {t("autoOptimize")}
+            </Text>
+          </Pressable>
+          <Text style={styles.muted}>{t("autoOptimizeHint")}</Text>
+        </>
+      )}
       <View style={styles.row}>
         <Action
           styles={styles}
@@ -605,7 +644,20 @@ function autoRetryStatus(run: Run, t: WorkflowTranslate) {
   if (run.status === "failed") return t("autoRetrySkipped");
 }
 
-function WorkflowRunActions({ agentId, run, styles, act, disabled }: RunActionProps) {
+function autoOptimizeStatus(run: Run, t: WorkflowTranslate) {
+  if (run.autoOptimize && run.status === "running" && !run.optimization) {
+    return t("autoOptimizeEnabled");
+  }
+}
+
+function WorkflowRunActions({
+  agentId,
+  run,
+  styles,
+  act,
+  disabled,
+  openAgent,
+}: RunActionProps & { openAgent?: ActionProps["onPress"] }) {
   const { t } = useWorkflowTranslation();
   const diagnose = useRpc(diagnoseWorkflow);
   const reopen = useRpc(openWorkflow);
@@ -627,9 +679,11 @@ function WorkflowRunActions({ agentId, run, styles, act, disabled }: RunActionPr
   const canResume = run.definition && findFailedAgentStep(run);
   const failed = run.mode === "workflow" && run.status === "failed";
   const retryStatus = autoRetryStatus(run, t);
+  const optimizeStatus = autoOptimizeStatus(run, t);
   return (
     <>
       {retryStatus && <Text style={styles.muted}>{retryStatus}</Text>}
+      {optimizeStatus && <Text style={styles.muted}>{optimizeStatus}</Text>}
       {failed && (
         <View style={styles.row}>
           {canResume && (
@@ -658,6 +712,7 @@ function WorkflowRunActions({ agentId, run, styles, act, disabled }: RunActionPr
         </View>
       )}
       {recovery && <RecoveryDetails run={run} styles={styles} />}
+      {run.optimization && <OptimizationDetails run={run} styles={styles} openAgent={openAgent} />}
       {failed && !recovery && diagnosisRequested && (
         <Text style={styles.muted} accessibilityLiveRegion="polite">
           {t("requested")}
@@ -759,6 +814,62 @@ function RecoveryDetails({ run, styles }: Pick<RunDetailsProps, "run" | "styles"
           {recovery.previousError}
         </Text>
       </Disclosure>
+    </View>
+  );
+}
+
+function OptimizationDetails({
+  run,
+  styles,
+  openAgent,
+}: Pick<RunDetailsProps, "run" | "styles"> & { openAgent?: ActionProps["onPress"] }) {
+  const { t } = useWorkflowTranslation();
+  const optimization = run.optimization!;
+  const hasCounts =
+    optimization.lessonsAdded !== undefined ||
+    optimization.lessonsUpdated !== undefined ||
+    optimization.scriptsAdded !== undefined ||
+    optimization.scriptsUpdated !== undefined;
+  return (
+    <View style={styles.card} testID="workflow-optimization-details">
+      <View style={styles.row}>
+        <Text style={styles.section} accessibilityLiveRegion="polite">
+          {t(`optimization.${optimization.status}`)}
+        </Text>
+        {optimization.revision !== undefined && (
+          <Text style={styles.muted}>
+            {t("optimizationRevision", { revision: optimization.revision })}
+          </Text>
+        )}
+        {optimization.agentId && openAgent && (
+          <Action
+            styles={styles}
+            label={t("openOptimizer")}
+            value={optimization.agentId}
+            onPress={openAgent}
+          />
+        )}
+      </View>
+      {hasCounts && (
+        <Text style={styles.muted}>
+          {t("optimizationCounts", {
+            lessonsAdded: optimization.lessonsAdded ?? 0,
+            lessonsUpdated: optimization.lessonsUpdated ?? 0,
+            scriptsAdded: optimization.scriptsAdded ?? 0,
+            scriptsUpdated: optimization.scriptsUpdated ?? 0,
+          })}
+        </Text>
+      )}
+      {Boolean(optimization.summary) && (
+        <Text selectable style={styles.text}>
+          {optimization.summary}
+        </Text>
+      )}
+      {Boolean(optimization.error) && (
+        <Text selectable accessibilityRole="alert" style={styles.danger}>
+          {optimization.error}
+        </Text>
+      )}
     </View>
   );
 }
