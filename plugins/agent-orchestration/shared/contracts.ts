@@ -101,16 +101,29 @@ const workflowRecovery = z.object({
   diagnosisTurnId: z.string().optional(),
   diagnosisAdmissionPending: z.literal(true).optional(),
   previousError: z.string(),
+  nextRetryAt: z.number().optional(),
+  latestError: z.string().optional(),
   cause: z.string().optional(),
   guidance: z.string().optional(),
   error: z.string().optional(),
 });
 export type WorkflowRecovery = z.infer<typeof workflowRecovery>;
 
+export const optimizationMaterialErrors = {
+  missing: "An original workflow artifact is missing: ",
+  changed: "An original workflow artifact has changed: ",
+  unverified: "An original workflow artifact could not be verified: ",
+  snapshot: "The original workflow material snapshot is unavailable.",
+} as const;
+
 export const workflowOptimization = z.object({
   status: z.enum(["pending", "running", "done", "failed", "canceled"]),
   workflowKey: z.string().min(1),
   retried: z.boolean().optional(),
+  attempt: z.number().int().nonnegative().optional(),
+  nextRetryAt: z.number().optional(),
+  latestError: z.string().optional(),
+  materialVersions: z.record(artifactPath, z.string()).optional(),
   retryCount: z.number().int().nonnegative().optional(),
   agentId: z.string().optional(),
   revision: z.number().int().nonnegative().optional(),
@@ -129,6 +142,7 @@ export const workflowOptimization = z.object({
     })
     .optional(),
   versionError: z.string().optional(),
+  versionDestination: z.object({ directory: z.string().optional() }).optional(),
 });
 export type WorkflowOptimization = z.infer<typeof workflowOptimization>;
 
@@ -149,6 +163,7 @@ export const run = z.object({
   execution: z.array(executionNode).optional(),
   recovery: workflowRecovery.optional(),
   autoRetry: z.enum(["enabled", "used", "disabled"]).optional(),
+  autoOptimizeRetry: z.boolean().optional(),
   autoOptimize: z.boolean().optional(),
   optimizationAvailable: z.boolean().optional(),
   optimization: workflowOptimization.optional(),
@@ -263,6 +278,7 @@ export const prepare = defineRpc({
 });
 const runOptions = runRef.extend({
   autoRetry: z.boolean().optional(),
+  autoOptimizeRetry: z.boolean().optional(),
   autoOptimize: z.boolean().optional(),
 });
 export const approve = defineRpc({
@@ -275,7 +291,7 @@ export const approve = defineRpc({
 });
 export type RunOptions = Pick<
   z.infer<typeof approve.input>,
-  "autoRetry" | "autoOptimize" | "remember"
+  "autoRetry" | "autoOptimize" | "autoOptimizeRetry" | "remember"
 >;
 export const launchInput = z.object({
   mode,
@@ -355,6 +371,12 @@ export const retryWorkflowWithAi = defineRpc({
 });
 
 const workflowSourceDirectory = z.string().trim().min(1).max(4096).optional();
+
+export const retryOptimization = defineRpc({
+  name: "orchestration.workflow.optimization.retry.request",
+  input: diagnoseWorkflow.input,
+  output: z.object({}),
+});
 
 export const retryVersionPublication = defineRpc({
   name: "orchestration.workflow.version.publish.request",

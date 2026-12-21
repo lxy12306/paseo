@@ -1,3 +1,4 @@
+import { optimizationMaterialErrors } from "../shared/contracts.js";
 import { defineTranslations, useTranslation } from "@getpaseo/plugin/client";
 
 export const workflowMessages = defineTranslations({
@@ -35,10 +36,22 @@ export const workflowMessages = defineTranslations({
       optimizationUnavailable: "This host cannot save workflow optimization records.",
       autoRetry: "Automatically diagnose and retry with AI",
       autoRetryHint:
-        "Retry failed Agent steps and AI reviews with increasing delays until they succeed or you stop the run. Completed steps and approvals are kept.",
+        "Retry failed Agent steps with increasing delays until they succeed or you stop the run. Completed steps and approvals are kept.",
       pythonRetryHint:
         "Free-form Python cannot resume a failed step automatically. Review the script before running it again.",
       optimizationRetry: "Retry AI optimization with backoff",
+      retryWaiting: "Waiting to retry",
+      optimizationWaiting: "AI review waiting to retry",
+      retryCountdown: "Next attempt in {{seconds}} s",
+      stepAttempts: "Step attempts: {{attempts}}",
+      optimizationAttempts: "AI review attempts: {{attempts}}",
+      retryOptimization: "Retry AI review",
+      optimizationMaterialMissing: "An original workflow artifact is missing: {{name}}",
+      optimizationMaterialChanged: "An original workflow artifact has changed: {{name}}",
+      optimizationMaterialUnverified:
+        "An original workflow artifact could not be verified: {{name}}",
+      optimizationMaterialSnapshotMissing:
+        "The original workflow material snapshot is unavailable.",
       optimizationRetried: "AI optimization retries: {{attempts}}.",
       autoRetryEnabled: "Automatic retries are on, with increasing delays and no attempt limit.",
       autoRetryUsed: "Automatic retries have no attempt limit.",
@@ -300,13 +313,23 @@ export const workflowMessages = defineTranslations({
       rerun: "从头运行",
       autoRetry: "失败后自动用 AI 诊断并重试",
       autoRetryHint:
-        "失败步骤和 AI 复盘会逐次延长重试间隔，次数不限。已完成的步骤和审批决定会保留。可随时停止运行。",
+        "失败的 Agent 步骤会逐次延长重试间隔，次数不限。已完成的步骤和审批决定会保留。可随时停止运行。",
       workflowTarget: "执行目录 {{directory}} · {{branch}}",
       detachedHead: "分离 HEAD",
       noBranch: "无 Git 分支",
       optimizationUnavailable: "此主机无法保存流程优化记录。",
       pythonRetryHint: "自由编写的 Python 脚本无法自动从失败步骤续跑，请审查后重新运行。",
       optimizationRetry: "AI 复盘失败后自动退避重试",
+      retryWaiting: "等待重试",
+      optimizationWaiting: "AI 复盘等待重试",
+      retryCountdown: "{{seconds}} 秒后再次尝试",
+      stepAttempts: "步骤尝试 {{attempts}} 次",
+      optimizationAttempts: "AI 复盘尝试 {{attempts}} 次",
+      retryOptimization: "重试 AI 复盘",
+      optimizationMaterialMissing: "原始工作流附件已丢失：{{name}}",
+      optimizationMaterialChanged: "原始工作流附件已变更：{{name}}",
+      optimizationMaterialUnverified: "无法核验原始工作流附件：{{name}}",
+      optimizationMaterialSnapshotMissing: "无法核验原始工作流材料快照。",
       optimizationRetried: "AI 复盘已重试 {{attempts}} 次。",
       autoRetryEnabled: "已开启自动重试，间隔逐次延长，次数不限。",
       autoRetryUsed: "执行步骤自动重试次数不限。",
@@ -540,3 +563,21 @@ export function useWorkflowTranslation() {
 }
 
 export type WorkflowTranslate = ReturnType<typeof useWorkflowTranslation>["t"];
+
+export function formatOptimizationMaterialError(error: string | undefined, t: WorkflowTranslate) {
+  if (error === optimizationMaterialErrors.snapshot)
+    return t("optimizationMaterialSnapshotMissing");
+  if (error?.startsWith(optimizationMaterialErrors.missing))
+    return t("optimizationMaterialMissing", {
+      name: error.slice(optimizationMaterialErrors.missing.length),
+    });
+  if (error?.startsWith(optimizationMaterialErrors.changed))
+    return t("optimizationMaterialChanged", {
+      name: error.slice(optimizationMaterialErrors.changed.length),
+    });
+  if (error?.startsWith(optimizationMaterialErrors.unverified))
+    return t("optimizationMaterialUnverified", {
+      name: error.slice(optimizationMaterialErrors.unverified.length),
+    });
+  return error;
+}

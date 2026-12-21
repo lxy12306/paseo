@@ -3,6 +3,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
 import type {
   PaseoAgent,
   PaseoAgentHandle,
@@ -62,6 +63,7 @@ import {
 } from "./execution.js";
 import {
   canRerunWorkflow,
+  optimizationMaterialErrors,
   isOptimizing,
   pendingRetry,
   reservedRetryId,
@@ -258,6 +260,7 @@ interface State {
   stop?: Promise<void>;
   closingDiagnosisTurnId?: string;
   optimizing?: { agentId: string; proposal?: OptimizationProposal };
+  optimizationCommit?: Promise<void>;
   optimizationContext?: {
     workflowKey: string;
     directory?: string;
@@ -299,10 +302,25 @@ function retriesEnabled(run: Run) {
   return run.autoRetry === "enabled" || run.autoRetry === "used";
 }
 
+function backoffDuration(failures: number) {
+  return Math.min(60_000, 500 * 2 ** Math.min(7, Math.max(0, failures - 1)));
+}
+
 function retryBackoff(failures: number, signal: AbortSignal) {
-  return delay(Math.min(60_000, 500 * 2 ** Math.min(7, Math.max(0, failures - 1))), undefined, {
-    signal,
-  });
+  return delay(backoffDuration(failures), undefined, { signal });
+}
+
+class OptimizationMaterialError extends Error {}
+
+function resolveOptimizationRetry(
+  options: Pick<RunOptions, "autoRetry" | "autoOptimizeRetry">,
+  defaultChoice = true,
+) {
+  return options.autoOptimizeRetry ?? options.autoRetry ?? defaultChoice;
+}
+
+function optimizationRetriesEnabled(run: Run) {
+  return run.autoOptimizeRetry ?? run.autoRetry !== "disabled";
 }
 
 function automaticRetryStep(run: Run, error: unknown) {
@@ -383,6 +401,7 @@ export class Orchestration {
       ...run.optimization!,
       status: "failed",
       error: interruptedOptimizationError,
+      nextRetryAt: undefined,
     };
     const cleanup = sharedCleanupStep(run);
     if (cleanup?.status === "running") {
@@ -557,6 +576,7 @@ export class Orchestration {
       if (run.status === "running") run.status = "failed";
       recovery.status = "failed";
       recovery.error = "Diagnosis was interrupted. Request it again to retry.";
+      recovery.nextRetryAt = undefined;
     }
     await this.stopDiagnosis(state).catch((error: unknown) => {
       recovery.error = errorText(error);
@@ -699,6 +719,7 @@ ${JSON.stringify(evidence, null, 2)}`,
       if (abort.signal.aborted) return;
       recovery.status = "failed";
       recovery.error = errorText(error);
+      recovery.nextRetryAt = undefined;
       run.status = "failed";
       run.error = originalError;
       await this.saveFailure(state);
@@ -742,6 +763,7 @@ ${JSON.stringify(evidence, null, 2)}`,
       if (abort.signal.aborted) return;
       recovery.status = "failed";
       recovery.error = errorText(error);
+      recovery.nextRetryAt = undefined;
       run.status = "failed";
       run.error = originalError;
       await this.saveFailure(state);
@@ -754,12 +776,20 @@ ${JSON.stringify(evidence, null, 2)}`,
     const recovery = run.recovery!;
     for (let failures = step.attempt ?? 1; ; failures++) {
       abort.signal.throwIfAborted();
+      if (trigger === "auto") recovery.nextRetryAt = Date.now() + backoffDuration(failures);
       await this.store.save(parent.id, run);
       abort.signal.throwIfAborted();
       this.publish(state);
-      if (trigger === "auto") await retryBackoff(failures, abort.signal);
+      if (recovery.nextRetryAt !== undefined) {
+        await delay(Math.max(0, recovery.nextRetryAt - Date.now()), undefined, {
+          signal: abort.signal,
+        });
+        recovery.nextRetryAt = undefined;
+        abort.signal.throwIfAborted();
+        this.publish(state);
+      }
       try {
-        await this.verifyWorkflowTarget(state).catch(markDiagnosisFailure);
+        await this.verifyWorkflowTarget(state);
         abort.signal.throwIfAborted();
         return await this.diagnoseStep(state, step, trigger);
       } catch (error) {
@@ -773,6 +803,7 @@ ${JSON.stringify(evidence, null, 2)}`,
         // Only the read-only diagnosis failed. Its prior turn has been resolved
         // and closed. Reserve a fresh ID before sending another diagnosis.
         recovery.id = randomUUID();
+        recovery.latestError = errorText(error);
       }
     }
   }
@@ -1063,7 +1094,7 @@ ${JSON.stringify(evidence, null, 2)}`,
     agentId: string,
     runId: string,
     paseo: PaseoApi,
-    options: Pick<RunOptions, "autoRetry" | "autoOptimize"> = {},
+    options: Pick<RunOptions, "autoRetry" | "autoOptimize" | "autoOptimizeRetry"> = {},
   ) {
     await this.restore(paseo);
     const previous = this.get(agentId, runId);
@@ -1095,6 +1126,10 @@ ${JSON.stringify(evidence, null, 2)}`,
             ? undefined
             : previous.run.autoRetry !== "disabled"),
         autoOptimize: options.autoOptimize ?? previous.run.autoOptimize,
+        autoOptimizeRetry: resolveOptimizationRetry(
+          options,
+          optimizationRetriesEnabled(previous.run),
+        ),
       });
     } catch (error) {
       if (this.states.get(agentId) === state && !state.abort.signal.aborted) {
@@ -1277,11 +1312,14 @@ ${JSON.stringify(evidence, null, 2)}`,
     runId: string,
     expectedRevision: string | null,
   ) {
-    const run = await this.clientArtifactRun(agentId, runId);
-    if (isOptimizing(run)) throw new Error("Workflow optimization is reading shared artifacts.");
-    if (sharedCleanupStep(run)?.status === "running")
-      throw new Error("Shared directory cleanup is in progress.");
-    return this.store.write(run.id, name, content, expectedRevision);
+    await this.restoring;
+    return serialize(this.runUpdates, runId, async () => {
+      const run = await this.clientArtifactRun(agentId, runId);
+      if (isOptimizing(run)) throw new Error("Workflow optimization is reading shared artifacts.");
+      if (sharedCleanupStep(run)?.status === "running")
+        throw new Error("Shared directory cleanup is in progress.");
+      return this.store.write(run.id, name, content, expectedRevision);
+    });
   }
 
   async writeArtifact(
@@ -1599,7 +1637,14 @@ ${JSON.stringify(evidence, null, 2)}`,
         state.run.status === "done" &&
         state.run.optimization?.status === "running"
       ) {
-        state.optimizing.proposal = parseOptimizationProposalValue(value);
+        const review = state.optimizing;
+        const proposal = parseOptimizationProposalValue(value);
+        await this.optimizationMaterials(state, false);
+        signal?.throwIfAborted();
+        state.abort.signal.throwIfAborted();
+        if (state.optimizing !== review)
+          throw new Error("No workflow turn is waiting for this agent.");
+        review.proposal = proposal;
         return;
       }
       if (
@@ -1728,7 +1773,7 @@ ${JSON.stringify(evidence, null, 2)}`,
     state.optimizationContext = {
       workflowKey,
       record,
-      directory: record ? this.optimizations.directory(workflowKey) : undefined,
+      directory: record ? await this.optimizations.runtimeDirectory(record) : undefined,
     };
   }
 
@@ -1824,7 +1869,7 @@ ${JSON.stringify(evidence, null, 2)}`,
   private async startWorkflow(
     state: State,
     workflow: PythonWorkflow,
-    options: Pick<RunOptions, "autoRetry" | "autoOptimize">,
+    options: Pick<RunOptions, "autoRetry" | "autoOptimize" | "autoOptimizeRetry">,
     digest?: string,
   ) {
     await this.verifyWorkflowTarget(state);
@@ -1839,8 +1884,10 @@ ${JSON.stringify(evidence, null, 2)}`,
     const previousStatus = state.run.status;
     const previousAutoOptimize = state.run.autoOptimize;
     const previousAutoRetry = state.run.autoRetry;
+    const previousOptimizationRetry = state.run.autoOptimizeRetry;
     const retryChoice = options.autoRetry === false ? "disabled" : "enabled";
-    state.run.autoRetry = state.run.definition || autoOptimize ? retryChoice : undefined;
+    state.run.autoRetry = state.run.definition ? retryChoice : undefined;
+    state.run.autoOptimizeRetry = autoOptimize ? resolveOptimizationRetry(options) : undefined;
     state.run.autoOptimize = autoOptimize;
     state.run.status = "running";
     try {
@@ -1851,6 +1898,7 @@ ${JSON.stringify(evidence, null, 2)}`,
       if (!state.abort.signal.aborted) {
         state.run.status = previousStatus;
         state.run.autoRetry = previousAutoRetry;
+        state.run.autoOptimizeRetry = previousOptimizationRetry;
         state.run.autoOptimize = previousAutoOptimize;
       }
       throw error;
@@ -1895,10 +1943,7 @@ ${JSON.stringify(evidence, null, 2)}`,
         ...state.run.logs!.map((entry) => entry.text),
         ...state.run.members.map((m) => m.id + ": " + (m.result?.summary ?? m.status)),
       ].join("\n");
-      const pendingOptimization =
-        state.run.autoOptimize && this.optimizations
-          ? { status: "pending" as const, workflowKey: await this.workflowKeyFor(state) }
-          : undefined;
+      const pendingOptimization = await this.pendingOptimizationFor(state);
       await serialize(this.runUpdates, state.run.id, async () => {
         state.abort.signal.throwIfAborted();
         const completed: Run = {
@@ -2084,13 +2129,31 @@ ${JSON.stringify(evidence, null, 2)}`,
     return this.cancelActive(state);
   }
 
+  private commitOptimization(state: State, replace: () => Promise<void>) {
+    state.abort.signal.throwIfAborted();
+    const commit = replace();
+    state.optimizationCommit = commit;
+    return commit;
+  }
+
   private async cancelOptimization(state: State) {
+    // Once the replacement has started, its result determines whether cancellation won.
+    if (state.optimizationCommit) {
+      const committed = await state.optimizationCommit.then(
+        () => true,
+        () => false,
+      );
+      if (committed) return state.job;
+      if (state.stop) return state.stop;
+      if (!this.shouldCancelOptimization(state)) return;
+    }
     const pendingJob = state.job;
     state.abort.abort();
     state.optimizing = undefined;
     state.run.optimization = {
       ...state.run.optimization!,
       status: "canceled",
+      nextRetryAt: undefined,
       error: undefined,
     };
     const cleanup = sharedCleanupStep(state.run);
@@ -2156,6 +2219,7 @@ ${JSON.stringify(evidence, null, 2)}`,
     if (recovery && (diagnosing || recovery.status === "retrying")) {
       recovery.status = "failed";
       recovery.error = diagnosing ? "Diagnosis stopped." : "Retry stopped.";
+      recovery.nextRetryAt = undefined;
     }
     for (const member of state.run.members) {
       if (["running", "starting", "permission", "waiting"].includes(member.status)) {
@@ -2235,14 +2299,27 @@ ${JSON.stringify(evidence, null, 2)}`,
     }
     const step = sharedCleanupStep(state.run);
     const canClean = !state.run.optimization || state.run.optimization.status === "done";
-    if (step?.status === "running" && !state.abort.signal.aborted && canClean) {
+    if (step?.status !== "running" || state.abort.signal.aborted) return;
+    if (canClean) {
       await this.finishCleanup(state.parent.id, state.run, step);
+    } else if (state.run.optimization?.status === "failed") {
+      step.status = "failed";
+      step.error = skippedCleanupOnOptimizationFailure;
+      await this.store.save(state.parent.id, state.run);
+      this.publish(state);
     }
   }
 
   private async pendingOptimizationFor(state: State) {
     if (!state.run.autoOptimize || !this.optimizations) return undefined;
-    return { status: "pending" as const, workflowKey: await this.workflowKeyFor(state) };
+    const workflowKey = await this.workflowKeyFor(state);
+    try {
+      const { materialVersions } = await this.optimizationMaterials(state, false);
+      return { status: "pending" as const, workflowKey, materialVersions };
+    } catch (error) {
+      state.abort.signal.throwIfAborted();
+      return { status: "failed" as const, workflowKey, error: errorText(error) };
+    }
   }
 
   private async executeStructured(state: State): Promise<ExecutionNode | undefined> {
@@ -2282,9 +2359,13 @@ ${JSON.stringify(evidence, null, 2)}`,
         await this.cancel(state.parent.id, run.id);
         return;
       }
-      const failures = new Set([error, ...workflow.failures]);
+      const failures = new Set([...workflow.failures, error]);
       const messages = [...failures].map(errorText);
       if (cleanupFailure !== undefined) messages.push(cleanupFailure);
+      const recovery = run.recovery;
+      if (recovery && this.failedInterruptedSibling(run, recovery.node, messages)) {
+        if (!messages.includes(recovery.previousError)) messages.unshift(recovery.previousError);
+      }
       run.error = messages.join("\n");
       const retry = messages.length === 1 && automaticRetryStep(run, error);
       if (retry) return retry;
@@ -2294,6 +2375,17 @@ ${JSON.stringify(evidence, null, 2)}`,
       return;
     }
     await this.finishStructuredPostRun(state);
+  }
+
+  private failedInterruptedSibling(run: Run, recoveringNode: string, errors: string[]) {
+    return run.execution?.some(
+      (step) =>
+        step.interrupted &&
+        step.status === "failed" &&
+        step.key !== recoveringNode &&
+        step.error !== undefined &&
+        errors.includes(step.error),
+    );
   }
 
   private async verifyWorkflowVersionTarget(state: State, directory: string) {
@@ -2326,113 +2418,267 @@ ${JSON.stringify(evidence, null, 2)}`,
       const record = await optimizations.load(previous.workflowKey);
       if (!record || record.revision !== previous.revision)
         throw new Error("The pending optimization revision has changed.");
-      const version = await publishWorkflowVersion({
-        workspace: run.target.directory,
-        sourcePath: run.path,
-        destinationDirectory,
-        source: run.script,
-        privateText: optimizationPrivateText(run),
-        after: record,
-        readScript: (filename) => optimizations.readScript(previous.workflowKey, filename),
-        verifyTarget: (directory) => this.verifyWorkflowVersionTarget(state, directory),
-        signal: state.abort.signal,
-      });
-      if (!version) throw new Error("The pending optimization contains no reusable changes.");
-      const optimization = { ...previous, version, versionError: undefined };
+      const reservation = previous.versionDestination ?? { directory: destinationDirectory };
+      if (
+        previous.versionDestination &&
+        destinationDirectory !== undefined &&
+        (reservation.directory === undefined ||
+          resolve(run.target.directory, destinationDirectory) !==
+            resolve(run.target.directory, reservation.directory))
+      )
+        throw new Error("Retry publication in the previously selected destination.");
+      const publishing = { ...previous, versionDestination: reservation };
+      await this.store.save(agentId, { ...run, optimization: publishing });
+      run.optimization = publishing;
+      let version: Awaited<ReturnType<typeof publishWorkflowVersion>>;
+      try {
+        version = await publishWorkflowVersion({
+          workspace: run.target.directory,
+          sourcePath: run.path,
+          destinationDirectory: reservation.directory,
+          source: run.script,
+          privateText: optimizationPrivateText(run),
+          after: record,
+          reuseExisting: true,
+          readScript: (filename) =>
+            optimizations.readScript(previous.workflowKey, filename, record),
+          verifyTarget: (directory) => this.verifyWorkflowVersionTarget(state, directory),
+          signal: state.abort.signal,
+        });
+        if (!version) throw new Error("The pending optimization contains no reusable changes.");
+      } catch (error) {
+        const failed = { ...previous, versionDestination: undefined };
+        await this.store.save(agentId, { ...run, optimization: failed });
+        run.optimization = failed;
+        throw error;
+      }
+      const optimization = {
+        ...previous,
+        version,
+        versionError: undefined,
+        versionDestination: undefined,
+      };
       await this.store.save(agentId, { ...run, optimization });
       run.optimization = optimization;
       this.publish(state);
     });
   }
 
-  private async requestOptimizationProposal(
-    state: State,
-    agent: PaseoAgentHandle,
-    prompt: string,
-  ): Promise<OptimizationProposal | undefined> {
+  private async assertOptimizationSnapshot(state: State) {
+    const { run, parent } = state;
+    this.store.assertPublicationResolved(run.id);
+    const saved = await this.store.load(run.id);
+    if (
+      saved?.owner !== parent.id ||
+      saved.run.status !== "done" ||
+      saved.run.digest !== run.digest ||
+      saved.run.script !== run.script ||
+      saved.run.sharedDirectory !== run.sharedDirectory ||
+      saved.run.optimization?.workflowKey !== run.optimization?.workflowKey ||
+      !isDeepStrictEqual(
+        saved.run.optimization?.materialVersions,
+        run.optimization?.materialVersions,
+      )
+    )
+      throw new Error("The original completed workflow snapshot is missing or has changed.");
+    if (!run.script || !run.digest || scriptDigest(run.script) !== run.digest)
+      throw new Error("The original approved workflow source is missing or has changed.");
+    if (!run.target || !isDeepStrictEqual(saved.run.target, run.target))
+      throw new Error("The original workflow target is missing or has changed.");
+  }
+
+  private async optimizationMaterials(state: State, recovering: boolean) {
+    const { run } = state;
+    if (recovering) await this.assertOptimizationSnapshot(state);
+    await this.verifyWorkflowTarget(state);
+    if (!run.sharedDirectory)
+      throw new OptimizationMaterialError("The original shared materials directory is missing.");
+    const description = await this.store.describeDirectory(run.id, undefined, run.sharedDirectory);
+    if (!description || description.directoryDeletionPending)
+      throw new OptimizationMaterialError(
+        "The original shared materials directory is missing or being deleted.",
+      );
+    const original = run.optimization?.materialVersions;
+    if (recovering && !original)
+      throw new OptimizationMaterialError(optimizationMaterialErrors.snapshot);
+    const files = original ? Object.keys(original) : description.files;
+    const materialVersions = await Promise.all(
+      files.map(async (name) => {
+        const version = await this.store.outputVersion(run.id, name).catch((cause: unknown) => {
+          throw new OptimizationMaterialError(optimizationMaterialErrors.unverified + name, {
+            cause,
+          });
+        });
+        if (version === undefined)
+          throw new OptimizationMaterialError(optimizationMaterialErrors.missing + name);
+        if (original && original[name] !== version)
+          throw new OptimizationMaterialError(optimizationMaterialErrors.changed + name);
+        return [name, version] as const;
+      }),
+    );
+    return { files, materialVersions: original ?? Object.fromEntries(materialVersions) };
+  }
+
+  async retryOptimization(agentId: string, runId: string) {
+    return serialize(this.runUpdates, runId, async () => {
+      const state = this.get(agentId, runId);
+      const { run } = state;
+      if (run.status === "done" && isOptimizing(run)) return;
+      if (
+        this.stopping ||
+        state.stop ||
+        run.status !== "done" ||
+        run.optimization?.status !== "failed" ||
+        !this.optimizations
+      )
+        throw new Error("Only a failed AI review of a completed workflow can be retried.");
+      const previous = run.optimization;
+      await this.optimizationMaterials(state, true);
+      if (this.stopping || this.get(agentId, runId) !== state || run.optimization !== previous)
+        throw new Error("The completed workflow changed before retrying its AI review.");
+      const next = {
+        ...previous,
+        status: "pending" as const,
+        error: undefined,
+        latestError: previous.error,
+        nextRetryAt: undefined,
+      };
+      await this.store.save(agentId, { ...run, optimization: next });
+      run.optimization = next;
+      if (this.stopping) return;
+      state.abort = new AbortController();
+      this.publish(state);
+      this.start(state, () => this.runOptimization(state, true));
+    });
+  }
+
+  private async requestOptimizationProposal(state: State, agent: PaseoAgentHandle, prompt: string) {
     const review = state.optimizing!;
-    let reply: string | undefined;
     try {
-      reply = await this.turn(state, agent, prompt, undefined, () => review.proposal !== undefined);
+      const reply = await this.turn(
+        state,
+        agent,
+        prompt,
+        undefined,
+        () => review.proposal !== undefined,
+      );
       state.abort.signal.throwIfAborted();
       return review.proposal ?? parseOptimizationProposal(reply);
     } catch (error) {
       state.abort.signal.throwIfAborted();
-      if (this.stopping || (reply === undefined && !transientProviderFailure(error))) throw error;
-      // workflow_finish can supply a validated proposal just before the stream disconnects.
-      if (review.proposal) return review.proposal;
-      if (!retriesEnabled(state.run)) throw error;
-      return undefined;
+      if (!this.stopping && review.proposal && transientProviderFailure(error))
+        return review.proposal;
+      throw error;
     }
   }
 
-  private async runOptimization(state: State) {
+  private async updateOptimization(state: State, patch: Partial<NonNullable<Run["optimization"]>>) {
+    await serialize(this.runUpdates, state.run.id, async () => {
+      state.abort.signal.throwIfAborted();
+      const next = { ...state.run.optimization!, ...patch };
+      await this.store.save(state.parent.id, { ...state.run, optimization: next });
+      state.abort.signal.throwIfAborted();
+      state.run.optimization = next;
+      this.publish(state);
+    });
+  }
+
+  private async reviewWithBackoff(
+    state: State,
+    prompt: string,
+    recovering: boolean,
+    setOptimizer: (agent?: PaseoAgentHandle) => void,
+  ) {
+    const initial = state.run.optimization!;
+    let proposal: OptimizationProposal | undefined;
+    let failures = 0;
+    while (!proposal) {
+      await this.optimizationMaterials(state, recovering);
+      state.abort.signal.throwIfAborted();
+      const attempt =
+        (state.run.optimization?.attempt ?? (initial.agentId ? (initial.retryCount ?? 0) + 1 : 0)) +
+        1;
+      const agent = await this.create(state, "Optimize workflow", "optimizer", {
+        key: attempt === 1 ? "optimize" : "optimize-retry-" + attempt,
+        readOnly: true,
+      });
+      setOptimizer(agent);
+      state.abort.signal.throwIfAborted();
+      state.optimizing = { agentId: agent.id };
+      await this.updateOptimization(state, {
+        agentId: agent.id,
+        attempt,
+        nextRetryAt: undefined,
+        ...(attempt > 1 ? { retried: true, retryCount: attempt - 1 } : {}),
+      });
+      await this.optimizationMaterials(state, recovering);
+      state.abort.signal.throwIfAborted();
+      try {
+        proposal = await this.requestOptimizationProposal(state, agent, prompt);
+      } catch (error) {
+        state.abort.signal.throwIfAborted();
+        if (!optimizationRetriesEnabled(state.run) || !transientProviderFailure(error)) throw error;
+        state.optimizing = undefined;
+        await agent.closeSession(null);
+        setOptimizer(undefined);
+        const nextRetryAt = Date.now() + backoffDuration(++failures);
+        await this.updateOptimization(state, { nextRetryAt, latestError: errorText(error) });
+        await delay(Math.max(0, nextRetryAt - Date.now()), undefined, {
+          signal: state.abort.signal,
+        });
+      }
+    }
+    return proposal;
+  }
+
+  private async runOptimization(state: State, recovering = false) {
     const optimizations = this.optimizations;
     const initial = state.run.optimization;
     if (!optimizations || !initial || state.run.status !== "done") return;
     const { workflowKey } = initial;
     let optimizer: PaseoAgentHandle | undefined;
     try {
-      await serialize(this.runUpdates, state.run.id, async () => {
-        state.abort.signal.throwIfAborted();
-        const next = { ...state.run.optimization!, status: "running" as const };
-        await this.store.save(state.parent.id, { ...state.run, optimization: next });
-        state.abort.signal.throwIfAborted();
-        state.run.optimization = next;
-        this.publish(state);
-      });
-
-      const [files, existing] = await Promise.all([
-        this.store.list(state.run.id),
-        optimizations.load(workflowKey),
-      ]);
+      if (!initial.materialVersions)
+        throw new OptimizationMaterialError(initial.error ?? optimizationMaterialErrors.snapshot);
+      const { files, materialVersions } = await this.optimizationMaterials(state, recovering);
+      const {
+        record: existing,
+        committed,
+        superseded,
+      } = await optimizations.reviewState(workflowKey, state.run.id);
+      if (superseded)
+        throw new Error(
+          "The AI review was saved, but a newer optimization revision has replaced it.",
+        );
+      await this.updateOptimization(state, { status: "running", materialVersions });
+      const proposal = committed
+        ? undefined
+        : await this.reviewWithBackoff(
+            state,
+            optimizationPrompt(state.run, files, existing),
+            recovering,
+            (agent) => {
+              optimizer = agent;
+            },
+          );
+      await this.optimizationMaterials(state, recovering);
       state.abort.signal.throwIfAborted();
-
-      const prompt = optimizationPrompt(state.run, files ?? [], existing);
-      let proposal: OptimizationProposal;
-      // Only repeat the read-only review, never the workflow or publication.
-      for (let attempt = 0; ; attempt++) {
-        const agent = await this.create(state, "Optimize workflow", "optimizer", {
-          key: attempt === 0 ? "optimize" : "optimize-retry",
-          readOnly: true,
-        });
-        optimizer = agent;
-        state.abort.signal.throwIfAborted();
-        state.optimizing = { agentId: agent.id };
-        await serialize(this.runUpdates, state.run.id, async () => {
-          state.abort.signal.throwIfAborted();
-          const next = {
-            ...state.run.optimization!,
-            agentId: agent.id,
-            ...(attempt > 0 ? { retried: true, retryCount: attempt } : {}),
-          };
-          await this.store.save(state.parent.id, { ...state.run, optimization: next });
-          state.abort.signal.throwIfAborted();
-          state.run.optimization = next;
-          this.publish(state);
-        });
-
-        const result = await this.requestOptimizationProposal(state, agent, prompt);
-        state.abort.signal.throwIfAborted();
-        if (result) {
-          proposal = result;
-          break;
-        }
-        state.optimizing = undefined;
-        await agent.closeSession(null);
-        optimizer = undefined;
-        await retryBackoff(attempt + 1, state.abort.signal);
-      }
-
-      const applied = await optimizations.applyProposal(
-        workflowKey,
-        {
-          runId: state.run.id,
-          workflowPath: state.run.path,
-          workflowDigest: state.run.digest,
-        },
-        proposal,
-      );
+      const applied =
+        committed ??
+        (await optimizations.applyProposal(
+          workflowKey,
+          {
+            runId: state.run.id,
+            workflowPath: state.run.path,
+            workflowDigest: state.run.digest,
+            verifyMaterials: async () => {
+              state.abort.signal.throwIfAborted();
+              await this.optimizationMaterials(state, true);
+            },
+            commitRecord: (replace) => this.commitOptimization(state, replace),
+          },
+          proposal!,
+        ));
       state.abort.signal.throwIfAborted();
 
       let version: Awaited<ReturnType<typeof publishWorkflowVersion>>;
@@ -2444,15 +2690,24 @@ ${JSON.stringify(evidence, null, 2)}`,
             sourcePath: state.run.path,
             source: state.run.script,
             privateText: optimizationPrivateText(state.run),
-            before: existing,
+            before: applied.before,
+            reuseExisting: Boolean(committed),
+            commitPublication: committed
+              ? (replace) => this.commitOptimization(state, replace)
+              : undefined,
             after: applied.record,
-            readScript: (filename) => optimizations.readScript(workflowKey, filename),
-            verifyTarget: (directory) => this.verifyWorkflowVersionTarget(state, directory),
+            readScript: (filename) =>
+              optimizations.readScript(workflowKey, filename, applied.record),
+            verifyTarget: async (directory) => {
+              await this.optimizationMaterials(state, recovering);
+              await this.verifyWorkflowVersionTarget(state, directory);
+            },
             signal: state.abort.signal,
           });
         }
       } catch (error) {
         state.abort.signal.throwIfAborted();
+        if (error instanceof OptimizationMaterialError) throw error;
         versionError = errorText(error);
       }
       await serialize(this.runUpdates, state.run.id, async () => {
@@ -2460,7 +2715,10 @@ ${JSON.stringify(evidence, null, 2)}`,
         const done = {
           status: "done" as const,
           workflowKey,
-          agentId: optimizer!.id,
+          agentId: optimizer?.id ?? initial.agentId,
+          attempt: state.run.optimization?.attempt,
+          latestError: state.run.optimization?.latestError,
+          materialVersions,
           ...(state.run.optimization?.retried
             ? { retried: true, retryCount: state.run.optimization.retryCount }
             : {}),
@@ -2488,11 +2746,12 @@ ${JSON.stringify(evidence, null, 2)}`,
         state.run.optimization = {
           ...state.run.optimization!,
           status: "failed",
+          nextRetryAt: undefined,
           ...(optimizer ? { agentId: optimizer.id } : {}),
           error: errorText(error),
         };
         const cleanup = sharedCleanupStep(state.run);
-        if (cleanup?.status === "running") {
+        if (!recovering && cleanup?.status === "running") {
           cleanup.status = "failed";
           cleanup.error = skippedCleanupOnOptimizationFailure;
         }
@@ -2500,6 +2759,7 @@ ${JSON.stringify(evidence, null, 2)}`,
         this.publish(state);
       });
     } finally {
+      state.optimizationCommit = undefined;
       state.optimizing = undefined;
     }
   }

@@ -687,10 +687,20 @@ export class WorkflowStore {
     return (await this.describeDirectory(runId))?.files;
   }
 
-  async describeDirectory(runId: string, owner?: string): Promise<ArtifactDirectory | undefined> {
+  async describeDirectory(
+    runId: string,
+    owner?: string,
+    expectedShared?: string,
+  ): Promise<ArtifactDirectory | undefined> {
     return serialize(this.writes, this.sharedDirectory(runId), async () => {
       const { shared: root } = await this.sharedLocation(runId);
-      if (!(await directoryInfo(root))) return undefined;
+      const current = await directoryInfo(root);
+      if (!current) return undefined;
+      if (expectedShared !== undefined) {
+        const bound = await this.identities(runId);
+        if (root !== expectedShared || (bound && directoryIdentity(current) !== bound.shared))
+          throw new Error("The original shared materials directory has changed.");
+      }
       const saved = await this.removal(runId);
       if (saved && (!saved.targets.length || saved.targets.every((t) => t.phase === "removed")))
         return undefined;
@@ -854,11 +864,38 @@ export class WorkflowStore {
       await this.recoverArtifactEdits(runId);
       try {
         const file = await this.file(runId, name);
-        const stat = await lstat(file, { bigint: true });
-        const bytes = await this.readBytes(file);
-        return [directoryIdentity(stat), stat.mtimeNs, stat.ctimeNs, artifactRevision(bytes)].join(
-          ":",
+        const handle = await open(
+          file,
+          constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
         );
+        try {
+          const before = await handle.stat({ bigint: true });
+          if (!before.isFile()) throw new Error("Choose a regular artifact.");
+          const identity = (stat: typeof before) =>
+            [directoryIdentity(stat), stat.mtimeNs, stat.ctimeNs].join(":");
+          const version = identity(before);
+          const hash = createHash("sha256");
+          const buffer = Buffer.alloc(64 * 1024);
+          let remaining = before.size;
+          while (remaining > 0n) {
+            const length = Number(
+              remaining < BigInt(buffer.length) ? remaining : BigInt(buffer.length),
+            );
+            const { bytesRead } = await handle.read(buffer, 0, length, null);
+            if (!bytesRead) throw new Error("The artifact changed while reading it.");
+            hash.update(buffer.subarray(0, bytesRead));
+            remaining -= BigInt(bytesRead);
+          }
+          const current = await lstat(await this.file(runId, name), { bigint: true });
+          if (
+            version !== identity(await handle.stat({ bigint: true })) ||
+            version !== identity(current)
+          )
+            throw new Error("The artifact changed while reading it.");
+          return version + ":" + hash.digest("hex");
+        } finally {
+          await handle.close();
+        }
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
         throw error;

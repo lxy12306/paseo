@@ -215,12 +215,33 @@ function publicationChecks(runText: readonly string[]) {
   return { checkPortableText, checkWorkflowSource };
 }
 
+async function matchesPublishedVersion(
+  directory: string,
+  output: string,
+  source: string,
+  manifest: Manifest,
+) {
+  const destination = await lstat(directory).catch((error: unknown) => {
+    if (!missing(error)) throw error;
+  });
+  if (!destination?.isDirectory()) return false;
+  const published = await readWorkflowVersion(output, source);
+  return Boolean(
+    published &&
+    JSON.stringify(published.manifest) === JSON.stringify(manifestSchema.parse(manifest)) &&
+    (await realpath(output)) === output &&
+    (await readFile(output, "utf8")) === source,
+  );
+}
+
 export async function publishWorkflowVersion(options: {
   workspace: string;
   sourcePath?: string;
   destinationDirectory?: string;
   source: string;
   before?: OptimizationRecord;
+  reuseExisting?: boolean;
+  commitPublication?(replace: () => Promise<void>): Promise<void>;
   after: OptimizationRecord;
   readScript(filename: string): Promise<string>;
   verifyTarget(directory: string): Promise<unknown>;
@@ -328,7 +349,16 @@ export async function publishWorkflowVersion(options: {
       signal.throwIfAborted();
     }
     await verifyPublicationLocation();
+    const summary = `Verified lessons: ${manifest.lessons.length}. Verified helpers: ${manifest.scripts.length}.`;
+    if (
+      options.reuseExisting &&
+      (await matchesPublishedVersion(directory, output, source, manifest))
+    ) {
+      await verifyPublicationLocation();
+      return { version, path: output, directory, summary };
+    }
     const stage = await mkdtemp(path.join(family, ".workflow-version-"));
+    let published = false;
     try {
       await mkdir(path.join(stage, "scripts"));
       await writeFile(path.join(stage, filename), source);
@@ -338,7 +368,6 @@ export async function publishWorkflowVersion(options: {
       );
       for (const [helper, contents] of helpers)
         await writeFile(path.join(stage, "scripts", helper), contents, { flag: "wx" });
-      const summary = `Verified lessons: ${manifest.lessons.length}. Verified helpers: ${manifest.scripts.length}.`;
       await writeFile(
         path.join(stage, "VERSION.md"),
         [
@@ -366,10 +395,13 @@ export async function publishWorkflowVersion(options: {
       )
         throw new Error("The workflow version already exists: " + directory);
       signal.throwIfAborted();
-      await rename(stage, directory);
+      if (options.commitPublication)
+        await options.commitPublication(() => rename(stage, directory));
+      else await rename(stage, directory);
+      published = true;
       return { version, path: output, directory, summary };
     } finally {
-      await rm(stage, { recursive: true, force: true });
+      if (!published) await rm(stage, { recursive: true, force: true });
     }
   });
 }

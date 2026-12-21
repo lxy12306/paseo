@@ -420,5 +420,6 @@ export const executionNode = z.object({
   iteration: z.number().int().optional(),
   error: z.string().optional(),
   failedAt: z.number().optional(),
+  interrupted: z.literal(true).optional(),
 });
 export type ExecutionNode = z.infer<typeof executionNode>;

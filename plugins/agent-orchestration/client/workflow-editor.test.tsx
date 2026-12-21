@@ -17,6 +17,7 @@ import {
   cancel,
   rerunWorkflow,
   retryWorkflowWithAi,
+  retryOptimization,
   deleteSharedDirectory,
   listArtifacts,
   listWorkflowHistory,
@@ -26,6 +27,7 @@ import {
 } from "../shared/contracts.js";
 import { parseWorkflowSource, workflowSource } from "../shared/workflow-definition.js";
 import { attachPointerDrag } from "./web.js";
+import { WorkflowCanvas } from "./workflow-canvas.js";
 import { WorkflowEditor } from "./workflow-editor.js";
 import { OrchestrationPanel } from "./panel.js";
 import { WorkflowReview } from "./workflow-review.js";
@@ -261,12 +263,19 @@ test("the run and rerun controls default on and preserve a saved retry choice", 
         remember: "conversation",
         autoRetry: false,
         autoOptimize: true,
+        autoOptimizeRetry: true,
       }),
     );
-    publish({ ...run, status: "done", autoRetry: "disabled" });
+    publish({ ...run, status: "done", autoRetry: "disabled", autoOptimizeRetry: true });
     expect(checkbox().getAttribute("aria-checked")).toBe("false");
     fireEvent.click(checkbox());
     expect(checkbox().getAttribute("aria-checked")).toBe("true");
+    const reviewRetry = screen.getByRole("checkbox", {
+      name: "Retry AI optimization with backoff",
+    });
+    expect(reviewRetry.getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(reviewRetry);
+    expect(reviewRetry.getAttribute("aria-checked")).toBe("false");
     await act(async () => {
       fireEvent.click(button("Run from start"));
     });
@@ -276,6 +285,7 @@ test("the run and rerun controls default on and preserve a saved retry choice", 
         runId: run.id,
         autoRetry: true,
         autoOptimize: true,
+        autoOptimizeRetry: false,
       }),
     );
     publish({ ...run, status: "done", id: crypto.randomUUID() });
@@ -1709,6 +1719,8 @@ test("autoOptimize run control supports structured and Python runs and renders O
     expect(retryReview()).toBeNull();
     fireEvent.click(checkbox());
     expect(retryReview()?.getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(retryReview()!);
+    expect(retryReview()?.getAttribute("aria-checked")).toBe("false");
     expect(checkbox().getAttribute("aria-checked")).toBe("true");
     await act(async () => {
       fireEvent.click(button("Run from start"));
@@ -1717,7 +1729,8 @@ test("autoOptimize run control supports structured and Python runs and renders O
       expect(invoke).toHaveBeenCalledWith(rerunWorkflow.name, {
         agentId,
         runId: pythonDone.id,
-        autoRetry: true,
+        autoRetry: undefined,
+        autoOptimizeRetry: false,
         autoOptimize: true,
       }),
     );
@@ -1963,5 +1976,112 @@ test("shared artifacts remain readable and read-only while optimization runs bef
     cleanup();
     client.clear();
     runtime.dispose();
+  }
+});
+
+test.each([false, true])(
+  "wide canvas releases wheel scrolling at the boundary (trackpad=%s)",
+  (trackpad) => {
+    const runtime = new PluginTranslationRuntime({
+      getLocale: () => "en",
+      subscribe: () => () => {},
+    });
+    try {
+      render(
+        <PluginTranslationProvider runtime={runtime}>
+          <WorkflowCanvas nodes={definition.nodes} colors={colors} allowFreePan />
+        </PluginTranslationProvider>,
+      );
+      const canvas = screen.getByTestId("workflow-canvas") as HTMLElement & {
+        __reactLayoutHandler(event: {
+          nativeEvent: { layout: { width: number; height: number } };
+        }): void;
+      };
+      act(() =>
+        canvas.__reactLayoutHandler({ nativeEvent: { layout: { width: 900, height: 350 } } }),
+      );
+      const delta = { deltaX: trackpad ? 1000 : 0, deltaY: 1000 };
+      expect(fireEvent.wheel(canvas, delta)).toBe(false);
+      expect(fireEvent.wheel(canvas, delta)).toBe(true);
+      expect(fireEvent.wheel(canvas, { deltaY: -1000 })).toBe(false);
+      expect(fireEvent.wheel(canvas, { deltaY: 10, ctrlKey: true })).toBe(false);
+    } finally {
+      cleanup();
+      runtime.dispose();
+    }
+  },
+);
+
+test.each([
+  ["en", "AI review waiting to retry", "AI review attempts: 2", "Retry AI review", "Stop run"],
+  ["zh-CN", "AI 复盘等待重试", "AI 复盘尝试 2 次", "重试 AI 复盘", "停止运行"],
+])(
+  "the review shows its own backoff and can be retried separately (%s)",
+  async (locale, waiting, attempts, retry, stop) => {
+    const { panel, mount, publish, invoke, dispose } = panelFixture(locale);
+    const run: Run = {
+      id: crypto.randomUUID(),
+      request: "Review",
+      mode: "workflow",
+      status: "running",
+      members: [],
+      posts: [],
+      optimization: {
+        status: "running",
+        workflowKey: "review",
+        attempt: 2,
+        nextRetryAt: Date.now() + 30_000,
+        latestError: "Provider disconnected",
+      },
+    };
+    try {
+      await mount(panel);
+      publish(run);
+      expect(screen.getByText(waiting).textContent).toBe(waiting);
+      const countdown = locale === "en" ? /^Next attempt in \d+ s$/ : /^\d+ 秒后再次尝试$/;
+      expect(screen.getByText(countdown).textContent).toMatch(countdown);
+      expect(screen.getByText(attempts).textContent).toBe(attempts);
+      expect(screen.getByText("Provider disconnected").textContent).toBe("Provider disconnected");
+      expect(screen.getByRole("button", { name: stop }).hasAttribute("disabled")).toBe(false);
+      expect(screen.queryByRole("button", { name: retry })).toBeNull();
+      publish({
+        ...run,
+        status: "done",
+        optimization: { ...run.optimization!, status: "failed", nextRetryAt: undefined },
+      });
+      await act(async () => fireEvent.click(screen.getByRole("button", { name: retry })));
+      expect(invoke).toHaveBeenCalledExactlyOnceWith(retryOptimization.name, {
+        agentId: "agent",
+        runId: run.id,
+      });
+    } finally {
+      dispose();
+    }
+  },
+);
+
+test.each([
+  ["en", "An original workflow artifact has changed: kept.md"],
+  ["zh-CN", "原始工作流附件已变更：kept.md"],
+])("shows the review material conflict in the current language (%s)", async (locale, message) => {
+  const { panel, mount, publish, dispose } = panelFixture(locale);
+  try {
+    await mount(panel);
+    publish({
+      id: crypto.randomUUID(),
+      request: "Review",
+      mode: "workflow",
+      status: "done",
+      members: [],
+      posts: [],
+      optimization: {
+        status: "failed",
+        workflowKey: "review",
+        error: "An original workflow artifact has changed: kept.md",
+      },
+    });
+    expect(screen.getByRole("alert").textContent).toBe(message);
+  } finally {
+    dispose();
   }
 });

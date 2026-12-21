@@ -342,6 +342,12 @@ async function dismissUnsavedClose(page: Page) {
   expect(await dialog).toContain("Closing it will discard the draft.");
 }
 
+function useChineseWorkflowLabels() {
+  const key = "@paseo:app-settings";
+  const settings = JSON.parse(localStorage.getItem(key) ?? "{}");
+  localStorage.setItem(key, JSON.stringify({ ...settings, language: "zh-CN" }));
+}
+
 async function withOrchestrationPanel(
   page: Page,
   check: (
@@ -486,6 +492,86 @@ async function verifyWideCanvasGestures(page: Page) {
   await expect.poll(startNodeY).toBeLessThan(startY);
   await fit.click();
   await expect.poll(startNodeY).toBe(startY);
+  const scroller = await canvas.evaluateHandle((element) => {
+    for (let parent = element.parentElement; parent; parent = parent.parentElement) {
+      if (
+        getComputedStyle(parent).overflowY === "auto" &&
+        parent.scrollHeight > parent.clientHeight
+      )
+        return parent;
+    }
+    throw new Error("The wide workflow panel has no scrollable ancestor");
+  });
+  try {
+    for (const horizontalDelta of [0, 25]) {
+      await scroller.evaluate((element) => {
+        element.scrollTop = 0;
+      });
+      await fit.click();
+      const surface = (await canvas.boundingBox())!;
+      await page.mouse.move(surface.x + 30, surface.y + 210);
+      const before = await startNodeY();
+      const outer = await scroller.evaluate((element) => element.scrollTop);
+      await page.mouse.wheel(horizontalDelta, 120);
+      await expect.poll(startNodeY).toBeLessThan(before);
+      expect(await scroller.evaluate((element) => element.scrollTop)).toBe(outer);
+      await page.mouse.wheel(horizontalDelta ? 2000 : 0, 2000);
+      await expect.poll(startNodeY).toBeLessThan(before - 120);
+      expect(await scroller.evaluate((element) => element.scrollTop)).toBe(outer);
+      await page.mouse.wheel(horizontalDelta, 200);
+      await expect
+        .poll(() => scroller.evaluate((element) => element.scrollTop))
+        .toBeGreaterThan(outer);
+    }
+  } finally {
+    await scroller.dispose();
+  }
+  await fit.click();
+  await canvas.scrollIntoViewIfNeeded();
+  const zoomBox = (await canvas.boundingBox())!;
+  const zoomX = zoomBox.x + 40;
+  const zoomY = zoomBox.y + 160;
+  const widthBeforeZoom = (await startNode.boundingBox())!.width;
+  const touch = await page.context().newCDPSession(page);
+  try {
+    await touch.send("Input.dispatchMouseEvent", {
+      type: "mouseWheel",
+      x: zoomX,
+      y: zoomY,
+      deltaX: 0,
+      deltaY: -120,
+      modifiers: 2,
+    });
+    await expect
+      .poll(async () => (await startNode.boundingBox())!.width)
+      .toBeGreaterThan(widthBeforeZoom);
+    await fit.click();
+    await canvas.scrollIntoViewIfNeeded();
+    const pinchBox = (await canvas.boundingBox())!;
+    const pinchX = pinchBox.x + 40;
+    const pinchY = pinchBox.y + 160;
+    await touch.send("Input.dispatchTouchEvent", {
+      type: "touchStart",
+      touchPoints: [
+        { x: pinchX, y: pinchY, id: 1 },
+        { x: pinchX + 25, y: pinchY, id: 2 },
+      ],
+    });
+    await touch.send("Input.dispatchTouchEvent", {
+      type: "touchMove",
+      touchPoints: [
+        { x: pinchX, y: pinchY, id: 1 },
+        { x: pinchX + 80, y: pinchY, id: 2 },
+      ],
+    });
+    await expect
+      .poll(async () => (await startNode.boundingBox())!.width)
+      .toBeGreaterThan(widthBeforeZoom);
+    await touch.send("Input.dispatchTouchEvent", { type: "touchCancel", touchPoints: [] });
+  } finally {
+    await touch.detach();
+  }
+  await fit.click();
   const firstNode = page.getByRole("button", { name: "Confirm code" });
   const secondNode = page.getByRole("button", { name: "Check answer" });
   await firstNode.click();
@@ -1611,6 +1697,84 @@ test.describe("plugin workspace panels and Command Center", () => {
       await runCommand(page, "Open workflow");
       await page.getByRole("button", { name: "Recent workflows" }).click();
       await expect(page.getByRole("button", { name: "input.py", exact: true })).toBeEnabled();
+    });
+  });
+
+  test("opens parallel, conditional and loop branches in English and Chinese tabs", async ({
+    page,
+  }) => {
+    await withOrchestrationPanel(page, async ({ repoPath }) => {
+      const condition = { file: "answer.txt", equals: "ready" };
+      await writeFile(
+        path.join(repoPath, "branches.py"),
+        workflowSource({
+          version: 1,
+          nodes: [
+            {
+              kind: "user-input",
+              id: "answer",
+              label: "Answer",
+              question: "Ready?",
+              output: "answer.txt",
+            },
+            {
+              kind: "parallel",
+              id: "both",
+              label: "Both",
+              branches: [
+                [
+                  {
+                    kind: "condition",
+                    id: "decision",
+                    label: "Decision",
+                    condition,
+                    whenTrue: [],
+                    otherwise: [],
+                  },
+                ],
+                [
+                  {
+                    kind: "loop",
+                    id: "repeat",
+                    label: "Repeat check",
+                    maxIterations: 2,
+                    until: condition,
+                    body: [
+                      {
+                        kind: "condition",
+                        id: "verify",
+                        label: "Verify",
+                        condition,
+                        whenTrue: [],
+                        otherwise: [],
+                      },
+                    ],
+                    onLimit: [],
+                  },
+                ],
+              ],
+            },
+          ],
+        }),
+      );
+      const expectBranchLabels = async (tab: Page, labels: string[]) => {
+        const canvas = tab.getByTestId("workflow-canvas");
+        for (const label of labels)
+          await expect(canvas.getByText(label, { exact: true }).first()).toBeVisible();
+      };
+      await runCommand(page, "Open workflow");
+      await page.getByRole("button", { name: "Workflow files" }).click();
+      await page.getByRole("button", { name: "branches.py", exact: true }).click();
+      await expectBranchLabels(page, ["Branch 1", "Otherwise", "Repeat"]);
+      const chinese = await page.context().newPage();
+      try {
+        await chinese.addInitScript(useChineseWorkflowLabels);
+        await chinese.goto(page.url());
+        await runCommand(chinese, "打开编排面板");
+        await expectBranchLabels(chinese, ["分支 1", "否则", "重复"]);
+      } finally {
+        await chinese.close();
+      }
     });
   });
 

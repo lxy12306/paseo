@@ -1,5 +1,9 @@
 import { useRunSubscription } from "./use-run-subscription.js";
-import { useWorkflowTranslation, type WorkflowTranslate } from "./workflow-messages.js";
+import {
+  formatOptimizationMaterialError,
+  useWorkflowTranslation,
+  type WorkflowTranslate,
+} from "./workflow-messages.js";
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import {
@@ -25,6 +29,7 @@ import {
   launch,
   observeRun,
   openWorkflow,
+  retryOptimization,
   retryVersionPublication,
   rerunWorkflow,
   reviseWorkflow,
@@ -357,6 +362,11 @@ function displayRunStatus(run: Run) {
     : run.status;
 }
 
+function runStatusLabel(run: Run, t: WorkflowTranslate) {
+  if (run.recovery?.nextRetryAt !== undefined) return t("retryWaiting");
+  return t(`status.${displayRunStatus(run)}`);
+}
+
 function RunDetails({
   agentId,
   run,
@@ -438,11 +448,11 @@ function RunDetails({
           {run.request}
         </Text>
         <Text accessibilityLiveRegion="polite" style={styles.muted} testID="workflow-run-status">
-          {t(`status.${displayRunStatus(run)}`)}
+          {runStatusLabel(run, t)}
         </Text>
         {(error || run.error) && (
           <Text accessibilityRole="alert" style={styles.danger}>
-            {error || run.error}
+            {formatOptimizationMaterialError(error || run.error, t)}
           </Text>
         )}
         <WorkflowRunActions
@@ -522,6 +532,7 @@ function RunDetails({
       </View>
       <RunOutput
         run={run}
+        compact={compact}
         agentId={agentId}
         styles={styles}
         navigation={navigation}
@@ -558,9 +569,7 @@ function runSettings(run: Run, retryChoice?: boolean, optimizeChoice?: boolean) 
     checked: retryChoice ?? run.autoRetry !== "disabled",
     optimizationSupported,
     autoOptimize,
-    retrySupported: Boolean(
-      run.definition || (run.script && optimizationSupported && autoOptimize),
-    ),
+    retrySupported: Boolean(run.definition),
   };
 }
 
@@ -588,9 +597,16 @@ function RunControls({
     retryChoice,
     optimizeChoice,
   );
-  const retryLabel = t(run.definition ? "autoRetry" : "optimizationRetry");
+  const [optimizationRetryChoice, setOptimizationRetryChoice] = useState<boolean>();
+  const optimizationRetry =
+    optimizationRetryChoice ?? run.autoOptimizeRetry ?? run.autoRetry !== "disabled";
+  const retryLabel = t("autoRetry");
   const toggle = useCallback(() => setRetryChoice(!checked), [checked]);
   const toggleOptimize = useCallback(() => setOptimizeChoice(!autoOptimize), [autoOptimize]);
+  const toggleOptimizationRetry = useCallback(
+    () => setOptimizationRetryChoice(!optimizationRetry),
+    [optimizationRetry],
+  );
   const approval = run.status === "approval";
   const start = useCallback(() => {
     const ref = {
@@ -598,6 +614,7 @@ function RunControls({
       runId: run.id,
       autoRetry: retrySupported ? checked : undefined,
       ...(optimizationSupported ? { autoOptimize } : {}),
+      ...(autoOptimize && optimizationSupported ? { autoOptimizeRetry: optimizationRetry } : {}),
     };
     void act(() => (approval ? approveRun({ ...ref, digest: run.digest, remember }) : rerun(ref)));
   }, [
@@ -608,6 +625,7 @@ function RunControls({
     checked,
     autoOptimize,
     optimizationSupported,
+    optimizationRetry,
     approval,
     approveRun,
     run.digest,
@@ -657,6 +675,21 @@ function RunControls({
             </Text>
           </Pressable>
           <Text style={styles.muted}>{t("autoOptimizeHint")}</Text>
+          {autoOptimize && (
+            <Pressable
+              accessibilityRole="checkbox"
+              accessibilityLabel={t("optimizationRetry")}
+              aria-checked={optimizationRetry}
+              disabled={disabled}
+              style={styles.button}
+              onPress={toggleOptimizationRetry}
+            >
+              <Text style={styles.text}>
+                {optimizationRetry ? "☑ " : "☐ "}
+                {t("optimizationRetry")}
+              </Text>
+            </Pressable>
+          )}
         </>
       )}
       <View style={styles.row}>
@@ -701,6 +734,7 @@ function WorkflowRunActions({
   const diagnose = useRpc(diagnoseWorkflow);
   const reopen = useRpc(openWorkflow);
   const retryVersion = useRpc(retryVersionPublication);
+  const retryReview = useRpc(retryOptimization);
   const recovery = run.recovery;
   const recovering = recovery?.status === "diagnosing" || recovery?.status === "retrying";
   const [diagnosisRequested, setDiagnosisRequested] = useState(false);
@@ -725,6 +759,10 @@ function WorkflowRunActions({
     (destinationDirectory?: string) =>
       void act(() => retryVersion({ agentId, runId: run.id, destinationDirectory })),
     [act, agentId, retryVersion, run.id],
+  );
+  const onRetryReview = useCallback(
+    () => void act(() => retryReview({ agentId, runId: run.id })),
+    [act, agentId, retryReview, run.id],
   );
   const canResume = run.definition && findFailedAgentStep(run);
   const failed = run.mode === "workflow" && run.status === "failed";
@@ -770,6 +808,7 @@ function WorkflowRunActions({
           openAgent={openAgent}
           openVersion={onOpenVersion}
           retryVersion={onRetryVersion}
+          retryReview={onRetryReview}
           disabled={disabled}
         />
       )}
@@ -842,6 +881,21 @@ function RetryWorkflowAction({
   );
 }
 
+function RetryCountdown({ at, styles }: { at: number; styles: Styles }) {
+  const { t } = useWorkflowTranslation();
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 250);
+    return () => clearInterval(timer);
+  }, [at]);
+  return (
+    <Text style={styles.muted}>
+      {t("retryCountdown", { seconds: Math.max(0, Math.ceil((at - now) / 1000)) })}
+    </Text>
+  );
+}
+
 function RecoveryDetails({ run, styles }: Pick<RunDetailsProps, "run" | "styles">) {
   const { t } = useWorkflowTranslation();
   const recovery = run.recovery!;
@@ -849,10 +903,21 @@ function RecoveryDetails({ run, styles }: Pick<RunDetailsProps, "run" | "styles"
   return (
     <View style={styles.card}>
       <Text style={styles.section} accessibilityLiveRegion="polite">
-        {t(`recovery.${recovery.status}`)}
+        {recovery.nextRetryAt === undefined ? t(`recovery.${recovery.status}`) : t("retryWaiting")}
         {step ? " · " + step.label : ""}
       </Text>
       {run.autoRetry === "used" && <Text style={styles.muted}>{t("autoRetryUsed")}</Text>}
+      {step?.attempt !== undefined && (
+        <Text style={styles.muted}>{t("stepAttempts", { attempts: step.attempt })}</Text>
+      )}
+      {recovery.nextRetryAt !== undefined && (
+        <RetryCountdown at={recovery.nextRetryAt} styles={styles} />
+      )}
+      {(recovery.latestError || recovery.nextRetryAt !== undefined) && (
+        <Text selectable style={styles.muted}>
+          {recovery.latestError ?? recovery.previousError}
+        </Text>
+      )}
       {recovery.cause && (
         <Disclosure
           styles={styles}
@@ -869,12 +934,79 @@ function RecoveryDetails({ run, styles }: Pick<RunDetailsProps, "run" | "styles"
           {recovery.error}
         </Text>
       )}
-      <Disclosure styles={styles} label={t("originalError")}>
-        <Text selectable style={styles.danger}>
-          {recovery.previousError}
-        </Text>
-      </Disclosure>
+      {(recovery.nextRetryAt === undefined || recovery.latestError) && (
+        <Disclosure styles={styles} label={t("originalError")}>
+          <Text selectable style={styles.danger}>
+            {recovery.previousError}
+          </Text>
+        </Disclosure>
+      )}
     </View>
+  );
+}
+
+function OptimizationProgress({
+  run,
+  styles,
+  openAgent,
+  retryReview,
+  disabled,
+}: Pick<RunDetailsProps, "run" | "styles"> & {
+  openAgent?: ActionProps["onPress"];
+  retryReview(): void;
+  disabled?: boolean;
+}) {
+  const { t } = useWorkflowTranslation();
+  const optimization = run.optimization!;
+  return (
+    <>
+      <View style={styles.row}>
+        <Text style={styles.section} accessibilityLiveRegion="polite">
+          {optimization.nextRetryAt === undefined
+            ? t(`optimization.${optimization.status}`)
+            : t("optimizationWaiting")}
+        </Text>
+        {optimization.attempt !== undefined && (
+          <Text style={styles.muted}>
+            {t("optimizationAttempts", { attempts: optimization.attempt })}
+          </Text>
+        )}
+        {optimization.attempt === undefined && optimization.retried && (
+          <Text style={styles.muted}>
+            {t("optimizationRetried", { attempts: optimization.retryCount ?? 1 })}
+          </Text>
+        )}
+        {optimization.revision !== undefined && (
+          <Text style={styles.muted}>
+            {t("optimizationRevision", { revision: optimization.revision })}
+          </Text>
+        )}
+        {optimization.agentId && openAgent && (
+          <Action
+            styles={styles}
+            label={t("openOptimizer")}
+            value={optimization.agentId}
+            onPress={openAgent}
+          />
+        )}
+      </View>
+      {optimization.nextRetryAt !== undefined && (
+        <RetryCountdown at={optimization.nextRetryAt} styles={styles} />
+      )}
+      {optimization.latestError && !optimization.error && (
+        <Text selectable style={styles.muted}>
+          {formatOptimizationMaterialError(optimization.latestError, t)}
+        </Text>
+      )}
+      {run.status === "done" && optimization.status === "failed" && (
+        <Action
+          styles={styles}
+          label={t("retryOptimization")}
+          onPress={retryReview}
+          disabled={disabled || run.optimizationAvailable === false}
+        />
+      )}
+    </>
   );
 }
 
@@ -884,11 +1016,13 @@ function OptimizationDetails({
   openAgent,
   openVersion,
   retryVersion,
+  retryReview,
   disabled,
 }: Pick<RunDetailsProps, "run" | "styles"> & {
   openAgent?: ActionProps["onPress"];
   openVersion?(path: string, directory: string): void;
   retryVersion?(destinationDirectory?: string): void;
+  retryReview(): void;
   disabled?: boolean;
 }) {
   const { t } = useWorkflowTranslation();
@@ -910,29 +1044,13 @@ function OptimizationDetails({
   ].some((count) => count !== undefined);
   return (
     <View style={styles.card} testID="workflow-optimization-details">
-      <View style={styles.row}>
-        <Text style={styles.section} accessibilityLiveRegion="polite">
-          {t(`optimization.${optimization.status}`)}
-        </Text>
-        {optimization.retried && (
-          <Text style={styles.muted}>
-            {t("optimizationRetried", { attempts: optimization.retryCount ?? 1 })}
-          </Text>
-        )}
-        {optimization.revision !== undefined && (
-          <Text style={styles.muted}>
-            {t("optimizationRevision", { revision: optimization.revision })}
-          </Text>
-        )}
-        {optimization.agentId && openAgent && (
-          <Action
-            styles={styles}
-            label={t("openOptimizer")}
-            value={optimization.agentId}
-            onPress={openAgent}
-          />
-        )}
-      </View>
+      <OptimizationProgress
+        run={run}
+        styles={styles}
+        openAgent={openAgent}
+        retryReview={retryReview}
+        disabled={disabled}
+      />
       {optimization.version && (
         <>
           <Text selectable style={styles.text}>
@@ -990,7 +1108,7 @@ function OptimizationDetails({
       )}
       {Boolean(optimization.error) && (
         <Text selectable accessibilityRole="alert" style={styles.danger}>
-          {optimization.error}
+          {formatOptimizationMaterialError(optimization.error, t)}
         </Text>
       )}
     </View>
@@ -999,6 +1117,7 @@ function OptimizationDetails({
 
 function RunOutput({
   run,
+  compact,
   agentId,
   styles,
   navigation,
@@ -1009,6 +1128,7 @@ function RunOutput({
   openReview,
 }: {
   run: Run;
+  compact: boolean;
   agentId: string;
   styles: Styles;
   navigation: Navigation;
@@ -1023,9 +1143,10 @@ function RunOutput({
       {run.definition && run.status !== "approval" && (
         <WorkflowCanvas
           nodes={run.definition.nodes}
+          allowFreePan={!compact}
           colors={colors}
           execution={run.execution}
-          runStatus={run.status}
+          runStatus={run.recovery?.nextRetryAt === undefined ? run.status : "failed"}
           openReview={openReview}
         />
       )}
@@ -1201,6 +1322,19 @@ function PendingReview({
   );
 }
 
+function workflowStepLabel(
+  run: Run,
+  node: ExecutionNode,
+  t: WorkflowTranslate,
+  decisionLabel: (key: "approved" | "rejected") => string,
+) {
+  if (node.interrupted) return t("interrupted");
+  if (node.kind === "approval" && node.decision !== undefined)
+    return decisionLabel(node.decision ? "approved" : "rejected");
+  const status = run.recovery?.nextRetryAt === undefined ? run.status : "failed";
+  return stepStatus(t, node.status, status, node === sharedCleanupStep(run));
+}
+
 function WorkflowExecution({
   openReview,
   node,
@@ -1218,7 +1352,6 @@ function WorkflowExecution({
 }) {
   const { t } = useWorkflowTranslation();
   const { t: review } = useTranslation(reviewMessages);
-  const cleanup = node === sharedCleanupStep(run);
   const showReceipt = useCallback(() => openReview(node), [openReview, node]);
   const member = run.members.find((item) => item.agentId === node.agentId);
   const hasDetails = [member, node.question, node.answer, node.result].some(
@@ -1237,12 +1370,8 @@ function WorkflowExecution({
           ["approval", "user-input"].includes(node.kind) && (
             <Action label={review("receipt")} styles={styles} onPress={showReceipt} />
           )}
-        <Text style={styles.muted}>
-          {node.kind === "approval" && node.decision !== undefined
-            ? review(node.decision ? "approved" : "rejected")
-            : stepStatus(t, node.status, run.status, cleanup)}
-        </Text>
-        {node.attempt && node.attempt > 1 ? (
+        <Text style={styles.muted}>{workflowStepLabel(run, node, t, review)}</Text>
+        {node.attempt ? (
           <Text style={styles.muted}>{t("attempt", { number: node.attempt })}</Text>
         ) : null}
         {node.iteration !== undefined && (

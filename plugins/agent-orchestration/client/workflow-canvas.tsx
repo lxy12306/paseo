@@ -245,7 +245,11 @@ export function WorkflowCanvas({
       surface.current,
       {
         start(event) {
-          if (!(event.target instanceof Element) || event.target.closest('[id^="workflow-card:"]'))
+          if (
+            event.pointerType === "touch" ||
+            !(event.target instanceof Element) ||
+            event.target.closest('[id^="workflow-card:"]')
+          )
             return false;
           start = { x: event.clientX, pan: viewport.current.pan };
           return true;
@@ -268,57 +272,117 @@ export function WorkflowCanvas({
     if (Platform.OS !== "web" || typeof HTMLElement === "undefined") return;
     const element = surface.current;
     if (!(element instanceof HTMLElement)) return;
+    const applyZoom = (factor: number, anchor: Point, shift: Point = { x: 0, y: 0 }) => {
+      const { pan: current, maxX, maxY, lowerEdge } = viewport.current;
+      const previous = renderedZoom.current;
+      const nextZoom = Math.max(0.02, Math.min(4, previous.zoom * factor));
+      const ratio = nextZoom / previous.zoom;
+      const nextX = (size.width - layout.width * previous.scale * ratio) / 2;
+      const nextY = Math.max(0, (size.height - layout.height * previous.scale * ratio) / 2);
+      setZoom(nextZoom);
+      setPan({
+        x: anchor.x - (anchor.x - previous.x - bound(current.x, maxX)) * ratio - nextX + shift.x,
+        y:
+          anchor.y -
+          (anchor.y - previous.y - Math.max(-maxY, Math.min(lowerEdge, current.y))) * ratio -
+          nextY +
+          shift.y,
+      });
+    };
     const onWheel = (event: WheelEvent) => {
       const { pan: current, maxX, maxY, lowerEdge } = viewport.current;
-      if (
-        !event.ctrlKey &&
-        !event.metaKey &&
-        !maxY &&
-        (!maxX || (!event.shiftKey && !event.deltaX))
-      )
-        return;
-      event.preventDefault();
       const unit = [1, 16, element.clientHeight][event.deltaMode] ?? 1;
       if (event.ctrlKey || event.metaKey) {
-        const previous = renderedZoom.current;
-        const nextZoom = Math.max(
-          0.02,
-          Math.min(4, previous.zoom * Math.exp((-event.deltaY * unit) / 360)),
-        );
-        const ratio = nextZoom / previous.zoom;
+        event.preventDefault();
         const bounds = element.getBoundingClientRect();
-        const anchorX = event.clientX - bounds.left;
-        const anchorY = event.clientY - bounds.top;
-        const nextX = (size.width - layout.width * previous.scale * ratio) / 2;
-        const nextY = Math.max(0, (size.height - layout.height * previous.scale * ratio) / 2);
-        setZoom(nextZoom);
-        setPan({
-          x: anchorX - (anchorX - previous.x - bound(current.x, maxX)) * ratio - nextX,
-          y:
-            anchorY -
-            (anchorY - previous.y - Math.max(-maxY, Math.min(lowerEdge, current.y))) * ratio -
-            nextY,
+        applyZoom(Math.exp((-event.deltaY * unit) / 360), {
+          x: event.clientX - bounds.left,
+          y: event.clientY - bounds.top,
         });
         return;
       }
-      setPan((offset) => ({
-        x: bound(
-          bound(offset.x, maxX) - (event.shiftKey ? event.deltaY : event.deltaX) * unit,
-          maxX,
-        ),
-        y: Math.max(
-          -maxY,
-          Math.min(
-            lowerEdge,
-            Math.max(-maxY, Math.min(lowerEdge, offset.y)) -
-              (event.shiftKey ? 0 : event.deltaY * unit),
-          ),
-        ),
-      }));
+      if (!freePan) return;
+      const x = bound(current.x, maxX);
+      const y = Math.max(-maxY, Math.min(lowerEdge, current.y));
+      const next = {
+        x: bound(x - (event.shiftKey ? event.deltaY : event.deltaX) * unit, maxX),
+        y: Math.max(-maxY, Math.min(lowerEdge, y - (event.shiftKey ? 0 : event.deltaY * unit))),
+      };
+      if (next.x === x && next.y === y) return;
+      event.preventDefault();
+      viewport.current.pan = next;
+      setPan(next);
     };
     element.addEventListener("wheel", onWheel, { passive: false });
-    return () => element.removeEventListener("wheel", onWheel);
-  }, [layout.width, layout.height, size.width, size.height]);
+    if (!freePan) return () => element.removeEventListener("wheel", onWheel);
+
+    const measureTouches = (event: TouchEvent) => {
+      const [first, second] = Array.from(event.touches).filter(
+        (touch) => touch.target instanceof Node && element.contains(touch.target),
+      );
+      if (!first) return;
+      return second
+        ? {
+            x: (first.clientX + second.clientX) / 2,
+            y: (first.clientY + second.clientY) / 2,
+            span: Math.hypot(second.clientX - first.clientX, second.clientY - first.clientY),
+          }
+        : { x: first.clientX, y: first.clientY, span: 0 };
+    };
+    let touch: ReturnType<typeof measureTouches>;
+    let moved = false;
+    const onTouchStart = (event: TouchEvent) => {
+      if (
+        touch ||
+        (event.target instanceof Element && !event.target.closest('[id^="workflow-card:"]'))
+      ) {
+        touch = measureTouches(event);
+        moved = false;
+      }
+    };
+    const onTouchMove = (event: TouchEvent) => {
+      const next = measureTouches(event);
+      if (!touch || !next) return;
+      const shift = { x: next.x - touch.x, y: next.y - touch.y };
+      if (!moved && Math.hypot(shift.x, shift.y, next.span - touch.span) < 8) return;
+      moved = true;
+      event.preventDefault();
+      if (touch.span && next.span) {
+        const bounds = element.getBoundingClientRect();
+        applyZoom(
+          next.span / touch.span,
+          { x: touch.x - bounds.left, y: touch.y - bounds.top },
+          shift,
+        );
+      } else {
+        const { pan: current, maxX, maxY, lowerEdge } = viewport.current;
+        const offset = {
+          x: bound(bound(current.x, maxX) + shift.x, maxX),
+          y: Math.max(-maxY, Math.min(lowerEdge, current.y + shift.y)),
+        };
+        viewport.current.pan = offset;
+        setPan(offset);
+      }
+      touch = next;
+    };
+    const onTouchEnd = (event: TouchEvent) => {
+      if (touch) touch = measureTouches(event);
+    };
+    const onTouchCancel = () => {
+      touch = undefined;
+    };
+    element.addEventListener("touchstart", onTouchStart, { passive: true });
+    element.addEventListener("touchmove", onTouchMove, { passive: false });
+    element.addEventListener("touchend", onTouchEnd);
+    element.addEventListener("touchcancel", onTouchCancel);
+    return () => {
+      element.removeEventListener("wheel", onWheel);
+      element.removeEventListener("touchstart", onTouchStart);
+      element.removeEventListener("touchmove", onTouchMove);
+      element.removeEventListener("touchend", onTouchEnd);
+      element.removeEventListener("touchcancel", onTouchCancel);
+    };
+  }, [freePan, layout.width, layout.height, size.width, size.height]);
   useLayoutEffect(() => {
     const view: unknown = surface.current;
     if (!canReorder || Platform.OS !== "web" || !(view instanceof HTMLElement)) return;
@@ -452,7 +516,7 @@ export function WorkflowCanvas({
             layout: { width, height },
           },
         }) => setSize({ width, height })}
-        {...(!freePan && responder.panHandlers)}
+        {...(Platform.OS !== "web" && responder.panHandlers)}
       >
         <View pointerEvents="none" style={StyleSheet.absoluteFill}>
           {grid.map((offset) => (
@@ -500,7 +564,11 @@ export function WorkflowCanvas({
             </View>
             {layout.cards.map((card) => {
               const step = steps.get(card.id);
-              const status = step && stepStatus(t, step.status, runStatus, card.cleanup);
+              const status =
+                step &&
+                (step.interrupted
+                  ? t("interrupted")
+                  : stepStatus(t, step.status, runStatus, card.cleanup));
               const waiting =
                 runStatus === "running" && step?.status === "waiting" && step.answer === undefined;
               const review = step && openReview && canReview(step, waiting);

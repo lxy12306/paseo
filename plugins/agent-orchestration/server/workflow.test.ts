@@ -4702,7 +4702,9 @@ test.each(["waiting for writer", "restored retry", "matching retry"] as const)(
     if (waiting) worker.options.sandbox_mode = "workspace-write";
     run.definition!.nodes = [...nodes, cleanup];
     run.sharedDirectory = await store.createSharedDirectory(run.id);
-    run.autoRetry = "used";
+    // Resume the saved reservation without scheduling another automatic diagnosis
+    // when this attempt finishes without its required artifact.
+    run.autoRetry = "disabled";
     const messageId = randomUUID();
     run.recovery = {
       id: randomUUID(),
@@ -4724,6 +4726,16 @@ test.each(["waiting for writer", "restored retry", "matching retry"] as const)(
     const entered = Promise.withResolvers<void>();
     const resume = Promise.withResolvers<void>();
     const acquire = WorkflowStore.prototype.acquire;
+    const controller = new AbortController();
+    const terminal = Promise.withResolvers<Run>();
+    runner.observe(
+      parent.id,
+      (current) => {
+        if (current?.id === run.id && (current.status === "done" || current.status === "failed"))
+          terminal.resolve(structuredClone(current));
+      },
+      controller.signal,
+    );
     const writer = vi
       .spyOn(WorkflowStore.prototype, "acquire")
       .mockImplementationOnce(async function (this: WorkflowStore, ...args) {
@@ -4754,7 +4766,8 @@ test.each(["waiting for writer", "restored retry", "matching retry"] as const)(
         ).rejects.toThrow(/turn/i);
       }
       resume.resolve();
-      await expect.poll(() => inspect().status).toBe(valid ? "done" : "failed");
+      expect((await terminal.promise).status).toBe(valid ? "done" : "failed");
+      expect((await store.load(run.id))?.run.status).toBe(valid ? "done" : "failed");
       expect(handle.startTurn).toHaveBeenCalledTimes(waiting ? 1 : 0);
       expect(handle.waitForFinish).toHaveBeenCalledExactlyOnceWith(expect.any(Number), "retry-A");
       expect(coordinator.startTurn).not.toHaveBeenCalled();
@@ -4765,6 +4778,7 @@ test.each(["waiting for writer", "restored retry", "matching retry"] as const)(
         await expect(store.read(run.id, "missing.md")).rejects.toThrow();
       }
     } finally {
+      controller.abort();
       resume.resolve();
       writer.mockRestore();
       await runner.dispose();
@@ -4775,7 +4789,9 @@ test.each(["waiting for writer", "restored retry", "matching retry"] as const)(
 test.each(["touch", "replace", "edit"])(
   "a restored retry checks file identity and contents against its saved baseline (%s)",
   async (action) => {
-    const { runner, store, parent, handle, nodes, inspect, paseo } = await retryFixture();
+    const { runner, store, parent, handle, coordinator, nodes, paseo } = await retryFixture(
+      (json) => JSON.stringify({ ...JSON.parse(json), guidance: null }),
+    );
     const run = agentRun(handle.id, "read-only");
     run.definition!.nodes = nodes;
     run.sharedDirectory = await store.createSharedDirectory(run.id);
@@ -4810,14 +4826,58 @@ test.each(["touch", "replace", "edit"])(
     if (action === "touch") await utimes(file, 1, 1);
     else if (action === "edit") await writeFile(file, "updated in place");
     else await store.write(run.id, "missing.md", "prior");
+    const controller = new AbortController();
+    const terminal = Promise.withResolvers<Run>();
+    const reserved = Promise.withResolvers<Run>();
+    const backoff = Promise.withResolvers<void>();
+    runner.observe(
+      parent.id,
+      (current) => {
+        if (current?.id !== run.id) return;
+        if (current.recovery?.nextRetryAt !== undefined && !current.recovery.diagnosisTurnId) {
+          vi.mocked(delay).mockImplementationOnce(() => backoff.promise);
+          reserved.resolve(structuredClone(current));
+        }
+        if (current.status === "done" || current.status === "failed")
+          terminal.resolve(structuredClone(current));
+      },
+      controller.signal,
+    );
     try {
       await runner.restore(paseo);
-      await expect.poll(() => inspect().status).not.toBe("running");
-      expect(inspect().status).toBe(action === "touch" ? "failed" : "done");
-      if (action === "touch") expect(inspect().error).toContain("missing.md");
+      if (action === "touch") {
+        const waiting = await reserved.promise;
+        expect(waiting.status).toBe("running");
+        expect(waiting.recovery).toMatchObject({
+          status: "diagnosing",
+          previousError: expect.stringContaining("missing.md"),
+          nextRetryAt: expect.any(Number),
+        });
+        const saved = (await store.load(run.id))!.run;
+        expect(saved).toMatchObject({
+          status: "failed",
+          error: expect.stringContaining("missing.md"),
+          recovery: waiting.recovery,
+        });
+        expect(coordinator.startTurn).not.toHaveBeenCalled();
+        expect(handle.startTurn).not.toHaveBeenCalled();
+        backoff.resolve();
+      }
+      const completed = await terminal.promise;
+      expect(completed.status).not.toBe("running");
+      expect(completed.status).toBe(action === "touch" ? "failed" : "done");
+      expect((await store.load(run.id))?.run.status).toBe(completed.status);
+      expect(coordinator.startTurn).toHaveBeenCalledTimes(action === "touch" ? 1 : 0);
+      if (action === "touch") {
+        expect(completed.error).toContain("missing.md");
+        expect(completed.recovery?.status).toBe("failed");
+        expect(await store.read(run.id, "missing.md")).toBe("prior");
+      }
       expect(await store.read(run.id, "kept.md")).toBe("partial");
       expect(handle.startTurn).not.toHaveBeenCalled();
     } finally {
+      controller.abort();
+      backoff.resolve();
       await runner.dispose();
     }
   },
@@ -6108,6 +6168,10 @@ test.each(["unavailable", "canceled"])(
       expect(sibling.closeSession).toHaveBeenCalledExactlyOnceWith("sibling-turn");
       expect(sibling.startTurn).toHaveBeenCalledTimes(1);
       expect(inspect().status).toBe("failed");
+      expect(inspect().error?.split("\n")[0]).toBe(inspect().recovery?.previousError);
+      expect(inspect().execution?.find((step) => step.nodeId === "other-work")).toMatchObject({
+        interrupted: true,
+      });
       expect(inspect().error).toContain(
         outcome === "unavailable" ? "Sibling outcome unavailable" : "sibling-turn",
       );
@@ -8285,7 +8349,7 @@ test("OptimizationStore enforces evidence downgrades, verified protection, revis
   });
   expect(await store.readScript(keyFromRelative, "verify-json.py")).toContain("pathlib.Path");
   const archivedScript = await readFile(
-    path.join(store.directory(keyFromRelative), "revisions", "2", "verify-json.py"),
+    path.join(store.directory(keyFromRelative), "revisions", "2", "scripts", "verify-json.py"),
     "utf8",
   );
   expect(archivedScript).toContain("json.load(open(sys.argv[1]))");
@@ -8293,7 +8357,10 @@ test("OptimizationStore enforces evidence downgrades, verified protection, revis
   // Symlinks inside scripts directory are rejected.
   const outside = path.join(root, "outside-secret.py");
   await writeFile(outside, "secret");
-  const symlinkTarget = path.join(store.scriptsDirectory(keyFromRelative), "linked.py");
+  const symlinkTarget = path.join(
+    store.scriptsDirectory(keyFromRelative, rev3.record),
+    "linked.py",
+  );
   await symlink(outside, symlinkTarget);
   await expect(store.readScript(keyFromRelative, "linked.py")).rejects.toThrow(/non-regular/);
   await rm(symlinkTarget, { force: true });
@@ -8337,12 +8404,12 @@ test("OptimizationStore enforces evidence downgrades, verified protection, revis
       ...rev3.record,
       lessons: manyLongLessons,
     },
-    { scriptsDirectory: store.scriptsDirectory(keyFromRelative) },
+    { scriptsDirectory: store.scriptsDirectory(keyFromRelative, rev3.record) },
   )!;
   expect(contextWithLongLessons.length).toBeLessThanOrEqual(maxPromptContextChars);
   expect(contextWithLongLessons).toContain("Verified reusable scripts:");
   expect(contextWithLongLessons).toContain(
-    path.join(store.scriptsDirectory(keyFromRelative), "verify-json.py"),
+    path.join(store.scriptsDirectory(keyFromRelative, rev3.record), "verify-json.py"),
   );
   expect(contextWithLongLessons).toContain("Usage: python3 <script> shared/out.json");
 });
@@ -8654,6 +8721,7 @@ test.each(["simulation", "not_applicable", "failed", "missing"])(
 test.each([
   "recovered",
   "disabled",
+  "default review retry",
   "repeated",
   "submitted",
   "canceled",
@@ -8698,13 +8766,22 @@ test.each([
     return { status: "idle", lastMessage: "Finished" };
   });
   try {
-    const id = await launch({ autoOptimize: true, autoRetry: mode !== "disabled" });
-    await expect.poll(() => inspect().status, { timeout: 5000 }).toBe("done");
-    const retried = mode === "recovered" || mode === "repeated";
+    const id = await launch({
+      autoOptimize: true,
+      autoRetry: mode !== "default review retry",
+      ...(mode === "disabled" ? { autoOptimizeRetry: false } : {}),
+    });
+    const retried = mode === "recovered" || mode === "repeated" || mode === "default review retry";
     const success = retried || mode === "submitted";
+    await expect
+      .poll(async () => (await store.load(id))?.run.optimization?.status, { timeout: 5000 })
+      .toBe(success ? "done" : "failed");
+    await expect.poll(() => inspect().status).toBe("done");
     expect(review).toHaveBeenCalledTimes(mode === "repeated" ? 3 : 1 + Number(retried));
     expect(handle.startTurn).toHaveBeenCalledTimes(mode === "recovered" ? 2 : 1);
     if (mode === "recovered") expect(inspect().autoRetry).toBe("used");
+    if (mode === "default review retry") expect(inspect().autoRetry).toBe("disabled");
+    if (mode === "disabled") expect(inspect().autoRetry).toBe("enabled");
     const saved = (await store.load(id))!.run.optimization!;
     expect(saved.status).toBe(success ? "done" : "failed");
     expect(Boolean(saved.retried)).toBe(retried);
@@ -8717,6 +8794,1031 @@ test.each([
     await runner.dispose();
   }
 });
+
+test("review backoff doubles after transient failures and cancellation blocks dispatch", async () => {
+  const { runner, root, parent, handle, create, inspect, launch } = await retryFixture();
+  const actual =
+    await vi.importActual<typeof import("node:timers/promises")>("node:timers/promises");
+  const clock = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+  const backoffs: Array<{ milliseconds: number; advance(): void }> = [];
+  const timers = vi.mocked(delay).mockImplementation((milliseconds, value, options) => {
+    const signal = options?.signal;
+    if (!signal || !milliseconds || milliseconds < 500 || milliseconds > 2000)
+      return actual.setTimeout(milliseconds, value, options);
+    const wait = Promise.withResolvers<typeof value>();
+    const abort = () => wait.reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    backoffs.push({ milliseconds, advance: () => wait.resolve(value) });
+    return wait.promise.finally(() => signal.removeEventListener("abort", abort));
+  });
+  const review = vi.fn().mockResolvedValue({ status: "error", error: "Provider network error" });
+  create.mockResolvedValueOnce(handle).mockImplementation(async () => ({
+    ...handle,
+    id: randomUUID(),
+    cwd: root,
+    run: review,
+    closeSession: vi.fn(async () => {}),
+  }));
+  handle.waitForFinish.mockImplementation(async (_, turnId) => {
+    await runner.writeArtifact(handle.id, "kept.md", "first", { turnId });
+    await runner.writeArtifact(handle.id, "missing.md", "second", { turnId });
+    return { status: "idle", lastMessage: "Finished" };
+  });
+  try {
+    const id = await launch({ autoOptimize: true, autoRetry: false, autoOptimizeRetry: true });
+    for (const [index, milliseconds] of [500, 1000, 2000].entries()) {
+      await expect.poll(() => backoffs.length).toBe(index + 1);
+      expect(backoffs[index].milliseconds).toBe(milliseconds);
+      expect(review).toHaveBeenCalledTimes(index + 1);
+      expect(inspect().optimization).toMatchObject({
+        attempt: index + 1,
+        nextRetryAt: Date.now() + milliseconds,
+        latestError: "Provider network error",
+      });
+      if (index < 2) {
+        clock.mockReturnValue(Date.now() + milliseconds);
+        backoffs[index].advance();
+      }
+    }
+    await runner.cancel(parent.id, id);
+    expect(inspect().optimization?.status).toBe("canceled");
+    expect(inspect().optimization?.nextRetryAt).toBeUndefined();
+    expect(review).toHaveBeenCalledTimes(3);
+    expect(handle.startTurn).toHaveBeenCalledTimes(1);
+  } finally {
+    await runner.dispose();
+    timers.mockRestore();
+    clock.mockRestore();
+  }
+});
+
+test.each(["approve", "rerun"] as const)(
+  "legacy Python review retry honors an explicit opt-out on %s",
+  async (mode) => {
+    const { runner, root, parent, paseo, create, handle, coordinator, inspect } =
+      await retryFixture();
+    Object.assign(coordinator, {
+      send: async () => {},
+      timeline: { refetch: async () => ({ entries: [] }) },
+    });
+    const review = vi.fn().mockResolvedValue({ status: "error", error: "model_not_found" });
+    create.mockImplementation(async () => ({
+      ...handle,
+      id: randomUUID(),
+      cwd: root,
+      run: review,
+      closeSession: vi.fn(async () => {}),
+    }));
+    try {
+      await runner.launch(
+        parent.id,
+        { mode: "workflow", request: "Review", script: "pass\n", forceReview: true },
+        paseo,
+      );
+      const draft = inspect();
+      const legacy = { autoOptimize: true, autoRetry: false };
+      if (mode === "rerun") {
+        await runner.approve(parent.id, draft.id, draft.digest, {
+          autoOptimize: true,
+          autoOptimizeRetry: true,
+        });
+        await expect
+          .poll(() => {
+            const run = inspect();
+            return run.optimization?.status ?? run.error;
+          })
+          .toBe("failed");
+        expect(inspect().autoOptimizeRetry).toBe(true);
+        review.mockClear();
+        review.mockResolvedValueOnce({ status: "error", error: "network error" });
+        await runner.rerunWorkflow(parent.id, draft.id, paseo, legacy);
+      } else {
+        review.mockResolvedValueOnce({ status: "error", error: "network error" });
+        await runner.approve(parent.id, draft.id, draft.digest, legacy);
+      }
+      await expect
+        .poll(() => {
+          const run = inspect();
+          return run.optimization?.status ?? run.error;
+        })
+        .toBe("failed");
+      expect(inspect().autoOptimizeRetry).toBe(false);
+      expect(review).toHaveBeenCalledTimes(1);
+      expect(inspect().optimization?.nextRetryAt).toBeUndefined();
+    } finally {
+      await runner.dispose();
+    }
+  },
+);
+
+test.each(
+  ["approve", "rerun"].flatMap((mode) =>
+    ["legacy", "independent", "omitted"].map((choice) => [mode, choice] as const),
+  ),
+)("structured review retry resolves options on %s (%s)", async (mode, choice) => {
+  const { runner, root, parent, paseo, create, handle, coordinator, inspect } =
+    await retryFixture();
+  Object.assign(coordinator, {
+    send: async () => {},
+    timeline: { refetch: async () => ({ entries: [] }) },
+  });
+  const review = vi.fn().mockResolvedValue({ status: "error", error: "model_not_found" });
+  create.mockImplementation(async () => ({
+    ...handle,
+    id: randomUUID(),
+    cwd: root,
+    run: review,
+    closeSession: vi.fn(async () => {}),
+  }));
+  try {
+    await runner.launch(
+      parent.id,
+      {
+        mode: "workflow",
+        request: "Review",
+        script: workflowSource({ version: 1, nodes: [] }),
+        forceReview: true,
+      },
+      paseo,
+    );
+    const draft = inspect();
+    const enabled = choice !== "legacy";
+    const options = {
+      autoOptimize: true,
+      ...(choice === "omitted" ? {} : { autoRetry: false }),
+      ...(choice === "independent" ? { autoOptimizeRetry: true } : {}),
+    };
+    if (mode === "rerun") {
+      await runner.approve(parent.id, draft.id, draft.digest, {
+        autoOptimize: true,
+        autoOptimizeRetry: true,
+      });
+      await expect
+        .poll(() => {
+          const run = inspect();
+          return run.optimization?.status ?? run.error;
+        })
+        .toBe("failed");
+      expect(inspect().autoOptimizeRetry).toBe(true);
+      review.mockClear();
+      review.mockResolvedValueOnce({ status: "error", error: "network error" });
+      await runner.rerunWorkflow(parent.id, draft.id, paseo, options);
+    } else {
+      review.mockResolvedValueOnce({ status: "error", error: "network error" });
+      await runner.approve(parent.id, draft.id, draft.digest, options);
+    }
+    await expect
+      .poll(() => {
+        const run = inspect();
+        return run.optimization?.status ?? run.error;
+      })
+      .toBe("failed");
+    expect(inspect().autoOptimizeRetry).toBe(enabled);
+    expect(review).toHaveBeenCalledTimes(enabled ? 2 : 1);
+    expect(inspect().optimization?.nextRetryAt).toBeUndefined();
+  } finally {
+    await runner.dispose();
+  }
+});
+
+test.each([
+  "concurrent",
+  "interrupted",
+  "moved",
+  "missing target",
+  "missing materials",
+  "edited materials",
+  "replaced materials",
+  "legacy materials",
+  "edited after reservation",
+  "edited after dispatch",
+  "missing snapshot",
+] as const)("only the failed review is eligible for a manual retry (%s)", async (mode) => {
+  const {
+    runner,
+    root,
+    store,
+    parent,
+    paseo,
+    handle,
+    coordinator,
+    create,
+    nodes,
+    inspect,
+    launch,
+  } = await retryFixture();
+  nodes.push(cleanup);
+  const proposal = { summary: "Review finished", lessons: [], scripts: [] };
+  const dispatched = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const review = vi
+    .fn()
+    .mockResolvedValueOnce({ status: "error", error: "model_not_found" })
+    .mockImplementation(async () => {
+      if (mode === "edited after dispatch") {
+        dispatched.resolve();
+        await release.promise;
+      }
+      return { status: "idle", lastMessage: JSON.stringify(proposal) };
+    });
+  create.mockResolvedValueOnce(handle).mockImplementation(async () => ({
+    ...handle,
+    id: randomUUID(),
+    cwd: root,
+    run: review,
+    closeSession: vi.fn(async () => {}),
+  }));
+  handle.waitForFinish.mockImplementation(async (_, turnId) => {
+    await runner.writeArtifact(handle.id, "kept.md", "first", { turnId });
+    await runner.writeArtifact(handle.id, "missing.md", "second", { turnId });
+    return { status: "idle", lastMessage: "Finished" };
+  });
+  const restored = new Orchestration(root);
+  try {
+    const id = await launch({ autoOptimize: true });
+    await expect
+      .poll(() => {
+        const run = inspect();
+        return run.optimization?.status ?? run.error;
+      })
+      .toBe("failed");
+    const execution = structuredClone(inspect().execution);
+    const needsRestore = ["interrupted", "missing target", "legacy materials"].includes(mode);
+    if (needsRestore) {
+      await runner.dispose();
+      const saved = (await store.load(id))!.run;
+      if (mode === "interrupted") saved.optimization!.status = "running";
+      else if (mode === "missing target") saved.target = undefined;
+      else
+        saved.optimization = {
+          status: "failed",
+          workflowKey: saved.optimization!.workflowKey,
+        };
+      await store.save(parent.id, saved);
+      await restored.restore(paseo);
+    }
+    const active = needsRestore ? restored : runner;
+    const current = () => active.inspect(parent.id)!;
+    if (mode === "moved") parent.cwd = await directory();
+    if (mode === "missing materials") await rm(path.join(inspect().sharedDirectory!, "kept.md"));
+    if (mode === "edited materials") {
+      const original = await runner.readVersionedArtifact(parent.id, "kept.md", id);
+      await runner.writeVersionedArtifact(parent.id, "kept.md", "changed", id, original.revision);
+    }
+    if (mode === "replaced materials") {
+      const file = path.join(inspect().sharedDirectory!, "kept.md");
+      await writeFile(file + ".swap", "first");
+      await rename(file + ".swap", file);
+    }
+    if (mode === "missing snapshot") await rm(path.join(root, "runs", id, "run.json"));
+    if (["concurrent", "interrupted"].includes(mode)) {
+      await Promise.all([
+        active.retryOptimization(parent.id, id),
+        active.retryOptimization(parent.id, id),
+      ]);
+      await expect.poll(() => current().optimization?.status).toBe("done");
+      expect(current().optimization?.revision).toBe(1);
+      expect(review).toHaveBeenCalledTimes(2);
+    } else if (["edited after reservation", "edited after dispatch"].includes(mode)) {
+      if (mode === "edited after reservation") {
+        create.mockImplementationOnce(async () => {
+          await store.write(id, "kept.md", "changed");
+          return {
+            ...handle,
+            id: randomUUID(),
+            cwd: root,
+            run: review,
+            closeSession: vi.fn(async () => {}),
+          };
+        });
+      }
+      await active.retryOptimization(parent.id, id);
+      if (mode === "edited after dispatch") {
+        await dispatched.promise;
+        await store.write(id, "kept.md", "changed");
+        release.resolve();
+      }
+      await expect.poll(() => current().optimization?.status).toBe("failed");
+      expect(current().optimization?.error).toMatch(/changed.*kept\.md/i);
+      expect(review).toHaveBeenCalledTimes(mode === "edited after dispatch" ? 2 : 1);
+      expect(
+        await new OptimizationStore(root).load(current().optimization!.workflowKey),
+      ).toBeUndefined();
+    } else {
+      const reason = {
+        moved: /target changed/i,
+        "missing target": /target is missing/i,
+        "missing materials": /kept\.md/,
+        "missing snapshot": /snapshot/i,
+        "edited materials": /changed.*kept\.md/i,
+        "replaced materials": /changed.*kept\.md/i,
+        "legacy materials": /material.*snapshot/i,
+      } as Partial<Record<typeof mode, RegExp>>;
+      const expected = reason[mode];
+      if (!expected) throw new Error("Fixture has no expected rejection");
+      await expect(active.retryOptimization(parent.id, id)).rejects.toThrow(expected);
+      expect(current().optimization?.status).toBe("failed");
+      expect(review).toHaveBeenCalledTimes(1);
+      expect(create).toHaveBeenCalledTimes(2);
+    }
+    expect(current().execution).toEqual(execution);
+    expect(handle.startTurn).toHaveBeenCalledTimes(1);
+    expect(coordinator.startTurn).not.toHaveBeenCalled();
+    expect(await store.read(id, "missing.md")).toBe("second");
+  } finally {
+    release.resolve();
+    await restored.dispose();
+    await runner.dispose();
+  }
+});
+
+test.each([
+  ...["Python", "structured"].flatMap((kind) =>
+    ["intact", "replaced", "legacy"].map((scenario) => [kind, scenario] as const),
+  ),
+  ["Python", "first dispatch"] as const,
+])("a pending %s review resumes from the completion snapshot (%s)", async (kind, scenario) => {
+  const { runner, store, root, parent, paseo, coordinator, handle, create, nodes, inspect } =
+    await retryFixture();
+  Object.assign(coordinator, {
+    send: async () => {},
+    timeline: { refetch: async () => ({ entries: [] }) },
+  });
+  const proposal = { summary: "Review complete", lessons: [], scripts: [] };
+  const review = vi.fn(async () => ({ status: "idle", lastMessage: JSON.stringify(proposal) }));
+  if (kind === "structured") {
+    create.mockResolvedValueOnce(handle);
+    handle.waitForFinish.mockImplementation(async (_, turnId) => {
+      await runner.writeArtifact(handle.id, "kept.md", "first", { turnId });
+      await runner.writeArtifact(handle.id, "missing.md", "second", { turnId });
+      return { status: "idle", lastMessage: "Main task finished" };
+    });
+  }
+  create.mockImplementation(async () => ({ ...handle, id: randomUUID(), cwd: root, run: review }));
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const lookup = OptimizationStore.prototype.reviewState;
+  const checkpoint = vi
+    .spyOn(OptimizationStore.prototype, "reviewState")
+    .mockImplementationOnce(async function (this: OptimizationStore, ...args) {
+      entered.resolve();
+      await release.promise;
+      return lookup.apply(this, args);
+    });
+  const restored = new Orchestration(root);
+  const observing = new AbortController();
+  const failed = Promise.withResolvers<never>();
+  runner.observe(
+    parent.id,
+    (run) => {
+      if (run?.status === "failed" || run?.optimization?.status === "failed")
+        failed.reject(new Error(run.error ?? run.optimization?.error));
+    },
+    observing.signal,
+  );
+  try {
+    const script =
+      kind === "Python"
+        ? "from pathlib import Path\n(Path(WORKFLOW_SHARED_DIR) / 'large.txt').write_bytes(b'x' * 1200000)\n"
+        : workflowSource({ version: 1, nodes });
+    await runner.launch(
+      parent.id,
+      { mode: "workflow", request: "Review", script, forceReview: true },
+      paseo,
+    );
+    const { id, digest } = inspect();
+    await runner.approve(parent.id, id, digest, { autoOptimize: true });
+    // Either the first dispatch boundary or a terminal failure must be observable.
+    await Promise.race([entered.promise, failed.promise]);
+    observing.abort();
+    const completed = (await store.load(id))!.run;
+    expect(completed.status).toBe("done");
+    expect(completed.optimization?.status).toBe("pending");
+    expect(completed.optimization?.materialVersions).toEqual(
+      kind === "Python"
+        ? { "large.txt": expect.any(String) }
+        : { "kept.md": expect.any(String), "missing.md": expect.any(String) },
+    );
+    if (kind === "Python") {
+      await expect(store.read(id, "large.txt")).rejects.toThrow(/under 1 MB/);
+    }
+    if (scenario === "first dispatch") {
+      release.resolve();
+      await expect.poll(() => inspect().optimization?.status).toBe("done");
+      expect(review).toHaveBeenCalledTimes(1);
+      return;
+    }
+    const stopping = runner.dispose();
+    release.resolve();
+    await stopping;
+    expect(review).not.toHaveBeenCalled();
+    if (scenario === "legacy") {
+      delete completed.optimization!.materialVersions;
+      await store.save(parent.id, completed);
+    }
+    await restored.restore(paseo);
+    if (scenario === "replaced") {
+      const name = kind === "Python" ? "large.txt" : "kept.md";
+      const replacement = path.join(completed.sharedDirectory!, name + ".swap");
+      await writeFile(replacement, kind === "Python" ? Buffer.alloc(1_200_000, "y") : "first");
+      await rename(replacement, path.join(completed.sharedDirectory!, name));
+      await expect(restored.retryOptimization(parent.id, id)).rejects.toThrow(/changed/i);
+    } else if (scenario === "legacy") {
+      await expect(restored.retryOptimization(parent.id, id)).rejects.toThrow(/snapshot/i);
+    } else {
+      await Promise.all([
+        restored.retryOptimization(parent.id, id),
+        restored.retryOptimization(parent.id, id),
+      ]);
+      await expect.poll(() => restored.inspect(parent.id)?.optimization?.status).toBe("done");
+      expect(review).toHaveBeenCalledTimes(1);
+      expect(restored.inspect(parent.id)?.execution).toEqual(completed.execution);
+    }
+    if (scenario !== "intact") expect(review).not.toHaveBeenCalled();
+    expect(handle.startTurn).toHaveBeenCalledTimes(kind === "Python" ? 0 : 1);
+    expect(coordinator.startTurn).not.toHaveBeenCalled();
+  } finally {
+    observing.abort();
+    release.resolve();
+    checkpoint.mockRestore();
+    await restored.dispose();
+    await runner.dispose();
+  }
+});
+
+test.each(["cancel", "edit", "replace", "target", "snapshot", "normal", "late cancel"] as const)(
+  "a staged review respects its commit boundary (%s)",
+  async (scenario) => {
+    const { runner, store, root, parent, paseo, coordinator, handle, create, inspect } =
+      await retryFixture();
+    Object.assign(coordinator, {
+      send: async () => {},
+      timeline: { refetch: async () => ({ entries: [] }) },
+    });
+    const source =
+      "from pathlib import Path\n(Path(WORKFLOW_SHARED_DIR) / 'material.txt').write_text('original')\n";
+    await writeFile(path.join(root, "flow.py"), source);
+    const cache = new OptimizationStore(root);
+    const key = await resolveWorkflowKey({ workspace: root, path: "flow.py" });
+    const helper = {
+      id: "helper",
+      filename: "helper.py",
+      description: "Check",
+      usage: "Run check",
+      status: "verified" as const,
+      evidence: "Fixture evidence",
+      content: "print('original')\n",
+    };
+    const old = await cache.applyProposal(
+      key,
+      { runId: "old" },
+      { summary: "Old", lessons: [], scripts: [helper] },
+    );
+    const review = vi.fn(async () => ({
+      status: "idle",
+      lastMessage: JSON.stringify({
+        summary: "New",
+        lessons: [],
+        scripts: [{ ...helper, content: "print('new')\n" }],
+      }),
+    }));
+    create.mockImplementation(async () => ({
+      ...handle,
+      id: randomUUID(),
+      cwd: root,
+      run: review,
+      closeSession: vi.fn(async () => {}),
+    }));
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const { rename: actualRename } =
+      await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    const gate = path.join(
+      cache.directory(key),
+      ...(scenario === "late cancel" ? ["record.json"] : ["revisions", "2.json"]),
+    );
+    const renameGate = vi.mocked(rename).mockImplementation(async (from, to) => {
+      if (String(to) !== gate) return actualRename(from, to);
+      if (scenario !== "late cancel") await actualRename(from, to);
+      entered.resolve();
+      await release.promise;
+      if (scenario === "late cancel") await actualRename(from, to);
+    });
+    const observing = new AbortController();
+    const terminal = Promise.withResolvers<Run>();
+    try {
+      await runner.openWorkflow(parent.id, { kind: "file", path: "flow.py" }, undefined, paseo);
+      const { id, digest } = inspect();
+      runner.observe(
+        parent.id,
+        (run) => {
+          if (run?.id === id && /^(done|canceled|failed)$/.test(run.optimization?.status ?? ""))
+            terminal.resolve(structuredClone(run));
+        },
+        observing.signal,
+      );
+      await runner.approve(parent.id, id, digest, { autoOptimize: true });
+      await Promise.race([
+        entered.promise,
+        terminal.promise.then(() => {
+          throw new Error(inspect().optimization?.error ?? "Review stopped before staging");
+        }),
+      ]);
+      const material = path.join(inspect().sharedDirectory!, "material.txt");
+      let cancellation: Promise<void> | undefined;
+      if (scenario === "cancel" || scenario === "late cancel")
+        cancellation = runner.cancel(parent.id, id);
+      if (scenario === "edit") await writeFile(material, "changed");
+      if (scenario === "replace") {
+        await writeFile(material + ".swap", "original");
+        await actualRename(material + ".swap", material);
+      }
+      if (scenario === "target") parent.cwd = await directory();
+      if (scenario === "snapshot") {
+        const saved = (await store.load(id))!.run;
+        await store.save(parent.id, { ...saved, script: "pass\n" });
+      }
+      release.resolve();
+      await cancellation;
+      const outcome = (await terminal.promise).optimization!;
+      const reopened = new OptimizationStore(root);
+      const committed = scenario === "normal" || scenario === "late cancel";
+      const uncommittedStatus = scenario === "cancel" ? "canceled" : "failed";
+      expect(outcome.status).toBe(committed ? "done" : uncommittedStatus);
+      if (committed) {
+        expect((await reopened.load(key))?.runRevisions).toEqual({ old: 1, [id]: 2 });
+        expect((await reopened.reviewState(key, id)).committed?.record.revision).toBe(2);
+        expect((await readdir(root)).filter((name) => name.startsWith("flow-v"))).toEqual([
+          "flow-v1",
+        ]);
+      } else {
+        expect(await reopened.load(key)).toEqual(old.record);
+        expect(await reopened.readScript(key, helper.filename)).toBe(helper.content);
+        expect((await reopened.reviewState(key, id)).committed).toBeUndefined();
+        expect((await readdir(root)).filter((name) => name.startsWith("flow-v"))).toEqual([]);
+        const reason = {
+          target: /workspace|directory/i,
+          snapshot: /snapshot/i,
+          edit: /changed.*material.txt/i,
+          replace: /changed.*material.txt/i,
+        };
+        if (
+          scenario === "edit" ||
+          scenario === "replace" ||
+          scenario === "target" ||
+          scenario === "snapshot"
+        )
+          expect(outcome.error).toMatch(reason[scenario]);
+      }
+      expect(review).toHaveBeenCalledTimes(1);
+      expect(handle.startTurn).not.toHaveBeenCalled();
+      expect(coordinator.startTurn).not.toHaveBeenCalled();
+    } finally {
+      observing.abort();
+      release.resolve();
+      renameGate.mockRestore();
+      await runner.dispose();
+    }
+  },
+);
+
+test.each(["empty", "legacy", "flat revision"] as const)(
+  "Python rerun reads the selected cached helper after starting with %s storage",
+  async (layout) => {
+    const { runner, root, parent, paseo, coordinator, handle, create, inspect } =
+      await retryFixture();
+    Object.assign(coordinator, {
+      send: async () => {},
+      timeline: { refetch: async () => ({ entries: [] }) },
+    });
+    const expected = layout === "empty" ? "empty" : "legacy";
+    const source = [
+      "from pathlib import Path",
+      "helper = Path(WORKFLOW_OPTIMIZATION_DIR, 'scripts', 'helper.py') if WORKFLOW_OPTIMIZATION_DIR else None",
+      "log(helper.read_text().strip() if helper else 'empty')",
+      "",
+    ].join("\n");
+    const helper = {
+      id: "helper",
+      filename: "helper.py",
+      description: "Fixture helper",
+      usage: "Read helper",
+      content: "new\n",
+    };
+    const proposal = { summary: "Review", lessons: [], scripts: [helper] };
+    const review = vi.fn(async () => ({ status: "idle", lastMessage: JSON.stringify(proposal) }));
+    create.mockImplementation(async () => ({
+      ...handle,
+      id: randomUUID(),
+      cwd: root,
+      run: review,
+      closeSession: vi.fn(async () => {}),
+    }));
+    try {
+      await runner.launch(
+        parent.id,
+        { mode: "workflow", request: "Read cached helper", script: source, forceReview: true },
+        paseo,
+      );
+      const first = inspect();
+      if (layout !== "empty") {
+        const cache = new OptimizationStore(root);
+        const key = await resolveWorkflowKey({ workspace: root, digest: first.digest });
+        const { record } = await cache.applyProposal(
+          key,
+          { runId: "old" },
+          { ...proposal, scripts: [{ ...helper, content: "legacy\n" }] },
+        );
+        if (layout === "legacy") {
+          await rename(cache.scriptsDirectory(key, record), cache.scriptsDirectory(key));
+          delete record.revisionScripts;
+        } else {
+          const scripts = cache.scriptsDirectory(key, record);
+          await rename(
+            path.join(scripts, helper.filename),
+            path.join(path.dirname(scripts), helper.filename),
+          );
+          await rm(scripts, { recursive: true });
+          record.revisionScripts = true;
+        }
+        await writeFile(path.join(cache.directory(key), "record.json"), JSON.stringify(record));
+      }
+      await runner.approve(parent.id, first.id, first.digest, { autoOptimize: true });
+      await expect.poll(() => inspect().optimization?.status ?? inspect().status).toBe("done");
+      expect(inspect().summary).toBe(expected);
+      expect(inspect().optimization?.version).toBeUndefined();
+      await runner.rerunWorkflow(parent.id, first.id, paseo);
+      await expect
+        .poll(() => (inspect().optimization?.status === "done" ? "done" : inspect().error))
+        .toBe("done");
+      expect(inspect().summary).toBe("new");
+      expect(review).toHaveBeenCalledTimes(2);
+    } finally {
+      await runner.dispose();
+    }
+  },
+);
+
+test("the review write queue reserves a run ID across store instances", async () => {
+  const root = await directory();
+  const left = new OptimizationStore(root);
+  const right = new OptimizationStore(root);
+  const key = "a".repeat(64);
+  const proposal = { summary: "Review", lessons: [], scripts: [] };
+  const results = await Promise.allSettled([
+    left.applyProposal(key, { runId: "same" }, proposal),
+    right.applyProposal(key, { runId: "same" }, proposal),
+  ]);
+  expect(results.map(({ status }) => status).sort()).toEqual(["fulfilled", "rejected"]);
+  expect(await right.load(key)).toMatchObject({ revision: 1, runRevisions: { same: 1 } });
+});
+
+test.each(["overwrite", "rename"] as const)(
+  "an interrupted helper %s preserves the committed revision",
+  async (operation) => {
+    for (const failureName of ["2.json", "record.json"]) {
+      const root = await directory();
+      const cache = new OptimizationStore(root);
+      const key = "a".repeat(64);
+      const helper = {
+        id: "helper",
+        filename: "helper.py",
+        description: "Check",
+        usage: "Run it",
+        status: "verified" as const,
+        evidence: "Fixture verified the helper.",
+        content: "print(1)\n",
+      };
+      const proposal = { summary: "Old", lessons: [], scripts: [helper] };
+      const old = await cache.applyProposal(key, { runId: "old" }, proposal);
+      if (failureName === "2.json") {
+        // Reopen an equivalent record from before helpers were stored by revision.
+        await rename(cache.scriptsDirectory(key, old.record), cache.scriptsDirectory(key));
+        delete old.record.revisionScripts;
+        await writeFile(path.join(cache.directory(key), "record.json"), JSON.stringify(old.record));
+        await writeFile(
+          path.join(cache.directory(key), "revisions", "1.json"),
+          JSON.stringify(old.record),
+        );
+      }
+      const next = {
+        ...proposal,
+        scripts: [
+          {
+            ...helper,
+            filename: operation === "rename" ? "renamed.py" : helper.filename,
+            content: "print(2)\n",
+          },
+        ],
+      };
+      const { rename: actualRename } =
+        await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+      const fault = vi.mocked(rename).mockImplementation(async (from, to) => {
+        if (path.basename(String(to)) === failureName)
+          throw new Error("Injected optimization write failure");
+        return actualRename(from, to);
+      });
+      try {
+        await expect(cache.applyProposal(key, { runId: "next" }, next)).rejects.toThrow(
+          "Injected optimization write failure",
+        );
+      } finally {
+        fault.mockRestore();
+      }
+      const reopened = new OptimizationStore(root);
+      expect((await reopened.reviewState(key, "old")).committed?.record).toEqual(old.record);
+      expect(await reopened.readScript(key, helper.filename)).toBe(helper.content);
+      const workspace = await realpath(await directory());
+      const source = "pass\n";
+      await writeFile(path.join(workspace, "flow.py"), source);
+      const publish = () =>
+        publishWorkflowVersion({
+          workspace,
+          sourcePath: "flow.py",
+          source,
+          after: old.record,
+          reuseExisting: true,
+          readScript: (filename) => reopened.readScript(key, filename, old.record),
+          verifyTarget: async () => {},
+          signal: new AbortController().signal,
+        });
+      const version = await publish();
+      expect(version).toBeDefined();
+      expect(
+        await readFile(path.join(workspace, "flow-v1", "scripts", helper.filename), "utf8"),
+      ).toBe(helper.content);
+      expect(await publish()).toEqual(version);
+      const fresh = await reopened.applyProposal(key, { runId: "next" }, next);
+      expect(fresh.record.revision).toBe(2);
+      await expect(reopened.applyProposal(key, { runId: "next" }, next)).rejects.toThrow(
+        /already been committed/,
+      );
+    }
+  },
+);
+
+test.each(["trimmed", "legacy trimmed", "summary only", "reusable change"] as const)(
+  "a committed review survives a missing run receipt (%s)",
+  async (mode) => {
+    const { runner, root, parent, paseo, handle, coordinator, create, store, inspect } =
+      await retryFixture();
+    Object.assign(coordinator, {
+      send: async () => {},
+      timeline: { refetch: async () => ({ entries: [] }) },
+    });
+    const name = "review.py";
+    const source = "pass\n";
+    const cache = new OptimizationStore(root);
+    const key = await resolveWorkflowKey({ workspace: root, path: name });
+    const lesson = {
+      id: "validate",
+      title: "Validate",
+      guidance: "Check input format.",
+      status: "verified" as const,
+      evidence: "Observed in the fixture.",
+    };
+    await writeFile(path.join(root, name), source);
+    await cache.applyProposal(
+      key,
+      { runId: "previous" },
+      {
+        summary: "Prior review",
+        lessons: mode === "summary only" ? [lesson] : [],
+        scripts: [],
+      },
+    );
+    const review = vi.fn(async () => ({
+      status: "idle",
+      lastMessage: JSON.stringify({
+        summary: "New summary",
+        lessons: mode === "summary only" ? [] : [lesson],
+        scripts: [],
+      }),
+    }));
+    create.mockImplementation(async () => ({
+      ...handle,
+      id: randomUUID(),
+      cwd: root,
+      run: review,
+      closeSession: vi.fn(async () => {}),
+    }));
+    const restored = new Orchestration(root);
+    try {
+      await runner.openWorkflow(parent.id, { kind: "file", path: name }, undefined, paseo);
+      const draft = inspect();
+      const save = WorkflowStore.prototype.save;
+      const fault = vi.spyOn(WorkflowStore.prototype, "save").mockImplementation(function (
+        owner,
+        run,
+        ...args
+      ) {
+        if (run.id === draft.id && run.optimization?.status === "done")
+          return Promise.reject(new Error("Run receipt was not written"));
+        return save.call(this, owner, run, ...args);
+      });
+      try {
+        await runner.approve(parent.id, draft.id, draft.digest, { autoOptimize: true });
+        await expect
+          .poll(() => {
+            const run = inspect();
+            return run.optimization?.status ?? run.error;
+          })
+          .toBe("failed");
+      } finally {
+        fault.mockRestore();
+      }
+      await runner.dispose();
+      const saved = (await store.load(draft.id))!.run;
+      saved.optimization!.status = "running";
+      await store.save(parent.id, saved);
+      if (mode === "trimmed" || mode === "legacy trimmed") {
+        for (let i = 0; i < 31; i++) {
+          await cache.applyProposal(
+            key,
+            { runId: "later-" + i },
+            {
+              summary: "Later review " + i,
+              lessons: [],
+              scripts: [],
+            },
+          );
+        }
+        expect((await cache.load(key))!.history.some((entry) => entry.runId === draft.id)).toBe(
+          false,
+        );
+      }
+      if (mode === "legacy trimmed") {
+        const file = path.join(cache.directory(key), "record.json");
+        const legacy = JSON.parse(await readFile(file, "utf8"));
+        delete legacy.runRevisions;
+        await writeFile(file, JSON.stringify(legacy));
+      }
+      const revision = (await cache.load(key))!.revision;
+      const dirs = (await readdir(root)).filter((entry) => entry.startsWith("review-v"));
+      expect(dirs).toHaveLength(mode === "summary only" ? 0 : 1);
+      await restored.restore(paseo);
+      const apply = vi.spyOn(OptimizationStore.prototype, "applyProposal");
+      try {
+        await Promise.all([
+          restored.retryOptimization(parent.id, draft.id),
+          restored.retryOptimization(parent.id, draft.id),
+        ]);
+        const current = () => restored.inspect(parent.id)!;
+        await expect.poll(() => current().status).toBe("done");
+        if (mode === "trimmed" || mode === "legacy trimmed")
+          expect(current().optimization?.error).toContain("newer optimization revision");
+        else expect(current().optimization?.status).toBe("done");
+        expect(current().optimization?.versionError).toBeUndefined();
+        expect(await cache.load(key)).toMatchObject({ revision });
+        expect((await readdir(root)).filter((entry) => entry.startsWith("review-v"))).toEqual(dirs);
+        expect(review).toHaveBeenCalledTimes(1);
+        expect(apply).not.toHaveBeenCalled();
+        expect(current().execution).toEqual(saved.execution);
+      } finally {
+        apply.mockRestore();
+      }
+    } finally {
+      await restored.dispose();
+      await runner.dispose();
+    }
+  },
+);
+
+test.each(["before replacement", "successful replacement", "failed replacement"] as const)(
+  "a restored review coordinates publication cancellation during %s",
+  async (scenario) => {
+    const { runner, root, parent, paseo, handle, coordinator, create, store, inspect } =
+      await retryFixture();
+    Object.assign(coordinator, {
+      send: async () => {},
+      timeline: { refetch: async () => ({ entries: [] }) },
+    });
+    const filename = "review.py";
+    const source =
+      "from pathlib import Path\nwith Path('main-count.txt').open('a') as marker: marker.write('run\\n')\n";
+    await writeFile(path.join(root, filename), source);
+    await runner.openWorkflow(parent.id, { kind: "file", path: filename }, undefined, paseo);
+    const { id, digest } = inspect();
+    await runner.approve(parent.id, id, digest, { autoOptimize: false });
+    await expect.poll(() => inspect().status).toBe("done");
+    await runner.dispose();
+
+    const key = await resolveWorkflowKey({ workspace: root, path: filename });
+    const cache = new OptimizationStore(root);
+    const { record } = await cache.applyProposal(
+      key,
+      { runId: id },
+      {
+        summary: "Recovered review",
+        lessons: [
+          {
+            id: "check",
+            title: "Check input",
+            guidance: "Verify the input format.",
+            status: "verified",
+            evidence: "Fixture evidence.",
+          },
+        ],
+        scripts: [],
+      },
+    );
+    const saved = (await store.load(id))!.run;
+    await store.save(parent.id, {
+      ...saved,
+      autoOptimize: true,
+      optimization: { status: "running", workflowKey: key, materialVersions: {} },
+    });
+    const restored = new Orchestration(root);
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const finished = Promise.withResolvers<Run>();
+    const observer = new AbortController();
+    const target = path.join(await realpath(root), "review-v1");
+    const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    let checked = 0;
+    let replacements = 0;
+    const lstatGate = vi
+      .mocked(lstat)
+      .mockImplementation(async (...args: Parameters<typeof lstat>) => {
+        if (scenario === "before replacement" && String(args[0]) === target && ++checked === 2) {
+          entered.resolve();
+          await release.promise;
+        }
+        return actual.lstat(...args);
+      });
+    const renameGate = vi.mocked(rename).mockImplementation(async (from, to) => {
+      if (String(to) !== target) return actual.rename(from, to);
+      replacements++;
+      if (scenario === "successful replacement") await actual.rename(from, to);
+      entered.resolve();
+      await release.promise;
+      if (scenario === "failed replacement") throw new Error("Fixture publication rename failed");
+      if (scenario === "before replacement") await actual.rename(from, to);
+    });
+    const apply = vi.spyOn(OptimizationStore.prototype, "applyProposal");
+    try {
+      await restored.restore(paseo);
+      expect(restored.inspect(parent.id)?.optimization?.status).toBe("failed");
+      await restored.retryOptimization(parent.id, id);
+      restored.observe(
+        parent.id,
+        (run) => {
+          if (run?.id === id && /^(done|canceled|failed)$/.test(run.optimization?.status ?? ""))
+            finished.resolve(structuredClone(run));
+        },
+        observer.signal,
+      );
+      await Promise.race([
+        entered.promise,
+        finished.promise.then((run) => {
+          throw new Error(
+            run.optimization?.versionError ??
+              run.optimization?.error ??
+              "Publication did not reach the gate: " + JSON.stringify(run.optimization),
+          );
+        }),
+      ]);
+      const canceling = restored.cancel(parent.id, id);
+      release.resolve();
+      await canceling;
+      const outcome = (await finished.promise).optimization;
+      const reopened = new WorkflowStore(root);
+      const receipt = (await reopened.load(id))?.run.optimization;
+      expect(receipt).toEqual(outcome);
+      if (scenario === "successful replacement") {
+        expect(receipt).toMatchObject({
+          status: "done",
+          revision: record.revision,
+          version: { version: 1, directory: target },
+        });
+        expect(await readFile(path.join(target, filename), "utf8")).toBe(source);
+        expect((await readdir(root)).filter((name) => name.startsWith("review-v"))).toEqual([
+          "review-v1",
+        ]);
+      } else {
+        expect(receipt?.status).toBe("canceled");
+        expect(receipt?.version).toBeUndefined();
+        expect((await readdir(root)).filter((name) => name.startsWith("review-v"))).toEqual([]);
+      }
+      expect(replacements).toBe(scenario === "before replacement" ? 0 : 1);
+      expect((await readdir(root)).filter((name) => name.startsWith(".workflow-version-"))).toEqual(
+        [],
+      );
+      expect(await new OptimizationStore(root).load(key)).toEqual(record);
+      expect(await readFile(path.join(root, "main-count.txt"), "utf8")).toBe("run\n");
+      expect(create).not.toHaveBeenCalled();
+      expect(handle.startTurn).not.toHaveBeenCalled();
+      expect(apply).not.toHaveBeenCalled();
+    } finally {
+      observer.abort();
+      release.resolve();
+      apply.mockRestore();
+      lstatGate.mockRestore();
+      renameGate.mockRestore();
+      await restored.dispose();
+    }
+  },
+);
 
 test("failed runs skip optimization, while failed/canceled/interrupted optimization preserves shared files and stable records", async () => {
   const root = await directory();
@@ -9378,7 +10480,29 @@ test.each(["write failure", "migrated root"] as const)(
         expect((await readdir(fixture)).sort()).toEqual(originalParentEntries);
       } else {
         expect(await readdir(workspace)).toEqual(["source.py"]);
+        const save = WorkflowStore.prototype.save;
+        const receipt = vi.spyOn(WorkflowStore.prototype, "save").mockImplementation(function (
+          this: WorkflowStore,
+          owner,
+          run,
+          ...options
+        ) {
+          if (run.optimization?.version) return Promise.reject(new Error("Receipt write failed"));
+          return save.call(this, owner, run, ...options);
+        });
+        try {
+          await expect(runner.retryVersionPublication(parent.id, draft.id)).rejects.toThrow(
+            "Receipt write failed",
+          );
+          expect(await readdir(workspace)).toEqual(["source-v1", "source.py"]);
+        } finally {
+          receipt.mockRestore();
+        }
+        await expect(runner.retryVersionPublication(parent.id, draft.id, "other")).rejects.toThrow(
+          "previously selected destination",
+        );
         await runner.retryVersionPublication(parent.id, draft.id);
+        expect(await readdir(workspace)).toEqual(["source-v1", "source.py"]);
       }
       const completed = runner.inspect(parent.id)!;
       expect(completed.optimization).toMatchObject({
@@ -9398,7 +10522,6 @@ test.each(["write failure", "migrated root"] as const)(
 
 test("portable publication rejects run data in every exported surface before writing", async () => {
   const workspace = await realpath(await directory());
-  const store = new OptimizationStore(await directory());
   const key = "c".repeat(64);
   const source = "pass\n";
   const shortInput = "QA-short";
@@ -9426,6 +10549,7 @@ test("portable publication rejects run data in every exported surface before wri
   await writeFile(path.join(workspace, sourcePath), source);
 
   async function publish(proposedLesson = lesson, proposedScript = script, entrySource = source) {
+    const store = new OptimizationStore(await directory());
     const { record } = await store.applyProposal(
       key,
       { runId: "private-fixture-run" },

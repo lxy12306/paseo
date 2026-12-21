@@ -82,11 +82,13 @@ export const optimizationRecord = z.object({
   workflowPath: z.string().optional(),
   workflowDigest: z.string().optional(),
   revision: z.number().int().positive(),
+  revisionScripts: z.union([z.literal(true), z.literal("nested")]).optional(),
   updatedAt: z.number(),
   summary: z.string().max(2000),
   lessons: z.array(optimizationLesson).max(200),
   scripts: z.array(optimizationScript).max(100),
   history: z.array(optimizationHistoryEntry).max(maxHistoryEntries),
+  runRevisions: z.record(z.string(), z.number().int().positive()).optional(),
 });
 export type OptimizationRecord = z.infer<typeof optimizationRecord>;
 
@@ -134,10 +136,13 @@ export interface ApplyProposalMeta {
   workflowPath?: string;
   workflowDigest?: string;
   now?: number;
+  verifyMaterials?(): Promise<unknown>;
+  commitRecord?(replace: () => Promise<void>): Promise<void>;
 }
 
 export interface AppliedOptimization {
   record: OptimizationRecord;
+  before?: OptimizationRecord;
   lessonsAdded: number;
   lessonsUpdated: number;
   scriptsAdded: number;
@@ -220,15 +225,22 @@ async function ensureSafeChildFile(parentDirectory: string, filename: string) {
   return { target, exists: Boolean(stat) };
 }
 
-async function writeAtomic(parentDirectory: string, filename: string, contents: string) {
+async function writeAtomic(
+  parentDirectory: string,
+  filename: string,
+  contents: string,
+  commit?: (replace: () => Promise<void>) => Promise<void>,
+) {
   await ensureSafeDirectory(parentDirectory, true);
   const { target } = await ensureSafeChildFile(parentDirectory, filename);
   const scratch = target + "." + randomUUID();
   try {
     await writeFile(scratch, contents, { flag: "wx", mode: 0o600 });
-    await rename(scratch, target);
-  } finally {
+    if (commit) await commit(() => rename(scratch, target));
+    else await rename(scratch, target);
+  } catch (error) {
     await rm(scratch, { force: true });
+    throw error;
   }
 }
 
@@ -454,7 +466,6 @@ interface ScriptMutationContext {
   now: number;
   nextRevision: number;
   notes: string[];
-  archiveExisting(filename: string): Promise<void>;
 }
 
 async function resolveScriptTarget(
@@ -492,7 +503,6 @@ async function resolveScriptTarget(
     );
     return { targetId: proposedId, targetFilename: nextFilename };
   }
-  await ctx.archiveExisting(byFilename.filename);
   const index = ctx.scripts.indexOf(byFilename);
   if (index !== -1) ctx.scripts.splice(index, 1);
   return { targetId: proposedId, targetFilename: filename };
@@ -523,8 +533,6 @@ async function upsertScriptProposal(
     ctx.scripts.find((item) => item.id === targetId) ??
     ctx.scripts.find((item) => item.filename === targetFilename);
   const previousFilename = current?.filename;
-  if (previousFilename) await ctx.archiveExisting(previousFilename);
-  await ctx.archiveExisting(targetFilename);
   await writeAtomic(ctx.scriptsDir, targetFilename, proposed.content);
 
   if (previousFilename && previousFilename !== targetFilename) {
@@ -580,7 +588,11 @@ async function archivePreviousSnapshot(revisionsDir: string, existing?: Optimiza
   const snapshotName = `${existing.revision}.json`;
   const { exists } = await ensureSafeChildFile(revisionsDir, snapshotName);
   if (!exists) {
-    await writeAtomic(revisionsDir, snapshotName, JSON.stringify(existing, null, 2));
+    await writeAtomic(
+      revisionsDir,
+      snapshotName,
+      JSON.stringify({ ...existing, runRevisions: undefined }, null, 2),
+    );
   }
 }
 
@@ -588,30 +600,78 @@ async function removeEvictedScriptFiles(
   allScripts: ReadonlyArray<OptimizationScript>,
   retainedScripts: ReadonlyArray<OptimizationScript>,
   scriptsDir: string,
-  archiveExisting: (filename: string) => Promise<void>,
 ) {
   for (const candidate of allScripts) {
     const kept =
       retainedScripts.includes(candidate) ||
       retainedScripts.some((item) => item.filename === candidate.filename);
     if (kept) continue;
-    await archiveExisting(candidate.filename);
     const oldFile = await ensureSafeChildFile(scriptsDir, candidate.filename);
     if (oldFile.exists) await rm(oldFile.target, { force: true });
   }
 }
 
-export class OptimizationStore {
-  private readonly writes = new Map<string, Promise<unknown>>();
+const optimizationWrites = new Map<string, Promise<unknown>>();
 
+export class OptimizationStore {
   constructor(private readonly root: string) {}
 
   directory(workflowKey: string) {
     return path.join(this.root, "optimizations", workflowKeySchema.parse(workflowKey));
   }
 
-  scriptsDirectory(workflowKey: string) {
-    return path.join(this.directory(workflowKey), "scripts");
+  private revisionDirectory(record: OptimizationRecord) {
+    return path.join(this.revisionsDirectory(record.workflowKey), String(record.revision));
+  }
+
+  scriptsDirectory(workflowKey: string, record?: OptimizationRecord) {
+    if (record?.revisionScripts === true) return this.revisionDirectory(record);
+    const directory = record?.revisionScripts
+      ? this.revisionDirectory(record)
+      : this.directory(workflowKey);
+    return path.join(directory, "scripts");
+  }
+
+  private async copyHelpers(record: OptimizationRecord, destination: string) {
+    if (!record.scripts.length) return;
+    if (record.revisionScripts) await ensureSafeDirectory(this.revisionDirectory(record));
+    const previous = this.scriptsDirectory(record.workflowKey, record);
+    if (!(await ensureSafeDirectory(previous))) throw new Error("Committed helpers are missing.");
+    for (const { filename, sha256: digest } of record.scripts) {
+      const { target } = await ensureSafeChildFile(previous, filename);
+      const content = await readFile(target, "utf8");
+      if (sha256(content) !== digest) throw new Error("Committed helper has changed: " + filename);
+      await writeAtomic(destination, filename, content);
+    }
+  }
+
+  async runtimeDirectory(record: OptimizationRecord) {
+    const key = record.workflowKey;
+    if (!record.revisionScripts) return this.directory(key);
+    const directory = this.revisionDirectory(record);
+    return serialize(optimizationWrites, this.directory(key), async () => {
+      if (
+        !(await this.verifyHierarchy(key)) ||
+        !(await ensureSafeDirectory(this.revisionsDirectory(key))) ||
+        !(await ensureSafeDirectory(directory))
+      )
+        throw new Error("The optimization revision is missing.");
+      if (record.revisionScripts === true) {
+        // Older revision snapshots stored helpers directly in the revision directory.
+        const scripts = path.join(directory, "scripts");
+        if (!(await ensureSafeDirectory(scripts))) {
+          const staged = path.join(directory, ".scripts-" + randomUUID());
+          await mkdir(staged, { mode: 0o700 });
+          try {
+            await this.copyHelpers(record, staged);
+            await rename(staged, scripts);
+          } finally {
+            await rm(staged, { recursive: true, force: true });
+          }
+        }
+      }
+      return directory;
+    });
   }
 
   private revisionsDirectory(workflowKey: string) {
@@ -641,17 +701,70 @@ export class OptimizationStore {
 
   async load(workflowKey: string): Promise<OptimizationRecord | undefined> {
     const key = workflowKeySchema.parse(workflowKey);
-    return serialize(this.writes, key, () => this.readRecordUnlocked(key));
+    return serialize(optimizationWrites, this.directory(key), () => this.readRecordUnlocked(key));
   }
 
-  async readScript(workflowKey: string, filename: string): Promise<string> {
+  private async readRevision(key: string, revision: number) {
+    const revisions = this.revisionsDirectory(key);
+    if (!(await ensureSafeDirectory(revisions, false)))
+      throw new Error("The original optimization revision is missing.");
+    const { target, exists } = await ensureSafeChildFile(revisions, revision + ".json");
+    if (!exists) throw new Error("The original optimization revision is missing.");
+    const record = optimizationRecord.parse(JSON.parse(await readFile(target, "utf8")));
+    if (record.workflowKey !== key || record.revision !== revision)
+      throw new Error("The optimization revision does not match its snapshot.");
+    return record;
+  }
+
+  private async runRevisions(key: string, record: OptimizationRecord) {
+    if (record.runRevisions) return record.runRevisions;
+    // Legacy records have a bounded history, but each committed revision has its own snapshot.
+    const revisions = new Map(record.history.map(({ runId, revision }) => [runId, revision]));
+    const oldest = record.history[0]?.revision ?? record.revision;
+    for (let revision = oldest - 1; revision > 0; revision--) {
+      const snapshot = await this.readRevision(key, revision);
+      const entry = snapshot.history.at(-1);
+      if (!entry || entry.revision !== revision)
+        throw new Error("The optimization revision has no commit receipt.");
+      if (!revisions.has(entry.runId)) revisions.set(entry.runId, revision);
+    }
+    return Object.fromEntries(revisions);
+  }
+
+  async reviewState(workflowKey: string, runId: string) {
+    const key = workflowKeySchema.parse(workflowKey);
+    return serialize(optimizationWrites, this.directory(key), async () => {
+      const record = await this.readRecordUnlocked(key);
+      if (!record) return { record };
+      const revisions = await this.runRevisions(key, record);
+      const revision = Object.hasOwn(revisions, runId) ? revisions[runId] : undefined;
+      if (revision === undefined) return { record };
+      if (revision !== record.revision) return { record, superseded: true };
+      const entry = record.history.at(-1);
+      if (!entry || entry.runId !== runId || entry.revision !== revision)
+        throw new Error("The AI review commit receipt has changed.");
+      const before = revision > 1 ? await this.readRevision(key, revision - 1) : undefined;
+      return { record, committed: { ...entry, record, before } };
+    });
+  }
+
+  async readScript(
+    workflowKey: string,
+    filename: string,
+    snapshot?: OptimizationRecord,
+  ): Promise<string> {
     const key = workflowKeySchema.parse(workflowKey);
     const safeName = scriptFilenameSchema.parse(filename);
-    return serialize(this.writes, key, async () => {
+    return serialize(optimizationWrites, this.directory(key), async () => {
       if (!(await this.verifyHierarchy(key, false))) {
         throw new Error("Optimization script does not exist.");
       }
-      const scriptsDir = this.scriptsDirectory(key);
+      const record = snapshot ?? (await this.readRecordUnlocked(key));
+      if (record?.revisionScripts) {
+        await ensureSafeDirectory(this.revisionsDirectory(key));
+        await ensureSafeDirectory(this.revisionDirectory(record));
+      }
+      const scriptsDir = this.scriptsDirectory(key, record);
       if (!(await ensureSafeDirectory(scriptsDir, false))) {
         throw new Error("Optimization script does not exist.");
       }
@@ -664,25 +777,8 @@ export class OptimizationStore {
   buildPromptContext(record: OptimizationRecord, query?: OptimizationContextQuery) {
     return buildPromptContext(record, {
       ...query,
-      scriptsDirectory: this.scriptsDirectory(record.workflowKey),
+      scriptsDirectory: this.scriptsDirectory(record.workflowKey, record),
     });
-  }
-
-  private async archiveScriptRevision(
-    scriptsDir: string,
-    revisionsDir: string,
-    revision: number | undefined,
-    filename: string,
-  ) {
-    if (revision === undefined) return;
-    const { target, exists } = await ensureSafeChildFile(scriptsDir, filename);
-    if (!exists) return;
-    const revFolder = path.join(revisionsDir, String(revision));
-    await ensureSafeDirectory(revFolder, true);
-    const archived = await ensureSafeChildFile(revFolder, filename);
-    if (!archived.exists) {
-      await writeAtomic(revFolder, filename, await readFile(target, "utf8"));
-    }
   }
 
   async applyProposal(
@@ -692,7 +788,9 @@ export class OptimizationStore {
   ): Promise<AppliedOptimization> {
     const key = workflowKeySchema.parse(workflowKey);
     const proposal = optimizationProposal.parse(rawProposal);
-    return serialize(this.writes, key, () => this.commitProposal(key, meta, proposal));
+    return serialize(optimizationWrites, this.directory(key), () =>
+      this.commitProposal(key, meta, proposal),
+    );
   }
 
   private async commitProposal(
@@ -702,15 +800,63 @@ export class OptimizationStore {
   ): Promise<AppliedOptimization> {
     await this.verifyHierarchy(key, true);
     const existing = await this.readRecordUnlocked(key);
+    const runRevisions = existing ? await this.runRevisions(key, existing) : {};
+    if (Object.hasOwn(runRevisions, meta.runId))
+      throw new Error("An optimization revision has already been committed for this run.");
+    await meta.verifyMaterials?.();
     const directory = this.directory(key);
-    const scriptsDir = this.scriptsDirectory(key);
     const revisionsDir = this.revisionsDirectory(key);
-    await ensureSafeDirectory(scriptsDir, true);
     await ensureSafeDirectory(revisionsDir, true);
     await archivePreviousSnapshot(revisionsDir, existing);
 
-    const now = meta.now ?? Date.now();
     const nextRevision = (existing?.revision ?? 0) + 1;
+    const revisionDir = path.join(revisionsDir, String(nextRevision));
+    const scriptsDir = path.join(revisionDir, "scripts");
+    // Only record.json selects a committed revision. A crash can leave an unused next directory.
+    if (await ensureSafeDirectory(revisionDir)) await rm(revisionDir, { recursive: true });
+    await ensureSafeDirectory(scriptsDir, true);
+    let committed = false;
+    try {
+      if (existing) await this.copyHelpers(existing, scriptsDir);
+      const applied = await this.prepareRevision(key, meta, proposal, {
+        existing,
+        runRevisions,
+        nextRevision,
+        scriptsDir,
+      });
+      const serialized = JSON.stringify(applied.record, null, 2);
+      await writeAtomic(
+        revisionsDir,
+        `${nextRevision}.json`,
+        JSON.stringify({ ...applied.record, runRevisions: undefined }, null, 2),
+      );
+      await writeAtomic(directory, "record.json", serialized, async (replace) => {
+        await meta.verifyMaterials?.();
+        if (meta.commitRecord) await meta.commitRecord(replace);
+        else await replace();
+      });
+      committed = true;
+      return applied;
+    } finally {
+      if (!committed) {
+        await rm(revisionDir, { recursive: true, force: true });
+        await rm(path.join(revisionsDir, `${nextRevision}.json`), { force: true });
+      }
+    }
+  }
+  private async prepareRevision(
+    key: string,
+    meta: ApplyProposalMeta,
+    proposal: OptimizationProposal,
+    context: {
+      existing?: OptimizationRecord;
+      runRevisions: Record<string, number>;
+      nextRevision: number;
+      scriptsDir: string;
+    },
+  ): Promise<AppliedOptimization> {
+    const { existing, runRevisions, nextRevision, scriptsDir } = context;
+    const now = meta.now ?? Date.now();
     const notes: string[] = [];
 
     const lessons = existing ? structuredClone(existing.lessons) : [];
@@ -730,8 +876,6 @@ export class OptimizationStore {
     const scripts = existing ? structuredClone(existing.scripts) : [];
     const addedScripts = new Set<string>();
     const updatedScripts = new Set<string>();
-    const archiveExisting = (filename: string) =>
-      this.archiveScriptRevision(scriptsDir, revisionsDir, existing?.revision, filename);
     const scriptCtx: ScriptMutationContext = {
       scripts,
       scriptsDir,
@@ -739,7 +883,6 @@ export class OptimizationStore {
       now,
       nextRevision,
       notes,
-      archiveExisting,
     };
     for (const item of proposal.scripts) {
       await upsertScriptProposal(scriptCtx, item, addedScripts, updatedScripts);
@@ -755,7 +898,7 @@ export class OptimizationStore {
       maxRetainedScripts,
       new Set([...addedScripts, ...updatedScripts]),
     );
-    await removeEvictedScriptFiles(scripts, retainedScripts, scriptsDir, archiveExisting);
+    await removeEvictedScriptFiles(scripts, retainedScripts, scriptsDir);
 
     const historyEntry: OptimizationHistoryEntry = {
       revision: nextRevision,
@@ -776,18 +919,18 @@ export class OptimizationStore {
       ...(workflowPath ? { workflowPath } : {}),
       ...(workflowDigest ? { workflowDigest } : {}),
       revision: nextRevision,
+      revisionScripts: "nested",
       updatedAt: now,
       summary: proposal.summary,
       lessons: retainedLessons,
       scripts: retainedScripts,
       history: [...(existing?.history ?? []), historyEntry].slice(-maxHistoryEntries),
+      runRevisions: { ...runRevisions, [meta.runId]: nextRevision },
     });
 
-    const serialized = JSON.stringify(record, null, 2);
-    await writeAtomic(revisionsDir, `${nextRevision}.json`, serialized);
-    await writeAtomic(directory, "record.json", serialized);
     return {
       record,
+      before: existing,
       lessonsAdded: addedLessons.size,
       lessonsUpdated: updatedLessons.size,
       scriptsAdded: addedScripts.size,

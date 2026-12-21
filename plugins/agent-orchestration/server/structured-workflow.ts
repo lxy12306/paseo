@@ -524,12 +524,13 @@ export class StructuredWorkflow {
     await this.enqueueWrite(async () => {
       this.assertRunning();
       const { run, parent } = this.ctx;
-      const finished: ExecutionNode = { ...entry, status: "done" };
+      const finished: ExecutionNode = { ...entry, status: "done", interrupted: undefined };
       const member =
         entry.kind === "agent-turn" && run.members.find((item) => item.agentId === entry.agentId);
       const completedMember = member && {
         ...member,
         status: "done" as const,
+        interrupted: undefined,
         result: { summary: memberSummary(entry.result) },
       };
       const snapshot = {
@@ -544,6 +545,7 @@ export class StructuredWorkflow {
       await this.store.save(parent.id, snapshot);
       this.assertRunning();
       entry.status = "done";
+      entry.interrupted = undefined;
       if (completedMember) Object.assign(member, completedMember);
       syncRecoveryTarget(run, entry);
       this.ctx.publish();
@@ -594,6 +596,8 @@ export class StructuredWorkflow {
         // An in-flight read can still return its own failure during sibling shutdown.
         // The runner saves these failures together after all branches settle.
         this.recordFailure(entry, error);
+      } else if (this.failures.has(this.ctx.signal.reason)) {
+        entry.interrupted = true;
       }
       throw error;
     }
@@ -1008,6 +1012,7 @@ export class StructuredWorkflow {
         result: undefined,
         turnId: undefined,
         stoppedTurnId: undefined,
+        interrupted: undefined,
         failedAt: undefined,
       };
       await this.store.save(ctx.parent.id, {

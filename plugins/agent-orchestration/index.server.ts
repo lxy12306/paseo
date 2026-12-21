@@ -7,6 +7,7 @@ import {
   deleteSharedDirectory,
   diagnoseWorkflow,
   retryWorkflowWithAi,
+  retryOptimization,
   retryVersionPublication,
   listArtifacts,
   listWorkflowFiles,
@@ -264,6 +265,11 @@ export default function contribute(server: PluginServerContext) {
   server.handle(retryWorkflowWithAi, async ({ agentId, runId, skipDiagnosis }, { paseo }) => {
     await orchestration.restore(paseo);
     await orchestration.retryWithAi(agentId, runId, { skipDiagnosis });
+    return {};
+  });
+  server.handle(retryOptimization, async ({ agentId, runId }, { paseo }) => {
+    await orchestration.restore(paseo);
+    await orchestration.retryOptimization(agentId, runId);
     return {};
   });
   server.handle(
