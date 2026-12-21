@@ -81,7 +81,7 @@ await workflow(r"""
           "label": "根据预检摘要编写 plan.md 与首轮任务",
           "kind": "agent-turn",
           "agent": "lead",
-          "prompt": "只读声明的共享材料，不运行命令、不检索仓库、不派生 Agent。读取 request.json 的需求、验收、约束与备注，结合 brief.md、experience.md 制定最小改动方案。不得把未知项当事实。用中文写 plan.md（建议 500 字内），按编号列出可观察的验收点、约束、目标文件和符号、实施顺序、相关历史风险及定向验证方式。保留用户的全部硬性要求。已满足时只安排验证。缺依据先安排定向核实，有歧义且无法安全修改时明确要求停止写入并报告阻塞。next.md 仅列第 1 轮具体动作与验证目标。只写声明产物，简短回复。涉及画布、拖放、平移、缩放或其他触控交互时，列出由 AI 自动模拟的触屏和触控板验收项及断言，纳入本轮验证，不要求用户操作设备或填表。按变更行为列出直接回归与相邻旧行为，分开写默认值、显式覆盖和旧调用方。交互注明输入命中目标、应移动对象与应保持不动的对象。",
+          "prompt": "只读声明的共享材料，不运行命令、不检索仓库、不派生 Agent。读取 request.json 的需求、验收、约束与备注，结合 brief.md、experience.md 制定最小改动方案。不得把未知项当事实。用中文写 plan.md（建议 500 字内），按编号列出可观察的验收点、约束、目标文件和符号、实施顺序、相关历史风险及定向验证方式。保留用户的全部硬性要求。已满足时只安排验证。缺依据先安排定向核实，有歧义且无法安全修改时明确要求停止写入并报告阻塞。next.md 仅列第 1 轮具体动作与验证目标。只写声明产物，简短回复。涉及画布、拖放、平移、缩放或其他触控交互时，列出由 AI 自动模拟的触屏和触控板验收项及断言，纳入本轮验证，不要求用户操作设备或填表。按变更行为列出直接回归与相邻旧行为，分开写默认值、显式覆盖和旧调用方。交互注明输入命中目标、应移动对象与应保持不动的对象。纳入用户指出的基线失败与合并阶段阻塞。涉及文件身份、恢复或清理时列出旧格式、缺失记录、零时间戳及重试保留原件的断言。",
           "inputs": [
             "request.json",
             "brief.md",
@@ -144,7 +144,7 @@ await workflow(r"""
               "label": "实现需求或复现并修复上轮问题",
               "kind": "agent-turn",
               "agent": "engineer",
-              "prompt": "仅在 baseline.json 核实的 root 工作，遵守适用的 AGENTS.md。保护原有改动，不切分支、不另建工作区、不提交或推送、不操作生产会话、6767 主服务、在用插件或桌面安装，不派生 Agent。按节点路径 cycle:N 取轮次，覆盖本轮声明产物，中文简报。\n先读 next.md，首轮按 plan.md 的验收编号实施，后续只针对裁决中的问题和受影响路径读 diff、复现、补测试、修根因。复用同会话已有计划，不重复扫描。核对分支、HEAD 和用户改动，冲突、范围不清或计划要求暂停时停止写入。恢复时先核实已完成工作。按需查协议、路由、插件规范，保留跨平台兼容。按计划只复现相关风险。涉及拖放时区分点击、拖动、取消和松手，检查残留拖动与误选。禁止放宽断言、吞错、延长等待来掩盖失败。\nchanges.json 写 round、status（implemented/unchanged/blocked）、本次累计 files（相对路径，含新建、删除）、本轮变动与阻塞原因。changes.md 用短表记录验收编号、改动位置、上轮问题处置和剩余风险，不贴源码和日志。",
+              "prompt": "仅在 baseline.json 核实的 root 工作，遵守适用的 AGENTS.md。保护原有改动，不切分支、不另建工作区、不提交或推送、不操作生产会话、6767 主服务、在用插件或桌面安装，不派生 Agent。按节点路径 cycle:N 取轮次，覆盖本轮声明产物，中文简报。\n先读 next.md，首轮按 plan.md 的验收编号实施，后续只针对裁决中的问题和受影响路径读 diff、复现、补测试、修根因。复用同会话已有计划，不重复扫描。核对分支、HEAD 和用户改动，冲突、范围不清或计划要求暂停时停止写入。恢复时先核实已完成工作。按需查协议、路由、插件规范，保留跨平台兼容。按计划只复现相关风险。涉及拖放时区分点击、拖动、取消和松手，检查残留拖动与误选。禁止放宽断言、吞错、延长等待来掩盖失败。\nchanges.json 写 round、status（implemented/unchanged/blocked）、本次累计 files（相对路径，含新建、删除）、本轮变动与阻塞原因。changes.md 用短表记录验收编号、改动位置、上轮问题处置和剩余风险，不贴源码和日志。如 next.md 列有最终回归失败，先核对失败报告并修复授权范围内的根因。修复后重新定向验证、三方 CR 和最终回归，不得沿用旧版本的通过结论。",
               "inputs": [
                 "baseline.json",
                 "plan.md",
@@ -160,7 +160,7 @@ await workflow(r"""
               "label": "验证改动，AI 模拟触屏和触控板",
               "kind": "agent-turn",
               "agent": "engineer",
-              "prompt": "仅在 baseline.json 核实的 root 工作，遵守适用的 AGENTS.md。保护原有改动，不切分支、不另建工作区、不提交或推送、不操作生产会话、6767 主服务、在用插件或桌面安装，不派生 Agent。按节点路径 cycle:N 取轮次，覆盖本轮声明产物，中文简报。\n只做格式化与验证。核对本轮状态和基线，有冲突或 blocked 时不执行项目操作，仍写齐失败结果。先核对 Node 和 engines，按需用 .dev/tools 的 Node 22。用仓库 npm 脚本格式化本次文件，不动无关内容。只跑本次修改对应的具体测试文件或用例，禁止全量测试和重复跑同版已通过套件。执行 npm run typecheck、npm run lint、git diff --check，核对暂存区与新文件。跨包声明过期先按仓库说明重建。长输出留在本次隔离日志中，只读失败段和摘要。\n按 plan.md 和 experience.md 验证适用场景。界面改动用隔离主机跑定向浏览器用例，确认命中，保留入口、填写、成功及相关异常态截图，按需覆盖窄屏和暗色。涉及插件分发时核对 build-plugins.mjs 和 scripts/builtin-plugins-dist.test.mjs，把构建产物复制到仓库外验证独立启动，清除 NODE_PATH 后测内置加载器，区分隔离构建和生产安装。涉及拖放时用真实指针事件，保留拖前、落点、松手后三张截图，核对保存顺序、取消后无残拖和运行态只读。桌面打包改动须验证最终包，不操作生产环境。\nchecks.json 记录 round、head、version、files（相对路径到最终 SHA-256 的映射，删除记 deleted）、命令、退出码、适用场景与证据、阻塞原因、布尔 passed。用按路径排序的 files 紧凑 JSON（UTF-8，中文不转义，无空格或尾换行）的 SHA-256 作 version。按 changes.json 逐项核对摘要，关联本轮 round、head、version。仅复用同版本已通过的检查，命令标明 reused 或 executed，优先补测未覆盖的失败路径。范围扩大时补查新增风险。自动验证失败、缺证、未验证、轮次或版本不符一律不通过。触控模拟失败或缺证必须判失败，已知实机故障也不得放行。checks.md 按验收编号给出预期、实际结果、证据路径和限制，区分实测、模拟、推断。round.json 只写 round、head、version、passed（与 checks.json 一致）、status、各验收编号的结论、关键证据位置、失败原因和上轮修复结果，说明文字尽量在 350 字内。不贴日志、diff 或逐文件摘要。\nAI 在隔离浏览器中自行模拟触屏和触控板，不等待人工操作。涉及工作流画布或编辑器手势时，在 root 运行 node paseo-workflows/canvas-qa/simulate.mjs，核对退出码、输出目录的 result.json 和截图。其他触控改动用等效脚本覆盖实际改动入口。用浏览器触摸输入点选、拖放、边缘平移、touchCancel；触控板用滚轮和带 Ctrl 的滚轮模拟双指平移和捏合，检查锚点、恢复视图、松手与 Esc 取消。核对合法落点只移动一次、非法落点不变、无残拖、运行态只读。不得仅用鼠标冒充触屏或把模拟称为实机实测。\n每轮覆盖 device-acceptance.json，写 round、head、version、mode、touchscreen、trackpad、证据路径、失败原因和布尔 passed。mode=simulation 时两类模拟均命中适用断言且有同版证据才通过。仅当需求和改动均与触控无关，允许 mode=not_applicable 并写明依据后设 passed=true。未执行、环境异常或证据不全时设 false，将原因同步到 checks.md 和 round.json，交给自动修复。\n覆盖核对：按 plan.md 和相对基线的累计改动列出必测用例，包含受影响的既有用例及参数化分支。将测试报告的实际通过用例名与清单比对。仅有退出码、文件名或部分命中不能证明覆盖。漏选、跳过、超时或版本不符时只补跑缺项，不扩大到全量测试。修改复盘重试时，定向覆盖 workflow.test.ts 的 post-run optimization retry、structured review retry resolves、legacy Python review retry 和 review backoff doubles，分别核实默认、旧开关关闭、双向独立覆盖、退避取消与实际尝试次数。\n涉及画布滚动时，在隔离宿主跑 plugin-workspace-panels.spec.ts 的 scrolls the compact panel through 和 opens a workflow from Command Center, edits a canvas node 两例。模拟脚本须同时记录直接窄屏和宽转窄的 compact-wheel、compact-touch，核对画布空白命中、起点和外层位移。宽屏核对节点相对画布位移与外层静止。区分触摸惯性和滚轮，不降低阈值掩盖失败。\nchecks.json 另写 coverage（仅含 cases、gestures 两个布尔值）与 coverageEvidence（必测清单、实际通过用例、缺项、手势命中与位移、对应同版报告路径或不适用依据）。cases 仅在必测用例全部命中通过时为 true，gestures 仅在全部相关输入断言通过时为 true。确实不适用的项需写明原因才可为 true。任一缺证则 checks.json 和 round.json 的 passed=false，并在 round.json 写明漏项。",
+              "prompt": "仅在 baseline.json 核实的 root 工作，遵守适用的 AGENTS.md。保护原有改动，不切分支、不另建工作区、不提交或推送、不操作生产会话、6767 主服务、在用插件或桌面安装，不派生 Agent。按节点路径 cycle:N 取轮次，覆盖本轮声明产物，中文简报。\n只做格式化与验证。核对本轮状态和基线，有冲突或 blocked 时不执行项目操作，仍写齐失败结果。先核对 Node 和 engines，按需用 .dev/tools 的 Node 22。用仓库 npm 脚本格式化本次文件，不动无关内容。只跑本次修改对应的具体测试文件或用例，禁止全量测试和重复跑同版已通过套件。执行 npm run typecheck、npm run lint、git diff --check，核对暂存区与新文件。跨包声明过期先按仓库说明重建。长输出留在本次隔离日志中，只读失败段和摘要。\n按 plan.md 和 experience.md 验证适用场景。界面改动用隔离主机跑定向浏览器用例，确认命中，保留入口、填写、成功及相关异常态截图，按需覆盖窄屏和暗色。涉及插件分发时核对 build-plugins.mjs 和 scripts/builtin-plugins-dist.test.mjs，把构建产物复制到仓库外验证独立启动，清除 NODE_PATH 后测内置加载器，区分隔离构建和生产安装。涉及拖放时用真实指针事件，保留拖前、落点、松手后三张截图，核对保存顺序、取消后无残拖和运行态只读。桌面打包改动须验证最终包，不操作生产环境。\nchecks.json 记录 round、head、version、files（相对路径到最终 SHA-256 的映射，删除记 deleted）、命令、退出码、适用场景与证据、阻塞原因、布尔 passed。用按路径排序的 files 紧凑 JSON（UTF-8，中文不转义，无空格或尾换行）的 SHA-256 作 version。按 changes.json 逐项核对摘要，关联本轮 round、head、version。仅复用同版本已通过的检查，命令标明 reused 或 executed，优先补测未覆盖的失败路径。范围扩大时补查新增风险。自动验证失败、缺证、未验证、轮次或版本不符一律不通过。触控模拟失败或缺证必须判失败，已知实机故障也不得放行。checks.md 按验收编号给出预期、实际结果、证据路径和限制，区分实测、模拟、推断。round.json 只写 round、head、version、passed（与 checks.json 一致）、status、各验收编号的结论、关键证据位置、失败原因和上轮修复结果，说明文字尽量在 350 字内。不贴日志、diff 或逐文件摘要。\nAI 在隔离浏览器中自行模拟触屏和触控板，不等待人工操作。涉及工作流画布或编辑器手势时，在 root 运行 node paseo-workflows/canvas-qa/simulate.mjs，核对退出码、输出目录的 result.json 和截图。其他触控改动用等效脚本覆盖实际改动入口。用浏览器触摸输入点选、拖放、边缘平移、touchCancel；触控板用滚轮和带 Ctrl 的滚轮模拟双指平移和捏合，检查锚点、恢复视图、松手与 Esc 取消。核对合法落点只移动一次、非法落点不变、无残拖、运行态只读。不得仅用鼠标冒充触屏或把模拟称为实机实测。\n每轮覆盖 device-acceptance.json，写 round、head、version、mode、touchscreen、trackpad、证据路径、失败原因和布尔 passed。mode=simulation 时两类模拟均命中适用断言且有同版证据才通过。仅当需求和改动均与触控无关，允许 mode=not_applicable 并写明依据后设 passed=true。未执行、环境异常或证据不全时设 false，将原因同步到 checks.md 和 round.json，交给自动修复。\n覆盖核对：按 plan.md 和相对基线的累计改动列出必测用例，包含受影响的既有用例及参数化分支。将测试报告的实际通过用例名与清单比对。仅有退出码、文件名或部分命中不能证明覆盖。漏选、跳过、超时或版本不符时只补跑缺项，不扩大到全量测试。修改复盘重试时，定向覆盖 workflow.test.ts 的 post-run optimization retry、structured review retry resolves、legacy Python review retry 和 review backoff doubles，分别核实默认、旧开关关闭、双向独立覆盖、退避取消与实际尝试次数。\n涉及画布滚动时，在隔离宿主跑 plugin-workspace-panels.spec.ts 的 scrolls the compact panel through 和 opens a workflow from Command Center, edits a canvas node 两例。模拟脚本须同时记录直接窄屏和宽转窄的 compact-wheel、compact-touch，核对画布空白命中、起点和外层位移。宽屏核对节点相对画布位移与外层静止。区分触摸惯性和滚轮，不降低阈值掩盖失败。\n基线核对：记录适用的已知失败、基线与当前结果、运行环境及证据。基线也失败只能说明问题可能已存在，不能豁免。失败仍在、已知阻塞未复验或范围外待处理时 baseline=false，写入 round.json 并交修复或阻塞分支。在授权范围内修复并复验通过，或没有适用的基线失败且写明依据，才设 baseline=true。不得为核对基线切换工作树或覆盖本地修改。\nchecks.json 另写 coverage（仅含 cases、gestures、baseline 三个布尔值）与 coverageEvidence（必测清单、实际通过用例、缺项、手势命中与位移、对应同版报告路径或不适用依据）。cases 仅在必测用例全部命中通过时为 true，gestures 仅在全部相关输入断言通过时为 true。确实不适用的项需写明原因才可为 true。任一为 false 或缺证则 checks.json 和 round.json 的 passed=false，并在 round.json 写明漏项。\n本节点只做定向检查。每轮用当前 round、head、version 重置 regression.json，写 status=\"pending\"、verdict={passed:false,complete:false,sameVersion:false}，防止误用上轮最终回归。完整适用用例集由三方 CR 通过后的最终回归节点执行。",
               "inputs": [
                 "baseline.json",
                 "plan.md",
@@ -171,7 +171,8 @@ await workflow(r"""
                 "checks.json",
                 "checks.md",
                 "round.json",
-                "device-acceptance.json"
+                "device-acceptance.json",
+                "regression.json"
               ]
             },
             {
@@ -196,14 +197,15 @@ await workflow(r"""
                   "whenTrue": [
                     {
                       "id": "coverage_check",
-                      "label": "核对回归用例和手势覆盖",
+                      "label": "核对回归用例、手势与基线阻塞",
                       "kind": "condition",
                       "condition": {
                         "file": "checks.json",
                         "key": "coverage",
                         "equals": {
                           "cases": true,
-                          "gestures": true
+                          "gestures": true,
+                          "baseline": true
                         }
                       },
                       "whenTrue": [
@@ -253,7 +255,7 @@ await workflow(r"""
                                 "label": "测试与回归复审",
                                 "kind": "agent-turn",
                                 "agent": "evidence",
-                                "prompt": "只读 baseline.json 指定仓库，遵守 AGENTS.md，不执行测试、不改项目或 Git、不派生 Agent。按节点路径 cycle:N 对照 checks.json，独立核对实际 HEAD、文件清单及哈希（含新建和删除），按路径排序的 files 紧凑 JSON（UTF-8，中文不转义，无空格或尾换行）取 SHA-256 复核 version。首轮查实际 diff 和必要上下文，后续按变化的文件和受影响调用链增量复查，缺上下文再补读。对照 experience.md 与 checks.md 核查用例是否命中、断言能否捕获原故障、证据版本与实际结果、截图及独立分发环境。核对 round.json 是否忠实反映验证结果。\n覆盖本轮 evidence.json，写 round、head、version、passed 布尔值、findings、未核实范围。版本不符、缺少适用的模拟证据或错误跳过触控验收均不通过。只列有证据的实质问题，附验收编号、文件行号、触发条件、影响和修复建议。无问题写空数组，结论简短，不复制代码、日志或哈希清单。核实 device-acceptance.json 中的触屏与触控板模拟确实执行、断言命中，或不适用理由成立。从累计 diff 独立反查受影响旧用例和参数化分支，逐项比对 coverageEvidence 与原始用例报告。核对手势目标和实际滚动容器，检查宽转窄及惯性干扰。发现漏选、错靶、跳过或以整页滚动代替画布平移，判不通过。",
+                                "prompt": "只读 baseline.json 指定仓库，遵守 AGENTS.md，不执行测试、不改项目或 Git、不派生 Agent。按节点路径 cycle:N 对照 checks.json，独立核对实际 HEAD、文件清单及哈希（含新建和删除），按路径排序的 files 紧凑 JSON（UTF-8，中文不转义，无空格或尾换行）取 SHA-256 复核 version。首轮查实际 diff 和必要上下文，后续按变化的文件和受影响调用链增量复查，缺上下文再补读。对照 experience.md 与 checks.md 核查用例是否命中、断言能否捕获原故障、证据版本与实际结果、截图及独立分发环境。核对 round.json 是否忠实反映验证结果。\n覆盖本轮 evidence.json，写 round、head、version、passed 布尔值、findings、未核实范围。版本不符、缺少适用的模拟证据或错误跳过触控验收均不通过。只列有证据的实质问题，附验收编号、文件行号、触发条件、影响和修复建议。无问题写空数组，结论简短，不复制代码、日志或哈希清单。核实 device-acceptance.json 中的触屏与触控板模拟确实执行、断言命中，或不适用理由成立。从累计 diff 独立反查受影响旧用例和参数化分支，逐项比对 coverageEvidence 与原始用例报告。核对手势目标和实际滚动容器，检查宽转窄及惯性干扰。发现漏选、错靶、跳过或以整页滚动代替画布平移，判不通过。独立核对已知基线失败是否消除。评估改动对相邻旧用例和跨平台夹具的影响。将需要补跑的同文件与关联用例写入 evidence.json 的 regressionScope，供最终回归使用。",
                                 "inputs": [
                                   "baseline.json",
                                   "plan.md",
@@ -275,7 +277,7 @@ await workflow(r"""
                           "label": "裁决三方意见与验收结果",
                           "kind": "agent-turn",
                           "agent": "lead",
-                          "prompt": "只读声明的共享材料，不运行命令、翻查仓库或派生 Agent。依据 plan.md 编号和节点路径 cycle:N 裁决。缺证或分歧交给 Sol 定向核实，不自行做大范围调查。覆盖 next.md（下一轮编号、最小修正、复现和补验步骤，结束时写结论），最后覆盖 gate.json，含 round、head、version、布尔 done 和 passed、简短 reason 与验收编号对应的裁决依据。可修时 done=false、passed=false；遇外部阻塞、需用户决定实施方案、无法安全继续或连续两轮同一问题无新证据和进展时 done=true、passed=false。禁止把缺失或过期的证据视为通过。简短回复。\n对照 round.json 与三份独立意见，核对轮次、head、version 和验证结果。合并重复问题，列出各方结论与排除误报的证据，禁止多数票放行。仅当本轮版本一致、验证明确通过、全部自动验收点及适用风险有证据、适用的触屏和触控板模拟有同版本通过证据、三方意见均核实且无待修问题时 done=true、passed=true。模拟通过仅表示浏览器验证通过，已知实机故障必须修复。证据复审必须明确核实必测用例与实际命中范围，漏项先补验。",
+                          "prompt": "只读声明的共享材料，不运行命令、翻查仓库或派生 Agent。依据 plan.md 编号和节点路径 cycle:N 裁决。缺证或分歧交给 Sol 定向核实，不自行做大范围调查。覆盖 next.md（下一轮编号、最小修正、复现和补验步骤，结束时写结论），最后覆盖 gate.json，含 round、head、version、布尔 done 和 passed、简短 reason 与验收编号对应的裁决依据。可修时 done=false、passed=false；遇外部阻塞、需用户决定实施方案、无法安全继续或连续两轮同一问题无新证据和进展时 done=true、passed=false。禁止把缺失或过期的证据视为通过。简短回复。\n对照 round.json 与三份独立意见，核对轮次、head、version 和验证结果。合并重复问题，列出各方结论与排除误报的证据，禁止多数票放行。仅当本轮版本一致、验证明确通过、全部自动验收点及适用风险有证据、适用的触屏和触控板模拟有同版本通过证据、三方意见均核实且无待修问题时 done=true、passed=true。模拟通过仅表示浏览器验证通过，已知实机故障必须修复。证据复审必须明确核实必测用例与实际命中范围，漏项先补验。已知阻塞不得以基线同样失败为由放行。通过只表示三方 CR 通过，仍须进行最终回归，不能直接交付。",
                           "inputs": [
                             "plan.md",
                             "round.json",
@@ -287,6 +289,71 @@ await workflow(r"""
                             "next.md",
                             "gate.json"
                           ]
+                        },
+                        {
+                          "id": "cr_approved",
+                          "kind": "condition",
+                          "label": "三方 CR 通过后进入最终回归",
+                          "condition": {
+                            "file": "gate.json",
+                            "key": "passed",
+                            "equals": true
+                          },
+                          "whenTrue": [
+                            {
+                              "id": "final_regression",
+                              "kind": "agent-turn",
+                              "agent": "engineer",
+                              "label": "最终回归：跑完全部适用用例",
+                              "inputs": [
+                                "baseline.json",
+                                "plan.md",
+                                "changes.json",
+                                "checks.json",
+                                "device-acceptance.json",
+                                "evidence.json",
+                                "gate.json"
+                              ],
+                              "outputs": [
+                                "regression.json"
+                              ],
+                              "prompt": "三方 CR 已通过。仅在 baseline.json 核实的 root 验证，不改源码、Git 状态或生产环境，不派生 Agent。遵守 AGENTS.md，禁用本机全库或整工作区套件。先核实 cycle:N、HEAD、分支、文件清单和逐文件摘要与 checks.json、gate.json 完全一致。遇漂移停止，禁止复用旧版本。用 workflow_read_artifact 读取输入，用 workflow_write_artifact 覆盖本轮 regression.json。\n按累计改动、plan.md、受影响调用链、同文件旧用例、参数化分支及 evidence.json 的 regressionScope 枚举全部可执行用例。不得只挑本轮新增用例或用关键字冒充覆盖。按仓库约束逐个运行对应测试文件（Vitest 使用 --bail=1 和 JSON 报告），浏览器用隔离主机、单 worker，覆盖适用的静态与 Metro、直接窄屏和宽转窄、失败恢复及旧数据。仅逐例复用同一版本、环境、配置有原始报告的已通过结果。若已有部分通过或遇首错停止，用清单差集分批跑完剩余可执行用例，不重复成功操作。逐项核对实际名称、退出码及结果。需要外部授权、真实服务、其他平台或 CI 的项目单列原因与状态，不擅自触发；必测项不可执行、跳过、缺失、超时、未解决的基线失败均不能通过。\n合并验收（含阶段 3）、涉及共享目录删除、暂存恢复、文件身份或修改 workflow-store.ts、workflow.test.ts 时，必须核实旧版 staged-removal。用 node paseo-workflows/check-removal.mjs --filter 获取用例过滤表达式，按文件执行受限时用它选取整组。若同版报告已覆盖，则直接核对已有报告。需补跑时，在隔离目录保存 npx vitest run plugins/agent-orchestration/server/workflow.test.ts --bail=1 -t \"<合并后的表达式>\" --reporter=json --outputFile=<报告路径> 的同版报告。执行 node paseo-workflows/check-removal.mjs <报告路径>，核对退出码和 passed。覆盖 absent、empty、mismatch、zero-birthtime mismatch 及相邻恢复场景，确认不匹配时文件和 journal 未被删除或改写。命令失败、漏测或跳过均不得放行。核对测试夹具的错误身份确实不同，不能假设时间戳非零。\n核实执行后 HEAD、分支、摘要未变。隔离日志留本地。regression.json 写 round、head、version、status、测试清单和报告路径、执行/复用/通过/失败/未执行计数、失败用例和原因、环境限制、CI 状态。verdict 仅含 passed、complete、sameVersion 三个布尔值，分别表示无失败、全部适用用例有通过证据、与 CR 同版。三项全真才可交付。代码故障写明确复现步骤交回修复，不在本节点直接修改。"
+                            },
+                            {
+                              "id": "regression_passed",
+                              "kind": "condition",
+                              "label": "最终回归完整且同版",
+                              "condition": {
+                                "file": "regression.json",
+                                "key": "verdict",
+                                "equals": {
+                                  "passed": true,
+                                  "complete": true,
+                                  "sameVersion": true
+                                }
+                              },
+                              "whenTrue": [],
+                              "otherwise": [
+                                {
+                                  "id": "regression_repair",
+                                  "kind": "agent-turn",
+                                  "agent": "lead",
+                                  "label": "最终回归未通过，安排修复或阻塞",
+                                  "inputs": [
+                                    "plan.md",
+                                    "round.json",
+                                    "regression.json"
+                                  ],
+                                  "outputs": [
+                                    "next.md",
+                                    "gate.json"
+                                  ],
+                                  "prompt": "只读声明材料，不运行命令。按本轮失败、漏项与环境限制覆盖 next.md，列出复现、修复和复验范围。必须覆盖 gate.json，写 round、head、version、reason、passed=false。可修或可补验时 done=false，退回下一轮实现并重新验证、三方 CR 和最终回归。外部阻塞、超出授权、无法安全继续或连续两轮同一问题无进展，done=true，禁止交付。基线同样失败不得豁免。"
+                                }
+                              ]
+                            }
+                          ],
+                          "otherwise": []
                         }
                       ],
                       "otherwise": [
@@ -295,7 +362,7 @@ await workflow(r"""
                           "label": "补齐漏测用例与手势证据",
                           "kind": "agent-turn",
                           "agent": "lead",
-                          "prompt": "只读本轮声明材料，不执行命令、不修改项目。覆盖 next.md，列出缺失或未通过的回归用例与手势证据，下一轮只补缺项。最后覆盖 gate.json，写 round、head、version、reason、passed=false，可继续时 done=false，外部阻塞或连续两轮同一问题无新证据和进展时 done=true。",
+                          "prompt": "只读本轮声明材料，不执行命令、不修改项目。覆盖 next.md，列出缺失或未通过的回归用例、手势证据与基线阻塞项，下一轮只补缺项。最后覆盖 gate.json，写 round、head、version、reason、passed=false，可继续时 done=false，外部阻塞或连续两轮同一问题无新证据和进展时 done=true。",
                           "inputs": [
                             "plan.md",
                             "round.json",
@@ -315,7 +382,7 @@ await workflow(r"""
                       "label": "验证未通过，裁决修复或停止",
                       "kind": "agent-turn",
                       "agent": "lead",
-                      "prompt": "只读声明的共享材料，不运行命令、翻查仓库或派生 Agent。依据 plan.md 编号和节点路径 cycle:N 裁决。缺证或分歧交给 Sol 定向核实，不自行做大范围调查。覆盖 next.md（下一轮编号、最小修正、复现和补验步骤，结束时写结论），最后覆盖 gate.json，含 round、head、version、布尔 done 和 passed、简短 reason 与验收编号对应的裁决依据。可修时 done=false、passed=false；遇外部阻塞、需用户确认、无法安全继续或连续两轮同一问题无新证据和进展时 done=true、passed=false。禁止把缺失或过期的证据视为通过。简短回复。\n可复现缺陷在 next.md 写出操作和预期。触控模拟失败或缺证时由 AI 定向修复、补测，不要求用户操作设备。本轮验证未通过，跳过三方复审。只依据本轮 round.json 和计划决定修复或停止，passed 必须为 false，不得引用旧轮次复审或进入交付。",
+                      "prompt": "只读声明的共享材料，不运行命令、翻查仓库或派生 Agent。依据 plan.md 编号和节点路径 cycle:N 裁决。缺证或分歧交给 Sol 定向核实，不自行做大范围调查。覆盖 next.md（下一轮编号、最小修正、复现和补验步骤，结束时写结论），最后覆盖 gate.json，含 round、head、version、布尔 done 和 passed、简短 reason 与验收编号对应的裁决依据。可修时 done=false、passed=false；遇外部阻塞、需用户确认、无法安全继续或连续两轮同一问题无新证据和进展时 done=true、passed=false。禁止把缺失或过期的证据视为通过。简短回复。\n可复现缺陷在 next.md 写出操作和预期。触控模拟失败或缺证时由 AI 定向修复、补测，不要求用户操作设备。本轮验证未通过，跳过三方复审。只依据本轮 round.json 和计划决定修复或停止，passed 必须为 false，不得引用旧轮次复审或进入交付。基线同样失败的用例仍属阻塞，范围内定向修复，范围外报告，不得跳过。",
                       "inputs": [
                         "plan.md",
                         "round.json"
@@ -372,7 +439,7 @@ await workflow(r"""
           "label": "汇总最终验收材料与经验",
           "kind": "agent-turn",
           "agent": "scout",
-          "prompt": "只读声明材料，不改项目、不跑测试、不派生 Agent。只汇总最后一轮，不改变裁决。根据 plan.md、changes.md、checks.json、checks.md 和 gate.json，用中文写 summary.md，列验收结果、主要差异、文件范围、测试和截图路径、三方意见与修复状态、剩余限制。核对起始基线和最终文件摘要，区分本轮执行与同版复用、隔离产物与生产安装。只引用本轮实际执行的复审，验证失败注明未复审，版本不一致明确标为阻塞。lessons.md 只列实际适用的历史风险、复现与证据、新经验及边界，不修改长期记忆。涉及本机升级时附人工检查清单（备份、隔离验证、单独授权切换、核对会话与插件、恢复路径），不得执行升级。两份文件避免重复检查日志。依据 device-acceptance.json 分列触屏和触控板模拟结果、版本、证据路径与限制，注明模拟范围，不得宣称实机通过。",
+          "prompt": "只读声明材料，不改项目、不跑测试、不派生 Agent。只汇总最后一轮，不改变裁决。根据 plan.md、changes.md、checks.json、checks.md 和 gate.json，用中文写 summary.md，列验收结果、主要差异、文件范围、测试和截图路径、三方意见与修复状态、剩余限制。核对起始基线和最终文件摘要，区分本轮执行与同版复用、隔离产物与生产安装。只引用本轮实际执行的复审，验证失败注明未复审，版本不一致明确标为阻塞。lessons.md 只列实际适用的历史风险、复现与证据、新经验及边界，不修改长期记忆。涉及本机升级时附人工检查清单（备份、隔离验证、单独授权切换、核对会话与插件、恢复路径），不得执行升级。两份文件避免重复检查日志。依据 device-acceptance.json 分列触屏和触控板模拟结果、版本、证据路径与限制，注明模拟范围，不得宣称实机通过。核对本轮 regression.json，单列最终回归实际执行、同版复用、失败、未执行、CI 状态和证据。pending 表示未执行。不得把三方 CR 通过写成最终回归通过。",
           "inputs": [
             "plan.md",
             "changes.md",
@@ -380,7 +447,8 @@ await workflow(r"""
             "gate.json",
             "experience.md",
             "checks.md",
-            "device-acceptance.json"
+            "device-acceptance.json",
+            "regression.json"
           ],
           "outputs": [
             "summary.md",
@@ -398,95 +466,68 @@ await workflow(r"""
           },
           "whenTrue": [
             {
-              "id": "verify_before_accept",
-              "label": "核对本轮验证确实通过",
+              "id": "regression_before_accept",
               "kind": "condition",
+              "label": "交付前核验最终回归记录",
               "condition": {
-                "file": "checks.json",
-                "key": "passed",
-                "equals": true
+                "file": "regression.json",
+                "key": "verdict",
+                "equals": {
+                  "passed": true,
+                  "complete": true,
+                  "sameVersion": true
+                }
               },
               "whenTrue": [
                 {
-                  "id": "accept",
-                  "label": "选择交付方式",
-                  "kind": "approval",
-                  "question": "请查看下方的改动摘要、验证结果和本次经验复盘，选择交付方式。默认提交并推送到 fork/main。推送目标仅限 lxy12306/paseo 的 main 分支。拒绝会停止流程，保留本地改动，不会提交或推送。",
-                  "inputs": [
-                    "summary.md",
-                    "checks.md",
-                    "lessons.md"
-                  ],
-                  "fields": [
-                    {
-                      "key": "delivery",
-                      "label": "交付方式",
-                      "type": "choice",
-                      "required": true,
-                      "options": [
-                        "提交并推送到 fork/main",
-                        "提交到本地分支",
-                        "仅保留本地修改"
-                      ]
-                    }
-                  ],
-                  "onReject": "stop",
-                  "output": "acceptance.json"
-                },
-                {
-                  "id": "publish_choice",
-                  "label": "是否明确选择推送到 fork/main",
+                  "id": "verify_before_accept",
+                  "label": "核对本轮验证确实通过",
                   "kind": "condition",
                   "condition": {
-                    "file": "acceptance.json",
-                    "key": "values.delivery",
-                    "equals": "提交并推送到 fork/main"
+                    "file": "checks.json",
+                    "key": "passed",
+                    "equals": true
                   },
                   "whenTrue": [
                     {
-                      "id": "publisher",
-                      "label": "提交与推送负责人",
-                      "kind": "create-agent",
-                      "provider": "codex",
-                      "model": "gpt-6.2-sol",
-                      "thinking": "low",
-                      "access": "write"
-                    },
-                    {
-                      "id": "push_fork",
-                      "label": "提交并核对 fork/main",
-                      "kind": "agent-turn",
-                      "agent": "publisher",
-                      "prompt": "先读取 baseline.json，仅在其中 root 指定且经核对的 Paseo 源码仓库中处理项目。若未能确认根目录，不得执行项目操作。所有项目命令显式定位该根目录，遵守根目录和相关子目录的 AGENTS.md。用 workflow_read_artifact 读取所有声明输入，用 workflow_write_artifact 写齐本节点声明的每个输出，文件名按声明，JSON 写原始合法 JSON，不加代码围栏。中文简报。不得重启 6767 主服务、安装或热重载插件、替换桌面版或操作用户实际会话。 保留用户原有改动，禁止覆盖、回滚或暂存无关内容。不要切换分支或另开工作副本。\n只允许执行验收页已确认的“提交并推送到 fork/main”。核对 acceptance.json 中 approved 为布尔 true、values.delivery 完全匹配且备注无相反要求，gate.json.passed 和 checks.json.passed 均为布尔 true。确认 gate.json.done 为 true，且 gate.json 与 checks.json 的 round、head、version 均一致；复核轮次、仓库、分支、基线 HEAD、已审查文件摘要、暂存区和变更归属；如有漂移、用户已有暂存内容、无法拆分的重叠改动或存在未解决问题，停止并明确原因。若无本次修改，不创建空提交或推送。提交前按仓库规则运行 npm run format，确保不修改无关内容，再次核对审查版本。只按路径暂存本次已验收的变更，复核暂存差异与 git diff --cached --check，正常提交并保留钩子；禁止强推、重置、改写历史或重复提交。若本节点在恢复中，先核对仓库历史和已有结果再决定剩余步骤。\n推送前确认本地为 main，fork 的读取和推送地址都指向 GitHub lxy12306/paseo，远端 main 等于本轮基线，待推送仅本次已验收提交且内容未变化。任一不符就不推送。只允许 git push fork HEAD:refs/heads/main，禁止推送 origin。以 git ls-remote fork refs/heads/main 核对哈希，若已匹配则不重复推送。\n将实际结果、提交哈希、是否已推送、剩余改动与阻塞原因写入 delivery.md，并简短回复。禁止将失败报告成成功。\n\n引用 lessons.md 中与交付有关的已验证结论。交付时分别说明源码、本地提交、远端、独立构建与本机运行状态，只声明实际完成的部分。切勿把推送成功写成桌面端已更新。\n\n本仓库的 fork 可能通过 HTTPS 读取、SSH 推送，比较实际所有者与仓库名。区分 origin/main 与 fork/main。网络中断或推送返回不明时先读远端引用，若已是目标提交则记录已送达，未确认前不要重复提交、强推或覆盖他人的更新。",
+                      "id": "accept",
+                      "label": "选择交付方式",
+                      "kind": "approval",
+                      "question": "请查看下方的改动摘要、验证结果和本次经验复盘，选择交付方式。默认提交并推送到 fork/main。推送目标仅限 lxy12306/paseo 的 main 分支。拒绝会停止流程，保留本地改动，不会提交或推送。",
                       "inputs": [
-                        "request.json",
-                        "baseline.json",
-                        "changes.json",
-                        "checks.json",
-                        "gate.json",
                         "summary.md",
-                        "acceptance.json",
+                        "checks.md",
                         "lessons.md"
                       ],
-                      "outputs": [
-                        "delivery.md"
-                      ]
-                    }
-                  ],
-                  "otherwise": [
+                      "fields": [
+                        {
+                          "key": "delivery",
+                          "label": "交付方式",
+                          "type": "choice",
+                          "required": true,
+                          "options": [
+                            "提交并推送到 fork/main",
+                            "提交到本地分支",
+                            "仅保留本地修改"
+                          ]
+                        }
+                      ],
+                      "onReject": "stop",
+                      "output": "acceptance.json"
+                    },
                     {
-                      "id": "commit_choice",
-                      "label": "是否仅提交本地",
+                      "id": "publish_choice",
+                      "label": "是否明确选择推送到 fork/main",
                       "kind": "condition",
                       "condition": {
                         "file": "acceptance.json",
                         "key": "values.delivery",
-                        "equals": "提交到本地分支"
+                        "equals": "提交并推送到 fork/main"
                       },
                       "whenTrue": [
                         {
-                          "id": "committer",
-                          "label": "本地提交负责人",
+                          "id": "publisher",
+                          "label": "提交与推送负责人",
                           "kind": "create-agent",
                           "provider": "codex",
                           "model": "gpt-6.2-sol",
@@ -494,11 +535,11 @@ await workflow(r"""
                           "access": "write"
                         },
                         {
-                          "id": "commit_local",
-                          "label": "仅提交到本地分支",
+                          "id": "push_fork",
+                          "label": "提交并核对 fork/main",
                           "kind": "agent-turn",
-                          "agent": "committer",
-                          "prompt": "先读取 baseline.json，仅在其中 root 指定且经核对的 Paseo 源码仓库中处理项目。若未能确认根目录，不得执行项目操作。所有项目命令显式定位该根目录，遵守根目录和相关子目录的 AGENTS.md。用 workflow_read_artifact 读取所有声明输入，用 workflow_write_artifact 写齐本节点声明的每个输出，文件名按声明，JSON 写原始合法 JSON，不加代码围栏。中文简报。不得重启 6767 主服务、安装或热重载插件、替换桌面版或操作用户实际会话。 保留用户原有改动，禁止覆盖、回滚或暂存无关内容。不要切换分支或另开工作副本。\n只允许执行验收页已确认的“提交到本地分支”。核对 acceptance.json 中 approved 为布尔 true、values.delivery 完全匹配且备注无相反要求，gate.json.passed 和 checks.json.passed 均为布尔 true。确认 gate.json.done 为 true，且 gate.json 与 checks.json 的 round、head、version 均一致；复核轮次、仓库、分支、基线 HEAD、已审查文件摘要、暂存区和变更归属；如有漂移、用户已有暂存内容、无法拆分的重叠改动或存在未解决问题，停止并明确原因。若无本次修改，不创建空提交或推送。提交前按仓库规则运行 npm run format，确保不修改无关内容，再次核对审查版本。只按路径暂存本次已验收的变更，复核暂存差异与 git diff --cached --check，正常提交并保留钩子；禁止强推、重置、改写历史或重复提交。若本节点在恢复中，先核对仓库历史和已有结果再决定剩余步骤。\n严禁推送或发布。\n将实际结果、提交哈希、是否已推送、剩余改动与阻塞原因写入 delivery.md，并简短回复。禁止将失败报告成成功。\n\n引用 lessons.md 中与交付有关的已验证结论。交付时分别说明源码、本地提交、远端、独立构建与本机运行状态，只声明实际完成的部分。切勿把推送成功写成桌面端已更新。",
+                          "agent": "publisher",
+                          "prompt": "先读取 baseline.json，仅在其中 root 指定且经核对的 Paseo 源码仓库中处理项目。若未能确认根目录，不得执行项目操作。所有项目命令显式定位该根目录，遵守根目录和相关子目录的 AGENTS.md。用 workflow_read_artifact 读取所有声明输入，用 workflow_write_artifact 写齐本节点声明的每个输出，文件名按声明，JSON 写原始合法 JSON，不加代码围栏。中文简报。不得重启 6767 主服务、安装或热重载插件、替换桌面版或操作用户实际会话。 保留用户原有改动，禁止覆盖、回滚或暂存无关内容。不要切换分支或另开工作副本。\n只允许执行验收页已确认的“提交并推送到 fork/main”。核对 acceptance.json 中 approved 为布尔 true、values.delivery 完全匹配且备注无相反要求，gate.json.passed 和 checks.json.passed 均为布尔 true。确认 gate.json.done 为 true，且 gate.json 与 checks.json 的 round、head、version 均一致；复核轮次、仓库、分支、基线 HEAD、已审查文件摘要、暂存区和变更归属；如有漂移、用户已有暂存内容、无法拆分的重叠改动或存在未解决问题，停止并明确原因。若无本次修改，不创建空提交或推送。提交前按仓库规则运行 npm run format，确保不修改无关内容，再次核对审查版本。只按路径暂存本次已验收的变更，复核暂存差异与 git diff --cached --check，正常提交并保留钩子；禁止强推、重置、改写历史或重复提交。若本节点在恢复中，先核对仓库历史和已有结果再决定剩余步骤。\n推送前确认本地为 main，fork 的读取和推送地址都指向 GitHub lxy12306/paseo，远端 main 等于本轮基线，待推送仅本次已验收提交且内容未变化。任一不符就不推送。只允许 git push fork HEAD:refs/heads/main，禁止推送 origin。以 git ls-remote fork refs/heads/main 核对哈希，若已匹配则不重复推送。\n将实际结果、提交哈希、是否已推送、剩余改动与阻塞原因写入 delivery.md，并简短回复。禁止将失败报告成成功。\n\n引用 lessons.md 中与交付有关的已验证结论。交付时分别说明源码、本地提交、远端、独立构建与本机运行状态，只声明实际完成的部分。切勿把推送成功写成桌面端已更新。\n\n本仓库的 fork 可能通过 HTTPS 读取、SSH 推送，比较实际所有者与仓库名。区分 origin/main 与 fork/main。网络中断或推送返回不明时先读远端引用，若已是目标提交则记录已送达，未确认前不要重复提交、强推或覆盖他人的更新。",
                           "inputs": [
                             "request.json",
                             "baseline.json",
@@ -516,22 +557,86 @@ await workflow(r"""
                       ],
                       "otherwise": [
                         {
-                          "id": "local",
-                          "label": "保留改动并汇报本地状态",
-                          "kind": "agent-turn",
-                          "agent": "scout",
-                          "prompt": "先读取 baseline.json，仅在其中 root 指定且经核对的 Paseo 源码仓库中处理项目。若未能确认根目录，不得执行项目操作。所有项目命令显式定位该根目录，遵守根目录和相关子目录的 AGENTS.md。用 workflow_read_artifact 读取所有声明输入，用 workflow_write_artifact 写齐本节点声明的每个输出，文件名按声明，JSON 写原始合法 JSON，不加代码围栏。中文简报。不得重启 6767 主服务、安装或热重载插件、替换桌面版或操作用户实际会话。 只读核查，不改项目文件或 Git 状态，不启动测试套件，不派生其他 Agent。 用当前真实状态核对验收版本，输出 delivery.md，说明完成了什么、有无新变化、如何验证、修改保留在哪个分支，明确没有提交或推送。\n\n引用 lessons.md 中与交付有关的已验证结论。交付时分别说明源码、本地提交、远端、独立构建与本机运行状态，只声明实际完成的部分。切勿把推送成功写成桌面端已更新。",
-                          "inputs": [
-                            "baseline.json",
-                            "summary.md",
-                            "checks.json",
-                            "acceptance.json",
-                            "lessons.md"
+                          "id": "commit_choice",
+                          "label": "是否仅提交本地",
+                          "kind": "condition",
+                          "condition": {
+                            "file": "acceptance.json",
+                            "key": "values.delivery",
+                            "equals": "提交到本地分支"
+                          },
+                          "whenTrue": [
+                            {
+                              "id": "committer",
+                              "label": "本地提交负责人",
+                              "kind": "create-agent",
+                              "provider": "codex",
+                              "model": "gpt-6.2-sol",
+                              "thinking": "low",
+                              "access": "write"
+                            },
+                            {
+                              "id": "commit_local",
+                              "label": "仅提交到本地分支",
+                              "kind": "agent-turn",
+                              "agent": "committer",
+                              "prompt": "先读取 baseline.json，仅在其中 root 指定且经核对的 Paseo 源码仓库中处理项目。若未能确认根目录，不得执行项目操作。所有项目命令显式定位该根目录，遵守根目录和相关子目录的 AGENTS.md。用 workflow_read_artifact 读取所有声明输入，用 workflow_write_artifact 写齐本节点声明的每个输出，文件名按声明，JSON 写原始合法 JSON，不加代码围栏。中文简报。不得重启 6767 主服务、安装或热重载插件、替换桌面版或操作用户实际会话。 保留用户原有改动，禁止覆盖、回滚或暂存无关内容。不要切换分支或另开工作副本。\n只允许执行验收页已确认的“提交到本地分支”。核对 acceptance.json 中 approved 为布尔 true、values.delivery 完全匹配且备注无相反要求，gate.json.passed 和 checks.json.passed 均为布尔 true。确认 gate.json.done 为 true，且 gate.json 与 checks.json 的 round、head、version 均一致；复核轮次、仓库、分支、基线 HEAD、已审查文件摘要、暂存区和变更归属；如有漂移、用户已有暂存内容、无法拆分的重叠改动或存在未解决问题，停止并明确原因。若无本次修改，不创建空提交或推送。提交前按仓库规则运行 npm run format，确保不修改无关内容，再次核对审查版本。只按路径暂存本次已验收的变更，复核暂存差异与 git diff --cached --check，正常提交并保留钩子；禁止强推、重置、改写历史或重复提交。若本节点在恢复中，先核对仓库历史和已有结果再决定剩余步骤。\n严禁推送或发布。\n将实际结果、提交哈希、是否已推送、剩余改动与阻塞原因写入 delivery.md，并简短回复。禁止将失败报告成成功。\n\n引用 lessons.md 中与交付有关的已验证结论。交付时分别说明源码、本地提交、远端、独立构建与本机运行状态，只声明实际完成的部分。切勿把推送成功写成桌面端已更新。",
+                              "inputs": [
+                                "request.json",
+                                "baseline.json",
+                                "changes.json",
+                                "checks.json",
+                                "gate.json",
+                                "summary.md",
+                                "acceptance.json",
+                                "lessons.md"
+                              ],
+                              "outputs": [
+                                "delivery.md"
+                              ]
+                            }
                           ],
-                          "outputs": [
-                            "delivery.md"
+                          "otherwise": [
+                            {
+                              "id": "local",
+                              "label": "保留改动并汇报本地状态",
+                              "kind": "agent-turn",
+                              "agent": "scout",
+                              "prompt": "先读取 baseline.json，仅在其中 root 指定且经核对的 Paseo 源码仓库中处理项目。若未能确认根目录，不得执行项目操作。所有项目命令显式定位该根目录，遵守根目录和相关子目录的 AGENTS.md。用 workflow_read_artifact 读取所有声明输入，用 workflow_write_artifact 写齐本节点声明的每个输出，文件名按声明，JSON 写原始合法 JSON，不加代码围栏。中文简报。不得重启 6767 主服务、安装或热重载插件、替换桌面版或操作用户实际会话。 只读核查，不改项目文件或 Git 状态，不启动测试套件，不派生其他 Agent。 用当前真实状态核对验收版本，输出 delivery.md，说明完成了什么、有无新变化、如何验证、修改保留在哪个分支，明确没有提交或推送。\n\n引用 lessons.md 中与交付有关的已验证结论。交付时分别说明源码、本地提交、远端、独立构建与本机运行状态，只声明实际完成的部分。切勿把推送成功写成桌面端已更新。",
+                              "inputs": [
+                                "baseline.json",
+                                "summary.md",
+                                "checks.json",
+                                "acceptance.json",
+                                "lessons.md"
+                              ],
+                              "outputs": [
+                                "delivery.md"
+                              ]
+                            }
                           ]
                         }
+                      ]
+                    }
+                  ],
+                  "otherwise": [
+                    {
+                      "id": "checks_mismatch",
+                      "label": "验证未通过，停止交付",
+                      "kind": "agent-turn",
+                      "agent": "scout",
+                      "prompt": "先读取 baseline.json，仅在其中 root 指定且经核对的 Paseo 源码仓库中处理项目。若未能确认根目录，不得执行项目操作。所有项目命令显式定位该根目录，遵守根目录和相关子目录的 AGENTS.md。用 workflow_read_artifact 读取所有声明输入，用 workflow_write_artifact 写齐本节点声明的每个输出，文件名按声明，JSON 写原始合法 JSON，不加代码围栏。中文简报。不得重启 6767 主服务、安装或热重载插件、替换桌面版或操作用户实际会话。 只读核查，不改项目文件或 Git 状态，不启动测试套件，不派生其他 Agent。 根据本轮实际证据在 delivery.md 和最终回复中列出未通过项、具体原因、现有改动、可行的下一步及需用户决定的事项。明确尚未验收，不提交、不推送。\n\n引用 lessons.md 中与交付有关的已验证结论。交付时分别说明源码、本地提交、远端、独立构建与本机运行状态，只声明实际完成的部分。切勿把推送成功写成桌面端已更新。\n复审结论与验证结果不一致，核对 checks.json 并报告具体差异。即使复审显示通过，只要验证结果未明确通过就停止。",
+                      "inputs": [
+                        "baseline.json",
+                        "summary.md",
+                        "gate.json",
+                        "next.md",
+                        "lessons.md",
+                        "checks.json",
+                        "checks.md"
+                      ],
+                      "outputs": [
+                        "delivery.md"
                       ]
                     }
                   ]
@@ -539,23 +644,19 @@ await workflow(r"""
               ],
               "otherwise": [
                 {
-                  "id": "checks_mismatch",
-                  "label": "验证未通过，停止交付",
+                  "id": "regression_blocked",
                   "kind": "agent-turn",
                   "agent": "scout",
-                  "prompt": "先读取 baseline.json，仅在其中 root 指定且经核对的 Paseo 源码仓库中处理项目。若未能确认根目录，不得执行项目操作。所有项目命令显式定位该根目录，遵守根目录和相关子目录的 AGENTS.md。用 workflow_read_artifact 读取所有声明输入，用 workflow_write_artifact 写齐本节点声明的每个输出，文件名按声明，JSON 写原始合法 JSON，不加代码围栏。中文简报。不得重启 6767 主服务、安装或热重载插件、替换桌面版或操作用户实际会话。 只读核查，不改项目文件或 Git 状态，不启动测试套件，不派生其他 Agent。 根据本轮实际证据在 delivery.md 和最终回复中列出未通过项、具体原因、现有改动、可行的下一步及需用户决定的事项。明确尚未验收，不提交、不推送。\n\n引用 lessons.md 中与交付有关的已验证结论。交付时分别说明源码、本地提交、远端、独立构建与本机运行状态，只声明实际完成的部分。切勿把推送成功写成桌面端已更新。\n复审结论与验证结果不一致，核对 checks.json 并报告具体差异。即使复审显示通过，只要验证结果未明确通过就停止。",
+                  "label": "最终回归证据不足，禁止交付",
                   "inputs": [
-                    "baseline.json",
-                    "summary.md",
+                    "regression.json",
                     "gate.json",
-                    "next.md",
-                    "lessons.md",
-                    "checks.json",
-                    "checks.md"
+                    "summary.md"
                   ],
                   "outputs": [
                     "delivery.md"
-                  ]
+                  ],
+                  "prompt": "只读声明材料，报告回归证据不完整或版本不一致的阻塞原因，不操作项目、提交或推送。"
                 }
               ]
             }

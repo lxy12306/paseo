@@ -1441,7 +1441,7 @@ test.each(["   ", "x".repeat(6001), { large: "字".repeat(6100) }])(
   },
 );
 
-test.each(["absent", "empty", "mismatch"])(
+test.each(["absent", "empty", "mismatch", "zero-birthtime mismatch"])(
   "legacy staged removal stays actionable with %s journal",
   async (kind) => {
     const { root, store, parent, run, id, shared, checkIsolation } = await pendingCleanup();
@@ -1456,22 +1456,30 @@ test.each(["absent", "empty", "mismatch"])(
     const edits = path.join(root, "runs", id, "artifact-edits");
     await rename(edits, edits + ".old");
     const journal = path.join(root, "runs", id, "shared-cleanup.json");
-    if (kind !== "absent")
-      await writeFile(
-        journal,
-        JSON.stringify({
-          runId: id,
-          targets:
-            kind === "empty"
-              ? []
-              : [{ key: "shared", phase: "staged", identity: stat.dev + "." + stat.ino + ".0" }],
-        }),
-      );
     const runner = new Orchestration(root);
+    const { lstat: original } =
+      await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    const zeroBirthtime =
+      kind === "zero-birthtime mismatch"
+        ? vi.mocked(lstat).mockImplementation(async (file, ...options) => {
+            const info = await original(file, ...options);
+            if (file === moved && "birthtimeNs" in info) info.birthtimeNs = 0n;
+            return info;
+          })
+        : undefined;
     try {
+      const staged = await lstat(moved, { bigint: true });
+      if (zeroBirthtime) expect(staged.birthtimeNs).toBe(0n);
+      // Keep the staging name valid. Zero itself can be a real filesystem birth time.
+      const identity = [staged.dev, staged.ino, staged.birthtimeNs + 1n].join(".");
+      const contents = JSON.stringify({
+        runId: id,
+        targets: kind === "empty" ? [] : [{ key: "shared", phase: "staged", identity }],
+      });
+      if (kind !== "absent") await writeFile(journal, contents);
       for (let i = 0; i < 2; i++) {
         await expect(runner.deleteSharedDirectory(parent.id, id)).rejects.toThrow(
-          /staged|changed/i,
+          kind.includes("mismatch") ? /directory changed/i : /unrecognized staged directory/i,
         );
         expect(await runner.artifacts(parent.id, id)).toMatchObject({
           directoryDeletionPending: true,
@@ -1480,13 +1488,11 @@ test.each(["absent", "empty", "mismatch"])(
         expect(await readFile(path.join(moved, "notes"), "utf8")).toBe("edited");
         if (kind === "absent")
           await expect(lstat(journal)).rejects.toMatchObject({ code: "ENOENT" });
-        else
-          expect(JSON.parse(await readFile(journal, "utf8")).targets).toHaveLength(
-            kind === "empty" ? 0 : 1,
-          );
+        else expect(await readFile(journal, "utf8")).toBe(contents);
       }
       await checkIsolation();
     } finally {
+      zeroBirthtime?.mockRestore();
       await runner.dispose();
     }
   },
@@ -7027,7 +7033,7 @@ async function failStagedPublication(
 test.each(["cancel", "save"])(
   "a failed parallel publication cannot satisfy a retry or start cleanup (%s)",
   async (fault) => {
-    const { runner, store, nodes, handle, sibling, coordinator, inspect, launch } =
+    const { runner, store, nodes, handle, sibling, coordinator, inspect, launch, parent } =
       await parallelWorkers(false);
     const parallel = nodes[2];
     if (parallel.kind !== "parallel") throw new Error("Expected parallel workers");
@@ -7053,8 +7059,12 @@ test.each(["cancel", "save"])(
       return { status: "idle", lastMessage: "Complete" };
     });
     try {
-      const id = await launch();
-      await expect.poll(() => inspect().status).not.toBe("running");
+      // Exercise one failed retry. Automatic retries keep backing off while the output is missing.
+      const id = await launch({ autoRetry: false });
+      await expect.poll(() => inspect().status).toBe("failed");
+      expect(inspect().error).toContain("report.json");
+      await runner.retryWithAi(parent.id, id);
+      await expect.poll(() => inspect().recovery?.status).toBe("failed");
       expect(failure).toMatchObject({ message: expect.stringMatching(/staged/) });
       expect(handle.startTurn).toHaveBeenCalledTimes(3);
       expect(coordinator.startTurn).toHaveBeenCalledTimes(1);
@@ -8698,11 +8708,13 @@ async function expectWorkflowGate(
 }
 
 test.each([
-  ["complete", { cases: true, gestures: true }, true],
+  ["complete", { cases: true, gestures: true, baseline: true }, true],
   ["omitted", undefined, false],
-  ["missed tests", { cases: false, gestures: true }, false],
-  ["missing gestures", { cases: true }, false],
-  ["wrong target", { cases: true, gestures: false }, false],
+  ["missed tests", { cases: false, gestures: true, baseline: true }, false],
+  ["missing gestures", { cases: true, baseline: true }, false],
+  ["wrong target", { cases: true, gestures: false, baseline: true }, false],
+  ["baseline not checked", { cases: true, gestures: true }, false],
+  ["unresolved baseline failure", { cases: true, gestures: true, baseline: false }, false],
 ] as const)(
   "GPT workflow checks regression coverage before review (%s)",
   async (_, coverage, pass) => {
@@ -8713,13 +8725,50 @@ test.each([
       throw new Error("Missing verification step");
     const gate = verified.whenTrue[0];
     if (gate?.kind !== "condition") throw new Error("Missing coverage check");
-    expect(gate.whenTrue.map((node) => node.id)).toEqual(["reviews", "adjudicate"]);
+    expect(gate.whenTrue.map((node) => node.id)).toEqual(["reviews", "adjudicate", "cr_approved"]);
     expect(gate.otherwise[0]).toMatchObject({
       id: "coverage_repair",
       outputs: ["next.md", "gate.json"],
     });
     expect(verify.outputs).toContain(gate.condition.file);
     await expectWorkflowGate(gate, { passed: true, coverage }, pass);
+  },
+);
+
+test.each([
+  ["passed", { passed: true, complete: true, sameVersion: true }, true],
+  ["failed", { passed: false, complete: true, sameVersion: true }, false],
+  ["skipped cases", { passed: true, complete: false, sameVersion: true }, false],
+  ["stale version", { passed: true, complete: true, sameVersion: false }, false],
+  ["missing evidence", undefined, false],
+] as const)(
+  "GPT workflow requires final regression after CR and before delivery (%s)",
+  async (_case, verdict, passed) => {
+    const template = await gptWorkflowNodes();
+    const cr = findWorkflowNode(template, "cr_approved");
+    const delivery = findWorkflowNode(template, "ready_to_ship");
+    if (cr?.kind !== "condition" || delivery?.kind !== "condition")
+      throw new Error("Missing review or delivery gate");
+    expect(cr.condition).toEqual({ file: "gate.json", key: "passed", equals: true });
+    expect(cr.otherwise).toEqual([]);
+    const [regression, gate] = cr.whenTrue;
+    expect(regression).toMatchObject({
+      id: "final_regression",
+      agent: "engineer",
+      outputs: ["regression.json"],
+    });
+    if (gate?.kind !== "condition") throw new Error("Missing final regression gate");
+    expect(gate.otherwise[0]).toMatchObject({
+      id: "regression_repair",
+      outputs: ["next.md", "gate.json"],
+    });
+    expect(delivery.whenTrue[0]).toMatchObject({
+      id: "regression_before_accept",
+      condition: gate.condition,
+      whenTrue: [{ id: "verify_before_accept" }],
+      otherwise: [{ id: "regression_blocked" }],
+    });
+    await expectWorkflowGate(gate, { verdict }, passed);
   },
 );
 
