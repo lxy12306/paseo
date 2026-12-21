@@ -11,6 +11,7 @@ import { z } from "zod";
 import { placement, type Member, type Run } from "../shared/contracts.js";
 import { errorText, memberSummary, type Execution } from "./execution.js";
 import { pythonRuntime } from "./python-runtime.js";
+import { readVersionManifest } from "./workflow-version.js";
 import { readJson } from "./planning.js";
 
 const sourceLimit = 256_000;
@@ -90,13 +91,24 @@ export async function workflowFiles(cwd: string, directory: string, sourceDirect
   const candidate = pathInside(root, path.resolve(root, directory), location);
   const folder = pathInside(root, await realpath(candidate), location);
   const relative = (target: string) => path.relative(root, target).split(path.sep).join("/");
+  const version = await readVersionManifest(folder);
+  const helpers =
+    path.basename(folder) === "scripts"
+      ? (await readVersionManifest(path.dirname(folder)))?.scripts.map(({ filename }) => filename)
+      : undefined;
   const entries = (await readdir(folder, { withFileTypes: true })).flatMap<{
     kind: "folder" | "file";
+    workflowRole?: "entry" | "helper";
     name: string;
     path: string;
   }>((entry) => {
+    if (entry.name.startsWith(".workflow-version-")) return [];
     const file = { name: entry.name, path: relative(path.join(folder, entry.name)) };
     if (entry.isDirectory()) return [{ kind: "folder" as const, ...file }];
+    if (entry.isFile() && helpers?.includes(entry.name))
+      return [{ kind: "file", workflowRole: "helper", ...file }];
+    if (entry.isFile() && entry.name === version?.entry)
+      return [{ kind: "file", workflowRole: "entry", ...file }];
     if (entry.isFile() && path.extname(entry.name) === ".py")
       return [{ kind: "file" as const, ...file }];
     return [];

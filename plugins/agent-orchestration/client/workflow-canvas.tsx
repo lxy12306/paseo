@@ -1,7 +1,16 @@
 /* eslint-disable react-perf/jsx-no-new-function-as-prop, react-perf/jsx-no-new-array-as-prop, react-perf/jsx-no-new-object-as-prop -- The canvas positions graph primitives from its current document and viewport. */
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
-import { PanResponder, Pressable, StyleSheet, Text, View } from "react-native";
+import {
+  PanResponder,
+  Platform,
+  Pressable,
+  StyleSheet,
+  Text,
+  useWindowDimensions,
+  View,
+} from "react-native";
 import type { PluginAgentPanelProps } from "@getpaseo/plugin/client";
+import { attachPointerDrag } from "./web.js";
 import type { Run } from "../shared/contracts.js";
 import {
   childLists,
@@ -38,7 +47,13 @@ interface Point {
   x: number;
   y: number;
 }
-type Card = Point & { cleanup?: boolean; id: string; label: string; subtitle: string };
+type Card = Point & {
+  group?: boolean;
+  cleanup?: boolean;
+  id: string;
+  label: string;
+  subtitle: string;
+};
 interface Branch {
   width: number;
   nodes: { node: WorkflowNode; branches: Branch[]; width: number }[];
@@ -46,8 +61,8 @@ interface Branch {
 
 const cardWidth = 194;
 const cardHeight = 62;
-const gap = 66;
-const column = cardWidth + 42;
+const gap = 68;
+const column = cardWidth + 56;
 const padding = 24;
 
 function measure(nodes: WorkflowNode[]): Branch {
@@ -73,6 +88,7 @@ function layoutWorkflow(nodes: WorkflowNode[], t: WorkflowTranslate) {
       id: "shared-directory",
       label: t("createDirectory"),
       subtitle: t("start"),
+      group: true,
       x: center,
       y: padding,
     },
@@ -96,6 +112,7 @@ function layoutWorkflow(nodes: WorkflowNode[], t: WorkflowTranslate) {
     for (const { node, branches, width } of lane.nodes) {
       cards.push({
         id: node.id,
+        group: branches.length > 0,
         cleanup: node.kind === "end" && node.cleanupSharedDirectory,
         label: node.label || t(`node.${node.kind}`),
         subtitle: t(`node.${node.kind}`),
@@ -142,6 +159,19 @@ function canReview(step: ExecutionNode, waiting: boolean) {
   );
 }
 
+function cardColor(
+  colors: Colors,
+  status: ExecutionNode["status"] | undefined,
+  selected: boolean,
+  waitingForReview: boolean,
+) {
+  if (status === "failed") return colors.statusDanger;
+  if (waitingForReview) return colors.statusWarning;
+  if (selected || status === "running") return colors.accent;
+  if (status === "done") return colors.statusSuccess;
+  return colors.border;
+}
+
 export function WorkflowCanvas({
   nodes,
   colors,
@@ -150,6 +180,7 @@ export function WorkflowCanvas({
   openReview,
   execution,
   runStatus,
+  reorder,
 }: {
   nodes: WorkflowNode[];
   colors: Colors;
@@ -158,36 +189,174 @@ export function WorkflowCanvas({
   openReview?(step: ExecutionNode): void;
   execution?: ExecutionNode[];
   runStatus?: Run["status"];
+  reorder?(source: string, destination: string, commit: boolean): "before" | "after" | undefined;
 }) {
   const { t } = useWorkflowTranslation();
   const layout = useMemo(() => layoutWorkflow(nodes, t), [nodes, t]);
   const styles = useMemo(() => makeStyles(colors), [colors]);
+  const { height: windowHeight } = useWindowDimensions();
+  const [overview, setOverview] = useState<{ zoom: number; pan: Point }>();
+  const [grabbed, setGrabbed] = useState<string>();
+  const [insertion, setInsertion] = useState<{ id: string; side: "before" | "after" }>();
+  const cardPointer = useRef(false);
+  const currentReorder = useRef(reorder);
+  currentReorder.current = reorder;
+  const canReorder = Boolean(reorder);
   const [size, setSize] = useState({ width: 0, height: 0 });
+  const hasLayout = size.width > 0;
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const drag = useRef(pan);
+  const surface = useRef<View>(null);
+  const renderedZoom = useRef({ zoom, x: 0, y: 0, scale: 1 });
   const baseScale = Math.min(1, Math.max(0.55, size.width / layout.width));
   const scale = baseScale * zoom;
-  const x = (size.width - layout.width * scale) / 2;
-  const y = Math.max(0, (size.height - layout.height * scale) / 2);
-  const maxX = Math.max(0, -x);
-  const maxY = Math.max(0, layout.height * scale - size.height);
-  const viewport = useRef({ pan, maxX, maxY });
+  const originX = (size.width - layout.width * scale) / 2;
+  const originY = Math.max(0, (size.height - layout.height * scale) / 2);
+  const horizontalLimit = Math.max(0, -originX);
+  const verticalLimit = Math.max(0, layout.height * scale - size.height);
+  const viewport = useRef({ pan, maxX: horizontalLimit, maxY: verticalLimit });
   useLayoutEffect(() => {
-    viewport.current = { pan, maxX, maxY };
-  }, [pan, maxX, maxY]);
+    viewport.current = { pan, maxX: horizontalLimit, maxY: verticalLimit };
+    renderedZoom.current = { zoom, x: originX, y: originY, scale };
+  }, [pan, horizontalLimit, verticalLimit, zoom, originX, originY, scale]);
+
+  useLayoutEffect(() => {
+    if (Platform.OS !== "web" || typeof HTMLElement === "undefined") return;
+    const element = surface.current;
+    if (!(element instanceof HTMLElement)) return;
+    const onWheel = (event: WheelEvent) => {
+      event.preventDefault();
+      const { pan: current, maxX, maxY } = viewport.current;
+      const unit = [1, 16, element.clientHeight][event.deltaMode] ?? 1;
+      if (event.ctrlKey || event.metaKey) {
+        const previous = renderedZoom.current;
+        const nextZoom = Math.max(
+          0.02,
+          Math.min(4, previous.zoom * Math.exp((-event.deltaY * unit) / 360)),
+        );
+        const ratio = nextZoom / previous.zoom;
+        const bounds = element.getBoundingClientRect();
+        const anchorX = event.clientX - bounds.left;
+        const anchorY = event.clientY - bounds.top;
+        const nextX = (size.width - layout.width * previous.scale * ratio) / 2;
+        const nextY = Math.max(0, (size.height - layout.height * previous.scale * ratio) / 2);
+        setZoom(nextZoom);
+        setPan({
+          x: anchorX - (anchorX - previous.x - bound(current.x, maxX)) * ratio - nextX,
+          y:
+            anchorY -
+            (anchorY - previous.y - Math.max(-maxY, Math.min(0, current.y))) * ratio -
+            nextY,
+        });
+        return;
+      }
+      setPan((offset) => ({
+        x: bound(
+          bound(offset.x, maxX) - (event.shiftKey ? event.deltaY : event.deltaX) * unit,
+          maxX,
+        ),
+        y: Math.max(
+          -maxY,
+          Math.min(
+            0,
+            Math.max(-maxY, Math.min(0, offset.y)) - (event.shiftKey ? 0 : event.deltaY * unit),
+          ),
+        ),
+      }));
+    };
+    element.addEventListener("wheel", onWheel, { passive: false });
+    return () => element.removeEventListener("wheel", onWheel);
+  }, [layout.width, layout.height, size.width, size.height]);
+  useLayoutEffect(() => {
+    const view: unknown = surface.current;
+    if (!canReorder || Platform.OS !== "web" || !(view instanceof HTMLElement)) return;
+    const element = view;
+    const browser = element.ownerDocument.defaultView;
+    if (!browser) return;
+    const cards = [...element.querySelectorAll<HTMLElement>('[id^="workflow-card:"]')];
+    for (const card of cards) card.style.cursor = "grab";
+    let source: string | undefined;
+    let pointer: PointerEvent | undefined;
+    let frame = 0;
+    const cardAt = (target: EventTarget | null) =>
+      target instanceof Element
+        ? target.closest<HTMLElement>('[id^="workflow-card:"]')?.id.slice("workflow-card:".length)
+        : undefined;
+    const destinationAt = (event: PointerEvent) =>
+      cardAt(element.ownerDocument.elementFromPoint(event.clientX, event.clientY));
+    const stop = () => {
+      browser.cancelAnimationFrame(frame);
+      frame = 0;
+      source = undefined;
+      pointer = undefined;
+      cardPointer.current = false;
+      setGrabbed(undefined);
+      setInsertion(undefined);
+    };
+    const track = () => {
+      if (!pointer || !source) return;
+      const bounds = element.getBoundingClientRect();
+      const edge = (value: number, min: number, max: number) =>
+        value < min || value >= max
+          ? 0
+          : bound(Math.max(0, min + 32 - value) - Math.max(0, value - max + 32), 32) / 4;
+      const dx = edge(pointer.clientX, bounds.left, bounds.right);
+      const dy = edge(pointer.clientY, bounds.top, bounds.bottom);
+      const { maxX, maxY } = viewport.current;
+      if (dx || dy) {
+        setPan((offset) => ({
+          x: bound(bound(offset.x, maxX) + dx, maxX),
+          y: Math.max(-maxY, Math.min(0, Math.max(-maxY, Math.min(0, offset.y)) + dy)),
+        }));
+      }
+      const id = destinationAt(pointer);
+      const side = id && currentReorder.current?.(source, id, false);
+      setInsertion((previous) => {
+        if (!side || !id) return undefined;
+        if (previous?.id === id && previous.side === side) return previous;
+        return { id, side };
+      });
+      frame = browser.requestAnimationFrame(track);
+    };
+    const detach = attachPointerDrag(
+      element,
+      {
+        start(event) {
+          source = cardAt(event.target);
+          cardPointer.current = Boolean(source);
+          return cardPointer.current;
+        },
+        move(_delta, event) {
+          pointer = event;
+          setGrabbed(source);
+          if (!frame) track();
+        },
+        release(_delta, event) {
+          const id = destinationAt(event);
+          if (source && id) currentReorder.current?.(source, id, true);
+          stop();
+        },
+        cancel: stop,
+      },
+      7,
+    );
+    return () => {
+      detach?.();
+      for (const card of cards) card.style.cursor = "";
+    };
+  }, [canReorder, nodes, hasLayout]);
+
   const responder = useMemo(
     () =>
       PanResponder.create({
         onMoveShouldSetPanResponderCapture: (_, { dx, dy }) => {
-          const current = viewport.current;
-          if (Math.max(Math.abs(dx), Math.abs(dy)) <= 8) return false;
-          if (Math.abs(dx) > Math.abs(dy)) {
-            const offset = bound(current.pan.x, current.maxX);
-            return bound(offset + dx, current.maxX) !== offset;
-          }
-          const offset = Math.max(-current.maxY, Math.min(0, current.pan.y));
-          return Math.max(-current.maxY, Math.min(0, offset + dy)) !== offset;
+          const { maxX, maxY } = viewport.current;
+          return (
+            !cardPointer.current &&
+            Math.max(Math.abs(dx), Math.abs(dy)) > 8 &&
+            (maxX > 0 || maxY > 0)
+          );
         },
         onPanResponderGrant: () => {
           const current = viewport.current;
@@ -197,14 +366,16 @@ export function WorkflowCanvas({
           };
         },
         onPanResponderMove: (_, { dx, dy }) => {
-          setPan({
-            x: bound(drag.current.x + dx, viewport.current.maxX),
-            y: Math.max(-viewport.current.maxY, Math.min(0, drag.current.y + dy)),
-          });
+          const { maxX, maxY } = viewport.current;
+          const x = bound(drag.current.x + dx, maxX);
+          const y = Math.max(-maxY, Math.min(0, drag.current.y + dy));
+          drag.current = { x: x - dx, y: y - dy };
+          setPan({ x, y });
         },
       }),
     [],
   );
+  const insertionCard = insertion && layout.cards.find((card) => card.id === insertion.id);
   const steps = new Map(execution?.map((step) => [step.nodeId, step]));
   const grid = Array.from(
     { length: Math.ceil(Math.max(size.width, size.height) / 24) },
@@ -213,7 +384,11 @@ export function WorkflowCanvas({
   return (
     <View style={styles.group}>
       <View
-        style={styles.viewport}
+        ref={surface}
+        style={[
+          styles.viewport,
+          { height: Math.max(220, Math.min(windowHeight - 160, layout.height * baseScale + 2)) },
+        ]}
         testID="workflow-canvas"
         onLayout={({
           nativeEvent: {
@@ -230,12 +405,12 @@ export function WorkflowCanvas({
             </View>
           ))}
         </View>
-        {size.width > 0 && (
+        {hasLayout && (
           <View
             style={{
               position: "absolute",
-              left: x + bound(pan.x, maxX),
-              top: y + Math.max(-maxY, Math.min(0, pan.y)),
+              left: originX + bound(pan.x, horizontalLimit),
+              top: originY + Math.max(-verticalLimit, Math.min(0, pan.y)),
               width: layout.width,
               height: layout.height,
               transformOrigin: "top left",
@@ -271,14 +446,17 @@ export function WorkflowCanvas({
               const status = step && stepStatus(t, step.status, runStatus, card.cleanup);
               const waiting =
                 runStatus === "running" && step?.status === "waiting" && step.answer === undefined;
-              const review = openReview && step && canReview(step, waiting);
-              let color = colors.border;
-              if (step?.status === "failed") color = colors.statusDanger;
-              else if (review && waiting) color = colors.statusWarning;
-              else if (step?.status === "running" || card.id === selected) color = colors.accent;
+              const review = step && openReview && canReview(step, waiting);
+              const color = cardColor(
+                colors,
+                step?.status,
+                card.id === selected,
+                Boolean(review && waiting),
+              );
               return (
                 <Pressable
                   key={card.id}
+                  nativeID={"workflow-card:" + card.id}
                   accessibilityRole={select || review ? "button" : undefined}
                   accessibilityLabel={[card.label, status].filter(Boolean).join(", ")}
                   accessibilityState={{ selected: card.id === selected }}
@@ -286,6 +464,10 @@ export function WorkflowCanvas({
                   style={[
                     styles.card,
                     { left: card.x - cardWidth / 2, top: card.y, borderColor: color },
+                    card.group && styles.groupCard,
+                    card.id === selected && styles.selectedCard,
+                    canReorder && styles.draggable,
+                    card.id === grabbed && styles.grabbed,
                   ]}
                 >
                   <View style={[styles.port, styles.inputPort, { backgroundColor: color }]} />
@@ -299,6 +481,18 @@ export function WorkflowCanvas({
                 </Pressable>
               );
             })}
+            {insertion && insertionCard && (
+              <View
+                pointerEvents="none"
+                style={[
+                  styles.insertion,
+                  {
+                    left: insertionCard.x - cardWidth / 2,
+                    top: insertionCard.y + (insertion.side === "before" ? -8 : cardHeight + 5),
+                  },
+                ]}
+              />
+            )}
           </View>
         )}
       </View>
@@ -307,11 +501,14 @@ export function WorkflowCanvas({
           accessibilityRole="button"
           accessibilityLabel={t("zoomOut")}
           style={styles.button}
-          onPress={() => setZoom((value) => Math.max(0.1, value / 1.25))}
+          onPress={() => setZoom((value) => Math.max(0.02, value / 1.25))}
         >
           <Text style={styles.title}>−</Text>
         </Pressable>
-        <Text style={styles.caption}>{Math.round(scale * 100)}%</Text>
+        <Text style={styles.caption}>
+          {overview && t("overview") + " · "}
+          {Math.round(scale * 100)}%
+        </Text>
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={t("zoomIn")}
@@ -324,6 +521,7 @@ export function WorkflowCanvas({
           accessibilityRole="button"
           style={styles.button}
           onPress={() => {
+            if (!overview) setOverview({ zoom, pan });
             setZoom(
               Math.min(
                 1,
@@ -336,21 +534,62 @@ export function WorkflowCanvas({
         >
           <Text style={styles.title}>{t("fit")}</Text>
         </Pressable>
+        {overview && (
+          <Pressable
+            accessibilityRole="button"
+            style={styles.button}
+            onPress={() => {
+              setZoom(overview.zoom);
+              setPan(overview.pan);
+              setOverview(undefined);
+            }}
+          >
+            <Text style={styles.title}>{t("returnToReading")}</Text>
+          </Pressable>
+        )}
+        {selected && (
+          <Pressable
+            accessibilityRole="button"
+            style={styles.button}
+            onPress={() => {
+              const card = layout.cards.find((item) => item.id === selected);
+              if (!card) return;
+              const readingScale = Math.max(0.85, baseScale);
+              setZoom(readingScale / baseScale);
+              setPan({
+                x: (layout.width / 2 - card.x) * readingScale,
+                y: size.height / 2 - (card.y + cardHeight / 2) * readingScale,
+              });
+              setOverview(undefined);
+            }}
+          >
+            <Text style={styles.title}>{t("locateSelection")}</Text>
+          </Pressable>
+        )}
       </View>
     </View>
   );
 }
 
+const webDragStyle = { cursor: "pointer", touchAction: "none", userSelect: "none" } as const;
+
 function makeStyles(colors: Colors) {
   return StyleSheet.create({
     group: { gap: 6 },
     viewport: {
-      height: 350,
       overflow: "hidden",
       backgroundColor: colors.surface0,
       borderColor: colors.border,
       borderWidth: 1,
       borderRadius: 8,
+    },
+    draggable: Platform.OS === "web" ? webDragStyle : {},
+    grabbed: { opacity: 0.55 },
+    insertion: {
+      position: "absolute",
+      width: cardWidth,
+      height: 3,
+      backgroundColor: colors.accent,
     },
     gridHorizontal: {
       position: "absolute",
@@ -379,7 +618,9 @@ function makeStyles(colors: Colors) {
       backgroundColor: colors.surface2,
       gap: 3,
     },
-    wire: { position: "absolute", backgroundColor: colors.foregroundMuted },
+    groupCard: { backgroundColor: colors.surface1 },
+    selectedCard: { backgroundColor: colors.surface1, borderWidth: 3 },
+    wire: { position: "absolute", backgroundColor: colors.foregroundMuted, opacity: 0.7 },
     port: { position: "absolute", width: 8, height: 8, borderRadius: 4, left: cardWidth / 2 - 6 },
     inputPort: { top: -5 },
     outputPort: { bottom: -5 },
@@ -392,8 +633,15 @@ function makeStyles(colors: Colors) {
       color: colors.foreground,
       backgroundColor: colors.surface0,
       fontSize: 12,
+      fontWeight: "600",
     },
-    controls: { flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 8 },
+    controls: {
+      flexWrap: "wrap",
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "flex-end",
+      gap: 8,
+    },
     button: {
       paddingHorizontal: 12,
       paddingVertical: 6,

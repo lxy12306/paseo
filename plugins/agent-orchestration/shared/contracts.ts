@@ -110,6 +110,7 @@ export type WorkflowRecovery = z.infer<typeof workflowRecovery>;
 export const workflowOptimization = z.object({
   status: z.enum(["pending", "running", "done", "failed", "canceled"]),
   workflowKey: z.string().min(1),
+  retried: z.boolean().optional(),
   agentId: z.string().optional(),
   revision: z.number().int().nonnegative().optional(),
   summary: z.string().optional(),
@@ -118,18 +119,37 @@ export const workflowOptimization = z.object({
   lessonsUpdated: z.number().int().nonnegative().optional(),
   scriptsAdded: z.number().int().nonnegative().optional(),
   scriptsUpdated: z.number().int().nonnegative().optional(),
+  version: z
+    .object({
+      version: z.number().int().positive(),
+      path: z.string(),
+      directory: z.string(),
+      summary: z.string(),
+    })
+    .optional(),
+  versionError: z.string().optional(),
 });
 export type WorkflowOptimization = z.infer<typeof workflowOptimization>;
 
 export const run = z.object({
   id: z.string(),
+  target: z
+    .object({
+      directory: z.string(),
+      workspaceId: z.string().nullable(),
+      identity: z.string(),
+      branch: z.string().nullable(),
+      revision: z.string().nullable(),
+    })
+    .optional(),
   startedAt: z.number().optional(),
   sharedDirectory: z.string().optional(),
   definition: workflowDefinition.optional(),
   execution: z.array(executionNode).optional(),
   recovery: workflowRecovery.optional(),
-  autoRetry: z.enum(["enabled", "used"]).optional(),
+  autoRetry: z.enum(["enabled", "used", "disabled"]).optional(),
   autoOptimize: z.boolean().optional(),
+  optimizationAvailable: z.boolean().optional(),
   optimization: workflowOptimization.optional(),
   publicationIssue: z.enum(["unverified", "unresolved"]).optional(),
   mode,
@@ -335,6 +355,12 @@ export const retryWorkflowWithAi = defineRpc({
 
 const workflowSourceDirectory = z.string().trim().min(1).max(4096).optional();
 
+export const retryVersionPublication = defineRpc({
+  name: "orchestration.workflow.version.publish.request",
+  input: diagnoseWorkflow.input.extend({ destinationDirectory: workflowSourceDirectory }),
+  output: z.object({}),
+});
+
 export const listWorkflowFiles = defineRpc({
   name: "orchestration.workflow.files",
   input: agent.extend({
@@ -347,7 +373,12 @@ export const listWorkflowFiles = defineRpc({
     parent: z.string().optional(),
     rootParent: workflowSourceDirectory,
     entries: z.array(
-      z.object({ kind: z.enum(["folder", "file"]), name: z.string(), path: z.string() }),
+      z.object({
+        kind: z.enum(["folder", "file"]),
+        name: z.string(),
+        path: z.string(),
+        workflowRole: z.enum(["entry", "helper"]).optional(),
+      }),
     ),
   }),
 });

@@ -33,6 +33,7 @@ export interface Execution {
   signal: AbortSignal;
   readonly optimizationDirectory?: string;
   optimizationContext?(query?: OptimizationContextQuery): string | undefined;
+  verifyWorker?(worker: PaseoAgent): Promise<void>;
   publish(): void;
   ref(agentId: string): PaseoAgentHandle;
   create(title: string, config: WorkerConfig): Promise<PaseoAgentHandle>;

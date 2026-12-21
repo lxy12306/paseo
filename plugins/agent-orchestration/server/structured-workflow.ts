@@ -929,6 +929,13 @@ export class StructuredWorkflow {
     await this.checkpoint();
   }
 
+  private async inspectWorker(agent: PaseoAgentHandle) {
+    const snapshot = (await agent.refresh())?.agent;
+    if (!snapshot || snapshot.archivedAt) throw new Error("Could not inspect the original Agent.");
+    await this.ctx.verifyWorker?.(snapshot);
+    return snapshot;
+  }
+
   private async runAttempt(
     entry: ExecutionNode,
     node: AgentTurn,
@@ -940,8 +947,7 @@ export class StructuredWorkflow {
     const { ctx } = this;
     ctx.signal.throwIfAborted();
     entry.status = "running";
-    const snapshot = (await agent.refresh())?.agent;
-    if (!snapshot || snapshot.archivedAt) throw new Error("Could not inspect the original Agent.");
+    const snapshot = await this.inspectWorker(agent);
     if (recovering && member.directory && snapshot.cwd !== member.directory) {
       const [original, current] = await Promise.all([
         realpath(member.directory),

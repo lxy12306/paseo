@@ -18,12 +18,13 @@ import { tmpdir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
 import path from "node:path";
 import type { PaseoAgent, PaseoAgentHandle, PaseoApi } from "@getpaseo/client";
-import type { AgentToolDefinition } from "@getpaseo/plugin/server";
+import { execCommand, type AgentToolDefinition } from "@getpaseo/plugin/server";
 import contribute from "../index.server.js";
 import { afterEach, expect, test, vi } from "vitest";
-import { observeRun, result, type Run } from "../shared/contracts.js";
+import { observeRun, result, type Run, type RunOptions } from "../shared/contracts.js";
 import { approvalNumber, legacyDecision, convertInput, parseDecision } from "../shared/approval.js";
 import {
+  findWorkflowNode,
   parseWorkflowSource,
   workflowDefinition,
   workflowSource,
@@ -33,6 +34,8 @@ import {
 } from "../shared/workflow-definition.js";
 import type { Execution } from "./execution.js";
 import { Orchestration } from "./runner.js";
+import { publishWorkflowVersion } from "./workflow-version.js";
+import { resolveWorkflowTarget } from "./workflow-target.js";
 import {
   OptimizationStore,
   buildPromptContext,
@@ -54,6 +57,21 @@ async function directory() {
   const root = await mkdtemp(path.join(tmpdir(), "paseo-structured-"));
   roots.push(root);
   return root;
+}
+
+// Persist the launch directory in synthetic snapshots that exercise restoration.
+async function saveBoundWorkflow(
+  store: WorkflowStore,
+  parent: { id: string; cwd: string },
+  run: Run,
+) {
+  run.target ??= (
+    await resolveWorkflowTarget({} as PaseoApi, {
+      cwd: parent.cwd,
+      workspaceId: null,
+    })
+  ).target;
+  await store.save(parent.id, run);
 }
 
 async function holdRunWrite(runId: string, status: Run["status"]) {
@@ -599,7 +617,7 @@ test("validates approval choices, keeps a waiting decision across reload and sto
   const paseo = {
     agents: { ref: () => ({ refresh: async () => ({ agent: parent }) }) },
   } as unknown as PaseoApi;
-  await store.save(parent.id, run);
+  await saveBoundWorkflow(store, parent, run);
   const first = new Orchestration(root);
   try {
     await first.restore(paseo);
@@ -836,7 +854,7 @@ async function reviewFixture(nodes: WorkflowDefinition["nodes"], execution?: Exe
   const paseo = {
     agents: { ref: () => ({ refresh: async () => ({ agent: parent }) }) },
   } as unknown as PaseoApi;
-  await store.save(parent.id, run);
+  await saveBoundWorkflow(store, parent, run);
   const runner = new Orchestration(root);
   await runner.restore(paseo);
   const inspect = () => runner.inspect(parent.id)!;
@@ -903,7 +921,7 @@ test.each(["once", "persistent"])(
   "an unreadable run directory pauses only its own recovery (%s)",
   async (mode) => {
     const { root, store, parent, run, id, shared, checkIsolation } = await pendingCleanup();
-    await store.save(parent.id, run);
+    await saveBoundWorkflow(store, parent, run);
     const other = { ...parent, id: randomUUID() };
     const healthy = {
       ...run,
@@ -913,7 +931,7 @@ test.each(["once", "persistent"])(
       sharedDirectory: undefined,
       script: workflowSource({ version: 1, nodes: [end] }),
     };
-    await store.save(other.id, healthy);
+    await saveBoundWorkflow(store, other, healthy);
     const paseo = {
       agents: {
         ref: (key: string) => ({
@@ -996,7 +1014,7 @@ test.each([false, true])(
   "receipt-only recovery never deletes a replacement after retry=%s",
   async (retry) => {
     const { root, store, parent, paseo, run, id, shared, checkIsolation } = await pendingCleanup();
-    await store.save(parent.id, run);
+    await saveBoundWorkflow(store, parent, run);
     const replacement = await mkdtemp(path.join(root, "new-"));
     await writeFile(path.join(replacement, "keep.txt"), "keep");
     const before = new Orchestration(root);
@@ -1050,7 +1068,7 @@ test.each([false, true])(
   "resumes a staged edit removal and verifies the remaining shared directory, replaced=%s",
   async (replaced) => {
     const { root, store, parent, paseo, run, id, shared, checkIsolation } = await pendingCleanup();
-    await store.save(parent.id, run);
+    await saveBoundWorkflow(store, parent, run);
     const { rm: original } =
       await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
     const block = vi.mocked(rm).mockImplementation(async (file, opts) => {
@@ -1092,7 +1110,7 @@ test.each([false, true])(
 
 test("a follower joining during restore gets the durable cleanup result before it can exit", async () => {
   const { root, store, parent, paseo, run } = await pendingCleanup();
-  await store.save(parent.id, run);
+  await saveBoundWorkflow(store, parent, run);
   const runner = new Orchestration(root);
   const events: (Run | null)[] = [];
   const controller = new AbortController();
@@ -1110,7 +1128,7 @@ test("a follower joining during restore gets the durable cleanup result before i
 
 test("concurrent owner retries share one removal and receipt", async () => {
   const { root, store, parent, paseo, run, id, checkIsolation } = await pendingCleanup();
-  await store.save(parent.id, run);
+  await saveBoundWorkflow(store, parent, run);
   const staging = path.join(root, "shared-removals");
   await writeFile(staging, "obstacle");
   const runner = new Orchestration(root);
@@ -1281,7 +1299,7 @@ test("manual cleanup queues behind a save and ignores later replacements even wi
   const { root, store, parent, paseo, run, id, shared, checkIsolation } = await pendingCleanup();
   run.definition!.nodes.pop();
   run.execution!.pop();
-  await store.save(parent.id, run);
+  await saveBoundWorkflow(store, parent, run);
   const { rename: original } =
     await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
   const entered = Promise.withResolvers<void>(),
@@ -1395,7 +1413,7 @@ test.each(["   ", "x".repeat(6001), { large: "字".repeat(6100) }])(
     run.execution!.at(-1)!.result = value;
     run.script = workflowSource(run.definition!);
     await store.write(run.id, "answer.json", approved);
-    await store.save(parent.id, run);
+    await saveBoundWorkflow(store, parent, run);
     const paseo = {
       agents: {
         ref: (id: string) => ({
@@ -1486,7 +1504,7 @@ test.each(["shared", "artifact-edits", "original"])(
       label: "Files",
       status: "done",
     });
-    await store.save(parent.id, run);
+    await saveBoundWorkflow(store, parent, run);
     const folder = path.join(root, "runs", id, key);
     if (key !== "original") {
       await rename(folder, folder + ".old");
@@ -1687,7 +1705,7 @@ test("the first versioned edit remains possible before a pending removal has mov
 
 test("a trusted directory is still editable when cleanup fails before moving anything", async () => {
   const { root, store, parent, paseo, run, id } = await pendingCleanup();
-  await store.save(parent.id, run);
+  await saveBoundWorkflow(store, parent, run);
   const runner = new Orchestration(root);
   const { rename: original } =
     await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
@@ -1710,7 +1728,7 @@ test("a trusted directory is still editable when cleanup fails before moving any
 
 test("a staged edit blocks versioned replacement without poisoning reads", async () => {
   const { root, store, parent, paseo, run, id, shared, checkIsolation } = await pendingCleanup();
-  await store.save(parent.id, run);
+  await saveBoundWorkflow(store, parent, run);
   const { revision } = await store.readVersioned(id, "notes");
   const { rm: original } =
     await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
@@ -1856,7 +1874,7 @@ test.each(["   ", "x".repeat(6001), { large: "字".repeat(6100) }])(
       );
       const hold = await holdRunWrite(draft.id, "done");
       try {
-        await runner.approve(parent.id, draft.id, draft.digest);
+        await runner.approve(parent.id, draft.id, draft.digest, { autoOptimize: false });
         await hold.started;
         expect(notices).toEqual([]);
         expect(runner.inspect(parent.id)?.status).toBe("running");
@@ -1958,7 +1976,7 @@ test.each(["refused", "lost acknowledgement", "first write", "persistent write"]
         },
         controller.signal,
       );
-      await runner.approve(parent.id, draft.id, draft.digest!);
+      await runner.approve(parent.id, draft.id, draft.digest!, { autoOptimize: false });
       await expect.poll(() => send.mock.settledResults[0]?.type).toBeTruthy();
       const failed = fault === "persistent write";
       const expected = failed ? "failed" : "done";
@@ -2011,7 +2029,7 @@ test.each([false, true])(
       label: "Files",
       status: "done",
     });
-    await store.save(parent.id, run);
+    await saveBoundWorkflow(store, parent, run);
     const runner = new Orchestration(root),
       controller = new AbortController();
     const entered = Promise.withResolvers<void>(),
@@ -2070,7 +2088,7 @@ test.each(["receipt", "path"])(
   async (first) => {
     const { root, store, parent, paseo, run, id, checkIsolation } = await pendingCleanup();
     run.digest = scriptDigest(run.script!);
-    await store.save(parent.id, run);
+    await saveBoundWorkflow(store, parent, run);
     const staging = path.join(root, "shared-removals");
     await writeFile(staging, "obstacle");
     const runner = new Orchestration(root),
@@ -2133,7 +2151,7 @@ test.each(["copy", "receipt"])(
   async (first) => {
     const { root, store, parent, paseo, run, id, checkIsolation } = await pendingCleanup();
     run.digest = scriptDigest(run.script!);
-    await store.save(parent.id, run);
+    await saveBoundWorkflow(store, parent, run);
     const stage = path.join(root, "shared-removals");
     await writeFile(stage, "obstacle");
     const runner = new Orchestration(root);
@@ -2205,7 +2223,7 @@ test.each(["copy", "receipt"])(
 
 test("a failed receipt stays actionable after another run takes over without restart", async () => {
   const { root, store, parent, paseo, run, id, shared, checkIsolation } = await pendingCleanup();
-  await store.save(parent.id, run);
+  await saveBoundWorkflow(store, parent, run);
   const runner = new Orchestration(root),
     after = new Orchestration(root);
   const original = WorkflowStore.prototype.save;
@@ -2810,7 +2828,7 @@ test.each([
   delete work.extraOutputs;
   work.status = "done";
   run.status = "done";
-  await store.save(parent.id, run);
+  await saveBoundWorkflow(store, parent, run);
   if (mode === "edit twice") {
     const updated = await store.write(run.id, name, "edited", revision);
     await expect(store.write(run.id, name, "stale", revision)).rejects.toThrow();
@@ -2886,7 +2904,7 @@ test.each(["edit", "republish"] as const)(
     delete work.extraOutputs;
     work.status = "done";
     run.status = "done";
-    await store.save(parent.id, run);
+    await saveBoundWorkflow(store, parent, run);
     await store.write(run.id, name, "created");
     if (mode === "edit") {
       const { revision } = await store.readVersioned(run.id, name);
@@ -3150,7 +3168,7 @@ test("persists cancellation after an in-flight structured checkpoint", async () 
     posts: [],
     definition: { version: 1, nodes: [] },
   };
-  await store.save(parent.id, run);
+  await saveBoundWorkflow(store, parent, run);
   const pending = await holdRunWrite(run.id, "running");
   const paseo = {
     agents: { ref: () => ({ refresh: async () => ({ agent: parent }) }) },
@@ -3293,7 +3311,7 @@ test("keeps the current draft in review if an earlier remembered approval finish
   };
   const replacement = 'log("Replacement")';
   await writeFile(path.join(root, "replacement.py"), replacement);
-  await store.save(parent.id, old);
+  await saveBoundWorkflow(store, parent, old);
   const started = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   const paseo = {
@@ -3353,7 +3371,7 @@ test("cancels an approval while its running snapshot is writing and never starts
     members: [],
     posts: [],
   };
-  await store.save(parent.id, run);
+  await saveBoundWorkflow(store, parent, run);
   const paseo = {
     agents: { ref: () => ({ refresh: async () => ({ agent: parent }) }) },
   } as unknown as PaseoApi;
@@ -3446,7 +3464,7 @@ test("restores and diagnoses a failed run without closing or adopting a manual A
     members: [{ id: "worker", agentId: worker.id, phase: 1, status: "failed" }],
     posts: [],
   };
-  await store.save(parent.id, run);
+  await saveBoundWorkflow(store, parent, run);
   const coordinator = mockDiagnosisAgent(parent);
   const paseo = {
     agents: { ref: (id: string) => (id === worker.id ? handle : coordinator) },
@@ -3561,7 +3579,7 @@ test("restoration waits for its original turn and rejects a manual result during
   const step = run.execution![2];
   step.attempt = 1;
   step.messageId = randomUUID();
-  await store.save(parent.id, run);
+  await saveBoundWorkflow(store, parent, run);
   const waiting = Promise.withResolvers<void>();
   const finish = Promise.withResolvers<void>();
   const handle = {
@@ -3634,7 +3652,7 @@ test("recovers a superseded terminal writer lock after the unrelated turn finish
   oldStep.attempt = 1;
   oldStep.turnId = "old-workflow-turn";
   const oldOwner = old.id + ":" + oldStep.key;
-  await store.save(parent.id, old);
+  await saveBoundWorkflow(store, parent, old);
   expect(await store.acquire(root, oldOwner)).toBe(true);
 
   const writer = {
@@ -3645,7 +3663,7 @@ test("recovers a superseded terminal writer lock after the unrelated turn finish
     labels: {},
   } as PaseoAgent;
   const run = agentRun(writer.id, "write");
-  await store.save(parent.id, run);
+  await saveBoundWorkflow(store, parent, run);
   let manual = true;
   const previous = {
     id: oldWorkerId,
@@ -3745,7 +3763,7 @@ test.each(["stored turn", "older timeline page"])(
     step.attempt = 1;
     const turnId = "finished-before-restore";
     if (source === "stored turn") step.turnId = turnId;
-    await store.save(parent.id, run);
+    await saveBoundWorkflow(store, parent, run);
     const handle = {
       id: worker.id,
       refresh: async () => ({ agent: worker }),
@@ -3876,7 +3894,7 @@ async function retryFixture(
     },
   ];
   const inspect = () => runner.inspect(parent.id)!;
-  async function launch(options = { autoRetry: true }) {
+  async function launch(options: RunOptions = {}) {
     const script = workflowSource({ version: 1, nodes });
     await runner.launch(
       parent.id,
@@ -3884,7 +3902,7 @@ async function retryFixture(
       paseo,
     );
     const { id, digest } = inspect();
-    await runner.approve(parent.id, id, digest, options);
+    await runner.approve(parent.id, id, digest, { autoOptimize: false, ...options });
     return id;
   }
   return {
@@ -3903,6 +3921,232 @@ async function retryFixture(
     launch,
   };
 }
+
+test("opening an external workflow and restoring its review never adopts a moved owner", async () => {
+  const { runner, root, parent, paseo, inspect, nodes, create } = await retryFixture();
+  const external = await directory();
+  await writeFile(path.join(external, "external.py"), workflowSource({ version: 1, nodes }));
+  await runner.openWorkflow(
+    parent.id,
+    { kind: "file", path: "external.py", sourceDirectory: external },
+    undefined,
+    paseo,
+  );
+  const { id, digest, target } = inspect();
+  expect(target?.directory).toBe(await realpath(root));
+  parent.cwd = external;
+  await expect(runner.approve(parent.id, id, digest)).rejects.toThrow(
+    "The workflow target changed",
+  );
+  const restored = new Orchestration(root);
+  await restored.restore(paseo);
+  await expect(restored.approve(parent.id, id, digest)).rejects.toThrow(
+    "The workflow target changed",
+  );
+  expect(create).not.toHaveBeenCalled();
+});
+
+test("a restored draft without a recorded target can neither save nor execute in the moved owner directory", async () => {
+  const { runner, store, parent, paseo, create } = await retryFixture();
+  const moved = await directory();
+  const script = 'from pathlib import Path\nPath("executed.txt").write_text("unexpected")';
+  const digest = scriptDigest(script);
+  const run: Run = {
+    id: randomUUID(),
+    mode: "workflow",
+    request: "Review saved Python",
+    status: "approval",
+    script,
+    digest,
+    logs: [],
+    phases: [],
+    members: [],
+    posts: [],
+  };
+  try {
+    await store.save(parent.id, run);
+    parent.cwd = moved;
+    await runner.restore(paseo);
+    const message = "This saved workflow has no recorded target. Open it again for approval.";
+    await expect(runner.save(parent.id, run.id, digest, "saved.py")).rejects.toThrow(message);
+    await expect(runner.approve(parent.id, run.id, digest)).rejects.toThrow(message);
+    expect(await readdir(moved)).toEqual([]);
+    expect((await store.load(run.id))?.run).toMatchObject({ status: "approval", logs: [] });
+    expect(create).not.toHaveBeenCalled();
+  } finally {
+    await runner.dispose();
+  }
+});
+
+test.each(["running", "failed"] as const)(
+  "a restored %s workflow without a recorded target cannot resume or retry in a moved directory",
+  async (status) => {
+    const { runner, store, parent, paseo, create, coordinator, worker, handle, inspect } =
+      await retryFixture();
+    const moved = await directory();
+    const run = agentRun(handle.id, "write");
+    run.status = status;
+    const step = run.execution!.find(({ key }) => key === "work")!;
+    step.status = status;
+    step.error = "Original work was interrupted";
+    try {
+      await store.save(parent.id, run);
+      const original = parent.cwd;
+      parent.cwd = moved;
+      worker.cwd = moved;
+      await runner.restore(paseo);
+      const message = "This saved workflow has no recorded target. Open it again for approval.";
+      expect(inspect().status).toBe("failed");
+      if (status === "running") expect(inspect().error).toBe(message);
+      await expect(runner.retryWithAi(parent.id, run.id, { skipDiagnosis: true })).rejects.toThrow(
+        message,
+      );
+      await expect(runner.retryWithAi(parent.id, run.id)).rejects.toThrow(message);
+      expect(inspect().recovery).toBeUndefined();
+      expect(await readdir(moved)).toEqual([]);
+      expect(await store.owns(original, run.id + ":work")).toBe(false);
+      expect(await store.owns(moved, run.id + ":work")).toBe(false);
+      expect(handle.startTurn).not.toHaveBeenCalled();
+      expect(coordinator.startTurn).not.toHaveBeenCalled();
+      expect(create).not.toHaveBeenCalled();
+    } finally {
+      await runner.dispose();
+    }
+  },
+);
+
+test("same-repository workflow targets isolate linked worktrees and reject a missing checkout", async () => {
+  const root = await directory();
+  const first = path.join(root, "first");
+  const second = path.join(root, "second");
+  await mkdir(first);
+  const git = (args: string[]) => execCommand("git", args, { cwd: first });
+  await git(["init", "-b", "first"]);
+  await git([
+    "-c",
+    "user.name=Fixture",
+    "-c",
+    "user.email=fixture@example.com",
+    "commit",
+    "--allow-empty",
+    "-m",
+    "Initial",
+  ]);
+  await git(["worktree", "add", "-b", "second", second]);
+
+  const plain = path.join(first, "plain");
+  await mkdir(plain);
+  const workspaces = {
+    first: { id: "first", workspaceDirectory: first, workspaceKind: "worktree" },
+    second: { id: "second", workspaceDirectory: second, workspaceKind: "worktree" },
+    plain: { id: "plain", workspaceDirectory: plain, workspaceKind: "directory" },
+  };
+  const parent = { id: randomUUID(), cwd: first, workspaceId: "first", provider: "codex" };
+  const independentlyPlaced = {
+    id: randomUUID(),
+    cwd: second,
+    workspaceId: "second",
+    run: vi.fn(async () => {
+      await writeFile(path.join(second, "worker-result.txt"), "placed independently");
+      return { status: "idle", lastMessage: '"done"' };
+    }),
+  };
+  const createAgent = vi.fn(async () => independentlyPlaced);
+  const createWorkspace = vi.fn(async () => ({
+    id: "second",
+    agents: { create: createAgent },
+  }));
+  const inheritedCreate = vi.fn();
+  const workspaceFor = (id: keyof typeof workspaces) => workspaces[id];
+  const paseo = {
+    providers: { listModels: async () => ({ models: [{ id: "test" }] }) },
+    agents: {
+      ref: () => ({
+        refresh: async () => ({ agent: parent }),
+        timeline: { refetch: async () => ({ entries: [] }) },
+        send: async () => {},
+      }),
+    },
+    workspaces: {
+      create: createWorkspace,
+      ref: (request: keyof typeof workspaces | { id: keyof typeof workspaces }) => ({
+        refresh: async () => workspaceFor(typeof request === "string" ? request : request.id),
+        agents: { create: inheritedCreate },
+      }),
+    },
+  } as unknown as PaseoApi;
+  const owner = (cwd: string, workspaceId: string) => ({ cwd, workspaceId }) as PaseoAgent;
+  const nested = path.join(second, "src");
+  await mkdir(nested);
+  const left = await resolveWorkflowTarget(paseo, owner(first, "first"));
+  const right = await resolveWorkflowTarget(paseo, owner(nested, "second"));
+  expect(left.target).toMatchObject({
+    directory: await realpath(first),
+    branch: "first",
+    workspaceId: "first",
+  });
+  expect(right.target).toMatchObject({
+    directory: await realpath(second),
+    branch: "second",
+    workspaceId: "second",
+  });
+  const runner = new Orchestration(root);
+  try {
+    const script = 'assert await agent("Work independently", workspace="branch") == "done"';
+    await runner.launch(
+      parent.id,
+      { mode: "workflow", request: "Run in an independent workspace", script, forceReview: true },
+      paseo,
+    );
+    const draft = runner.inspect(parent.id)!;
+    expect(draft.target).toEqual(left.target);
+    await runner.approve(parent.id, draft.id, draft.digest, { autoOptimize: false });
+    await expect.poll(() => runner.inspect(parent.id)?.status).not.toBe("running");
+    const finished = runner.inspect(parent.id);
+    expect({ status: finished?.status, error: finished?.error }).toEqual({
+      status: "done",
+      error: undefined,
+    });
+    expect(createWorkspace).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        source: expect.objectContaining({
+          kind: "worktree",
+          action: "branch-off",
+          cwd: await realpath(first),
+          refName: "first",
+        }),
+      }),
+    );
+    expect(createAgent).toHaveBeenCalledTimes(1);
+    expect(inheritedCreate).not.toHaveBeenCalled();
+    expect(independentlyPlaced.run).toHaveBeenCalledTimes(1);
+    expect(await readFile(path.join(second, "worker-result.txt"), "utf8")).toBe(
+      "placed independently",
+    );
+    await expect(readFile(path.join(first, "worker-result.txt"), "utf8")).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+  } finally {
+    await runner.dispose();
+  }
+  const ordinary = await resolveWorkflowTarget(paseo, owner(plain, "plain"));
+  expect(ordinary.target).toMatchObject({ directory: await realpath(plain), branch: "first" });
+  const store = new WorkflowStore(root);
+  expect(await store.acquire(left.target.directory, "left")).toBe(true);
+  expect(await store.acquire(right.target.directory, "right")).toBe(true);
+  expect(await store.acquire(right.target.directory, "another")).toBe(false);
+  await expect(resolveWorkflowTarget(paseo, owner(first, "first"), right.target)).rejects.toThrow(
+    "The workflow target changed",
+  );
+  await git(["branch", "-m", "renamed"]);
+  await expect(resolveWorkflowTarget(paseo, owner(first, "first"), left.target)).rejects.toThrow(
+    "The workflow target changed",
+  );
+  await rename(second, path.join(root, "missing"));
+  await expect(resolveWorkflowTarget(paseo, owner(nested, "second"), right.target)).rejects.toThrow(
+    "The workflow target changed",
+  );
+});
 
 async function registeredRetryFixture() {
   const addHook = vi.fn();
@@ -4476,7 +4720,7 @@ test.each(["waiting for writer", "restored retry", "matching retry"] as const)(
         : { attempt: 2, messageId, turnId: "retry-A" },
     );
     await store.write(run.id, "kept.md", "first");
-    await store.save(parent.id, run);
+    await saveBoundWorkflow(store, parent, run);
     const entered = Promise.withResolvers<void>();
     const resume = Promise.withResolvers<void>();
     const acquire = WorkflowStore.prototype.acquire;
@@ -4562,7 +4806,7 @@ test.each(["touch", "replace", "edit"])(
       turnId: "retry",
       outputBaseline: { "missing.md": baseline },
     });
-    await store.save(parent.id, run);
+    await saveBoundWorkflow(store, parent, run);
     if (action === "touch") await utimes(file, 1, 1);
     else if (action === "edit") await writeFile(file, "updated in place");
     else await store.write(run.id, "missing.md", "prior");
@@ -5315,7 +5559,7 @@ test.each(["hook", "response", "restored"] as const)(
         run.autoRetry = "enabled";
         run.sharedDirectory = await store.createSharedDirectory(id);
         Object.assign(run.execution![2], { turnId, attempt: 1, messageId: randomUUID() });
-        await store.save(parent.id, run);
+        await saveBoundWorkflow(store, parent, run);
         await runner.restore(paseo);
       } else id = await launch();
       await expect.poll(() => handle.waitForFinish.mock.calls.length).toBe(1);
@@ -5421,7 +5665,7 @@ test.each(["once", "persistent", "save failure", "no stop", "concurrent"])(
       messageId: randomUUID(),
       error: "Interrupted",
     });
-    await store.save(parent.id, run);
+    await saveBoundWorkflow(store, parent, run);
     const original = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
     let blocked = true;
     const entered = Promise.withResolvers<void>();
@@ -5528,7 +5772,7 @@ test.each(["reserved", "separate reservation", "already sent", "missing guidance
       result: separate ? { previous: true } : undefined,
       error: "Interrupted",
     });
-    await store.save(parent.id, run);
+    await saveBoundWorkflow(store, parent, run);
     try {
       await runner.restore(paseo);
       await expect.poll(() => inspect().status).not.toBe("running");
@@ -5587,7 +5831,7 @@ test("a downstream failure saved after retry cannot reuse the recovery of anothe
     turnUnavailable: true,
     lastMessage: "",
   }));
-  await store.save(parent.id, run);
+  await saveBoundWorkflow(store, parent, run);
   try {
     await runner.restore(paseo);
     await expect.poll(() => inspect().status).not.toBe("running");
@@ -5937,7 +6181,7 @@ test("automatic retry finishes a missing output on the original Agent without a 
   }
 });
 
-test("a fresh run from the start never inherits the previous automatic retry choice", async () => {
+test("a fresh run from the start preserves the previous retry choice unless overridden", async () => {
   const { runner, store, parent, coordinator, handle, paseo, inspect, launch } =
     await retryFixture();
   async function complete(_: number, turnId: string) {
@@ -5949,7 +6193,7 @@ test("a fresh run from the start never inherits the previous automatic retry cho
   try {
     const first = await launch({ autoRetry: false });
     await expect.poll(() => inspect().status).toBe("done");
-    expect(inspect().autoRetry).toBeUndefined();
+    expect(inspect().autoRetry).toBe("disabled");
     handle.waitForFinish
       .mockResolvedValueOnce({ status: "timeout", lastMessage: "" })
       .mockImplementationOnce(complete);
@@ -5959,10 +6203,10 @@ test("a fresh run from the start never inherits the previous automatic retry cho
     expect(second).not.toBe(first);
     expect(inspect().autoRetry).toBe("used");
     expect(inspect().recovery?.previousError).toContain("timed out");
-    await runner.rerunWorkflow(parent.id, second, paseo);
+    await runner.rerunWorkflow(parent.id, second, paseo, { autoRetry: false });
     await expect.poll(() => inspect().status).toBe("failed");
     expect(inspect().id).not.toBe(second);
-    expect(inspect().autoRetry).toBeUndefined();
+    expect(inspect().autoRetry).toBe("disabled");
     expect(inspect().recovery).toBeUndefined();
     expect(coordinator.startTurn).toHaveBeenCalledTimes(1);
     expect((await store.load(second))?.run.autoRetry).toBe("used");
@@ -5977,7 +6221,7 @@ test("a fresh run from the start never inherits the previous automatic retry cho
 test("an older running snapshot never opts in to automatic diagnosis", async () => {
   const { runner, store, parent, coordinator, handle, paseo, inspect } = await retryFixture();
   const run = agentRun(handle.id, "read-only");
-  await store.save(parent.id, run);
+  await saveBoundWorkflow(store, parent, run);
   handle.waitForFinish.mockResolvedValueOnce({ status: "timeout", lastMessage: "" });
   try {
     await runner.restore(paseo);
@@ -6118,7 +6362,7 @@ test("a failure saved before the run checkpoint cannot silently restart the work
   step.attempt = 1;
   step.error = "Interrupted before cleanup";
   step.messageId = randomUUID();
-  await store.save(parent.id, run);
+  await saveBoundWorkflow(store, parent, run);
   try {
     await runner.restore(paseo);
     await expect.poll(() => inspect().status).not.toBe("running");
@@ -6952,7 +7196,7 @@ test.each([true, false])(
     );
     await store.write(run.id, "flag.json", "true");
     await store.write(run.id, "report.json", "original");
-    await store.save(parent.id, run);
+    await saveBoundWorkflow(store, parent, run);
     try {
       await runner.restore(paseo);
       await expect
@@ -7058,7 +7302,7 @@ test.each(["skip", "pending", "future"] as const)(
       },
     );
     await store.write(run.id, "flag.json", "true");
-    await store.save(parent.id, run);
+    await saveBoundWorkflow(store, parent, run);
     try {
       await runner.restore(paseo);
       await expect.poll(() => inspect().status).not.toBe("running");
@@ -7101,7 +7345,7 @@ test("a pending parallel sibling cannot overwrite a completed branch on restore"
     },
   );
   await store.write(run.id, "report.json", "first");
-  await store.save(parent.id, run);
+  await saveBoundWorkflow(store, parent, run);
   sibling.waitForFinish.mockImplementationOnce(async (_, turnId) => {
     await runner.writeArtifact(sibling.id, "report.json", "second", { turnId });
     return { status: "idle", lastMessage: "Updated" };
@@ -7164,7 +7408,7 @@ test.each([
       { key: "gate", nodeId: "gate", kind: "user-input", label: "Decision", status: "waiting" },
     );
     await store.write(run.id, "answer.txt", "first");
-    await store.save(parent.id, run);
+    await saveBoundWorkflow(store, parent, run);
     handle.waitForFinish.mockImplementationOnce(async (_, turnId) => {
       await runner.writeArtifact(handle.id, output, "second", { turnId });
       return { status: "idle", lastMessage: "Published" };
@@ -7255,7 +7499,7 @@ test.each([true, false])(
         ]),
       );
       expect(failures.every((n) => n.turnId && n.attempt === 1)).toBe(true);
-      expect(inspect().autoRetry).toBe(autoRetry ? "enabled" : undefined);
+      expect(inspect().autoRetry).toBe(autoRetry ? "enabled" : "disabled");
       await expect(runner.retryWithAi(parent.id, id)).rejects.toThrow(/multiple.*review/i);
       expect(coordinator.startTurn).not.toHaveBeenCalled();
       expect(handle.startTurn).toHaveBeenCalledTimes(1);
@@ -7283,11 +7527,9 @@ test("a diagnosis timeout closes the coordinator turn and leaves the worker unto
 test("a busy coordinator can be stopped without sending or closing its manual turn", async () => {
   const { runner, parent, coordinator, handle, inspect, launch } = await retryFixture();
   parent.activeTurn = { turnId: "manual", startedAt: null };
-  const refresh = vi.spyOn(coordinator, "refresh");
   try {
     const id = await launch();
-    await expect.poll(() => refresh.mock.calls.length).toBe(2);
-    expect(inspect().recovery?.status).toBe("diagnosing");
+    await expect.poll(() => inspect().recovery?.status).toBe("diagnosing");
     expect(runner.workflowDraft(parent.id).status).toBe("running");
     await runner.cancel(parent.id, id);
     expect(inspect().status).toBe("canceled");
@@ -7465,7 +7707,7 @@ test("AI diagnosis keeps its turn through permission and starts a distinct worke
   step.status = "failed";
   step.attempt = 1;
   step.turnId = "old-workflow-turn";
-  await store.save(parent.id, run);
+  await saveBoundWorkflow(store, parent, run);
   const handle = {
     id: worker.id,
     refresh: async () => ({ agent: worker }),
@@ -7539,7 +7781,7 @@ test.each([false, true])(
     const run = agentRun(worker.id, "read-only");
     run.status = "failed";
     run.execution![2].status = "failed";
-    await store.save(parent.id, run);
+    await saveBoundWorkflow(store, parent, run);
     const start = Promise.withResolvers<void>();
     const admitted = Promise.withResolvers<void>();
     const coordinator = mockDiagnosisAgent(parent);
@@ -7612,7 +7854,7 @@ test("restoration identifies a diagnosis accepted before its turn ID was saved",
     previousError: "Missing output",
     diagnosisAdmissionPending: true,
   };
-  await store.save(parent.id, run);
+  await saveBoundWorkflow(store, parent, run);
   const coordinator = {
     refresh: async () => ({ agent: parent }),
     closeSession: vi.fn(async () => {}),
@@ -7688,7 +7930,7 @@ test("direct retry skips coordinator diagnosis and resumes the failed worker ste
     previousError: run.error,
     error: "AI could not retry this step with the approved workflow. Review its diagnosis.",
   };
-  await store.save(parent.id, run);
+  await saveBoundWorkflow(store, parent, run);
   const coordinator = {
     refresh: async () => ({ agent: parent }),
     startTurn: vi.fn(),
@@ -7767,7 +8009,7 @@ test("manual AI retry includes trigger and failure timestamps in diagnosis evide
     },
   ];
   run.members = [{ id: "worker", agentId: worker.id, phase: 1, status: "failed" }];
-  await store.save(parent.id, run);
+  await saveBoundWorkflow(store, parent, run);
   let diagnosisPrompt = "";
   const coordinator = mockDiagnosisAgent(parent);
   const baseStartTurn = coordinator.startTurn;
@@ -8213,14 +8455,14 @@ test("structured workflow autoOptimize stays inert when off, runs read-only opti
     runner = restoreSpy.mock.contexts[0] as Orchestration;
     restoreSpy.mockRestore();
 
-    // 1. Default off: no optimizer agent, no optimizations directory, unmodified prompt.
+    // 1. Turn optimization off: no optimizer agent, no optimizations directory, unmodified prompt.
     await runner.launch(
       parent.id,
       { mode: "workflow", request: 'Run "flow.py"', forceReview: true },
       paseo,
     );
     const first = runner.inspect(parent.id)!;
-    await runner.approve(parent.id, first.id, first.digest);
+    await runner.approve(parent.id, first.id, first.digest, { autoOptimize: false });
     await expect.poll(() => runner.inspect(parent.id)?.status).toBe("done");
     expect(createdRoles).toEqual(["worker"]);
     expect(runner.inspect(parent.id)?.optimization).toBeUndefined();
@@ -8272,6 +8514,118 @@ test("structured workflow autoOptimize stays inert when off, runs read-only opti
     await runner?.dispose();
   }
 });
+
+test.each(["simulation", "not_applicable", "failed", "missing"])(
+  "GPT workflow automatically routes device evidence to review or repair (%s)",
+  async (mode) => {
+    const source = await readFile(
+      new URL("../../../paseo-workflows/paseo-code-change-gpt.py", import.meta.url),
+      "utf8",
+    );
+    const template = parseWorkflowSource(source)!.nodes;
+    const gate = findWorkflowNode(template, "device_review");
+    const verify = findWorkflowNode(template, "verify");
+    const delivery = findWorkflowNode(template, "verify_before_accept");
+    if (
+      gate?.kind !== "condition" ||
+      verify?.kind !== "agent-turn" ||
+      delivery?.kind !== "condition"
+    )
+      throw new Error("Missing workflow checks");
+    expect(verify.outputs).toContain(gate.condition.file);
+    expect(verify.prompt).toContain("node paseo-workflows/canvas-qa/simulate.mjs");
+    expect(findWorkflowNode(template, "device_accept")).toBeUndefined();
+    expect(delivery.whenTrue[0]?.id).toBe("accept");
+    expect(gate.whenTrue[0]?.id).toBe("verified");
+    expect(gate.otherwise[0]).toMatchObject({
+      kind: "agent-turn",
+      id: "device_repair",
+      outputs: ["next.md", "gate.json"],
+    });
+    const { runner, nodes, launch, handle, inspect } = await retryFixture();
+    const work = nodes[1]!;
+    if (work.kind !== "agent-turn") throw new Error("Missing test worker");
+    work.outputs = [gate.condition.file];
+    // Exercise the actual decision without dispatching the downstream reviewers.
+    nodes.push({ ...gate, whenTrue: [], otherwise: [] });
+    const passed = mode === "simulation" || mode === "not_applicable";
+    handle.waitForFinish.mockImplementationOnce(async (_, turnId) => {
+      await runner.writeArtifact(
+        handle.id,
+        gate.condition.file,
+        JSON.stringify({ mode, passed: mode === "missing" ? undefined : passed }),
+        { turnId },
+      );
+      return { status: "idle", lastMessage: "Checked" };
+    });
+    try {
+      await launch();
+      await expect.poll(() => inspect().status).toBe("done");
+      expect(inspect().execution?.find((step) => step.nodeId === gate.id)?.decision).toBe(passed);
+    } finally {
+      await runner.dispose();
+    }
+  },
+);
+
+test.each(["recovered", "disabled", "exhausted", "submitted", "canceled", "permission", "storage"])(
+  "post-run optimization retry (%s)",
+  async (mode) => {
+    const { runner, root, store, handle, create, inspect, launch } = await retryFixture();
+    const proposal = { summary: "Checked once", lessons: [], scripts: [] };
+    const apply = vi.spyOn(OptimizationStore.prototype, "applyProposal");
+    if (mode === "storage") apply.mockRejectedValueOnce(new Error("network storage unavailable"));
+    const review = vi.fn(async (id: string) => {
+      if (mode === "submitted") await runner.workflowResult(id, proposal);
+      if (mode === "canceled")
+        return { status: "error", error: "The requested Agent turn was canceled." };
+      if (mode === "permission") return { status: "error", error: "Permission denied" };
+      if (mode === "exhausted") throw new Error("network error");
+      if (mode !== "storage" && review.mock.calls.length === 1)
+        return {
+          status: "error",
+          error:
+            "stream disconnected before completion: Transport error: network error: error decoding response body",
+        };
+      return { status: "idle", lastMessage: JSON.stringify(proposal) };
+    });
+    create.mockResolvedValueOnce(handle).mockImplementation(async () => {
+      const id = randomUUID();
+      return {
+        ...handle,
+        id,
+        cwd: root,
+        run: () => review(id),
+        closeSession: vi.fn(async () => {}),
+      };
+    });
+    handle.waitForFinish.mockImplementation(async (_, turnId) => {
+      if (handle.waitForFinish.mock.calls.length === 1)
+        await runner.writeArtifact(handle.id, "kept.md", "first", { turnId });
+      if (mode !== "recovered" || handle.waitForFinish.mock.calls.length > 1)
+        await runner.writeArtifact(handle.id, "missing.md", "second", { turnId });
+      return { status: "idle", lastMessage: "Finished" };
+    });
+    try {
+      const id = await launch({ autoOptimize: true, autoRetry: mode !== "disabled" });
+      await expect.poll(() => inspect().status, { timeout: 5000 }).toBe("done");
+      const retried = mode === "recovered" || mode === "exhausted";
+      const success = mode === "recovered" || mode === "submitted";
+      expect(review).toHaveBeenCalledTimes(retried ? 2 : 1);
+      expect(handle.startTurn).toHaveBeenCalledTimes(mode === "recovered" ? 2 : 1);
+      if (mode === "recovered") expect(inspect().autoRetry).toBe("used");
+      const saved = (await store.load(id))!.run.optimization!;
+      expect(saved.status).toBe(success ? "done" : "failed");
+      expect(Boolean(saved.retried)).toBe(retried);
+      expect(apply).toHaveBeenCalledTimes(success || mode === "storage" ? 1 : 0);
+      if (success) expect(saved.revision).toBe(1);
+      expect(await store.read(id, "kept.md")).toBe("first");
+    } finally {
+      apply.mockRestore();
+      await runner.dispose();
+    }
+  },
+);
 
 test("failed runs skip optimization, while failed/canceled/interrupted optimization preserves shared files and stable records", async () => {
   const root = await directory();
@@ -8483,7 +8837,7 @@ test("failed runs skip optimization, while failed/canceled/interrupted optimizat
     members: [],
     posts: [],
   };
-  await store.save(parent.id, interruptedRun);
+  await saveBoundWorkflow(store, parent, interruptedRun);
 
   const restored = new Orchestration(root);
   try {
@@ -8515,6 +8869,7 @@ test("free-form Python workflows optimize on success and expose WORKFLOW_OPTIMIZ
     options: {},
   };
   const workerPrompts: string[] = [];
+  let reviews = 0;
   const pythonDirs: Array<string | null> = [];
   const proposalJson = JSON.stringify({
     summary: "Use cached parser script",
@@ -8550,6 +8905,7 @@ test("free-form Python workflows optimize on success and expose WORKFLOW_OPTIMIZ
           archive: vi.fn(async () => {}),
           run: vi.fn(async (prompt: string) => {
             if (role === "optimizer") {
+              if (++reviews === 1) throw new Error("stream disconnected");
               return {
                 status: "idle",
                 lastMessage: "Review complete:\n\n```json\n" + proposalJson + "\n```",
@@ -8584,9 +8940,12 @@ test("free-form Python workflows optimize on success and expose WORKFLOW_OPTIMIZ
       paseo,
     );
     const first = runner.inspect(parent.id)!;
-    await runner.approve(parent.id, first.id, first.digest, { autoOptimize: true });
+    await runner.approve(parent.id, first.id, first.digest);
     await expect.poll(() => runner.inspect(parent.id)?.status).toBe("done");
+    expect(reviews).toBe(2);
+    expect(workerPrompts).toHaveLength(1);
     expect(runner.inspect(parent.id)?.optimization).toMatchObject({
+      retried: true,
       status: "done",
       revision: 1,
       lessonsAdded: 1,
@@ -8612,3 +8971,1007 @@ test("free-form Python workflows optimize on success and expose WORKFLOW_OPTIMIZ
     await runner.dispose();
   }
 });
+
+test("portable workflow versions retain the named source, verified helpers, and launch cwd across migration", async () => {
+  const workspace = await realpath(await directory());
+  const destination = await realpath(await directory());
+  const cache = await directory();
+  const name = "review-v8.py";
+  const source = [
+    "import os, subprocess",
+    "from pathlib import Path",
+    "assert WORKFLOW_OPTIMIZATION_DIR is not None",
+    'helper = Path(WORKFLOW_OPTIMIZATION_DIR) / "probe.py"',
+    'Path("cwd.txt").write_text(subprocess.check_output(["python3", str(helper)], text=True))',
+  ].join("\n");
+  await writeFile(path.join(workspace, name), source);
+  const store = new OptimizationStore(cache);
+  const key = "a".repeat(64);
+  const proposal = {
+    summary: "Private run summary",
+    lessons: ["alpha", "zulu"].map((id) => ({
+      id,
+      title: "Lesson " + id,
+      guidance: "Apply the verified procedure for " + id,
+      status: "verified" as const,
+      evidence: "Observed",
+    })),
+    scripts: [
+      {
+        id: "probe",
+        filename: "probe.py",
+        usage: "Run probe.py",
+        description: "Print the launch working directory",
+        content: "import os\nprint(os.getcwd(), end='')\n",
+        status: "verified" as const,
+        evidence: "Private execution evidence",
+      },
+      {
+        id: "draft",
+        filename: "draft.py",
+        usage: "Draft",
+        description: "Candidate",
+        content: "print('no')",
+        status: "candidate" as const,
+      },
+    ],
+  };
+  const first = await store.applyProposal(key, { runId: "private-run" }, proposal);
+  const options = {
+    workspace,
+    sourcePath: name,
+    source,
+    after: first.record,
+    readScript: (filename: string) => store.readScript(key, filename),
+    verifyTarget: async () => {},
+    signal: new AbortController().signal,
+  };
+  const attempts = await Promise.allSettled([
+    publishWorkflowVersion(options),
+    publishWorkflowVersion(options),
+  ]);
+  const collision = attempts.find((attempt) => attempt.status === "rejected");
+  const one = attempts.find((attempt) => attempt.status === "fulfilled");
+  expect(collision).toMatchObject({
+    status: "rejected",
+    reason: expect.objectContaining({ message: expect.stringContaining("already exists") }),
+  });
+  if (!one?.value) throw new Error("Missing v1");
+  const v1 = one.value;
+  expect(v1.directory).toBe(path.join(workspace, "review-v8-v1"));
+  expect(await readdir(path.join(v1.directory, "scripts"))).toEqual(["probe.py"]);
+  expect(await readFile(path.join(v1.directory, "workflow-version.json"), "utf8")).not.toMatch(
+    /Private|private-run|draft/,
+  );
+  expect(await publishWorkflowVersion({ ...options, before: first.record })).toBeUndefined();
+
+  const originalManifest = await readFile(path.join(v1.directory, "workflow-version.json"), "utf8");
+  const repeated = await store.applyProposal(
+    "b".repeat(64),
+    { runId: "same-content" },
+    {
+      summary: "Repeat the alpha lesson",
+      lessons: [proposal.lessons[0]],
+      scripts: [],
+    },
+  );
+  expect(
+    await publishWorkflowVersion({
+      ...options,
+      sourcePath: v1.path,
+      after: repeated.record,
+    }),
+  ).toBeUndefined();
+  expect((await readdir(workspace)).sort()).toEqual(["review-v8-v1", name].sort());
+  expect(await readFile(path.join(v1.directory, "workflow-version.json"), "utf8")).toBe(
+    originalManifest,
+  );
+
+  const second = await store.applyProposal(
+    key,
+    { runId: "second-private-run" },
+    {
+      summary: "A new lesson",
+      lessons: [
+        {
+          id: "cwd",
+          title: "Launch directory",
+          guidance: "Use the launch directory.",
+          status: "verified",
+          evidence: "Observed",
+        },
+      ],
+      scripts: [],
+    },
+  );
+  const v2Options = { ...options, sourcePath: v1.path, after: second.record, before: first.record };
+  await expect(
+    publishWorkflowVersion({
+      ...v2Options,
+      verifyTarget: vi
+        .fn()
+        .mockResolvedValueOnce(undefined)
+        .mockRejectedValueOnce(new Error("Simulated target failure")),
+    }),
+  ).rejects.toThrow("Simulated target failure");
+  expect((await readdir(workspace)).sort()).toEqual(["review-v8-v1", name].sort());
+  const v2 = await publishWorkflowVersion(v2Options);
+  expect(v2?.directory).toBe(path.join(workspace, "review-v8-v2"));
+  expect(await readFile(v1.path, "utf8")).toBe(source);
+  expect(await readFile(path.join(workspace, name), "utf8")).toBe(source);
+  expect(await readFile(v2!.path, "utf8")).toBe(source);
+
+  const onlyLessons = { ...second.record, scripts: [] };
+  const plainName = "lessons.py";
+  const plainSource = "assert WORKFLOW_OPTIMIZATION_DIR is not None";
+  await writeFile(path.join(workspace, plainName), plainSource);
+  const plainOptions = {
+    ...options,
+    sourcePath: plainName,
+    source: plainSource,
+    after: onlyLessons,
+  };
+  await expect(
+    publishWorkflowVersion({
+      ...plainOptions,
+      signal: AbortSignal.abort(new Error("Cancelled")),
+    }),
+  ).rejects.toThrow("Cancelled");
+  await expect(
+    publishWorkflowVersion({
+      ...plainOptions,
+      privateText: ["Use the launch directory."],
+    }),
+  ).rejects.toThrow("contains run-specific material");
+  const plain = await publishWorkflowVersion(plainOptions);
+  expect(await readdir(path.join(plain!.directory, "scripts"))).toEqual([]);
+
+  const launch = await realpath(await directory());
+  const fresh = await directory();
+  const parent = { id: randomUUID(), cwd: launch, provider: "codex" };
+  const paseo = {
+    agents: {
+      create: vi.fn(async () => {
+        throw new Error("No provider in the migration fixture");
+      }),
+      ref: () => ({
+        refresh: async () => ({ agent: parent }),
+        send: async () => {},
+        timeline: { refetch: async () => ({ entries: [] }) },
+      }),
+    },
+  } as unknown as PaseoApi;
+  const runner = new Orchestration(fresh);
+  try {
+    for (const version of [v1, v2!]) {
+      const moved = path.join(destination, path.basename(version.directory));
+      await rename(version.directory, moved);
+      await runner.openWorkflow(
+        parent.id,
+        { kind: "file", path: name, sourceDirectory: moved },
+        undefined,
+        paseo,
+      );
+      const draft = runner.inspect(parent.id)!;
+      expect(draft).toMatchObject({ status: "approval", path: path.join(moved, name) });
+      await runner.approve(parent.id, draft.id, draft.digest, { autoOptimize: true });
+      await expect.poll(() => runner.inspect(parent.id)?.status).toBe("done");
+      expect(await readFile(path.join(launch, "cwd.txt"), "utf8")).toBe(launch);
+      await rm(path.join(launch, "cwd.txt"));
+    }
+  } finally {
+    await runner.dispose();
+  }
+});
+
+test.each(["write failure", "migrated root"] as const)(
+  "a workflow version %s preserves the optimization and can be retried",
+  async (scenario) => {
+    const fixture = await realpath(await directory());
+    const workspace = path.join(fixture, "workspace");
+    const migratedRoot = scenario === "migrated root";
+    const root = await directory();
+    const source = "pass\n";
+    if (migratedRoot) {
+      const origin = path.join(fixture, "origin");
+      await mkdir(origin);
+      await writeFile(path.join(origin, "source.py"), source);
+      const store = new OptimizationStore(path.join(fixture, "original-cache"));
+      const { record } = await store.applyProposal(
+        "a".repeat(64),
+        { runId: "original" },
+        {
+          summary: "First lesson",
+          lessons: [
+            {
+              id: "original",
+              title: "Original lesson",
+              guidance: "Retain prior behavior.",
+              status: "verified",
+              evidence: "Fixture",
+            },
+          ],
+          scripts: [],
+        },
+      );
+      const v1 = await publishWorkflowVersion({
+        workspace: origin,
+        sourcePath: "source.py",
+        source,
+        after: record,
+        readScript: async () => {
+          throw new Error("No helpers expected");
+        },
+        verifyTarget: async () => {},
+        signal: new AbortController().signal,
+      });
+      await rename(v1!.directory, workspace);
+    } else {
+      await mkdir(workspace);
+      await writeFile(path.join(workspace, "source.py"), source);
+    }
+    const originalParentEntries = (await readdir(fixture)).sort();
+    const parent = { id: randomUUID(), cwd: workspace, provider: "codex", model: "gpt-5.4" };
+    const proposal = {
+      summary: "Reusable validation guidance",
+      lessons: [
+        {
+          id: "validate",
+          title: "Validate first",
+          guidance: "Check the input format before processing.",
+          status: "verified",
+          evidence: "Confirmed by the fixture.",
+        },
+      ],
+      scripts: [],
+    };
+    const paseo = {
+      providers: { listModels: async () => ({ models: [{ id: "gpt-5.4" }] }) },
+      agents: {
+        create: async () => ({
+          id: randomUUID(),
+          cwd: workspace,
+          closeSession: async () => {},
+          archive: async () => {},
+          run: async () => ({
+            status: "idle",
+            lastMessage: "```json\n" + JSON.stringify(proposal) + "\n```",
+          }),
+        }),
+        ref: () => ({
+          refresh: async () => ({ agent: parent }),
+          send: async () => {},
+          timeline: { refetch: async () => ({ entries: [] }) },
+        }),
+      },
+    } as unknown as PaseoApi;
+    const { rename: actualRename } =
+      await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    const failure = vi.mocked(rename).mockImplementation(async (from, to) => {
+      if (String(to) === path.join(workspace, "source-v1"))
+        throw new Error("Simulated publication write failure");
+      return actualRename(from, to);
+    });
+    const runner = new Orchestration(root);
+    try {
+      await runner.openWorkflow(parent.id, { kind: "file", path: "source.py" }, undefined, paseo);
+      const draft = runner.inspect(parent.id)!;
+      await runner.approve(parent.id, draft.id, draft.digest, { autoOptimize: true });
+      await expect
+        .poll(() => runner.inspect(parent.id)?.optimization?.status)
+        .toMatch(/done|failed/);
+      expect(runner.inspect(parent.id)?.optimization).toMatchObject({
+        versionError: migratedRoot
+          ? expect.stringContaining("inside the launch workspace")
+          : "Simulated publication write failure",
+      });
+      const failed = runner.inspect(parent.id)!;
+      expect(failed).toMatchObject({
+        status: "done",
+        optimization: { status: "done", revision: 1 },
+      });
+      failure.mockRestore();
+      let published = path.join(workspace, "source-v1");
+      if (migratedRoot) {
+        expect((await readdir(fixture)).sort()).toEqual(originalParentEntries);
+        await expect(runner.retryVersionPublication(parent.id, draft.id)).rejects.toThrow(
+          "inside the launch workspace",
+        );
+        await expect(runner.retryVersionPublication(parent.id, draft.id, "..")).rejects.toThrow(
+          "inside the launch workspace",
+        );
+        expect((await readdir(fixture)).sort()).toEqual(originalParentEntries);
+        await mkdir(path.join(workspace, "versions"));
+        published = path.join(workspace, "versions", "source-v2");
+        await runner.retryVersionPublication(parent.id, draft.id, "versions");
+        expect((await readdir(fixture)).sort()).toEqual(originalParentEntries);
+      } else {
+        expect(await readdir(workspace)).toEqual(["source.py"]);
+        await runner.retryVersionPublication(parent.id, draft.id);
+      }
+      const completed = runner.inspect(parent.id)!;
+      expect(completed.optimization).toMatchObject({
+        status: "done",
+        revision: 1,
+        version: { version: migratedRoot ? 2 : 1, path: path.join(published, "source.py") },
+      });
+      expect(completed.optimization?.versionError).toBeUndefined();
+      expect(await readFile(completed.optimization!.version!.path, "utf8")).toBe(source);
+      expect(await readdir(path.join(published, "scripts"))).toEqual([]);
+    } finally {
+      failure.mockRestore();
+      await runner.dispose();
+    }
+  },
+);
+
+test("portable publication rejects run data in every exported surface before writing", async () => {
+  const workspace = await realpath(await directory());
+  const store = new OptimizationStore(await directory());
+  const key = "c".repeat(64);
+  const source = "pass\n";
+  const shortInput = "QA-short";
+  const longInput = "Long fixture input for this specific run";
+  const approvalAnswer = "QA-approval";
+  const log = "QA-only-log";
+  const syntheticKeyHeader = "-----BEGIN PRIVATE KEY-----";
+  const lesson = {
+    id: "validate",
+    title: "Validate",
+    guidance: "Check the input format before processing.",
+    status: "verified" as const,
+    evidence: log,
+  };
+  const script = {
+    id: "probe",
+    filename: "probe.py",
+    description: "Report the current directory",
+    usage: "python3 probe.py",
+    content: "import os\nprint(os.getcwd())\n",
+    status: "verified" as const,
+    evidence: approvalAnswer,
+  };
+  const sourcePath = "entry.py";
+  await writeFile(path.join(workspace, sourcePath), source);
+
+  async function publish(proposedLesson = lesson, proposedScript = script, entrySource = source) {
+    const { record } = await store.applyProposal(
+      key,
+      { runId: "private-fixture-run" },
+      {
+        summary: longInput,
+        lessons: [proposedLesson],
+        scripts: [proposedScript],
+      },
+    );
+    return publishWorkflowVersion({
+      workspace,
+      sourcePath,
+      source: entrySource,
+      after: record,
+      privateText: [shortInput, longInput, approvalAnswer, log, ""],
+      readScript: (filename) => store.readScript(key, filename),
+      verifyTarget: async () => {},
+      signal: new AbortController().signal,
+    });
+  }
+
+  await expect(publish({ ...lesson, guidance: "Retain " + shortInput })).rejects.toThrow(
+    "run-specific material",
+  );
+  await expect(publish({ ...lesson, title: longInput })).rejects.toThrow("run-specific material");
+  await expect(publish(lesson, { ...script, usage: "Retain " + approvalAnswer })).rejects.toThrow(
+    "run-specific material",
+  );
+  await expect(
+    publish(lesson, { ...script, content: "# " + log + "\n" + script.content }),
+  ).rejects.toThrow("run-specific material");
+  await expect(
+    publish(lesson, { ...script, content: "# " + syntheticKeyHeader + "\n" + script.content }),
+  ).rejects.toThrow("sensitive material");
+  const privateSource = source + "# " + shortInput + "\n";
+  await writeFile(path.join(workspace, sourcePath), privateSource);
+  await expect(publish(lesson, script, privateSource)).rejects.toThrow("run-specific material");
+  expect(await readdir(workspace)).toEqual([sourcePath]);
+  expect(await readFile(path.join(workspace, sourcePath), "utf8")).toBe(privateSource);
+
+  await writeFile(path.join(workspace, sourcePath), source);
+  const published = await publish();
+  expect(published).toMatchObject({
+    version: 1,
+    path: path.join(workspace, "entry-v1", sourcePath),
+  });
+  const output = published!.directory;
+  const manifest = await readFile(path.join(output, "workflow-version.json"), "utf8");
+  expect(manifest).toContain(lesson.guidance);
+  expect(await readFile(path.join(output, "scripts", script.filename), "utf8")).toBe(
+    script.content,
+  );
+  for (const file of [sourcePath, "workflow-version.json", "VERSION.md", "scripts/probe.py"]) {
+    const contents = await readFile(path.join(output, file), "utf8");
+    for (const privateValue of [shortInput, longInput, approvalAnswer, log, syntheticKeyHeader])
+      expect(contents).not.toContain(privateValue);
+  }
+});
+
+const approvalPublicationCases = [
+  {
+    label: "a text answer copied into guidance",
+    approvalValue: "QA-App",
+    type: "text",
+    location: "guidance",
+    format: "standard",
+  },
+  {
+    label: "a number matching only the format",
+    approvalValue: 1,
+    type: "number",
+    location: "format",
+    format: "standard",
+  },
+  {
+    label: "a leading comment",
+    approvalValue: 1,
+    type: "number",
+    location: "format",
+    format: "comment",
+  },
+  {
+    label: "the version field last",
+    approvalValue: 1,
+    type: "number",
+    location: "format",
+    format: "version-last",
+  },
+  {
+    label: "CRLF and the version field last",
+    approvalValue: 1,
+    type: "number",
+    location: "format",
+    format: "crlf",
+  },
+  {
+    label: "a number copied into guidance with a leading comment",
+    approvalValue: 1,
+    type: "number",
+    location: "guidance",
+    format: "comment",
+  },
+  {
+    label: "a number in a node label with the version field last",
+    approvalValue: 1,
+    type: "number",
+    location: "node",
+    format: "version-last",
+  },
+  {
+    label: "a number in an ordinary comment",
+    approvalValue: 1,
+    type: "number",
+    location: "comment",
+    format: "private-comment",
+  },
+] as const;
+
+test.each(approvalPublicationCases)(
+  "publication checks $label",
+  async ({ approvalValue, type, location, format }) => {
+    const workspace = await realpath(await directory());
+    const root = await directory();
+    const approvalNode = {
+      ...approvalStep,
+      label: location === "node" ? "Review " + approvalValue : approvalStep.label,
+      fields: [{ key: "review", type, label: "Review" }],
+    };
+    const nodes = [approvalNode];
+    const reversed = format === "version-last" || format === "crlf";
+    let source = workflowSource(reversed ? { nodes, version: 1 } : { version: 1, nodes });
+    if (format === "comment") source = "# Open this workflow for review\n" + source;
+    if (format === "private-comment") source = "# Review " + approvalValue + "\n" + source;
+    if (format === "crlf") source = source.replaceAll("\n", "\r\n");
+    await writeFile(path.join(workspace, "approval.py"), source);
+    const parent = { id: randomUUID(), cwd: workspace, provider: "codex", model: "fixture" };
+    const proposal = {
+      summary: "Review guidance",
+      lessons: [
+        {
+          id: "approval",
+          title: "Review the project",
+          guidance:
+            location === "guidance"
+              ? "Retain reference " + approvalValue
+              : "Review the project shape.",
+          status: "verified",
+          evidence: "Fixture",
+        },
+      ],
+      scripts: [],
+    };
+    const paseo = {
+      providers: { listModels: async () => ({ models: [{ id: "fixture" }] }) },
+      agents: {
+        create: async () => ({
+          id: randomUUID(),
+          cwd: workspace,
+          archive: async () => {},
+          closeSession: async () => {},
+          run: async () => ({
+            status: "idle",
+            lastMessage: "```json\n" + JSON.stringify(proposal) + "\n```",
+          }),
+        }),
+        ref: () => ({
+          refresh: async () => ({ agent: parent }),
+          send: async () => {},
+          timeline: { refetch: async () => ({ entries: [] }) },
+        }),
+      },
+    } as unknown as PaseoApi;
+    const runner = new Orchestration(root);
+    try {
+      await runner.openWorkflow(parent.id, { kind: "file", path: "approval.py" }, undefined, paseo);
+      const draft = runner.inspect(parent.id)!;
+      await runner.approve(parent.id, draft.id, draft.digest, { autoOptimize: true });
+      await expect
+        .poll(
+          () => runner.inspect(parent.id)?.execution?.find((step) => step.key === "ask")?.status,
+        )
+        .toBe("waiting");
+      await runner.answer(
+        parent.id,
+        draft.id,
+        "ask",
+        JSON.stringify({ approved: true, values: { review: approvalValue } }),
+      );
+      await expect
+        .poll(() => runner.inspect(parent.id)?.optimization?.status)
+        .toMatch(/done|failed/);
+      const completed = runner.inspect(parent.id)!;
+      expect(completed).toMatchObject({
+        status: "done",
+        optimization: { status: "done", revision: 1 },
+      });
+      if (location === "format") {
+        const entry = path.join(workspace, "approval-v1", "approval.py");
+        expect(completed.optimization?.version).toMatchObject({ version: 1, path: entry });
+        expect(completed.optimization?.versionError).toBeUndefined();
+        expect(await readFile(entry, "utf8")).toBe(source);
+        expect(
+          await readFile(path.join(workspace, "approval-v1", "workflow-version.json"), "utf8"),
+        ).toContain("Review the project shape.");
+      } else {
+        expect(completed.optimization?.version).toBeUndefined();
+        expect(completed.optimization?.versionError).toContain("run-specific material");
+        await expect(runner.retryVersionPublication(parent.id, draft.id)).rejects.toThrow(
+          "run-specific material",
+        );
+        expect(await readdir(workspace)).toEqual(["approval.py"]);
+      }
+      expect(await readFile(path.join(workspace, "approval.py"), "utf8")).toBe(source);
+    } finally {
+      await runner.dispose();
+    }
+  },
+);
+
+const marker = "synthetic-only-log-line";
+test.each([
+  {
+    scenario: "a verbatim log line",
+    logLine: true,
+    guidance: "Use reference " + marker,
+    publish: false,
+  },
+  {
+    scenario: "a clean lesson and a numeric argument",
+    logLine: false,
+    guidance: "Review the shape before processing.",
+    publish: true,
+  },
+  {
+    scenario: "a lesson quoting a numeric argument",
+    logLine: false,
+    guidance: "Retain the supplied count 1.",
+    publish: false,
+  },
+])("publication protects run data with $scenario", async ({ logLine, guidance, publish }) => {
+  const workspace = await realpath(await directory());
+  const root = await directory();
+  const source = logLine
+    ? 'log("header\\nsynthetic-" + "only-log-line\\nfooter")\n'
+    : 'assert args["count"] > 0\n';
+  await writeFile(path.join(workspace, "flow.py"), source);
+  const parent = { id: randomUUID(), cwd: workspace, provider: "codex", model: "fixture" };
+  const proposal = {
+    summary: "Workflow guidance",
+    lessons: [
+      {
+        id: "review",
+        title: "Review payload",
+        guidance,
+        status: "verified",
+        evidence: "Fixture evidence",
+      },
+    ],
+    scripts: [],
+  };
+  const paseo = {
+    providers: { listModels: async () => ({ models: [{ id: "fixture" }] }) },
+    agents: {
+      create: async () => ({
+        id: randomUUID(),
+        cwd: workspace,
+        archive: async () => {},
+        closeSession: async () => {},
+        run: async () => ({
+          status: "idle",
+          lastMessage: "```json\n" + JSON.stringify(proposal) + "\n```",
+        }),
+      }),
+      ref: () => ({
+        refresh: async () => ({ agent: parent }),
+        send: async () => {},
+        timeline: { refetch: async () => ({ entries: [] }) },
+      }),
+    },
+  } as unknown as PaseoApi;
+  const runner = new Orchestration(root);
+  try {
+    await runner.launch(
+      parent.id,
+      {
+        mode: "workflow",
+        request: "Review fixture",
+        script: source,
+        path: "flow.py",
+        args: logLine ? {} : { count: 1 },
+        forceReview: true,
+      },
+      paseo,
+    );
+    const draft = runner.inspect(parent.id)!;
+    await runner.approve(parent.id, draft.id, draft.digest, { autoOptimize: true });
+    await expect.poll(() => runner.inspect(parent.id)?.optimization?.status).toMatch(/done|failed/);
+    const completed = runner.inspect(parent.id)!;
+    expect(completed).toMatchObject({
+      status: "done",
+      optimization: { status: "done", revision: 1 },
+    });
+    expect(await readFile(path.join(workspace, "flow.py"), "utf8")).toBe(source);
+    if (logLine)
+      expect(completed.logs?.map(({ text }) => text)).toEqual(["header\n" + marker + "\nfooter"]);
+    if (publish) {
+      expect(completed.optimization?.version).toMatchObject({
+        version: 1,
+        path: path.join(workspace, "flow-v1", "flow.py"),
+      });
+      expect(await readFile(path.join(workspace, "flow-v1", "flow.py"), "utf8")).toBe(source);
+      expect(
+        await readFile(path.join(workspace, "flow-v1", "workflow-version.json"), "utf8"),
+      ).toContain(guidance);
+    } else {
+      expect(completed.optimization?.version).toBeUndefined();
+      expect(completed.optimization?.versionError).toContain("run-specific material");
+      await expect(runner.retryVersionPublication(parent.id, draft.id)).rejects.toThrow(
+        "run-specific material",
+      );
+      expect(await readdir(workspace)).toEqual(["flow.py"]);
+    }
+  } finally {
+    await runner.dispose();
+  }
+});
+
+test.each(["plain", "fully escaped", "mixed escapes", "unrelated escaped text"] as const)(
+  "publication checks %s in structured node labels",
+  async (scenario) => {
+    const workspace = await realpath(await directory());
+    const store = new OptimizationStore(await directory());
+    const privateValue = "QA-private-example";
+    const unrelated = "Review fixture";
+    const label = scenario === "unrelated escaped text" ? unrelated : privateValue;
+    const escape = (value: string) =>
+      [...value]
+        .map((character) => "\\u" + character.charCodeAt(0).toString(16).padStart(4, "0"))
+        .join("");
+    let encoded = label;
+    if (scenario === "fully escaped" || scenario === "unrelated escaped text")
+      encoded = escape(label);
+    if (scenario === "mixed escapes") encoded = label.slice(0, 3) + escape(label.slice(3));
+    const source = workflowSource({ version: 1, nodes: [{ ...approvalStep, label }] }).replace(
+      JSON.stringify(label),
+      '"' + encoded + '"',
+    );
+    expect(parseWorkflowSource(source)?.nodes[0]?.label).toBe(label);
+    await writeFile(path.join(workspace, "flow.py"), source);
+    const { record } = await store.applyProposal(
+      "a".repeat(64),
+      { runId: "fixture" },
+      {
+        summary: "Reusable workflow guidance",
+        lessons: [
+          {
+            id: "review",
+            title: "Review",
+            guidance: "Check the project shape.",
+            status: "verified",
+            evidence: "Fixture",
+          },
+        ],
+        scripts: [],
+      },
+    );
+    const publication = publishWorkflowVersion({
+      workspace,
+      sourcePath: "flow.py",
+      source,
+      after: record,
+      privateText: [privateValue],
+      readScript: async () => {
+        throw new Error("No helper expected");
+      },
+      verifyTarget: async () => {},
+      signal: new AbortController().signal,
+    });
+    if (scenario === "unrelated escaped text") {
+      const version = await publication;
+      expect(version).toMatchObject({
+        version: 1,
+        path: path.join(workspace, "flow-v1", "flow.py"),
+      });
+      expect(await readFile(version!.path, "utf8")).toBe(source);
+    } else {
+      await expect(publication).rejects.toThrow("run-specific material");
+      expect(await readdir(workspace)).toEqual(["flow.py"]);
+    }
+    expect(await readFile(path.join(workspace, "flow.py"), "utf8")).toBe(source);
+  },
+);
+
+test.each([
+  { scenario: "an integer", token: "10", value: 10, failure: "run-specific material" },
+  { scenario: "a decimal", token: "10.0", value: 10, failure: "run-specific material" },
+  { scenario: "an exponent", token: "1e1", value: 10, failure: "run-specific material" },
+  { scenario: "an unrelated integer", token: "100", value: 100, failure: undefined },
+  { scenario: "an unrelated decimal", token: "100.0", value: 100, failure: undefined },
+  { scenario: "an unrelated exponent", token: "1e2", value: 100, failure: undefined },
+  {
+    scenario: "a numeric value quoted as text",
+    token: '"100"',
+    value: "100",
+    failure: "run-specific material",
+  },
+  {
+    scenario: "an imprecise number",
+    token: "1.00000000000000001",
+    value: 1,
+    failure: "precision cannot be verified",
+  },
+])(
+  "publication checks $scenario in structured condition values",
+  async ({ token, value, failure }) => {
+    const workspace = await realpath(await directory());
+    const store = new OptimizationStore(await directory());
+    const source = workflowSource({
+      version: 1,
+      nodes: [
+        {
+          id: "gate",
+          kind: "condition",
+          label: "Check count",
+          condition: { file: "answer.json", key: "count", equals: 1000 },
+          whenTrue: [],
+          otherwise: [],
+        },
+      ],
+    }).replace('"equals": 1000', '"equals": ' + token);
+    const node = parseWorkflowSource(source)?.nodes[0];
+    expect(node).toMatchObject({ kind: "condition", condition: { equals: value } });
+    await writeFile(path.join(workspace, "flow.py"), source);
+    const { record } = await store.applyProposal(
+      "a".repeat(64),
+      { runId: "fixture" },
+      {
+        summary: "Reusable workflow guidance",
+        lessons: [
+          {
+            id: "review",
+            title: "Review",
+            guidance: "Check the project shape.",
+            status: "verified",
+            evidence: "Fixture",
+          },
+        ],
+        scripts: [],
+      },
+    );
+    const publication = publishWorkflowVersion({
+      workspace,
+      sourcePath: "flow.py",
+      source,
+      after: record,
+      privateText: ["10"],
+      readScript: async () => {
+        throw new Error("No helper expected");
+      },
+      verifyTarget: async () => {},
+      signal: new AbortController().signal,
+    });
+    if (failure) {
+      await expect(publication).rejects.toThrow(failure);
+      expect(await readdir(workspace)).toEqual(["flow.py"]);
+    } else {
+      const published = await publication;
+      expect(published).toMatchObject({
+        version: 1,
+        path: path.join(workspace, "flow-v1", "flow.py"),
+      });
+      expect(await readFile(published!.path, "utf8")).toBe(source);
+    }
+    expect(await readFile(path.join(workspace, "flow.py"), "utf8")).toBe(source);
+  },
+);
+
+const privateCondition = { synthTag: "fixture", count: 10 };
+const nestedPrivateCondition = { context: { entries: [privateCondition] }, empty: [] };
+const privateSequence = ["synthetic-sequence-alpha", 73, "synthetic-sequence-beta"];
+const conditionWithSequence = { ...privateCondition, sequence: privateSequence };
+const nestedPrivateSequence = { payload: { sequence: privateSequence } };
+test.each([
+  { scenario: "a verbatim copy", conditionValue: privateCondition, blocked: true },
+  { scenario: "a reformatted copy", conditionValue: privateCondition, indent: 2, blocked: true },
+  {
+    scenario: "an object with reordered keys",
+    conditionValue: { count: 10, synthTag: "fixture" },
+    blocked: true,
+  },
+  {
+    scenario: "an unrelated object",
+    conditionValue: { ...privateCondition, count: 100 },
+    blocked: false,
+  },
+  {
+    scenario: "a different value type",
+    conditionValue: { ...privateCondition, count: "10" },
+    blocked: false,
+  },
+  {
+    scenario: "a different array order",
+    conditionValue: { ...privateCondition, sequence: privateSequence.toReversed() },
+    inputValue: conditionWithSequence,
+    blocked: false,
+  },
+  {
+    scenario: "a different string value",
+    conditionValue: { ...privateCondition, synthTag: "fixture " },
+    blocked: false,
+  },
+  {
+    scenario: "a nested object alone",
+    conditionValue: privateCondition,
+    inputValue: nestedPrivateCondition,
+    blocked: true,
+  },
+  {
+    scenario: "a reformatted nested object",
+    conditionValue: privateCondition,
+    inputValue: nestedPrivateCondition,
+    indent: 2,
+    blocked: true,
+  },
+  {
+    scenario: "a nested object with reordered keys",
+    conditionValue: { count: 10, synthTag: "fixture" },
+    inputValue: nestedPrivateCondition,
+    blocked: true,
+  },
+  {
+    scenario: "an unrelated object against a nested input",
+    conditionValue: { ...privateCondition, count: 100 },
+    inputValue: nestedPrivateCondition,
+    blocked: false,
+  },
+  {
+    scenario: "a nested object with a different array order",
+    conditionValue: { ...privateCondition, sequence: privateSequence.toReversed() },
+    inputValue: { context: { entries: [conditionWithSequence] } },
+    blocked: false,
+  },
+  {
+    scenario: "a nested array alone",
+    conditionValue: privateSequence,
+    inputValue: nestedPrivateSequence,
+    blocked: true,
+  },
+  {
+    scenario: "a reformatted nested array inside another array",
+    conditionValue: privateSequence,
+    inputValue: { payload: [privateSequence] },
+    indent: 2,
+    blocked: true,
+  },
+  {
+    scenario: "a nested array with reordered elements",
+    conditionValue: privateSequence.toReversed(),
+    inputValue: nestedPrivateSequence,
+    blocked: false,
+  },
+  {
+    scenario: "a nested array with a different element type",
+    conditionValue: [privateSequence[0], "73", privateSequence[2]],
+    inputValue: nestedPrivateSequence,
+    blocked: false,
+  },
+  {
+    scenario: "an empty array against a nested empty array",
+    conditionValue: [],
+    inputValue: { payload: [] },
+    blocked: false,
+  },
+])(
+  "publication checks $scenario of structured input around numbers",
+  async ({ scenario, conditionValue, indent, inputValue, blocked }) => {
+    const workspace = await realpath(await directory());
+    const store = new OptimizationStore(await directory());
+    const input = JSON.stringify(inputValue ?? privateCondition);
+    const source = workflowSource({
+      version: 1,
+      nodes: [
+        {
+          id: "gate",
+          kind: "condition",
+          label: "Review",
+          condition: { file: "answer.json", key: "result", equals: "FIXTURE_PAYLOAD" },
+          whenTrue: [],
+          otherwise: [],
+        },
+      ],
+    }).replace('"FIXTURE_PAYLOAD"', JSON.stringify(conditionValue, null, indent));
+    expect(source.includes(input)).toBe(scenario === "a verbatim copy");
+    expect(parseWorkflowSource(source)?.nodes[0]).toMatchObject({
+      condition: { equals: conditionValue },
+    });
+    await writeFile(path.join(workspace, "flow.py"), source);
+    const { record } = await store.applyProposal(
+      "a".repeat(64),
+      { runId: "fixture" },
+      {
+        summary: "Reusable workflow guidance",
+        lessons: [
+          {
+            id: "review",
+            title: "Review",
+            guidance: "Check the project shape.",
+            status: "verified",
+            evidence: "Fixture",
+          },
+        ],
+        scripts: [],
+      },
+    );
+    const publication = publishWorkflowVersion({
+      workspace,
+      sourcePath: "flow.py",
+      source,
+      after: record,
+      privateText: [input],
+      readScript: async () => {
+        throw new Error("No helper expected");
+      },
+      verifyTarget: async () => {},
+      signal: new AbortController().signal,
+    });
+    if (blocked) {
+      await expect(publication).rejects.toThrow("run-specific material");
+      expect(await readdir(workspace)).toEqual(["flow.py"]);
+    } else {
+      const version = await publication;
+      expect(version).toMatchObject({
+        version: 1,
+        path: path.join(workspace, "flow-v1", "flow.py"),
+      });
+      expect(await readFile(version!.path, "utf8")).toBe(source);
+    }
+    expect(await readFile(path.join(workspace, "flow.py"), "utf8")).toBe(source);
+  },
+);

@@ -325,13 +325,20 @@ function FileEntries({
   if (files.entries.length === 0) return <Text style={styles.muted}>{t("noFolders")}</Text>;
   return (
     <View style={styles.entries}>
-      {files.entries.map(({ kind, name, path }) => (
+      {files.entries.map(({ kind, name, path, workflowRole }) => (
         <LibraryRow
           key={path}
           styles={styles}
-          title={kind === "folder" ? name + "/" : name}
+          title={
+            kind === "folder"
+              ? name + "/"
+              : name +
+                (workflowRole
+                  ? " · " + t(workflowRole === "entry" ? "versionEntry" : "versionHelper")
+                  : "")
+          }
           value={path}
-          disabled={disabled}
+          disabled={disabled || workflowRole === "helper"}
           select={kind === "folder" ? loadFolder : openFile}
         />
       ))}

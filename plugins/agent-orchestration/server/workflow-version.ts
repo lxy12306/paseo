@@ -1,0 +1,375 @@
+import { createHash } from "node:crypto";
+import { lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import { z } from "zod";
+import {
+  optimizationLesson,
+  optimizationScript,
+  type OptimizationRecord,
+} from "./optimization-store.js";
+import { serialize } from "./workflow-store.js";
+import { approvalNumber } from "../shared/approval.js";
+import {
+  normalizeWorkflowPublicationText,
+  workflowSourceForPublicationScan,
+} from "../shared/workflow-definition.js";
+
+const manifestName = "workflow-version.json";
+const manifestSchema = z.object({
+  format: z.literal(1),
+  version: z.number().int().positive(),
+  entry: z.string().refine((name) => name === path.basename(name) && path.extname(name) === ".py"),
+  sourceDigest: z.string(),
+  lessons: z.array(optimizationLesson.pick({ id: true, title: true, guidance: true, nodes: true })),
+  scripts: z.array(
+    optimizationScript.pick({
+      id: true,
+      filename: true,
+      description: true,
+      usage: true,
+      sha256: true,
+      nodes: true,
+    }),
+  ),
+});
+
+type Manifest = z.infer<typeof manifestSchema>;
+const writes = new Map<string, Promise<unknown>>();
+
+function digest(source: string) {
+  return createHash("sha256").update(source).digest("hex");
+}
+
+function missing(error: unknown) {
+  return (error as NodeJS.ErrnoException)?.code === "ENOENT";
+}
+
+function within(root: string, file: string) {
+  const relative = path.relative(root, file);
+  return relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative);
+}
+
+type Reusable = Pick<Manifest, "lessons" | "scripts">;
+
+function sameReusable(left: Reusable, right: Reusable) {
+  const comparable = ({ lessons, scripts }: Reusable) => ({
+    lessons: [...lessons].sort((a, b) => a.id.localeCompare(b.id)),
+    scripts: [...scripts].sort((a, b) => a.id.localeCompare(b.id)),
+  });
+  return JSON.stringify(comparable(left)) === JSON.stringify(comparable(right));
+}
+
+function reusable(record: OptimizationRecord): Reusable {
+  return {
+    lessons: record.lessons
+      .filter(({ status }) => status === "verified")
+      .map(({ id, title, guidance, nodes }) => ({ id, title, guidance, nodes }))
+      .sort((a, b) => a.id.localeCompare(b.id)),
+    scripts: record.scripts
+      .filter(({ status }) => status === "verified")
+      .map(({ id, filename, description, usage, sha256, nodes }) => ({
+        id,
+        filename,
+        description,
+        usage,
+        sha256,
+        nodes,
+      }))
+      .sort((a, b) => a.id.localeCompare(b.id)),
+  };
+}
+
+export async function readVersionManifest(directory: string) {
+  try {
+    return manifestSchema.parse(
+      JSON.parse(await readFile(path.join(directory, manifestName), "utf8")),
+    );
+  } catch (error) {
+    if (!missing(error)) throw error;
+  }
+}
+
+export async function readWorkflowVersion(entry: string, source: string) {
+  const directory = path.dirname(entry);
+  const manifest = await readVersionManifest(directory);
+  if (!manifest) return;
+  if (manifest.entry !== path.basename(entry) || manifest.sourceDigest !== digest(source)) return;
+  for (const script of manifest.scripts) {
+    const expected = path.join(directory, "scripts", script.filename);
+    if (
+      (await realpath(expected)) !== expected ||
+      digest(await readFile(expected, "utf8")) !== script.sha256
+    )
+      throw new Error("A workflow version helper differs from its manifest.");
+  }
+  return { manifest, directory: path.join(directory, "scripts") };
+}
+
+export function portableOptimizationRecord(
+  manifest: Manifest,
+  workflowKey: string,
+): OptimizationRecord {
+  const metadata = {
+    status: "verified" as const,
+    version: 1,
+    sourceRunId: "portable",
+    updatedAt: 0,
+  };
+  return {
+    version: 1,
+    workflowKey,
+    revision: manifest.version,
+    updatedAt: 0,
+    summary: "",
+    history: [],
+    lessons: manifest.lessons.map((lesson) => ({ ...lesson, ...metadata })),
+    scripts: manifest.scripts.map((script) => ({ ...script, ...metadata })),
+  };
+}
+
+function appendPrivateStructures(root: object, structures: object[]) {
+  structures.push(root);
+  const pending: unknown[] = Object.values(root);
+  while (pending.length) {
+    const child = pending.pop();
+    if (!child || typeof child !== "object") continue;
+    const values = Object.values(child);
+    if (values.length) structures.push(child);
+    for (const value of values) pending.push(value);
+  }
+}
+
+function publicationChecks(runText: readonly string[]) {
+  const privateText = new Set<string>();
+  const privateStructures: object[] = [];
+  for (const raw of runText) {
+    const value = normalizeWorkflowPublicationText(raw).trim();
+    if (!value) continue;
+    privateText.add(value);
+    privateText.add(JSON.stringify(value).slice(1, -1));
+    const original = raw.trim();
+    if (original.startsWith("{") || original.startsWith("[")) {
+      try {
+        const parsed: unknown = JSON.parse(original);
+        if (parsed && typeof parsed === "object")
+          appendPrivateStructures(parsed, privateStructures);
+      } catch (error) {
+        // Ordinary text can begin with JSON punctuation; it stays in the text check.
+        if (!(error instanceof SyntaxError)) throw error;
+      }
+    }
+  }
+  const checkPortableText = (
+    raw: string,
+    literalRanges: readonly { start: number; end: number }[] = [],
+  ) => {
+    const text = normalizeWorkflowPublicationText(raw);
+    for (const value of privateText) {
+      let position = text.indexOf(value);
+      let index = 0;
+      while (position >= 0) {
+        while (index < literalRanges.length && literalRanges[index]!.end <= position) index++;
+        const range = literalRanges[index];
+        if (!range || position < range.start || position + value.length > range.end)
+          throw new Error(
+            "The optimization contains run-specific material and cannot be published.",
+          );
+        position = text.indexOf(value, position + 1);
+      }
+    }
+    if (
+      /-----BEGIN [A-Z ]*PRIVATE KEY-----|\bgh[pousr]_[a-zA-Z0-9]{30,}\b|\bsk-[a-zA-Z0-9_-]{20,}\b/.test(
+        text,
+      )
+    )
+      throw new Error("The optimization contains sensitive material and cannot be published.");
+  };
+
+  function checkWorkflowSource(source: string) {
+    const { text, definition, strings, numberTokens, literalRanges } =
+      workflowSourceForPublicationScan(source);
+    checkPortableText(text, literalRanges);
+    for (const value of strings) checkPortableText(value);
+    for (const token of numberTokens) {
+      const value = approvalNumber(token);
+      if (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value)))
+        throw new Error("The workflow contains a number whose precision cannot be verified.");
+      if (privateText.has(String(value)))
+        throw new Error("The optimization contains run-specific material and cannot be published.");
+    }
+    if (definition && privateStructures.length) {
+      const pending: unknown[] = [definition];
+      while (pending.length) {
+        const value = pending.pop();
+        if (!value || typeof value !== "object") continue;
+        if (privateStructures.some((input) => isDeepStrictEqual(input, value)))
+          throw new Error(
+            "The optimization contains run-specific material and cannot be published.",
+          );
+        for (const child of Object.values(value)) pending.push(child);
+      }
+    }
+  }
+
+  return { checkPortableText, checkWorkflowSource };
+}
+
+export async function publishWorkflowVersion(options: {
+  workspace: string;
+  sourcePath?: string;
+  destinationDirectory?: string;
+  source: string;
+  before?: OptimizationRecord;
+  after: OptimizationRecord;
+  readScript(filename: string): Promise<string>;
+  verifyTarget(directory: string): Promise<unknown>;
+  privateText?: readonly string[];
+  signal: AbortSignal;
+}) {
+  const { workspace, sourcePath, source, before, after, signal } = options;
+  signal.throwIfAborted();
+  const { checkPortableText, checkWorkflowSource } = publicationChecks(options.privateText ?? []);
+  const updated = reusable(after);
+  let verified = updated;
+  if (!verified.lessons.length && !verified.scripts.length) return;
+  if (before && sameReusable(reusable(before), updated)) return;
+  if (!sourcePath)
+    throw new Error("Save the workflow in its launch workspace before publishing a version.");
+  const sourceFile = path.resolve(workspace, sourcePath);
+  const entry = await realpath(sourceFile);
+  const filename = path.basename(entry);
+  if (
+    !within(workspace, entry) ||
+    path.extname(filename) !== ".py" ||
+    (await readFile(entry, "utf8")) !== source
+  )
+    throw new Error(
+      "Save the reviewed workflow as a Python file in its launch workspace before publishing a version.",
+    );
+
+  const parent = path.dirname(entry);
+  const previous = await readWorkflowVersion(entry, source);
+  if (previous) {
+    const old = previous.manifest;
+    verified = {
+      lessons: [
+        ...old.lessons.filter((lesson) => !updated.lessons.some((item) => item.id === lesson.id)),
+        ...updated.lessons,
+      ],
+      scripts: [
+        ...old.scripts.filter(
+          (script) =>
+            !updated.scripts.some(
+              (item) => item.id === script.id || item.filename === script.filename,
+            ),
+        ),
+        ...updated.scripts,
+      ],
+    };
+    if (sameReusable(old, verified)) return;
+  }
+  const defaultDirectory = previous ? path.dirname(parent) : parent;
+  const requestedDirectory = path.resolve(
+    workspace,
+    options.destinationDirectory ?? defaultDirectory,
+  );
+  const outsideWorkspace = () =>
+    new Error(
+      "Choose a version destination folder inside the launch workspace and save the version there.",
+    );
+  if (!within(workspace, requestedDirectory)) throw outsideWorkspace();
+  const family = await realpath(requestedDirectory);
+  if (!within(workspace, family)) throw outsideWorkspace();
+  const directoryInfo = await lstat(family, { bigint: true });
+  if (!directoryInfo.isDirectory())
+    throw new Error("Choose an existing folder for the workflow version.");
+
+  async function verifyPublicationLocation() {
+    await options.verifyTarget(family);
+    const actual = await realpath(requestedDirectory);
+    const info = await lstat(actual, { bigint: true });
+    if (actual !== family || info.dev !== directoryInfo.dev || info.ino !== directoryInfo.ino)
+      throw new Error("The workflow version destination changed. Choose the destination again.");
+    if ((await realpath(sourceFile)) !== entry || (await readFile(entry, "utf8")) !== source)
+      throw new Error("The workflow source changed before publication.");
+    signal.throwIfAborted();
+  }
+  const stem = filename.slice(0, -3);
+  return serialize(writes, path.join(family, filename), async () => {
+    const version = (previous?.manifest.version ?? 0) + 1;
+    const directory = path.join(family, stem + "-v" + version);
+    const output = path.join(directory, filename);
+    const manifest: Manifest = {
+      format: 1,
+      entry: filename,
+      sourceDigest: digest(source),
+      version,
+      ...verified,
+    };
+    checkWorkflowSource(source);
+    // The directory repeats the checked source name with a generated version suffix.
+    checkPortableText(filename);
+    for (const { id, title, guidance, nodes } of manifest.lessons)
+      [id, title, guidance, ...(nodes ?? [])].forEach((value) => checkPortableText(value));
+    const helpers = new Map<string, string>();
+    for (const script of manifest.scripts) {
+      const { id, filename: helper, description, usage, nodes } = script;
+      [id, helper, description, usage, ...(nodes ?? [])].forEach((value) =>
+        checkPortableText(value),
+      );
+      const contents = updated.scripts.includes(script)
+        ? await options.readScript(helper)
+        : await readFile(path.join(parent, "scripts", helper), "utf8");
+      checkPortableText(contents);
+      if (digest(contents) !== script.sha256 || helpers.has(helper))
+        throw new Error("An optimization helper changed before publication.");
+      helpers.set(helper, contents);
+      signal.throwIfAborted();
+    }
+    await verifyPublicationLocation();
+    const stage = await mkdtemp(path.join(family, ".workflow-version-"));
+    try {
+      await mkdir(path.join(stage, "scripts"));
+      await writeFile(path.join(stage, filename), source);
+      await writeFile(
+        path.join(stage, manifestName),
+        JSON.stringify(manifestSchema.parse(manifest), null, 2) + "\n",
+      );
+      for (const [helper, contents] of helpers)
+        await writeFile(path.join(stage, "scripts", helper), contents, { flag: "wx" });
+      const summary = `Verified lessons: ${manifest.lessons.length}. Verified helpers: ${manifest.scripts.length}.`;
+      await writeFile(
+        path.join(stage, "VERSION.md"),
+        [
+          `# ${filename} v${version}`,
+          "",
+          `Source: ${filename}${previous ? " v" + previous.manifest.version : ""}`,
+          "",
+          summary,
+          "",
+          ...manifest.scripts.map(
+            (script) => `- \`${script.filename}\` — ${script.description}. ${script.usage}`,
+          ),
+          "",
+        ].join("\n"),
+      );
+      await verifyPublicationLocation();
+      if (
+        await lstat(directory).then(
+          () => true,
+          (error: unknown) => {
+            if (missing(error)) return false;
+            throw error;
+          },
+        )
+      )
+        throw new Error("The workflow version already exists: " + directory);
+      signal.throwIfAborted();
+      await rename(stage, directory);
+      return { version, path: output, directory, summary };
+    } finally {
+      await rm(stage, { recursive: true, force: true });
+    }
+  });
+}

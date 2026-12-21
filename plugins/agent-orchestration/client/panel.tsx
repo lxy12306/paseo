@@ -25,6 +25,7 @@ import {
   launch,
   observeRun,
   openWorkflow,
+  retryVersionPublication,
   rerunWorkflow,
   reviseWorkflow,
   requestWorkflowEdit,
@@ -444,7 +445,7 @@ function RunDetails({
         />
         <CleanupWarning run={run} styles={styles} />
         <RunControls
-          key={run.status}
+          key={run.id + ":" + run.status}
           agentId={agentId}
           run={run}
           styles={styles}
@@ -528,6 +529,30 @@ interface RunActionProps extends Pick<RunDetailsProps, "agentId" | "run" | "styl
   disabled: boolean;
 }
 
+function RunTarget({ run, styles }: Pick<RunActionProps, "run" | "styles">) {
+  const { t } = useWorkflowTranslation();
+  if (!run.target) return null;
+  const branch = run.target.branch ?? (run.target.revision ? t("detachedHead") : t("noBranch"));
+  return (
+    <Text selectable style={styles.muted}>
+      {t("workflowTarget", { directory: run.target.directory, branch })}
+    </Text>
+  );
+}
+
+function runSettings(run: Run, retryChoice?: boolean, optimizeChoice?: boolean) {
+  const optimizationSupported = run.optimizationAvailable !== false;
+  const autoOptimize = optimizeChoice ?? run.autoOptimize ?? run.definition?.autoOptimize ?? true;
+  return {
+    checked: retryChoice ?? run.autoRetry !== "disabled",
+    optimizationSupported,
+    autoOptimize,
+    retrySupported: Boolean(
+      run.definition || (run.script && optimizationSupported && autoOptimize),
+    ),
+  };
+}
+
 function RunControls({
   agentId,
   run,
@@ -545,32 +570,33 @@ function RunControls({
   const { t } = useWorkflowTranslation();
   const approveRun = useRpc(approve);
   const rerun = useRpc(rerunWorkflow);
-  const [checked, setChecked] = useState(false);
-  const toggle = useCallback(() => setChecked((value) => !value), []);
-  const defaultOptimize = Boolean(run.definition?.autoOptimize);
+  const [retryChoice, setRetryChoice] = useState<boolean>();
   const [optimizeChoice, setOptimizeChoice] = useState<boolean>();
-  const autoOptimize = optimizeChoice ?? defaultOptimize;
-  const toggleOptimize = useCallback(
-    () => setOptimizeChoice((choice) => !(choice ?? defaultOptimize)),
-    [defaultOptimize],
+  const { checked, optimizationSupported, autoOptimize, retrySupported } = runSettings(
+    run,
+    retryChoice,
+    optimizeChoice,
   );
+  const retryLabel = t(run.definition ? "autoRetry" : "optimizationRetry");
+  const toggle = useCallback(() => setRetryChoice(!checked), [checked]);
+  const toggleOptimize = useCallback(() => setOptimizeChoice(!autoOptimize), [autoOptimize]);
   const approval = run.status === "approval";
   const start = useCallback(() => {
     const ref = {
       agentId,
       runId: run.id,
-      autoRetry: run.definition && checked,
-      ...(autoOptimize || defaultOptimize ? { autoOptimize } : {}),
+      autoRetry: retrySupported ? checked : undefined,
+      ...(optimizationSupported ? { autoOptimize } : {}),
     };
     void act(() => (approval ? approveRun({ ...ref, digest: run.digest, remember }) : rerun(ref)));
   }, [
     act,
     agentId,
     run.id,
-    run.definition,
+    retrySupported,
     checked,
     autoOptimize,
-    defaultOptimize,
+    optimizationSupported,
     approval,
     approveRun,
     run.digest,
@@ -580,12 +606,13 @@ function RunControls({
   const label = approval ? t("approve") : t("rerun");
   if (!approval && !canRerunWorkflow(run)) return <View style={styles.row}>{children}</View>;
   return (
-    <>
-      {run.definition && (
+    <View style={styles.group}>
+      <RunTarget run={run} styles={styles} />
+      {retrySupported && (
         <>
           <Pressable
             accessibilityRole="checkbox"
-            accessibilityLabel={t("autoRetry")}
+            accessibilityLabel={retryLabel}
             aria-checked={checked}
             disabled={disabled}
             style={styles.button}
@@ -593,16 +620,17 @@ function RunControls({
           >
             <Text style={styles.text}>
               {checked ? "☑ " : "☐ "}
-              {t("autoRetry")}
+              {retryLabel}
             </Text>
           </Pressable>
-          <Text style={styles.muted}>{t("autoRetryHint")}</Text>
+          {run.definition && <Text style={styles.muted}>{t("autoRetryHint")}</Text>}
         </>
       )}
-      {run.mode === "workflow" && run.script && !run.definition && (
-        <Text style={styles.muted}>{t("pythonRetryHint")}</Text>
+      {run.script && !run.definition && <Text style={styles.muted}>{t("pythonRetryHint")}</Text>}
+      {run.script && !optimizationSupported && (
+        <Text style={styles.muted}>{t("optimizationUnavailable")}</Text>
       )}
-      {run.mode === "workflow" && Boolean(run.script) && (
+      {run.script && optimizationSupported && (
         <>
           <Pressable
             accessibilityRole="checkbox"
@@ -630,7 +658,7 @@ function RunControls({
         />
         {children}
       </View>
-    </>
+    </View>
   );
 }
 
@@ -639,7 +667,7 @@ function autoRetryStatus(run: Run, t: WorkflowTranslate) {
   if (run.publicationIssue === "unverified") return t("unverifiedPublication");
   if (run.status === "failed" && failedAgentSteps(run).length > 1)
     return t("reviewMultipleFailures");
-  if (run.autoRetry !== "enabled" || run.recovery) return;
+  if (!run.definition || run.optimization || run.autoRetry !== "enabled" || run.recovery) return;
   if (run.status === "running") return t("autoRetryEnabled");
   if (run.status === "failed") return t("autoRetrySkipped");
 }
@@ -661,6 +689,7 @@ function WorkflowRunActions({
   const { t } = useWorkflowTranslation();
   const diagnose = useRpc(diagnoseWorkflow);
   const reopen = useRpc(openWorkflow);
+  const retryVersion = useRpc(retryVersionPublication);
   const recovery = run.recovery;
   const recovering = recovery?.status === "diagnosing" || recovery?.status === "retrying";
   const [diagnosisRequested, setDiagnosisRequested] = useState(false);
@@ -675,6 +704,16 @@ function WorkflowRunActions({
   const onReview = useCallback(
     () => void act(() => reopen({ agentId, source: { kind: "history", runId: run.id } })),
     [act, agentId, reopen, run.id],
+  );
+  const onOpenVersion = useCallback(
+    (path: string, sourceDirectory: string) =>
+      void act(() => reopen({ agentId, source: { kind: "file", path, sourceDirectory } })),
+    [act, agentId, reopen],
+  );
+  const onRetryVersion = useCallback(
+    (destinationDirectory?: string) =>
+      void act(() => retryVersion({ agentId, runId: run.id, destinationDirectory })),
+    [act, agentId, retryVersion, run.id],
   );
   const canResume = run.definition && findFailedAgentStep(run);
   const failed = run.mode === "workflow" && run.status === "failed";
@@ -712,7 +751,17 @@ function WorkflowRunActions({
         </View>
       )}
       {recovery && <RecoveryDetails run={run} styles={styles} />}
-      {run.optimization && <OptimizationDetails run={run} styles={styles} openAgent={openAgent} />}
+      {run.optimization && (
+        <OptimizationDetails
+          key={run.id}
+          run={run}
+          styles={styles}
+          openAgent={openAgent}
+          openVersion={onOpenVersion}
+          retryVersion={onRetryVersion}
+          disabled={disabled}
+        />
+      )}
       {failed && !recovery && diagnosisRequested && (
         <Text style={styles.muted} accessibilityLiveRegion="polite">
           {t("requested")}
@@ -822,20 +871,39 @@ function OptimizationDetails({
   run,
   styles,
   openAgent,
-}: Pick<RunDetailsProps, "run" | "styles"> & { openAgent?: ActionProps["onPress"] }) {
+  openVersion,
+  retryVersion,
+  disabled,
+}: Pick<RunDetailsProps, "run" | "styles"> & {
+  openAgent?: ActionProps["onPress"];
+  openVersion?(path: string, directory: string): void;
+  retryVersion?(destinationDirectory?: string): void;
+  disabled?: boolean;
+}) {
   const { t } = useWorkflowTranslation();
   const optimization = run.optimization!;
-  const hasCounts =
-    optimization.lessonsAdded !== undefined ||
-    optimization.lessonsUpdated !== undefined ||
-    optimization.scriptsAdded !== undefined ||
-    optimization.scriptsUpdated !== undefined;
+  const version = optimization.version;
+  const onOpenVersion = useCallback(() => {
+    if (version) openVersion?.(version.path, version.directory);
+  }, [openVersion, version]);
+  const [versionFolder, setVersionFolder] = useState("");
+  const onRetryVersion = useCallback(
+    () => retryVersion?.(versionFolder.trim() || undefined),
+    [retryVersion, versionFolder],
+  );
+  const hasCounts = [
+    optimization.lessonsAdded,
+    optimization.lessonsUpdated,
+    optimization.scriptsAdded,
+    optimization.scriptsUpdated,
+  ].some((count) => count !== undefined);
   return (
     <View style={styles.card} testID="workflow-optimization-details">
       <View style={styles.row}>
         <Text style={styles.section} accessibilityLiveRegion="polite">
           {t(`optimization.${optimization.status}`)}
         </Text>
+        {optimization.retried && <Text style={styles.muted}>{t("optimizationRetried")}</Text>}
         {optimization.revision !== undefined && (
           <Text style={styles.muted}>
             {t("optimizationRevision", { revision: optimization.revision })}
@@ -850,6 +918,46 @@ function OptimizationDetails({
           />
         )}
       </View>
+      {optimization.version && (
+        <>
+          <Text selectable style={styles.text}>
+            {t("savedWorkflowVersion", { version: optimization.version.version })}
+          </Text>
+          <Text selectable style={styles.muted}>
+            {optimization.version.path}
+          </Text>
+          <Text style={styles.text}>{optimization.version.summary}</Text>
+          <Action
+            styles={styles}
+            label={t("openWorkflowVersion")}
+            disabled={disabled || !openVersion}
+            onPress={onOpenVersion}
+          />
+        </>
+      )}
+      {optimization.versionError && (
+        <>
+          <Text selectable accessibilityRole="alert" style={styles.danger}>
+            {optimization.versionError}
+          </Text>
+          <TextInput
+            accessibilityLabel={t("versionDestination")}
+            placeholder={t("versionDestination")}
+            style={styles.input}
+            value={versionFolder}
+            onChangeText={setVersionFolder}
+            editable={!disabled && Boolean(retryVersion)}
+            autoCapitalize="none"
+            autoCorrect={false}
+          />
+          <Action
+            styles={styles}
+            label={t(versionFolder.trim() ? "saveVersionToFolder" : "retryVersionPublication")}
+            disabled={disabled || !retryVersion}
+            onPress={onRetryVersion}
+          />
+        </>
+      )}
       {hasCounts && (
         <Text style={styles.muted}>
           {t("optimizationCounts", {

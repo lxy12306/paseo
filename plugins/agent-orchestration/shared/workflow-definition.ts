@@ -286,22 +286,118 @@ export const workflowDefinition = z
 
 export type WorkflowDefinition = z.infer<typeof workflowDefinition>;
 
+const sourceHeader = "# Paseo workflow v1\n";
 const opening = 'await workflow(r"""';
 const closing = '""")';
 
 export function workflowSource(definition: WorkflowDefinition): string {
   const json = JSON.stringify(definition, null, 2).replaceAll('"""', "\\u0022\\u0022\\u0022");
-  return `# Paseo workflow v1\n${opening}\n${json}\n${closing}\n`;
+  return `${sourceHeader}${opening}\n${json}\n${closing}\n`;
+}
+
+function parseStructuredSource(source: string) {
+  const trimmed = source.trim();
+  const code = trimmed.replace(/^(?:#[^\n]*\n|\s*\n)*/, "").trimStart();
+  if (!code.startsWith(opening)) return undefined;
+  if (!code.endsWith(closing)) throw new Error("Close the structured workflow with " + closing);
+  const start =
+    source.length - source.trimStart().length + trimmed.length - code.length + opening.length;
+  const body = code.slice(opening.length, -closing.length);
+  return { start, body, definition: workflowDefinition.parse(JSON.parse(body)) };
 }
 
 export function parseWorkflowSource(source: string): WorkflowDefinition | undefined {
-  const code = source
-    .trim()
-    .replace(/^(?:#[^\n]*\n|\s*\n)*/, "")
-    .trim();
-  if (!code.startsWith(opening)) return undefined;
-  if (!code.endsWith(closing)) throw new Error("Close the structured workflow with " + closing);
-  return workflowDefinition.parse(JSON.parse(code.slice(opening.length, -closing.length)));
+  return parseStructuredSource(source)?.definition;
+}
+
+// The body is already valid JSON. Locate the source token without reserializing
+// user fields, comments, or their original escape sequences.
+function formatVersionToken(tokens: RegExpMatchArray[], version: number) {
+  let depth = 0;
+  let previous = "";
+  let value: RegExpMatchArray | undefined;
+  for (const [index, entry] of tokens.entries()) {
+    const [token] = entry;
+    if (
+      depth === 1 &&
+      (previous === "{" || previous === ",") &&
+      token.startsWith('"') &&
+      JSON.parse(token) === "version"
+    ) {
+      const candidate = tokens[index + 2];
+      if (value || tokens[index + 1]?.[0] !== ":" || Number(candidate?.[0]) !== version)
+        return undefined;
+      value = candidate;
+    }
+    if (token === "{" || token === "[") depth++;
+    if (token === "}" || token === "]") depth--;
+    previous = token;
+  }
+  return value;
+}
+
+export function normalizeWorkflowPublicationText(text: string) {
+  return text.normalize("NFC").replace(/\r\n/g, "\n");
+}
+
+export function workflowSourceForPublicationScan(source: string) {
+  const parsed = parseStructuredSource(source);
+  if (!parsed)
+    return {
+      text: normalizeWorkflowPublicationText(source),
+      definition: undefined,
+      strings: [],
+      numberTokens: [],
+      literalRanges: [],
+    };
+  const body = parsed.body;
+  const tokens = [...body.matchAll(/"(?:\\[\s\S]|[^"\\])*"|[{}[\]:,]|[^\s{}[\]:,"]+/g)];
+  // Inspect every authored string token, including values discarded when parsing the object.
+  const strings = tokens.flatMap(([token]) =>
+    token.startsWith('"') ? [JSON.parse(token) as string] : [],
+  );
+  const formatToken = formatVersionToken(tokens, parsed.definition.version);
+  const numbers = tokens.filter(([token]) => /^-?\d/.test(token));
+  const numberTokens = numbers.filter((entry) => entry !== formatToken).map(([value]) => value);
+  if (!formatToken)
+    return {
+      text: normalizeWorkflowPublicationText(source),
+      definition: parsed.definition,
+      strings,
+      numberTokens,
+      literalRanges: [],
+    };
+
+  // Keep complete input text searchable, exempting only containment inside a
+  // confirmed literal. Normalize the intervening text while recording offsets.
+  const ranges = [];
+  for (const header of source
+    .slice(0, parsed.start)
+    .matchAll(/^[ \t]*# Paseo workflow v1(?=\r?$)/gm))
+    ranges.push({ start: header.index + header[0].length - 1, length: 1 });
+  for (const entry of numbers) {
+    if (entry.index === undefined)
+      return {
+        text: normalizeWorkflowPublicationText(source),
+        definition: parsed.definition,
+        strings,
+        numberTokens,
+        literalRanges: [],
+      };
+    ranges.push({ start: parsed.start + entry.index, length: entry[0].length });
+  }
+  let text = "";
+  let offset = 0;
+  const literalRanges: { start: number; end: number }[] = [];
+  for (const { start, length } of ranges) {
+    text += normalizeWorkflowPublicationText(source.slice(offset, start));
+    const normalizedStart = text.length;
+    offset = start + length;
+    text += source.slice(start, offset);
+    literalRanges.push({ start: normalizedStart, end: text.length });
+  }
+  text += normalizeWorkflowPublicationText(source.slice(offset));
+  return { text, definition: parsed.definition, strings, numberTokens, literalRanges };
 }
 
 export const executionNode = z.object({

@@ -1,17 +1,20 @@
 /* eslint-disable react-perf/jsx-no-new-function-as-prop, react-perf/jsx-no-new-array-as-prop, react-perf/jsx-no-new-object-as-prop -- The recursive editor binds controls to the current local document and renders them together. */
 import { useWorkflowTranslation, type WorkflowTranslate } from "./workflow-messages.js";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { z } from "zod";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { PanResponder, Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import { usePaseo, type PluginAgentPanelProps } from "@getpaseo/plugin/client";
 import { TextInput } from "@getpaseo/plugin/client/ui";
 import { branchLabel, WorkflowCanvas } from "./workflow-canvas.js";
+import { attachPointerDrag } from "./web.js";
 import { WorkflowLibrary } from "./workflow-library.js";
 import { convertInput, type ApprovalNode } from "../shared/approval.js";
 import {
   childLists,
   parseWorkflowSource,
   workflowSource,
+  workflowDefinition,
+  overlaps,
   type WorkflowDefinition,
   type WorkflowNode,
 } from "../shared/workflow-definition.js";
@@ -671,15 +674,230 @@ function locate(
   }
 }
 
-function canMove(location: NodeLocation, direction: number) {
-  const adjacent = location.nodes[location.index + direction];
-  return location.nodes[location.index].kind !== "end" && adjacent && adjacent.kind !== "end";
-}
-
 function insertionLabel(t: WorkflowTranslate, node?: WorkflowNode, branch?: number) {
   if (!node) return t("addNode");
   if (branch !== undefined) return t("addBranchNode", { branch: branchLabel(t, node, branch) });
   return t(node.kind === "end" ? "addBefore" : "addAfter", { name: node.label });
+}
+
+function useReorderGesture(
+  enabled: boolean,
+  options: {
+    revision: string;
+    selected: string | null;
+    location: NodeLocation | undefined;
+    disabled: boolean;
+    moveCandidate(index: number): WorkflowNode[] | undefined;
+    moveTo(index: number): void;
+  },
+) {
+  const [dropIndex, setDropIndex] = useState<number>();
+  const drag = useRef<{ revision: string; selected: string | null; index: number } | undefined>(
+    undefined,
+  );
+  const handle = useRef<View>(null);
+  const gesture = useRef(options);
+  gesture.current = options;
+  const cancel = useCallback(() => {
+    drag.current = undefined;
+    setDropIndex(undefined);
+  }, []);
+  const actions = useMemo(() => {
+    const candidate = (dy: number) => {
+      const current = gesture.current;
+      const original = drag.current;
+      if (
+        current.disabled ||
+        !original ||
+        original.revision !== current.revision ||
+        original.selected !== current.selected ||
+        !current.location
+      )
+        return undefined;
+      const index = Math.max(
+        0,
+        Math.min(current.location.nodes.length - 1, original.index + Math.round(dy / 30)),
+      );
+      return current.moveCandidate(index) ? index : undefined;
+    };
+    return {
+      start() {
+        const { revision, selected, location, disabled } = gesture.current;
+        if (disabled || !location) return false;
+        drag.current = { revision, selected, index: location.index };
+        return true;
+      },
+      move: (dy: number) => setDropIndex(candidate(dy)),
+      release(dy: number) {
+        const index = candidate(dy);
+        cancel();
+        if (index !== undefined) gesture.current.moveTo(index);
+      },
+      cancel,
+    };
+  }, [cancel]);
+  useLayoutEffect(() => {
+    if (enabled) return attachPointerDrag(handle.current, actions);
+  }, [enabled, actions]);
+  const panHandlers = useMemo(
+    () =>
+      Platform.OS === "web"
+        ? undefined
+        : PanResponder.create({
+            onStartShouldSetPanResponder: () => !gesture.current.disabled,
+            onPanResponderGrant: actions.start,
+            onPanResponderMove: (_, { dy }) => actions.move(dy),
+            onPanResponderRelease: (_, { dy }) => actions.release(dy),
+            onPanResponderTerminate: actions.cancel,
+          }).panHandlers,
+    [actions],
+  );
+  return { dropIndex, handle, panHandlers, cancel };
+}
+
+function branchDependencies(nodes: WorkflowNode[], inherited = new Set<string>()) {
+  const agents = new Set(inherited);
+  for (const node of nodes) {
+    if (node.kind === "create-agent") agents.add(node.id);
+    if (node.kind === "agent-turn" && !agents.has(node.agent)) return false;
+    if (childLists(node).some((branch) => !branchDependencies(branch, agents))) return false;
+  }
+  return true;
+}
+
+function sequenceAccess(node: WorkflowNode): { reads: string[]; writes: string[] } {
+  switch (node.kind) {
+    case "agent-turn":
+      return { reads: node.inputs ?? [], writes: node.outputs ?? [] };
+    case "approval":
+    case "user-input":
+      return { reads: node.inputs ?? [], writes: [node.output] };
+    default: {
+      const children = childLists(node).flat().map(sequenceAccess);
+      const reads = children.flatMap((child) => child.reads);
+      if (node.kind === "condition") reads.push(node.condition.file);
+      if (node.kind === "loop") reads.push(node.until.file);
+      return { reads, writes: children.flatMap((child) => child.writes) };
+    }
+  }
+}
+
+function independent(first: WorkflowNode, second: WorkflowNode) {
+  const left = sequenceAccess(first);
+  const right = sequenceAccess(second);
+  return (
+    !left.writes.some((file) =>
+      [...right.reads, ...right.writes].some((name) => overlaps(name, file)),
+    ) && !right.writes.some((file) => left.reads.some((name) => overlaps(name, file)))
+  );
+}
+
+function reorderSequence(nodes: WorkflowNode[], location: NodeLocation, index: number) {
+  const { nodes: siblings, index: previous } = location;
+  const node = siblings[previous];
+  const destination = siblings[index];
+  if (!destination || index === previous || node.kind === "end" || destination.kind === "end")
+    return undefined;
+  const start = Math.min(index, previous);
+  const end = Math.max(index, previous);
+  if (siblings.slice(start, end + 1).some((other) => other !== node && !independent(node, other)))
+    return undefined;
+  const sequence = [...siblings];
+  sequence.splice(previous, 1);
+  sequence.splice(index, 0, node);
+  let candidate = nodes;
+  locate(nodes, node.id, (next) => {
+    candidate = next;
+  })?.update(sequence);
+  return branchDependencies(candidate) &&
+    workflowDefinition.safeParse({ version: 1, nodes: candidate }).success
+    ? sequence
+    : undefined;
+}
+
+function SequenceControls({
+  nodes,
+  location,
+  node,
+  revision,
+  clearSelection,
+  disabled,
+  styles,
+}: {
+  nodes: WorkflowNode[];
+  location: NodeLocation;
+  node: WorkflowNode;
+  revision: string;
+  clearSelection(): void;
+  disabled: boolean;
+  styles: Styles;
+}) {
+  const { t } = useWorkflowTranslation();
+  const selected = node.id;
+  function moveCandidate(index: number) {
+    return location && reorderSequence(nodes, location, index);
+  }
+  function moveTo(index: number) {
+    const candidate = moveCandidate(index);
+    if (location && candidate) location.update(candidate);
+  }
+  const canDrag = !disabled && node.kind !== "end" && location.nodes.length > 1;
+  const { dropIndex, handle, panHandlers, cancel } = useReorderGesture(canDrag, {
+    revision,
+    selected,
+    location,
+    disabled,
+    moveCandidate,
+    moveTo,
+  });
+  return (
+    <>
+      {dropIndex !== undefined && (
+        <View style={styles.buttons}>
+          <Text accessibilityLiveRegion="polite" style={styles.muted}>
+            {t(dropIndex < location.index ? "dropBefore" : "dropAfter", {
+              label: location.nodes[dropIndex]?.label ?? "",
+            })}
+          </Text>
+          <Button label={t("cancelReorder")} onPress={cancel} styles={styles} />
+        </View>
+      )}
+      <View style={styles.buttons}>
+        {canDrag && (
+          <View
+            ref={handle}
+            {...panHandlers}
+            style={styles.dragHandle}
+            accessible
+            accessibilityLabel={t("reorderHandle")}
+          >
+            <Text style={styles.text}>⠿ {t("reorderHandle")}</Text>
+          </View>
+        )}
+        <Button
+          label={t("moveUp")}
+          disabled={disabled || !moveCandidate(location.index - 1)}
+          onPress={() => moveTo(location.index - 1)}
+          styles={styles}
+        />
+        <Button
+          label={t("moveDown")}
+          disabled={disabled || !moveCandidate(location.index + 1)}
+          onPress={() => moveTo(location.index + 1)}
+          styles={styles}
+        />
+        <Button
+          label={t("remove")}
+          disabled={disabled}
+          onPress={() => {
+            location.update(location.nodes.filter((item) => item.id !== node.id));
+            clearSelection();
+          }}
+          styles={styles}
+        />
+      </View>
+    </>
+  );
 }
 
 function CanvasEditor({
@@ -715,13 +933,6 @@ function CanvasEditor({
     if (!location) return;
     location.update(location.nodes.map((item, i) => (i === location.index ? next : item)));
   }
-  function move(direction: number) {
-    if (!location || !node) return;
-    const copy = [...location.nodes];
-    copy.splice(location.index, 1);
-    copy.splice(location.index + direction, 0, node);
-    location.update(copy);
-  }
   function insert(kind: Kind) {
     const next = emptyNode(kind, t(`node.${kind}`));
     if (kind === "end") {
@@ -745,32 +956,39 @@ function CanvasEditor({
   const insertLabel = insertionLabel(t, node, target ? branch : undefined);
   return (
     <>
-      <WorkflowCanvas nodes={nodes} colors={theme} selected={selected} select={selectNode} />
+      <WorkflowCanvas
+        nodes={nodes}
+        colors={theme}
+        selected={selected}
+        select={selectNode}
+        reorder={
+          disabled
+            ? undefined
+            : (source, destination, commit) => {
+                const origin = locate(nodes, source, update);
+                const landing = locate(nodes, destination, update);
+                if (!origin || !landing || origin.nodes !== landing.nodes) return;
+                const candidate = reorderSequence(nodes, origin, landing.index);
+                if (!candidate) return;
+                if (commit) {
+                  origin.update(candidate);
+                  selectNode(source);
+                }
+                return landing.index < origin.index ? "before" : "after";
+              }
+        }
+      />
       {node && location && (
         <View style={styles.node}>
-          <View style={styles.buttons}>
-            <Button
-              label={t("moveUp")}
-              disabled={disabled || !canMove(location, -1)}
-              onPress={() => move(-1)}
-              styles={styles}
-            />
-            <Button
-              label={t("moveDown")}
-              disabled={disabled || !canMove(location, 1)}
-              onPress={() => move(1)}
-              styles={styles}
-            />
-            <Button
-              label={t("remove")}
-              disabled={disabled}
-              onPress={() => {
-                location.update(location.nodes.filter((item) => item.id !== node.id));
-                selectNode(null);
-              }}
-              styles={styles}
-            />
-          </View>
+          <SequenceControls
+            nodes={nodes}
+            location={location}
+            node={node}
+            revision={revision}
+            clearSelection={() => selectNode(null)}
+            disabled={disabled}
+            styles={styles}
+          />
           <NodeSettings
             key={node.id + ":" + revision}
             node={node}
@@ -852,21 +1070,22 @@ function DefaultAutoOptimizeToggle({
   onChange(next: WorkflowDefinition): void;
 }) {
   const { t } = useWorkflowTranslation();
+  const autoOptimize = graph.autoOptimize ?? true;
   return (
     <>
       <Pressable
         accessibilityRole="checkbox"
         accessibilityLabel={t("defaultAutoOptimize")}
-        aria-checked={Boolean(graph.autoOptimize)}
+        aria-checked={autoOptimize}
         disabled={disabled}
-        style={[styles.button, graph.autoOptimize && styles.selected]}
+        style={[styles.button, autoOptimize && styles.selected]}
         onPress={() => {
-          const { autoOptimize: current, ...rest } = graph;
-          onChange(current ? rest : { ...rest, autoOptimize: true });
+          const { autoOptimize: _previous, ...rest } = graph;
+          onChange(autoOptimize ? { ...rest, autoOptimize: false } : rest);
         }}
       >
         <Text style={styles.text}>
-          {graph.autoOptimize ? "☑ " : "☐ "}
+          {autoOptimize ? "☑ " : "☐ "}
           {t("defaultAutoOptimize")}
         </Text>
       </Pressable>
@@ -1093,6 +1312,12 @@ function stylesFor(colors: Theme) {
       borderRadius: 8,
       padding: 10,
       backgroundColor: colors.surface1,
+    },
+    dragHandle: {
+      paddingHorizontal: 10,
+      paddingVertical: 6,
+      borderRadius: 5,
+      backgroundColor: colors.surface2,
     },
     buttons: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
     button: {

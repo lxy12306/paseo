@@ -25,6 +25,7 @@ import {
   type Run,
 } from "../shared/contracts.js";
 import { parseWorkflowSource, workflowSource } from "../shared/workflow-definition.js";
+import { attachPointerDrag } from "./web.js";
 import { WorkflowEditor } from "./workflow-editor.js";
 import { OrchestrationPanel } from "./panel.js";
 import { WorkflowReview } from "./workflow-review.js";
@@ -224,7 +225,7 @@ function panelFixture(locale: string) {
   return { props, panel, mount, publish, invoke, dispose, observers, openAgent };
 }
 
-test("the run and rerun controls opt in separately and only for structured workflows", async () => {
+test("the run and rerun controls default on and preserve a saved retry choice", async () => {
   const { panel, mount, publish, invoke, dispose } = panelFixture("en");
   const agentId = "agent";
   const run: Run = {
@@ -245,9 +246,9 @@ test("the run and rerun controls opt in separately and only for structured workf
     await mount(panel);
     publish(run);
     await waitFor(() => expect(button("Approve and run").hasAttribute("disabled")).toBe(false));
-    expect(checkbox().getAttribute("aria-checked")).toBe("false");
-    fireEvent.click(checkbox());
     expect(checkbox().getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(checkbox());
+    expect(checkbox().getAttribute("aria-checked")).toBe("false");
     fireEvent.click(button("This conversation"));
     await act(async () => {
       fireEvent.click(button("Approve and run"));
@@ -258,10 +259,11 @@ test("the run and rerun controls opt in separately and only for structured workf
         runId: run.id,
         digest: run.digest,
         remember: "conversation",
-        autoRetry: true,
+        autoRetry: false,
+        autoOptimize: true,
       }),
     );
-    publish({ ...run, status: "done", autoRetry: "enabled" });
+    publish({ ...run, status: "done", autoRetry: "disabled" });
     expect(checkbox().getAttribute("aria-checked")).toBe("false");
     fireEvent.click(checkbox());
     expect(checkbox().getAttribute("aria-checked")).toBe("true");
@@ -273,10 +275,11 @@ test("the run and rerun controls opt in separately and only for structured workf
         agentId,
         runId: run.id,
         autoRetry: true,
+        autoOptimize: true,
       }),
     );
     publish({ ...run, status: "done", id: crypto.randomUUID() });
-    expect(checkbox().getAttribute("aria-checked")).toBe("false");
+    expect(checkbox().getAttribute("aria-checked")).toBe("true");
     publish({ ...run, status: "done", script: "print(42)", definition: undefined });
     expect(
       screen.queryByRole("checkbox", { name: "Automatically diagnose and retry with AI" }),
@@ -285,7 +288,7 @@ test("the run and rerun controls opt in separately and only for structured workf
       screen
         .getByRole("checkbox", { name: "Automatically optimize workflow after run" })
         .getAttribute("aria-checked"),
-    ).toBe("false");
+    ).toBe("true");
     expect(screen.getByText(/Free-form Python/)).toBeTruthy();
   } finally {
     dispose();
@@ -335,11 +338,15 @@ test("automatic diagnosis offers stop and leaves manual retry available on failu
       recovery: { ...recovery, status: "failed", error: "Invalid guidance" },
     });
     expect(screen.getByText("Invalid guidance")).toBeTruthy();
-    fireEvent.click(screen.getAllByRole("button", { name: "用 AI 诊断并重试" })[0]);
+    await act(async () => {
+      fireEvent.click(screen.getAllByRole("button", { name: "用 AI 诊断并重试" })[0]);
+    });
     await waitFor(() =>
       expect(invoke).toHaveBeenCalledWith(retryWorkflowWithAi.name, { agentId, runId }),
     );
-    fireEvent.click(screen.getAllByRole("button", { name: "直接重试" })[0]);
+    await act(async () => {
+      fireEvent.click(screen.getAllByRole("button", { name: "直接重试" })[0]);
+    });
     await waitFor(() =>
       expect(invoke).toHaveBeenCalledWith(retryWorkflowWithAi.name, {
         agentId,
@@ -1446,7 +1453,155 @@ test("end placement diagnostics follow locale without changing the rejected sour
   }
 });
 
-test("canvas default autoOptimize toggle writes clean JSON and omits false when unchecked", () => {
+test("touch drag survives implicit capture transfer from a card but stops on canvas capture loss", () => {
+  const canvas = document.createElement("div");
+  const card = canvas.appendChild(document.createElement("button"));
+  document.body.appendChild(canvas);
+  const drag = { start: () => true, move: vi.fn(), release: vi.fn(), cancel: vi.fn() };
+  Object.assign(canvas, { setPointerCapture: vi.fn(), hasPointerCapture: () => false });
+  const detach = attachPointerDrag(canvas, drag, 7);
+  const pointer = (target: HTMLElement, type: string, clientY: number) =>
+    fireEvent(
+      target,
+      Object.assign(new Event(type, { bubbles: true, cancelable: true }), {
+        isPrimary: true,
+        pointerType: "touch",
+        button: 0,
+        pointerId: 9,
+        clientX: 0,
+        clientY,
+      }),
+    );
+  try {
+    pointer(card, "pointerdown", 0);
+    pointer(card, "pointermove", 12);
+    pointer(card, "lostpointercapture", 12);
+    pointer(canvas, "pointerup", 30);
+    expect(drag.cancel).not.toHaveBeenCalled();
+    expect(drag.release).toHaveBeenCalledExactlyOnceWith(30, expect.any(Event));
+    pointer(card, "pointerdown", 0);
+    pointer(card, "pointermove", 12);
+    pointer(canvas, "lostpointercapture", 12);
+    pointer(canvas, "pointerup", 30);
+    expect(drag.cancel).toHaveBeenCalledTimes(1);
+    expect(drag.release).toHaveBeenCalledTimes(1);
+  } finally {
+    detach?.();
+    canvas.remove();
+  }
+});
+
+test("sequence movement preserves Agent and artifact dependencies", () => {
+  const source = workflowSource({
+    version: 1,
+    nodes: [
+      { kind: "create-agent", id: "agent", label: "Build agent", access: "write" },
+      {
+        kind: "agent-turn",
+        id: "build",
+        label: "Build artifact",
+        agent: "agent",
+        prompt: "Build",
+        outputs: ["build.md"],
+      },
+      {
+        kind: "approval",
+        id: "review",
+        label: "Review artifact",
+        question: "Approve the build?",
+        inputs: ["build.md"],
+        output: "review.json",
+      },
+      {
+        kind: "user-input",
+        id: "input",
+        label: "Independent input",
+        question: "Anything else?",
+        output: "extra.txt",
+      },
+    ],
+  });
+  const graph = parseWorkflowSource(source)!;
+  const runtime = new PluginTranslationRuntime({
+    getLocale: () => "en",
+    subscribe: () => () => {},
+  });
+  const save = vi.fn();
+  const button = (name: string) => screen.getByRole("button", { name });
+  try {
+    render(
+      <PluginTranslationProvider runtime={runtime}>
+        <WorkflowEditor
+          agentId="agent"
+          runId="run"
+          definition={graph}
+          initialSource={source}
+          digest="reviewed"
+          theme={colors}
+          disabled={false}
+          save={save}
+          askAi={vi.fn()}
+          dirty={vi.fn()}
+          onOpeningChange={vi.fn()}
+        />
+      </PluginTranslationProvider>,
+    );
+    const canvas = screen.getByTestId("workflow-canvas") as HTMLElement & {
+      __reactLayoutHandler(event: {
+        nativeEvent: { layout: { width: number; height: number } };
+      }): void;
+    };
+    act(() =>
+      canvas.__reactLayoutHandler({ nativeEvent: { layout: { width: 900, height: 350 } } }),
+    );
+    fireEvent.click(button("Build artifact"));
+    expect(button("Move up").hasAttribute("disabled")).toBe(true);
+    expect(button("Move down").hasAttribute("disabled")).toBe(true);
+    fireEvent.click(button("Independent input"));
+    expect(button("Move up").hasAttribute("disabled")).toBe(false);
+    const handle = screen.getByLabelText("Drag to reorder");
+    Object.assign(handle, {
+      setPointerCapture: vi.fn(),
+      hasPointerCapture: () => true,
+      releasePointerCapture: vi.fn(),
+    });
+    const pointer = (type: string, clientY: number) =>
+      fireEvent(
+        handle,
+        Object.assign(new Event(type, { bubbles: true, cancelable: true }), {
+          isPrimary: true,
+          button: 0,
+          pointerId: 1,
+          clientY,
+        }),
+      );
+    expect(pointer("pointerdown", 100)).toBe(false);
+    pointer("pointermove", 70);
+    expect(screen.getByText("Move before Review artifact")).toBeTruthy();
+    fireEvent.keyDown(document, { key: "Escape" });
+    pointer("pointerup", 70);
+    expect(screen.queryByText("Move before Review artifact")).toBeNull();
+    expect(button("Apply changes").hasAttribute("disabled")).toBe(true);
+    pointer("pointerdown", 100);
+    pointer("pointermove", 70);
+    pointer("pointerup", 70);
+    pointer("pointermove", 40);
+    expect(screen.queryByText("Move before Review artifact")).toBeNull();
+    fireEvent.click(button("Apply changes"));
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(parseWorkflowSource(save.mock.lastCall![0])?.nodes.map((node) => node.id)).toEqual([
+      "agent",
+      "build",
+      "input",
+      "review",
+    ]);
+  } finally {
+    cleanup();
+    runtime.dispose();
+  }
+});
+
+test("canvas default autoOptimize toggle defaults to on and stores an explicit off choice", () => {
   const runtime = new PluginTranslationRuntime({
     getLocale: () => "en",
     subscribe: () => () => {},
@@ -1473,20 +1628,20 @@ test("canvas default autoOptimize toggle writes clean JSON and omits false when 
     );
     const toggle = () =>
       screen.getByRole("checkbox", { name: "Enable automatic optimization by default" });
-    expect(toggle().getAttribute("aria-checked")).toBe("false");
-    fireEvent.click(toggle());
     expect(toggle().getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(toggle());
+    expect(toggle().getAttribute("aria-checked")).toBe("false");
     fireEvent.click(screen.getByRole("button", { name: "Apply changes" }));
-    const enabledSource = save.mock.lastCall![0];
-    expect(parseWorkflowSource(enabledSource)).toEqual({
+    const disabledSource = save.mock.lastCall![0];
+    expect(parseWorkflowSource(disabledSource)).toEqual({
       version: 1,
       nodes: [],
-      autoOptimize: true,
+      autoOptimize: false,
     });
 
-    // Unchecking removes autoOptimize key completely so output matches baseline.
+    // Enabling the default again restores the original source.
     fireEvent.click(toggle());
-    expect(toggle().getAttribute("aria-checked")).toBe("false");
+    expect(toggle().getAttribute("aria-checked")).toBe("true");
     expect(screen.getByRole("button", { name: "Apply changes" }).hasAttribute("disabled")).toBe(
       true,
     );
@@ -1533,7 +1688,7 @@ test("autoOptimize run control supports structured and Python runs and renders O
         agentId,
         runId: run.id,
         digest: run.digest,
-        autoRetry: false,
+        autoRetry: true,
         autoOptimize: false,
       }),
     );
@@ -1545,10 +1700,15 @@ test("autoOptimize run control supports structured and Python runs and renders O
       status: "done",
       script: "print('hi')",
       definition: undefined,
+      autoOptimize: false,
     };
     publish(pythonDone);
     expect(checkbox().getAttribute("aria-checked")).toBe("false");
+    const retryReview = () =>
+      screen.queryByRole("checkbox", { name: "Retry AI optimization once on failure" });
+    expect(retryReview()).toBeNull();
     fireEvent.click(checkbox());
+    expect(retryReview()?.getAttribute("aria-checked")).toBe("true");
     expect(checkbox().getAttribute("aria-checked")).toBe("true");
     await act(async () => {
       fireEvent.click(button("Run from start"));
@@ -1557,7 +1717,7 @@ test("autoOptimize run control supports structured and Python runs and renders O
       expect(invoke).toHaveBeenCalledWith(rerunWorkflow.name, {
         agentId,
         runId: pythonDone.id,
-        autoRetry: undefined,
+        autoRetry: true,
         autoOptimize: true,
       }),
     );
@@ -1569,11 +1729,13 @@ test("autoOptimize run control supports structured and Python runs and renders O
       autoOptimize: true,
       optimization: {
         status: "running",
+        retried: true,
         workflowKey: "a".repeat(64),
         agentId: "optimizer-agent-1",
       },
     });
     expect(screen.getByText("Optimizing workflow…")).toBeTruthy();
+    expect(screen.getByText("AI optimization retried (1 of 1).")).toBeTruthy();
     expect(button("Stop run").hasAttribute("disabled")).toBe(false);
     fireEvent.click(button("Open optimizer"));
     expect(openAgent).toHaveBeenCalledWith({ agentId: "optimizer-agent-1" });
