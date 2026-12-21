@@ -2006,6 +2006,12 @@ test.describe("plugin workspace panels and Command Center", () => {
 
       const file = card.getByRole("button", { name: "notes/review.md", exact: true });
       const storedFile = path.join(shared, "notes/review.md");
+      const expectRestoredListing = async () => {
+        await expect(file).toBeVisible();
+        await expect(
+          card.getByRole("button", { name: "notes/review.md.test-backup", exact: true }),
+        ).toHaveCount(0);
+      };
       await expect(file).toBeVisible();
       await card.getByRole("button", { name: "New artifact", exact: true }).click();
       await artifactPath.fill("notes/review.md");
@@ -2036,6 +2042,7 @@ test.describe("plugin workspace panels and Command Center", () => {
       await expect(page).toHaveURL(workspaceUrl);
       expect((await viewer.boundingBox())!.y).toBeGreaterThan(0);
       await orchestrationTab.click();
+      await expectRestoredListing();
       const initialReview = await readFile(storedFile, "utf8");
       await writeFile(storedFile, initialReview + "\n\nUpdated by the workflow.");
       await file.click();
@@ -2074,11 +2081,15 @@ test.describe("plugin workspace panels and Command Center", () => {
       }
       await viewer.getByRole("button", { name: "Close artifact" }).click();
 
+      await expectRestoredListing();
       await answer.click();
       await page.getByLabel("Workflow answer").fill("yes");
       await page.getByRole("button", { name: "Submit answer" }).click();
       await page.getByRole("button", { name: "Back to workflow" }).click();
-      await expect(deleteButton).toBeVisible();
+      await expect(deleteButton).toBeDisabled();
+      await expect(card.getByText(/after AI optimization finishes/)).toBeVisible();
+      await page.getByRole("button", { name: "Stop run", exact: true }).click();
+      await expect(deleteButton).toBeEnabled();
       await file.click();
       await orchestrationTab.click();
       await card.getByRole("button", { name: "answer.txt", exact: true }).click();
@@ -2112,18 +2123,41 @@ test.describe("plugin workspace panels and Command Center", () => {
       );
 
       const backup = shared + ".test-backup";
-      await rename(shared, backup);
-      try {
-        await writeFile(shared, "unexpected file in place of shared directory");
-        await deleteButton.click();
-        await confirm.click();
-        await expect(
-          page.getByRole("alert").filter({ hasText: "Invalid workflow shared directory." }).last(),
-        ).toBeVisible();
+      const recheck = page.getByTestId("workflow-delete-recheck");
+      // A replacement can be detected either when loading the dialog or by
+      // the server if the path changes after the dialog was shown.
+      for (const alreadyOpen of [false, true]) {
+        if (alreadyOpen) {
+          await deleteButton.click();
+          await expect(confirm).toBeEnabled();
+        }
+        await rename(shared, backup);
+        try {
+          await writeFile(shared, "unexpected file in place of shared directory");
+          if (alreadyOpen) await confirm.click();
+          else await deleteButton.click();
+          await expect(recheck.getByRole("alert")).toContainText(
+            "Invalid workflow shared directory.",
+          );
+          await expect(confirm).toBeDisabled();
+          expect(await readFile(shared, "utf8")).toBe(
+            "unexpected file in place of shared directory",
+          );
+          expect(await readFile(path.join(backup, "notes/review.md"), "utf8")).toContain(
+            "Updated review",
+          );
+        } finally {
+          await rm(shared, { force: true });
+          await rename(backup, shared);
+        }
+        await recheck.getByRole("button", { name: "Refresh files" }).click();
+        await expect(recheck).toHaveCount(0);
         await expect(confirm).toBeEnabled();
-      } finally {
-        await rm(shared, { force: true });
-        await rename(backup, shared);
+        expect(await readFile(storedFile, "utf8")).toContain("Updated review");
+        if (!alreadyOpen) {
+          await page.getByRole("button", { name: "Cancel", exact: true }).click();
+          await expect(confirm).toHaveCount(0);
+        }
       }
       await confirm.click();
       await expect(card.getByText("Shared directory deleted.")).toBeVisible();

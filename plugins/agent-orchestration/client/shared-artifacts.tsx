@@ -315,6 +315,7 @@ export function SharedDirectoryDeleteDialog({
   const key = ["workflow-artifacts", agentId, runId];
   const {
     mutate: removeDirectory,
+    reset: resetRemoval,
     isPending,
     error,
   } = useMutation({
@@ -327,6 +328,11 @@ export function SharedDirectoryDeleteDialog({
     },
     onError: () => void client.invalidateQueries({ queryKey: key, exact: true }),
   });
+  const { refetch } = directory;
+  const refresh = useCallback(() => {
+    resetRemoval();
+    void refetch();
+  }, [refetch, resetRemoval]);
   const confirm = useCallback(() => {
     if (!blocked && !isPending) removeDirectory(reviewed?.legacyRemoval?.confirmation);
   }, [blocked, isPending, removeDirectory, reviewed]);
@@ -347,7 +353,20 @@ export function SharedDirectoryDeleteDialog({
         <Text selectable style={styles.muted}>
           {reviewed?.legacyRemoval?.path ?? path}
         </Text>
-        {!reviewed && <Text style={styles.muted}>{directory.error?.message ?? t("loading")}</Text>}
+        {!reviewed && !directory.error && <Text style={styles.muted}>{t("loading")}</Text>}
+        {directory.error && (
+          <View testID="workflow-delete-recheck">
+            <Text accessibilityRole="alert" style={styles.danger}>
+              {directory.error.message}
+            </Text>
+            <Button
+              styles={styles}
+              label={t("refresh")}
+              onPress={refresh}
+              disabled={isPending || directory.isFetching}
+            />
+          </View>
+        )}
         {directory.data?.publicationIssue && (
           <Text selectable accessibilityRole="alert" style={styles.danger}>
             {directory.data.publicationError ?? t("unverifiedPublication")}
@@ -368,7 +387,7 @@ export function SharedDirectoryDeleteDialog({
             </ScrollView>
           </>
         )}
-        {error && (
+        {error && !directory.error && (
           <Text accessibilityRole="alert" style={styles.danger}>
             {error.message}
           </Text>
@@ -626,6 +645,16 @@ export function ArtifactViewer({
   );
   const { key, preview, refresh, current, notice, readOnly, canEdit, canPreview, canSave, retry } =
     useArtifactPreview(selection, online, Boolean(draft), openRevision);
+  const refreshListing = useCallback(() => {
+    void client.invalidateQueries({
+      queryKey: ["workflow-artifacts", agentId, runId],
+      exact: true,
+    });
+  }, [agentId, client, runId]);
+  const retryPreview = useCallback(() => {
+    refreshListing();
+    refresh();
+  }, [refreshListing, refresh]);
   const locked = Boolean(notice || discard || readOnly);
   const {
     mutate: saveDraft,
@@ -643,10 +672,7 @@ export function ArtifactViewer({
         expectedRevision: submitted.revision,
       }),
     onSuccess: async ({ revision }, saved) => {
-      void client.invalidateQueries({
-        queryKey: ["workflow-artifacts", agentId, runId],
-        exact: true,
-      });
+      refreshListing();
       if (path === null) {
         updateDraft(null);
         onClose();
@@ -665,13 +691,14 @@ export function ArtifactViewer({
       setDiscard(null);
       updateDraft(null);
       if (action === "close") {
+        if (preview.isError) refreshListing();
         onClose();
       } else {
         resetSave();
         refresh();
       }
     },
-    [onClose, refresh, resetSave, updateDraft],
+    [onClose, preview.isError, refresh, refreshListing, resetSave, updateDraft],
   );
   const requestExit = useCallback(
     (action: DiscardAction) => {
@@ -787,7 +814,7 @@ export function ArtifactViewer({
             fetching={preview.isFetching}
             error={preview.error}
             styles={styles}
-            refresh={refresh}
+            refresh={retryPreview}
           />
         )
       )}
