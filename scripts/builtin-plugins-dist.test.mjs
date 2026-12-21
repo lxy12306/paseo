@@ -58,7 +58,7 @@ async function createRuntime(settingsDirectory) {
   return runtime;
 }
 
-for (const id of ["bunny", "agent-orchestration"]) {
+for (const id of ["bunny", "agent-orchestration", "agent-auto-retry"]) {
   test(`${id} starts as a standalone directory outside the checkout`, async (t) => {
     // Resolve dependencies exactly as a user copying one plugin out of the desktop app would.
     const root = await mkdtemp(path.join(os.tmpdir(), "paseo-standalone-"));
@@ -70,7 +70,8 @@ for (const id of ["bunny", "agent-orchestration"]) {
     try {
       await runtime.startPlugin(id, directory);
       assert.ok(runtime.catalog().find((plugin) => plugin.id === id)?.clientBundle);
-      assert.ok(runtime.hasHook("agent.open.before"), `${id} must register its server hook`);
+      const hook = id === "agent-auto-retry" ? "agent.turn.after" : "agent.open.before";
+      assert.ok(runtime.hasHook(hook), `${id} must register its server hook`);
     } finally {
       await runtime.stopAll();
     }

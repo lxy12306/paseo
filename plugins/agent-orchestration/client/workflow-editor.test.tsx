@@ -324,7 +324,7 @@ test("automatic diagnosis offers stop and leaves manual retry available on failu
     await mount(panel);
     publish({ ...run, recovery: { ...recovery, status: "diagnosing" } });
     expect(screen.getByText(/AI 正在诊断/)).toBeTruthy();
-    expect(screen.getByText(/已用完本次自动重试/)).toBeTruthy();
+    expect(screen.getByText(/自动重试次数不限/)).toBeTruthy();
     expect(screen.queryByRole("button", { name: "用 AI 诊断并重试" })).toBeNull();
     const stop = screen.getByRole("button", { name: "停止运行" });
     await waitFor(() => expect(stop.hasAttribute("disabled")).toBe(false));
@@ -1705,7 +1705,7 @@ test("autoOptimize run control supports structured and Python runs and renders O
     publish(pythonDone);
     expect(checkbox().getAttribute("aria-checked")).toBe("false");
     const retryReview = () =>
-      screen.queryByRole("checkbox", { name: "Retry AI optimization once on failure" });
+      screen.queryByRole("checkbox", { name: "Retry AI optimization with backoff" });
     expect(retryReview()).toBeNull();
     fireEvent.click(checkbox());
     expect(retryReview()?.getAttribute("aria-checked")).toBe("true");
@@ -1735,7 +1735,7 @@ test("autoOptimize run control supports structured and Python runs and renders O
       },
     });
     expect(screen.getByText("Optimizing workflow…")).toBeTruthy();
-    expect(screen.getByText("AI optimization retried (1 of 1).")).toBeTruthy();
+    expect(screen.getByText("AI optimization retries: 1.")).toBeTruthy();
     expect(button("Stop run").hasAttribute("disabled")).toBe(false);
     fireEvent.click(button("Open optimizer"));
     expect(openAgent).toHaveBeenCalledWith({ agentId: "optimizer-agent-1" });
@@ -1914,6 +1914,9 @@ test("shared artifacts remain readable and read-only while optimization runs bef
     emitRun(optimizingRun);
     await screen.findByRole("button", { name: "draft.md" });
     await screen.findByText("saved contents");
+    expect(
+      screen.getByRole("button", { name: "Delete shared directory" }).hasAttribute("disabled"),
+    ).toBe(true);
     expect(screen.queryByText("Deleting shared files…")).toBeNull();
     expect(screen.queryByText("Shared directory cleanup was interrupted.")).toBeNull();
     expect(screen.queryByRole("button", { name: "Edit artifact" })).toBeNull();

@@ -909,6 +909,7 @@ function CanvasEditor({
   theme,
   styles,
   disabled,
+  compact,
 }: {
   nodes: WorkflowNode[];
   update(nodes: WorkflowNode[]): void;
@@ -918,6 +919,7 @@ function CanvasEditor({
   theme: Theme;
   styles: Styles;
   disabled: boolean;
+  compact: boolean;
 }) {
   const { t } = useWorkflowTranslation();
   const [branch, setBranch] = useState<number>();
@@ -958,6 +960,7 @@ function CanvasEditor({
     <>
       <WorkflowCanvas
         nodes={nodes}
+        allowFreePan={!compact}
         colors={theme}
         selected={selected}
         select={selectNode}
@@ -1103,6 +1106,7 @@ export function WorkflowEditor({
   save,
   askAi,
   disabled,
+  compact = true,
   theme,
   dirty,
   onOpeningChange,
@@ -1115,6 +1119,7 @@ export function WorkflowEditor({
   save(source: string, digest: string): void;
   askAi(instruction: string, source: string, digest: string): Promise<unknown>;
   disabled: boolean;
+  compact?: boolean;
   theme: Theme;
   dirty(dirty: boolean): void;
   onOpeningChange(opening: boolean): void;
@@ -1263,6 +1268,7 @@ export function WorkflowEditor({
             />
             <CanvasEditor
               nodes={graph.nodes}
+              compact={compact}
               selected={selected}
               revision={base.digest}
               select={select}

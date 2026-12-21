@@ -111,6 +111,7 @@ export const workflowOptimization = z.object({
   status: z.enum(["pending", "running", "done", "failed", "canceled"]),
   workflowKey: z.string().min(1),
   retried: z.boolean().optional(),
+  retryCount: z.number().int().nonnegative().optional(),
   agentId: z.string().optional(),
   revision: z.number().int().nonnegative().optional(),
   summary: z.string().optional(),

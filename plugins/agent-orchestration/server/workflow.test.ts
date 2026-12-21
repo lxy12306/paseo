@@ -5887,11 +5887,15 @@ test.each([false, true])(
       .mockImplementationOnce(publish)
       .mockResolvedValueOnce({ status: "timeout", lastMessage: "" });
     if (republish) handle.waitForFinish.mockImplementationOnce(publish);
+    else
+      coordinator.waitForFinish
+        .mockImplementationOnce(coordinator.waitForFinish.getMockImplementation()!)
+        .mockResolvedValueOnce({ status: "idle", lastMessage: "invalid guidance" });
     try {
       const id = await launch();
-      await expect.poll(() => inspect().status).not.toBe("running");
+      await expect.poll(() => inspect().status, { timeout: 4000 }).not.toBe("running");
       expect(inspect().status).toBe(republish ? "done" : "failed");
-      expect(coordinator.startTurn).toHaveBeenCalledTimes(1);
+      expect(coordinator.startTurn).toHaveBeenCalledTimes(republish ? 1 : 2);
       expect(handle.startTurn).toHaveBeenCalledTimes(3);
       expect(inspect().recovery?.node).toBe("cycle:2/publish");
       if (!republish) {
@@ -5904,7 +5908,7 @@ test.each([false, true])(
   },
 );
 
-test("a later failure does not change a successful retry into a failed recovery", async () => {
+test("a later failure gets its own automatic recovery after a successful retry", async () => {
   const { runner, handle, coordinator, nodes, inspect, launch } = await retryFixture();
   nodes.push({ kind: "agent-turn", id: "later", agent: "worker", label: "Later", prompt: "Next" });
   handle.waitForFinish
@@ -5917,14 +5921,14 @@ test("a later failure does not change a successful retry into a failed recovery"
     .mockResolvedValueOnce({ status: "timeout", lastMessage: "" });
   try {
     await launch();
-    await expect.poll(() => inspect().status).toBe("failed");
+    await expect.poll(() => inspect().status, { timeout: 4000 }).toBe("done");
     expect(inspect()).toMatchObject({
       autoRetry: "used",
-      recovery: { node: "work", status: "done" },
+      recovery: { node: "later", status: "done" },
     });
-    expect(inspect().execution?.at(-1)).toMatchObject({ key: "later", status: "failed" });
-    expect(coordinator.startTurn).toHaveBeenCalledTimes(1);
-    expect(handle.startTurn).toHaveBeenCalledTimes(3);
+    expect(inspect().execution?.at(-1)).toMatchObject({ key: "later", status: "done" });
+    expect(coordinator.startTurn).toHaveBeenCalledTimes(2);
+    expect(handle.startTurn).toHaveBeenCalledTimes(4);
   } finally {
     await runner.dispose();
   }
@@ -6260,27 +6264,53 @@ test.each([
   }
 });
 
-test("a failed automatic retry preserves shared files without attempting a third turn", async () => {
-  const { runner, store, coordinator, handle, nodes, inspect, launch } = await retryFixture();
-  nodes.push(cleanup);
-  handle.waitForFinish
-    .mockImplementationOnce(async (_, turnId) => {
-      await runner.writeArtifact(handle.id, "kept.md", "first", { turnId });
-      return { status: "idle", lastMessage: "Partial" };
-    })
-    .mockResolvedValueOnce({ status: "timeout", lastMessage: "" });
+test.each([false, true])(
+  "repeated automatic retries preserve partial outputs and recover with a busy coordinator=%s",
+  async (busy) => {
+    const { runner, store, coordinator, handle, parent, inspect, launch } = await retryFixture();
+    if (busy) parent.activeTurn = { turnId: "manual", startedAt: null };
+    handle.waitForFinish
+      .mockImplementationOnce(async (_, turnId) => {
+        await runner.writeArtifact(handle.id, "kept.md", "first", { turnId });
+        return { status: "idle", lastMessage: "Partial" };
+      })
+      .mockResolvedValueOnce({ status: "timeout", lastMessage: "" })
+      .mockImplementationOnce(async (_, turnId) => {
+        await runner.writeArtifact(handle.id, "missing.md", "finished", { turnId });
+        return { status: "idle", lastMessage: "Complete" };
+      });
+    try {
+      const id = await launch();
+      await expect.poll(() => inspect().status, { timeout: 4000 }).toBe("done");
+      expect(inspect().recovery).toMatchObject({ status: "done", retryAttempt: 3 });
+      expect(coordinator.startTurn).toHaveBeenCalledTimes(busy ? 0 : 2);
+      expect(coordinator.closeSession).not.toHaveBeenCalled();
+      expect(handle.startTurn).toHaveBeenCalledTimes(3);
+      expect(
+        new Set(handle.startTurn.mock.calls.map(([, options]) => options.messageId)).size,
+      ).toBe(3);
+      expect(await store.read(id, "kept.md")).toBe("first");
+      expect(await store.read(id, "missing.md")).toBe("finished");
+    } finally {
+      await runner.dispose();
+    }
+  },
+);
+
+test("stop during repeated automatic retry backoff cancels dispatch", async () => {
+  const { runner, parent, handle, inspect, launch } = await retryFixture();
   try {
     const id = await launch();
-    await expect.poll(async () => (await store.load(id))?.run.status).toBe("failed");
-    await expect.poll(() => inspect().status).toBe("failed");
-    expect(inspect().recovery).toMatchObject({
-      status: "failed",
-      previousError: expect.stringContaining("missing.md"),
-    });
-    expect(inspect().error).toContain("timed out");
-    expect(coordinator.startTurn).toHaveBeenCalledTimes(1);
+    await expect
+      .poll(
+        () =>
+          inspect().recovery?.status === "diagnosing" && handle.startTurn.mock.calls.length === 2,
+        { timeout: 3000 },
+      )
+      .toBe(true);
+    await runner.cancel(parent.id, id);
+    expect(inspect().status).toBe("canceled");
     expect(handle.startTurn).toHaveBeenCalledTimes(2);
-    expect(await store.read(id, "kept.md")).toBe("first");
   } finally {
     await runner.dispose();
   }
@@ -6410,27 +6440,78 @@ test("restoring an unavailable retry turn never sends a third prompt", async () 
 });
 
 test.each(["before", "after"] as const)(
-  "diagnosis timeout keeps the recovery error when internal cancellation arrives %s close",
+  "diagnosis timeout resumes after internal cancellation arrives %s close",
   async (order) => {
-    const { runner, coordinator, parent, launch, inspect, store } = await retryFixture();
+    const { runner, coordinator, handle, parent, launch, inspect, store } = await retryFixture();
     coordinator.waitForFinish.mockResolvedValueOnce({ status: "timeout", lastMessage: "" });
     coordinator.closeSession.mockImplementationOnce(async () => {
       if (order === "before") await runner.stopParent(parent.id, "diagnosis-turn");
     });
+    handle.waitForFinish.mockImplementation(async (_, turnId) => {
+      if (handle.waitForFinish.mock.calls.length === 1)
+        return { status: "timeout", lastMessage: "" };
+      expect(coordinator.closeSession).toHaveBeenCalledExactlyOnceWith("diagnosis-turn");
+      if (order === "after") await runner.stopParent(parent.id, "diagnosis-turn");
+      await runner.writeArtifact(handle.id, "kept.md", "first", { turnId });
+      await runner.writeArtifact(handle.id, "missing.md", "finished", { turnId });
+      return { status: "idle", lastMessage: "Complete" };
+    });
     try {
       const id = await launch();
-      await expect.poll(() => inspect().status).not.toBe("running");
-      if (order === "after") await runner.stopParent(parent.id, "diagnosis-turn");
-      expect(inspect().status).toBe("failed");
-      expect(inspect().error).toContain("missing.md");
-      expect(inspect().recovery?.error).toContain("timed out");
-      expect((await store.load(id))!.run.recovery?.status).toBe("failed");
+      await expect.poll(() => inspect().status, { timeout: 4000 }).toBe("done");
+      expect((await store.load(id))!.run.recovery?.status).toBe("done");
+      expect(handle.startTurn).toHaveBeenCalledTimes(2);
       expect(coordinator.closeSession).toHaveBeenCalledTimes(1);
     } finally {
       await runner.dispose();
     }
   },
 );
+
+test("network errors during automatic diagnosis back off without replaying the worker and allow stop", async () => {
+  const { runner, coordinator, handle, parent, launch, inspect } = await retryFixture();
+  coordinator.waitForFinish.mockRejectedValue(
+    new Error("stream disconnected before completion: network error"),
+  );
+  try {
+    const id = await launch();
+    await expect.poll(() => coordinator.closeSession.mock.calls.length, { timeout: 4000 }).toBe(2);
+    const prompts = coordinator.startTurn.mock.calls.map(
+      ([prompt]) => /"id":"([^"]+)"/.exec(prompt)?.[1],
+    );
+    expect(new Set(prompts).size).toBe(2);
+    expect(inspect().recovery?.status).toBe("diagnosing");
+    await runner.cancel(parent.id, id);
+    expect(inspect().status).toBe("canceled");
+    expect(coordinator.startTurn).toHaveBeenCalledTimes(2);
+    expect(handle.startTurn).toHaveBeenCalledTimes(1);
+  } finally {
+    await runner.dispose();
+  }
+});
+
+test.each([
+  "401 Unauthorized",
+  "model_not_found",
+  "400 User location is not supported for the API use.",
+])("a busy coordinator never repeats a permanent provider failure (%s)", async (error) => {
+  const { runner, coordinator, handle, parent, inspect, launch } = await retryFixture();
+  parent.activeTurn = { turnId: "manual", startedAt: null };
+  handle.waitForFinish.mockImplementation(async (_, turnId) => {
+    await runner.parentTurnEnded(handle.id, turnId, error);
+    return { status: "error", lastMessage: null, error };
+  });
+  try {
+    await launch();
+    await expect.poll(() => inspect().status).toBe("failed");
+    expect(inspect().error).toContain(error);
+    expect(inspect().recovery).toBeUndefined();
+    expect(coordinator.startTurn).not.toHaveBeenCalled();
+    expect(handle.startTurn).toHaveBeenCalledTimes(1);
+  } finally {
+    await runner.dispose();
+  }
+});
 
 test("retry completion checkpoint failure never publishes a successful recovery for a failed target", async () => {
   const { root, runner, parent, paseo, handle, store, launch, inspect } = await retryFixture();
@@ -7510,12 +7591,14 @@ test.each([true, false])(
   },
 );
 
-test("a diagnosis timeout closes the coordinator turn and leaves the worker untouched", async () => {
-  const { runner, coordinator, handle, inspect, launch } = await retryFixture();
+test("a manual diagnosis timeout closes the coordinator turn and leaves the worker untouched", async () => {
+  const { runner, coordinator, handle, inspect, launch, parent } = await retryFixture();
   coordinator.waitForFinish.mockResolvedValueOnce({ status: "timeout", lastMessage: "" });
   try {
-    await launch();
+    const id = await launch({ autoRetry: false });
     await expect.poll(() => inspect().status).toBe("failed");
+    await runner.retryWithAi(parent.id, id);
+    await expect.poll(() => inspect().recovery?.status).toBe("failed");
     expect(inspect().recovery?.error).toContain("timed out");
     expect(coordinator.closeSession).toHaveBeenCalledExactlyOnceWith("diagnosis-turn");
     expect(handle.startTurn).toHaveBeenCalledTimes(1);
@@ -8568,64 +8651,72 @@ test.each(["simulation", "not_applicable", "failed", "missing"])(
   },
 );
 
-test.each(["recovered", "disabled", "exhausted", "submitted", "canceled", "permission", "storage"])(
-  "post-run optimization retry (%s)",
-  async (mode) => {
-    const { runner, root, store, handle, create, inspect, launch } = await retryFixture();
-    const proposal = { summary: "Checked once", lessons: [], scripts: [] };
-    const apply = vi.spyOn(OptimizationStore.prototype, "applyProposal");
-    if (mode === "storage") apply.mockRejectedValueOnce(new Error("network storage unavailable"));
-    const review = vi.fn(async (id: string) => {
-      if (mode === "submitted") await runner.workflowResult(id, proposal);
-      if (mode === "canceled")
-        return { status: "error", error: "The requested Agent turn was canceled." };
-      if (mode === "permission") return { status: "error", error: "Permission denied" };
-      if (mode === "exhausted") throw new Error("network error");
-      if (mode !== "storage" && review.mock.calls.length === 1)
-        return {
-          status: "error",
-          error:
-            "stream disconnected before completion: Transport error: network error: error decoding response body",
-        };
-      return { status: "idle", lastMessage: JSON.stringify(proposal) };
-    });
-    create.mockResolvedValueOnce(handle).mockImplementation(async () => {
-      const id = randomUUID();
+test.each([
+  "recovered",
+  "disabled",
+  "repeated",
+  "submitted",
+  "canceled",
+  "permission",
+  "permanent",
+  "storage",
+])("post-run optimization retry (%s)", async (mode) => {
+  const { runner, root, store, handle, create, inspect, launch } = await retryFixture();
+  const proposal = { summary: "Checked once", lessons: [], scripts: [] };
+  const apply = vi.spyOn(OptimizationStore.prototype, "applyProposal");
+  if (mode === "storage") apply.mockRejectedValueOnce(new Error("network storage unavailable"));
+  const review = vi.fn(async (id: string) => {
+    if (mode === "submitted") await runner.workflowResult(id, proposal);
+    if (mode === "canceled")
+      return { status: "error", error: "The requested Agent turn was canceled." };
+    if (mode === "permission") return { status: "error", error: "Permission denied" };
+    if (mode === "permanent") return { status: "error", error: "model_not_found" };
+    if (mode === "repeated" && review.mock.calls.length < 3) throw new Error("network error");
+    if (mode !== "storage" && review.mock.calls.length === 1)
       return {
-        ...handle,
-        id,
-        cwd: root,
-        run: () => review(id),
-        closeSession: vi.fn(async () => {}),
+        status: "error",
+        error:
+          "stream disconnected before completion: Transport error: network error: error decoding response body",
       };
-    });
-    handle.waitForFinish.mockImplementation(async (_, turnId) => {
-      if (handle.waitForFinish.mock.calls.length === 1)
-        await runner.writeArtifact(handle.id, "kept.md", "first", { turnId });
-      if (mode !== "recovered" || handle.waitForFinish.mock.calls.length > 1)
-        await runner.writeArtifact(handle.id, "missing.md", "second", { turnId });
-      return { status: "idle", lastMessage: "Finished" };
-    });
-    try {
-      const id = await launch({ autoOptimize: true, autoRetry: mode !== "disabled" });
-      await expect.poll(() => inspect().status, { timeout: 5000 }).toBe("done");
-      const retried = mode === "recovered" || mode === "exhausted";
-      const success = mode === "recovered" || mode === "submitted";
-      expect(review).toHaveBeenCalledTimes(retried ? 2 : 1);
-      expect(handle.startTurn).toHaveBeenCalledTimes(mode === "recovered" ? 2 : 1);
-      if (mode === "recovered") expect(inspect().autoRetry).toBe("used");
-      const saved = (await store.load(id))!.run.optimization!;
-      expect(saved.status).toBe(success ? "done" : "failed");
-      expect(Boolean(saved.retried)).toBe(retried);
-      expect(apply).toHaveBeenCalledTimes(success || mode === "storage" ? 1 : 0);
-      if (success) expect(saved.revision).toBe(1);
-      expect(await store.read(id, "kept.md")).toBe("first");
-    } finally {
-      apply.mockRestore();
-      await runner.dispose();
-    }
-  },
-);
+    return { status: "idle", lastMessage: JSON.stringify(proposal) };
+  });
+  create.mockResolvedValueOnce(handle).mockImplementation(async () => {
+    const id = randomUUID();
+    return {
+      ...handle,
+      id,
+      cwd: root,
+      run: () => review(id),
+      closeSession: vi.fn(async () => {}),
+    };
+  });
+  handle.waitForFinish.mockImplementation(async (_, turnId) => {
+    if (handle.waitForFinish.mock.calls.length === 1)
+      await runner.writeArtifact(handle.id, "kept.md", "first", { turnId });
+    if (mode !== "recovered" || handle.waitForFinish.mock.calls.length > 1)
+      await runner.writeArtifact(handle.id, "missing.md", "second", { turnId });
+    return { status: "idle", lastMessage: "Finished" };
+  });
+  try {
+    const id = await launch({ autoOptimize: true, autoRetry: mode !== "disabled" });
+    await expect.poll(() => inspect().status, { timeout: 5000 }).toBe("done");
+    const retried = mode === "recovered" || mode === "repeated";
+    const success = retried || mode === "submitted";
+    expect(review).toHaveBeenCalledTimes(mode === "repeated" ? 3 : 1 + Number(retried));
+    expect(handle.startTurn).toHaveBeenCalledTimes(mode === "recovered" ? 2 : 1);
+    if (mode === "recovered") expect(inspect().autoRetry).toBe("used");
+    const saved = (await store.load(id))!.run.optimization!;
+    expect(saved.status).toBe(success ? "done" : "failed");
+    expect(Boolean(saved.retried)).toBe(retried);
+    if (retried) expect(saved.retryCount).toBe(review.mock.calls.length - 1);
+    expect(apply).toHaveBeenCalledTimes(success || mode === "storage" ? 1 : 0);
+    if (success) expect(saved.revision).toBe(1);
+    expect(await store.read(id, "kept.md")).toBe("first");
+  } finally {
+    apply.mockRestore();
+    await runner.dispose();
+  }
+});
 
 test("failed runs skip optimization, while failed/canceled/interrupted optimization preserves shared files and stable records", async () => {
   const root = await directory();
@@ -8775,7 +8866,7 @@ test("failed runs skip optimization, while failed/canceled/interrupted optimizat
       paseo,
     );
     const optFailDraft = runner.inspect(parent.id)!;
-    await runner.approve(parent.id, optFailDraft.id, optFailDraft.digest);
+    await runner.approve(parent.id, optFailDraft.id, optFailDraft.digest, { autoRetry: false });
     await expect.poll(() => runner.inspect(parent.id)?.status).toBe("done");
     const optFailedRun = runner.inspect(parent.id)!;
     expect(optFailedRun.optimization?.status).toBe("failed");

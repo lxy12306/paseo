@@ -1,0 +1,12 @@
+{
+  "id": "agent-auto-retry",
+  "name": "Agent auto-retry",
+  "description": "Retry network interruptions with backoff and temporary provider failures up to five times.",
+  "requirements": { "paseo": ">=0.21.3" },
+  "translations": {
+    "zh-CN": {
+      "name": "Agent 自动重试",
+      "description": "当前会话网络中断时持续退避重试，临时服务错误最多重试 5 次。"
+    }
+  }
+}

@@ -5,7 +5,7 @@ import { bundlePluginTarget } from "../dist/server/server/plugins/compiler-build
 
 const source = fileURLToPath(new URL("../../../plugins/", import.meta.url));
 const output = fileURLToPath(new URL("../dist/server/builtin-plugins/", import.meta.url));
-const standalone = new Set(["bunny", "agent-orchestration"]);
+const standalone = new Set(["bunny", "agent-orchestration", "agent-auto-retry"]);
 
 await rm(output, { recursive: true, force: true });
 await cp(source, output, {

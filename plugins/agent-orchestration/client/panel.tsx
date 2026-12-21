@@ -291,6 +291,7 @@ function RunPanel({
           run={run}
           live={live}
           styles={styles}
+          compact={layout.compact}
           colors={colors}
           navigation={navigation}
           markModified={markWorkflowModified}
@@ -307,6 +308,7 @@ function RunPanel({
 interface RunDetailsProps {
   agentId: string;
   run: Run;
+  compact: boolean;
   live: boolean;
   styles: Styles;
   colors: PluginAgentPanelProps["theme"]["colors"];
@@ -348,9 +350,17 @@ function runAvailability(run: Run, unavailable: boolean) {
   return { retryId, disabled, stopDisabled: retryId ? unavailable : disabled };
 }
 
+function displayRunStatus(run: Run) {
+  // Followers still wait for optimization. The result is already committed.
+  return run.status === "running" && !run.publicationIssue && isOptimizing(run)
+    ? "done"
+    : run.status;
+}
+
 function RunDetails({
   agentId,
   run,
+  compact,
   live,
   styles,
   colors,
@@ -427,8 +437,8 @@ function RunDetails({
         <Text selectable style={styles.text}>
           {run.request}
         </Text>
-        <Text accessibilityLiveRegion="polite" style={styles.muted}>
-          {t(`status.${run.status}`)}
+        <Text accessibilityLiveRegion="polite" style={styles.muted} testID="workflow-run-status">
+          {t(`status.${displayRunStatus(run)}`)}
         </Text>
         {(error || run.error) && (
           <Text accessibilityRole="alert" style={styles.danger}>
@@ -490,6 +500,7 @@ function RunDetails({
             digest={run.digest}
             definition={run.definition}
             disabled={disabled}
+            compact={compact}
             askAi={askAi}
             theme={colors}
             dirty={setDirty}
@@ -903,7 +914,11 @@ function OptimizationDetails({
         <Text style={styles.section} accessibilityLiveRegion="polite">
           {t(`optimization.${optimization.status}`)}
         </Text>
-        {optimization.retried && <Text style={styles.muted}>{t("optimizationRetried")}</Text>}
+        {optimization.retried && (
+          <Text style={styles.muted}>
+            {t("optimizationRetried", { attempts: optimization.retryCount ?? 1 })}
+          </Text>
+        )}
         {optimization.revision !== undefined && (
           <Text style={styles.muted}>
             {t("optimizationRevision", { revision: optimization.revision })}

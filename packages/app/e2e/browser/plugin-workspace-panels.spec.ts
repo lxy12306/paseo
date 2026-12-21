@@ -388,12 +388,34 @@ async function swipeFittedCanvas(page: Page) {
     }
     throw new Error("The workflow panel has no scrollable ancestor");
   });
-  await scroller.evaluate((element) => {
-    element.scrollTop = 0;
-  });
-  const box = (await canvas.boundingBox())!;
-  const x = box.x + 24;
-  const y = Math.min(box.y + 265, 550);
+  try {
+    await scroller.evaluate((element) => {
+      element.scrollTop = 0;
+    });
+    const box = (await canvas.boundingBox())!;
+    const x = box.x + 24;
+    const y = Math.min(box.y + 265, 550);
+    await dragWithTouch(page, x, y, x, y - 144);
+    await expect.poll(() => scroller.evaluate((element) => element.scrollTop)).toBeGreaterThan(40);
+    await scroller.evaluate((element) => {
+      element.scrollTop = 0;
+    });
+    await page.mouse.move(x, y);
+    await page.mouse.wheel(0, 144);
+    await expect.poll(() => scroller.evaluate((element) => element.scrollTop)).toBeGreaterThan(40);
+  } finally {
+    await scroller.dispose();
+  }
+}
+
+async function dragWithTouch(
+  page: Page,
+  x: number,
+  y: number,
+  endX: number,
+  endY: number,
+  cancel?: () => Promise<void>,
+) {
   const input = await page.context().newCDPSession(page);
   try {
     await input.send("Input.dispatchTouchEvent", {
@@ -403,15 +425,83 @@ async function swipeFittedCanvas(page: Page) {
     for (let step = 1; step <= 8; step++) {
       await input.send("Input.dispatchTouchEvent", {
         type: "touchMove",
-        touchPoints: [{ x, y: y - 18 * step }],
+        touchPoints: [{ x: x + ((endX - x) * step) / 8, y: y + ((endY - y) * step) / 8 }],
       });
     }
+    await cancel?.();
     await input.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
-    await expect.poll(() => scroller.evaluate((element) => element.scrollTop)).toBeGreaterThan(40);
   } finally {
     await input.detach();
-    await scroller.dispose();
   }
+}
+
+async function verifyWideCanvasGestures(page: Page) {
+  const canvas = page.getByTestId("workflow-canvas");
+  const startNode = page.getByRole("button", { name: "Create shared directory" });
+  const fit = page.getByRole("button", { name: "Fit", exact: true });
+  await fit.click();
+  const startNodeY = async () => (await startNode.boundingBox())!.y;
+  const startY = await startNodeY();
+  const box = (await canvas.boundingBox())!;
+  const x = box.x + 24;
+  const y = box.y + 260;
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(x, y - 140, { steps: 8 });
+  await page.mouse.up();
+  expect((await startNode.boundingBox())!.y).toBeLessThan(startY);
+  await fit.click();
+  await expect.poll(startNodeY).toBe(startY);
+  await dragWithTouch(page, x, y, x, y - 140);
+  await expect.poll(startNodeY).toBeLessThan(startY);
+  await fit.click();
+  await expect.poll(startNodeY).toBe(startY);
+  // Chromium reports a pressed trackpad drag as a primary mouse pointer.
+  const input = await page.context().newCDPSession(page);
+  try {
+    await input.send("Input.dispatchMouseEvent", {
+      type: "mousePressed",
+      x,
+      y,
+      button: "left",
+      buttons: 1,
+      clickCount: 1,
+    });
+    await input.send("Input.dispatchMouseEvent", {
+      type: "mouseMoved",
+      x,
+      y: y - 140,
+      buttons: 1,
+    });
+    await input.send("Input.dispatchMouseEvent", {
+      type: "mouseReleased",
+      x,
+      y: y - 140,
+      button: "left",
+      clickCount: 1,
+    });
+  } finally {
+    await input.detach();
+  }
+  await expect.poll(startNodeY).toBeLessThan(startY);
+  await fit.click();
+  await expect.poll(startNodeY).toBe(startY);
+  const firstNode = page.getByRole("button", { name: "Confirm code" });
+  const secondNode = page.getByRole("button", { name: "Check answer" });
+  await firstNode.click();
+  const selectedName = page.getByLabel("Name", { exact: true });
+  await expect(selectedName).toHaveValue("Confirm code");
+  const firstBox = (await firstNode.boundingBox())!;
+  const secondBox = (await secondNode.boundingBox())!;
+  const cardX = firstBox.x + firstBox.width / 2;
+  await dragWithTouch(page, cardX, firstBox.y + 20, cardX, secondBox.y + 20, async () => {
+    await expect(canvas.locator('[id="workflow-card:prompt"]')).toHaveCSS("opacity", "0.55");
+    await page.keyboard.press("Escape");
+  });
+  await expect(selectedName).toHaveValue("Confirm code");
+  await expect(canvas.locator('[id="workflow-card:prompt"]')).toHaveCSS("opacity", "1");
+  expect((await firstNode.boundingBox())!.y).toBe(firstBox.y);
+  expect((await secondNode.boundingBox())!.y).toBe(secondBox.y);
 }
 
 function decisionStatusOf(decisions: { id: string; status: string }[], id: string) {
@@ -1406,8 +1496,12 @@ test.describe("plugin workspace panels and Command Center", () => {
   });
 
   test("shows a failed workflow and reruns a reviewed correction", async ({ page }) => {
-    await withOrchestrationPanel(page, async ({ repoPath }) => {
+    await withOrchestrationPanel(page, async ({ repoPath, client, agentId }) => {
       const file = path.join(repoPath, "measure.py");
+      const inspectRun = async () =>
+        inspect.output.parse(
+          await client.invokePluginRpc("agent-orchestration", inspect.name, { agentId }),
+        ).run!;
       const original = 'raise ValueError("fixture measurement missing")';
       await writeFile(file, original);
       await submitMessage(page, "/run-workflow measure.py");
@@ -1416,17 +1510,26 @@ test.describe("plugin workspace panels and Command Center", () => {
       await expect(page.getByText("Failed", { exact: true }).first()).toBeVisible();
       const failure = page.getByRole("alert").filter({ hasText: /fixture measurement missing/ });
       await expect(failure).toBeVisible();
+      const first = await inspectRun();
       await expect(page.getByRole("button", { name: "Diagnose with AI" })).toBeVisible();
       await page.getByRole("button", { name: "Review and rerun" }).click();
       const source = page.getByLabel("Python source");
       await expect(source).toHaveValue(original);
       await expect(failure).toHaveCount(0);
+      const second = await inspectRun();
+      expect(second.id).not.toBe(first.id);
+      expect(second.status).toBe("approval");
       await source.fill('log("measurement 23")');
       await page.getByRole("button", { name: "Apply changes" }).click();
       await page.getByRole("button", { name: "Approve and run" }).click();
       await page.getByRole("button", { name: "Workflow", exact: true }).click();
       await expect(page.getByText("measurement 23", { exact: true })).toBeVisible();
       await expect(page.getByText("Completed", { exact: true }).first()).toBeVisible();
+      await expect(page.getByTestId("workflow-run-status")).toHaveText("Completed");
+      expect(await inspectRun()).toMatchObject({
+        id: second.id,
+        logs: [{ phase: -1, text: "measurement 23" }],
+      });
     });
   });
 
@@ -1438,6 +1541,7 @@ test.describe("plugin workspace panels and Command Center", () => {
         path.join(repoPath, "input.py"),
         workflowSource({
           version: 1,
+          autoOptimize: false,
           nodes: [
             {
               kind: "user-input",
@@ -1466,17 +1570,13 @@ test.describe("plugin workspace panels and Command Center", () => {
       await page.getByLabel("Name", { exact: true }).fill("Confirm code");
       await page.getByRole("button", { name: "Apply changes" }).click();
       await expect(page.getByRole("button", { name: "Confirm code" })).toBeVisible();
-      const canvas = (await page.getByTestId("workflow-canvas").boundingBox())!;
-      const startNode = page.getByRole("button", { name: "Create shared directory" });
-      const startY = (await startNode.boundingBox())!.y;
-      await page.mouse.move(canvas.x + 24, canvas.y + 260);
-      await page.mouse.down();
-      await page.mouse.move(canvas.x + 24, canvas.y + 120, { steps: 8 });
-      await page.mouse.up();
-      expect((await startNode.boundingBox())!.y).toBeLessThan(startY);
-      await page.getByRole("button", { name: "Fit", exact: true }).click();
+      await verifyWideCanvasGestures(page);
       await expect(page.getByText("Otherwise", { exact: true })).toBeVisible();
       await capture(page, testInfo, "workflow-canvas");
+      await page.setViewportSize({ width: COMPACT_VIEWPORT.width, height: 620 });
+      await page.getByRole("button", { name: "Fit", exact: true }).click();
+      await swipeFittedCanvas(page);
+      await page.setViewportSize(WIDE_VIEWPORT);
       await page.getByRole("button", { name: "Approve and run" }).click();
       await page.setViewportSize(COMPACT_VIEWPORT);
       await page.emulateMedia({ colorScheme: "dark" });
@@ -2121,9 +2221,16 @@ test.describe("plugin workspace panels and Command Center", () => {
       await submitMessage(page, "/run-workflow historical.py");
       await page.getByRole("button", { name: "Approve and run" }).click();
       const card = page.getByTestId("workflow-shared-directory");
-      await expect(
-        card.getByRole("button", { name: "Delete shared directory", exact: true }),
-      ).toBeVisible();
+      const deleteDirectory = card.getByRole("button", {
+        name: "Delete shared directory",
+        exact: true,
+      });
+      await expect(deleteDirectory).toBeVisible();
+      await expect(deleteDirectory).toBeDisabled();
+      await expect(card.getByText(/after AI optimization finishes/)).toBeVisible();
+      // The mock provider cannot produce a review. Stopping that review releases the files.
+      await page.getByRole("button", { name: "Stop run", exact: true }).click();
+      await expect(deleteDirectory).toBeEnabled();
       const inspectRun = async () =>
         inspect.output.parse(await client.invokePluginRpc(plugin, inspect.name, { agentId })).run!;
       const first = await inspectRun();
@@ -2140,7 +2247,19 @@ test.describe("plugin workspace panels and Command Center", () => {
         agentId,
         mode: "workflow",
         request: "Next workflow",
-        script: source,
+        script: workflowSource({
+          version: 1,
+          autoOptimize: false,
+          nodes: [
+            {
+              kind: "user-input",
+              id: "keep",
+              label: "Keep current run",
+              question: "What should be kept?",
+              output: "current.txt",
+            },
+          ],
+        }),
       });
       const second = await inspectRun();
       expect(second.id).not.toBe(first.id);
@@ -2152,10 +2271,29 @@ test.describe("plugin workspace panels and Command Center", () => {
         "Draft for the previous run",
       );
       await viewer.getByRole("button", { name: "Save artifact" }).click();
+      await expect(viewer.getByLabel("Artifact contents")).toHaveCount(0);
       await expect(viewer.getByText("Draft for the previous run", { exact: true })).toBeVisible();
       expect(await readFile(result, "utf8")).toBe("Draft for the previous run");
       await viewer.getByRole("button", { name: "Close artifact" }).click();
-      await expect(page.getByRole("button", { name: "Approve and run" })).toBeVisible();
+      const approveRun = page.getByRole("button", { name: "Approve and run" });
+      await expect(approveRun).toBeEnabled();
+      expect(await inspectRun()).toMatchObject({ id: second.id, status: "approval" });
+      await approveRun.click();
+      const currentReview = page.getByRole("button", { name: "Review · Keep current run" });
+      await expect(currentReview).toBeVisible();
+      const currentShared = (await inspectRun()).sharedDirectory!;
+      expect(currentShared).not.toBe(shared);
+      const currentArtifact = path.join(currentShared, "keep.txt");
+      await writeFile(currentArtifact, "current run");
+      const verifyCurrentDirectory = async () => {
+        expect(await readFile(currentArtifact, "utf8")).toBe("current run");
+        expect(await readFile(path.join(repoPath, "historical.py"), "utf8")).toBe(source);
+      };
+      const verifyDirectories = async () => {
+        expect(await readFile(result, "utf8")).toBe("Draft for the previous run");
+        expect((await lstat(currentShared)).isDirectory()).toBe(true);
+        await verifyCurrentDirectory();
+      };
       await expect(
         client.invokePluginRpc(plugin, deleteSharedDirectory.name, {
           agentId: crypto.randomUUID(),
@@ -2169,12 +2307,32 @@ test.describe("plugin workspace panels and Command Center", () => {
         exact: true,
       });
       await historicalDelete.click();
-      await page.getByRole("button", { name: "Delete directory", exact: true }).click();
+      const confirmDelete = page.getByRole("button", { name: "Delete directory", exact: true });
+      await expect(confirmDelete).toBeEnabled();
+      await verifyDirectories();
+      await page.getByRole("button", { name: "Cancel", exact: true }).click();
+      await expect(confirmDelete).toHaveCount(0);
+      await verifyDirectories();
+      await historicalDelete.click();
+      await confirmDelete.click();
       await expect(page.getByText("Shared directory deleted.")).toBeVisible();
       await expect(historicalDelete).toHaveCount(0);
       await expect(lstat(shared)).rejects.toMatchObject({ code: "ENOENT" });
-      expect(await inspectRun()).toMatchObject({ id: second.id, status: "approval" });
-      expect(await readFile(path.join(repoPath, "historical.py"), "utf8")).toBe(source);
+      expect((await lstat(currentShared)).isDirectory()).toBe(true);
+      expect(await inspectRun()).toMatchObject({
+        id: second.id,
+        status: "running",
+        sharedDirectory: currentShared,
+      });
+      await verifyCurrentDirectory();
+      await page.getByRole("button", { name: "Open current workflow" }).click();
+      await currentReview.click();
+      await page.getByLabel("Workflow answer").fill("current run remains usable");
+      await page.getByRole("button", { name: "Submit answer" }).click();
+      await expect.poll(inspectRun).toMatchObject({ id: second.id, status: "done" });
+      expect(await readFile(path.join(currentShared, "current.txt"), "utf8")).toBe(
+        "current run remains usable",
+      );
     });
   });
 

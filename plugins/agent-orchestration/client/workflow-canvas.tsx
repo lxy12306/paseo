@@ -174,6 +174,7 @@ function cardColor(
 
 export function WorkflowCanvas({
   nodes,
+  allowFreePan = false,
   colors,
   selected,
   select,
@@ -183,6 +184,7 @@ export function WorkflowCanvas({
   reorder,
 }: {
   nodes: WorkflowNode[];
+  allowFreePan?: boolean;
   colors: Colors;
   selected?: string | null;
   select?(id: string): void;
@@ -211,23 +213,71 @@ export function WorkflowCanvas({
   const renderedZoom = useRef({ zoom, x: 0, y: 0, scale: 1 });
   const baseScale = Math.min(1, Math.max(0.55, size.width / layout.width));
   const scale = baseScale * zoom;
+  const freePan = allowFreePan && Platform.OS === "web";
   const originX = (size.width - layout.width * scale) / 2;
   const originY = Math.max(0, (size.height - layout.height * scale) / 2);
-  const horizontalLimit = Math.max(0, -originX);
-  const verticalLimit = Math.max(0, layout.height * scale - size.height);
-  const viewport = useRef({ pan, maxX: horizontalLimit, maxY: verticalLimit });
+  const horizontalLimit = Math.max(freePan ? size.width / 2 : 0, -originX);
+  const verticalLimit = Math.max(
+    freePan ? size.height / 2 : 0,
+    layout.height * scale - size.height,
+  );
+  const downwardLimit = freePan ? size.height / 2 : 0;
+  const viewport = useRef({
+    pan,
+    maxX: horizontalLimit,
+    maxY: verticalLimit,
+    lowerEdge: downwardLimit,
+  });
   useLayoutEffect(() => {
-    viewport.current = { pan, maxX: horizontalLimit, maxY: verticalLimit };
+    viewport.current = {
+      pan,
+      maxX: horizontalLimit,
+      maxY: verticalLimit,
+      lowerEdge: downwardLimit,
+    };
     renderedZoom.current = { zoom, x: originX, y: originY, scale };
-  }, [pan, horizontalLimit, verticalLimit, zoom, originX, originY, scale]);
+  }, [pan, horizontalLimit, verticalLimit, downwardLimit, zoom, originX, originY, scale]);
+
+  useLayoutEffect(() => {
+    if (!freePan) return;
+    let start: { x: number; pan: Point };
+    return attachPointerDrag(
+      surface.current,
+      {
+        start(event) {
+          if (!(event.target instanceof Element) || event.target.closest('[id^="workflow-card:"]'))
+            return false;
+          start = { x: event.clientX, pan: viewport.current.pan };
+          return true;
+        },
+        move(dy, event) {
+          const { maxX, maxY, lowerEdge } = viewport.current;
+          setPan({
+            x: bound(bound(start.pan.x, maxX) + event.clientX - start.x, maxX),
+            y: Math.max(-maxY, Math.min(lowerEdge, start.pan.y + dy)),
+          });
+        },
+        release() {},
+        cancel() {},
+      },
+      8,
+    );
+  }, [freePan]);
 
   useLayoutEffect(() => {
     if (Platform.OS !== "web" || typeof HTMLElement === "undefined") return;
     const element = surface.current;
     if (!(element instanceof HTMLElement)) return;
     const onWheel = (event: WheelEvent) => {
+      const { pan: current, maxX, maxY, lowerEdge } = viewport.current;
+      if (
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !maxY &&
+        (!maxX || (!event.shiftKey && !event.deltaX))
+      )
+        return;
       event.preventDefault();
-      const { pan: current, maxX, maxY } = viewport.current;
       const unit = [1, 16, element.clientHeight][event.deltaMode] ?? 1;
       if (event.ctrlKey || event.metaKey) {
         const previous = renderedZoom.current;
@@ -246,7 +296,7 @@ export function WorkflowCanvas({
           x: anchorX - (anchorX - previous.x - bound(current.x, maxX)) * ratio - nextX,
           y:
             anchorY -
-            (anchorY - previous.y - Math.max(-maxY, Math.min(0, current.y))) * ratio -
+            (anchorY - previous.y - Math.max(-maxY, Math.min(lowerEdge, current.y))) * ratio -
             nextY,
         });
         return;
@@ -259,8 +309,9 @@ export function WorkflowCanvas({
         y: Math.max(
           -maxY,
           Math.min(
-            0,
-            Math.max(-maxY, Math.min(0, offset.y)) - (event.shiftKey ? 0 : event.deltaY * unit),
+            lowerEdge,
+            Math.max(-maxY, Math.min(lowerEdge, offset.y)) -
+              (event.shiftKey ? 0 : event.deltaY * unit),
           ),
         ),
       }));
@@ -303,11 +354,14 @@ export function WorkflowCanvas({
           : bound(Math.max(0, min + 32 - value) - Math.max(0, value - max + 32), 32) / 4;
       const dx = edge(pointer.clientX, bounds.left, bounds.right);
       const dy = edge(pointer.clientY, bounds.top, bounds.bottom);
-      const { maxX, maxY } = viewport.current;
+      const { maxX, maxY, lowerEdge } = viewport.current;
       if (dx || dy) {
         setPan((offset) => ({
           x: bound(bound(offset.x, maxX) + dx, maxX),
-          y: Math.max(-maxY, Math.min(0, Math.max(-maxY, Math.min(0, offset.y)) + dy)),
+          y: Math.max(
+            -maxY,
+            Math.min(lowerEdge, Math.max(-maxY, Math.min(lowerEdge, offset.y)) + dy),
+          ),
         }));
       }
       const id = destinationAt(pointer);
@@ -387,7 +441,10 @@ export function WorkflowCanvas({
         ref={surface}
         style={[
           styles.viewport,
-          { height: Math.max(220, Math.min(windowHeight - 160, layout.height * baseScale + 2)) },
+          {
+            ...(freePan && webPanStyle),
+            height: Math.max(220, Math.min(windowHeight - 160, layout.height * baseScale + 2)),
+          },
         ]}
         testID="workflow-canvas"
         onLayout={({
@@ -395,7 +452,7 @@ export function WorkflowCanvas({
             layout: { width, height },
           },
         }) => setSize({ width, height })}
-        {...responder.panHandlers}
+        {...(!freePan && responder.panHandlers)}
       >
         <View pointerEvents="none" style={StyleSheet.absoluteFill}>
           {grid.map((offset) => (
@@ -410,7 +467,7 @@ export function WorkflowCanvas({
             style={{
               position: "absolute",
               left: originX + bound(pan.x, horizontalLimit),
-              top: originY + Math.max(-verticalLimit, Math.min(0, pan.y)),
+              top: originY + Math.max(-verticalLimit, Math.min(downwardLimit, pan.y)),
               width: layout.width,
               height: layout.height,
               transformOrigin: "top left",
@@ -571,6 +628,7 @@ export function WorkflowCanvas({
   );
 }
 
+const webPanStyle = { touchAction: "none", userSelect: "none" } as const;
 const webDragStyle = { cursor: "pointer", touchAction: "none", userSelect: "none" } as const;
 
 function makeStyles(colors: Colors) {

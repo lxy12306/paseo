@@ -133,10 +133,11 @@ one because it resolves through the repository's `node_modules`.
 The packaged-app smoke check requires every listed built-in to start without relying on
 account credentials.
 
-`bunny` and `agent-orchestration` ship as optional directory plugins in the same resource
-folder. The server build validates their source imports and bundles each server entry with
-its npm dependencies. Copy the plugin's directory from `builtin-plugins/` to install it
-independently. The dist test starts each copy outside the checkout to catch missing dependencies.
+`bunny`, `agent-orchestration` and `agent-auto-retry` ship as optional directory plugins
+in the same resource folder. The server build validates their source imports and bundles
+each server entry with its npm dependencies. Copy the plugin's directory from
+`builtin-plugins/` to install it independently. The dist test starts each copy outside the
+checkout to catch missing dependencies.
 
 Built-ins run in process and remain active independently of `pluginsEnabled`. They are
 absent from the installed plugin list and source configuration; their client bundles

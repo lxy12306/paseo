@@ -140,7 +140,9 @@ function runDirectoryDeleteLabel(
   notice: string | undefined,
   t: ReturnType<typeof useWorkflowTranslation>["t"],
 ) {
-  if (run.status !== "done" || notice || optimizing) return undefined;
+  if (notice) return undefined;
+  if (optimizing) return t("delete");
+  if (run.status !== "done") return undefined;
   if (cleanup === "failed" || data?.directoryDeletionPending) return t("retryDelete");
   return data ? t("delete") : undefined;
 }
@@ -164,6 +166,7 @@ function useRunDirectory(agentId: string, run: Run) {
     error: query.error,
     notice,
     deleteLabel,
+    deletePath: deleteLabel && !optimizing ? run.sharedDirectory : undefined,
     optimizing,
   };
 }
@@ -183,10 +186,8 @@ export function SharedArtifacts({
   const styles = useMemo(() => createStyles(colors), [colors]);
   const [confirmDelete, setConfirmDelete] = useState<string>();
   const runId = run.id;
-  const { data, error, isFetching, refetch, notice, deleteLabel, optimizing } = useRunDirectory(
-    agentId,
-    run,
-  );
+  const { data, error, isFetching, refetch, notice, deleteLabel, deletePath, optimizing } =
+    useRunDirectory(agentId, run);
 
   const refresh = useCallback(() => void refetch(), [refetch]);
   const showConfirmation = useCallback(() => setConfirmDelete(runId), [runId]);
@@ -201,9 +202,16 @@ export function SharedArtifacts({
       <View style={styles.headerRow}>
         <Text style={styles.heading}>{t("shared")}</Text>
         {deleteLabel && (
-          <Button styles={styles} label={deleteLabel} danger onPress={showConfirmation} />
+          <Button
+            styles={styles}
+            label={deleteLabel}
+            danger
+            disabled={optimizing}
+            onPress={showConfirmation}
+          />
         )}
       </View>
+      {optimizing && deleteLabel && <Text style={styles.muted}>{t("deleteAfterReview")}</Text>}
       {notice ? (
         <>
           {(run.publicationIssue || data?.publicationIssue) && (
@@ -252,11 +260,11 @@ export function SharedArtifacts({
           )}
         </>
       )}
-      {confirmDelete === runId && deleteLabel && run.sharedDirectory && (
+      {confirmDelete === runId && deletePath && (
         <SharedDirectoryDeleteDialog
           agentId={agentId}
           runId={runId}
-          path={run.sharedDirectory}
+          path={deletePath}
           colors={colors}
           onClose={closeConfirmation}
         />
