@@ -1463,6 +1463,17 @@ test("end placement diagnostics follow locale without changing the rejected sour
   }
 });
 
+test("detaching a threshold drag preserves the compact canvas touch policy", () => {
+  const canvas = document.createElement("div");
+  canvas.style.touchAction = "none";
+  const drag = { start: () => true, move: vi.fn(), release: vi.fn(), cancel: vi.fn() };
+  const detach = attachPointerDrag(canvas, drag, 8);
+  // React removes the wide layout's inline style before the drag effect cleans up.
+  canvas.style.touchAction = "";
+  detach?.();
+  expect(canvas.style.touchAction).toBe("");
+});
+
 test("touch drag survives implicit capture transfer from a card but stops on canvas capture loss", () => {
   const canvas = document.createElement("div");
   const card = canvas.appendChild(document.createElement("button"));

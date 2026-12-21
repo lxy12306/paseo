@@ -8665,14 +8665,68 @@ test("structured workflow autoOptimize stays inert when off, runs read-only opti
   }
 });
 
+async function gptWorkflowNodes() {
+  const source = await readFile(
+    new URL("../../../paseo-workflows/paseo-code-change-gpt.py", import.meta.url),
+    "utf8",
+  );
+  return parseWorkflowSource(source)!.nodes;
+}
+
+async function expectWorkflowGate(
+  gate: Extract<WorkflowDefinition["nodes"][number], { kind: "condition" }>,
+  report: Record<string, unknown>,
+  passed: boolean,
+) {
+  // Exercise the real condition without starting downstream reviewers.
+  const { runner, nodes, handle, launch, inspect } = await retryFixture();
+  const work = nodes[1]!;
+  if (work.kind !== "agent-turn") throw new Error("Missing test worker");
+  work.outputs = [gate.condition.file];
+  nodes.push({ ...gate, whenTrue: [], otherwise: [] });
+  handle.waitForFinish.mockImplementationOnce(async (_, turnId) => {
+    await runner.writeArtifact(handle.id, gate.condition.file, JSON.stringify(report), { turnId });
+    return { status: "idle", lastMessage: "Checked" };
+  });
+  try {
+    await launch();
+    await expect.poll(() => inspect().status).toBe("done");
+    expect(inspect().execution?.find((step) => step.nodeId === gate.id)?.decision).toBe(passed);
+  } finally {
+    await runner.dispose();
+  }
+}
+
+test.each([
+  ["complete", { cases: true, gestures: true }, true],
+  ["omitted", undefined, false],
+  ["missed tests", { cases: false, gestures: true }, false],
+  ["missing gestures", { cases: true }, false],
+  ["wrong target", { cases: true, gestures: false }, false],
+] as const)(
+  "GPT workflow checks regression coverage before review (%s)",
+  async (_, coverage, pass) => {
+    const template = await gptWorkflowNodes();
+    const verified = findWorkflowNode(template, "verified");
+    const verify = findWorkflowNode(template, "verify");
+    if (verified?.kind !== "condition" || verify?.kind !== "agent-turn")
+      throw new Error("Missing verification step");
+    const gate = verified.whenTrue[0];
+    if (gate?.kind !== "condition") throw new Error("Missing coverage check");
+    expect(gate.whenTrue.map((node) => node.id)).toEqual(["reviews", "adjudicate"]);
+    expect(gate.otherwise[0]).toMatchObject({
+      id: "coverage_repair",
+      outputs: ["next.md", "gate.json"],
+    });
+    expect(verify.outputs).toContain(gate.condition.file);
+    await expectWorkflowGate(gate, { passed: true, coverage }, pass);
+  },
+);
+
 test.each(["simulation", "not_applicable", "failed", "missing"])(
   "GPT workflow automatically routes device evidence to review or repair (%s)",
   async (mode) => {
-    const source = await readFile(
-      new URL("../../../paseo-workflows/paseo-code-change-gpt.py", import.meta.url),
-      "utf8",
-    );
-    const template = parseWorkflowSource(source)!.nodes;
+    const template = await gptWorkflowNodes();
     const gate = findWorkflowNode(template, "device_review");
     const verify = findWorkflowNode(template, "verify");
     const delivery = findWorkflowNode(template, "verify_before_accept");
@@ -8692,29 +8746,12 @@ test.each(["simulation", "not_applicable", "failed", "missing"])(
       id: "device_repair",
       outputs: ["next.md", "gate.json"],
     });
-    const { runner, nodes, launch, handle, inspect } = await retryFixture();
-    const work = nodes[1]!;
-    if (work.kind !== "agent-turn") throw new Error("Missing test worker");
-    work.outputs = [gate.condition.file];
-    // Exercise the actual decision without dispatching the downstream reviewers.
-    nodes.push({ ...gate, whenTrue: [], otherwise: [] });
     const passed = mode === "simulation" || mode === "not_applicable";
-    handle.waitForFinish.mockImplementationOnce(async (_, turnId) => {
-      await runner.writeArtifact(
-        handle.id,
-        gate.condition.file,
-        JSON.stringify({ mode, passed: mode === "missing" ? undefined : passed }),
-        { turnId },
-      );
-      return { status: "idle", lastMessage: "Checked" };
-    });
-    try {
-      await launch();
-      await expect.poll(() => inspect().status).toBe("done");
-      expect(inspect().execution?.find((step) => step.nodeId === gate.id)?.decision).toBe(passed);
-    } finally {
-      await runner.dispose();
-    }
+    await expectWorkflowGate(
+      gate,
+      { mode, passed: mode === "missing" ? undefined : passed },
+      passed,
+    );
   },
 );
 
@@ -8722,6 +8759,7 @@ test.each([
   "recovered",
   "disabled",
   "default review retry",
+  "independent review retry",
   "repeated",
   "submitted",
   "canceled",
@@ -8768,10 +8806,15 @@ test.each([
   try {
     const id = await launch({
       autoOptimize: true,
-      autoRetry: mode !== "default review retry",
-      ...(mode === "disabled" ? { autoOptimizeRetry: false } : {}),
+      ...(mode === "independent review retry" ? { autoRetry: false, autoOptimizeRetry: true } : {}),
+      ...(mode === "disabled" ? { autoRetry: true, autoOptimizeRetry: false } : {}),
     });
-    const retried = mode === "recovered" || mode === "repeated" || mode === "default review retry";
+    const retried = [
+      "recovered",
+      "repeated",
+      "default review retry",
+      "independent review retry",
+    ].includes(mode);
     const success = retried || mode === "submitted";
     await expect
       .poll(async () => (await store.load(id))?.run.optimization?.status, { timeout: 5000 })
@@ -8780,8 +8823,10 @@ test.each([
     expect(review).toHaveBeenCalledTimes(mode === "repeated" ? 3 : 1 + Number(retried));
     expect(handle.startTurn).toHaveBeenCalledTimes(mode === "recovered" ? 2 : 1);
     if (mode === "recovered") expect(inspect().autoRetry).toBe("used");
-    if (mode === "default review retry") expect(inspect().autoRetry).toBe("disabled");
-    if (mode === "disabled") expect(inspect().autoRetry).toBe("enabled");
+    if (mode === "independent review retry") expect(inspect().autoRetry).toBe("disabled");
+    if (mode === "default review retry" || mode === "disabled")
+      expect(inspect().autoRetry).toBe("enabled");
+    expect(inspect().autoOptimizeRetry).toBe(mode !== "disabled");
     const saved = (await store.load(id))!.run.optimization!;
     expect(saved.status).toBe(success ? "done" : "failed");
     expect(Boolean(saved.retried)).toBe(retried);

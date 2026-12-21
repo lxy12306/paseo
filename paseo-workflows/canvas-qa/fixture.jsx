@@ -1,5 +1,6 @@
 import { useCallback, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { useWindowDimensions } from "react-native";
 import { PluginTranslationProvider, PluginTranslationRuntime } from "@getpaseo/plugin/client/host";
 import { WorkflowCanvas } from "../../plugins/agent-orchestration/client/workflow-canvas";
 import { WorkflowEditor } from "../../plugins/agent-orchestration/client/workflow-editor";
@@ -35,6 +36,8 @@ function save(next) {
   window.saved.push(parseWorkflowSource(next).nodes.map((node) => node.id));
 }
 function Preview() {
+  const { width } = useWindowDimensions();
+  const compact = width < 768;
   const [mode, setMode] = useState("edit");
   const [revision, reset] = useState(0);
   const [selected, select] = useState();
@@ -53,6 +56,7 @@ function Preview() {
       </header>
       {mode === "running" ? (
         <WorkflowCanvas
+          allowFreePan={!compact}
           nodes={definition.nodes}
           colors={colors}
           selected={selected}
@@ -62,6 +66,7 @@ function Preview() {
         />
       ) : (
         <WorkflowEditor
+          compact={compact}
           key={revision}
           agentId="preview"
           runId="preview"

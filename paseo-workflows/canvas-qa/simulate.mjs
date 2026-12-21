@@ -36,7 +36,11 @@ const bundle = await build({
   ],
 });
 const code = bundle.outputFiles[0].text;
-const buildId = createHash("sha256").update(code).update(script).digest("hex");
+const buildId = createHash("sha256")
+  .update(code)
+  .update(script)
+  .update(await readFile(import.meta.filename))
+  .digest("hex");
 const browser = await chromium.launch(
   existsSync(chromium.executablePath()) ? {} : { channel: "chrome" },
 );
@@ -137,6 +141,38 @@ async function simulate(touch) {
   }
   const grabbed = async () =>
     assert.equal(await source.evaluate((el) => getComputedStyle(el).opacity), "0.55");
+  async function checkCompactScroll() {
+    await page.setViewportSize({ width: 390, height: 620 });
+    await settle();
+    await click(button("适应画布"));
+    for (const input of ["wheel", "touch"]) {
+      const start = await canvas.evaluate((el) => {
+        el.scrollIntoView({ block: "center", behavior: "instant" });
+        const rect = el.getBoundingClientRect();
+        const x = rect.left + 24;
+        const y = rect.bottom - 32;
+        const target = document.elementFromPoint(x, y);
+        if (!el.contains(target) || target?.closest('[id^="workflow-card:"]'))
+          throw new Error("Gesture missed the fitted canvas background");
+        return { x, y, top: window.scrollY, touchAction: getComputedStyle(el).touchAction };
+      });
+      const { x, y, top } = start;
+      if (input === "wheel") {
+        await page.mouse.move(x, y);
+        await page.mouse.wheel(0, 144);
+      } else {
+        await point("touchStart", x, y);
+        for (let i = 1; i <= 8; i++) await point("touchMove", x, y - i * 18);
+        await point("touchEnd");
+      }
+      await page.waitForFunction((initial) => window.scrollY > initial + 40, top);
+      const dy = (await page.evaluate(() => window.scrollY)) - top;
+      record("compact-" + input, { ...start, dy, fromWide: !touch });
+    }
+    await shot("compact-scroll");
+    await page.setViewportSize(viewport);
+    await settle();
+  }
   try {
     await source.waitFor();
     await click(source);
@@ -191,14 +227,19 @@ async function simulate(touch) {
     await click(button("重置"));
     if (!touch) {
       const original = await box(source);
+      const originalView = await box(canvas);
       await page.mouse.move(original.cx, original.cy);
       await page.mouse.wheel(0, 65);
-      await page.waitForFunction(
-        (top) =>
-          document.getElementById("workflow-card:request").getBoundingClientRect().top < top - 50,
-        original.y,
-      );
+      await page.waitForFunction((offset) => {
+        const node = document.getElementById("workflow-card:request");
+        const surface = node.closest('[data-testid="workflow-canvas"]');
+        return node.getBoundingClientRect().top - surface.getBoundingClientRect().top < offset - 50;
+      }, original.y - originalView.y);
       const moved = await box(source);
+      assert.ok(
+        Math.abs((await box(canvas)).y - originalView.y) < 1,
+        "outer page moved during pan",
+      );
       record("two-finger-pan", { dy: Math.round(moved.y - original.y) });
       // Chromium exposes trackpad pinch as a control-modified wheel event.
       await cdp.send("Input.dispatchMouseEvent", {
@@ -229,6 +270,7 @@ async function simulate(touch) {
       assert.ok(Math.abs(restored.y - nextView.y - (zoomed.y - zoomView.y)) < 1);
       record("restore");
     }
+    await checkCompactScroll();
     await click(button("运行态"));
     await source.waitFor();
     await drag(await box(card("scout")));

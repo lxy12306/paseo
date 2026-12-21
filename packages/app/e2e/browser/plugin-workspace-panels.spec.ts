@@ -395,20 +395,27 @@ async function swipeFittedCanvas(page: Page) {
     throw new Error("The workflow panel has no scrollable ancestor");
   });
   try {
-    await scroller.evaluate((element) => {
-      element.scrollTop = 0;
-    });
-    const box = (await canvas.boundingBox())!;
-    const x = box.x + 24;
-    const y = Math.min(box.y + 265, 550);
-    await dragWithTouch(page, x, y, x, y - 144);
-    await expect.poll(() => scroller.evaluate((element) => element.scrollTop)).toBeGreaterThan(40);
-    await scroller.evaluate((element) => {
-      element.scrollTop = 0;
-    });
-    await page.mouse.move(x, y);
+    const scrollTop = () => scroller.evaluate((element) => element.scrollTop);
+    const positionOnCanvas = () =>
+      canvas.evaluate((element, panel) => {
+        element.scrollIntoView({ block: "center", behavior: "instant" });
+        const box = element.getBoundingClientRect();
+        const x = box.left + 24;
+        const y = box.bottom - 32;
+        const target = document.elementFromPoint(x, y);
+        if (!element.contains(target) || target?.closest('[id^="workflow-card:"]'))
+          throw new Error("Gesture missed the workflow canvas background");
+        return { x, y, start: panel.scrollTop };
+      }, scroller);
+    // A touch fling can keep scrolling after touchEnd and mask a swallowed wheel event.
+    const wheel = await positionOnCanvas();
+    await page.mouse.move(wheel.x, wheel.y);
     await page.mouse.wheel(0, 144);
-    await expect.poll(() => scroller.evaluate((element) => element.scrollTop)).toBeGreaterThan(40);
+    await expect.poll(scrollTop).toBeGreaterThan(wheel.start + 40);
+
+    const touch = await positionOnCanvas();
+    await dragWithTouch(page, touch.x, touch.y, touch.x, touch.y - 144);
+    await expect.poll(scrollTop).toBeGreaterThan(touch.start + 40);
   } finally {
     await scroller.dispose();
   }

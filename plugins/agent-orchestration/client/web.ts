@@ -99,7 +99,7 @@ export function attachPointerDrag(view: unknown, drag: PointerDrag, threshold = 
   window?.addEventListener("blur", cancel);
   return () => {
     cancel();
-    element.style.touchAction = previousTouchAction;
+    if (!threshold) element.style.touchAction = previousTouchAction;
     if (threshold) element.removeEventListener("click", click, true);
     element.removeEventListener("pointerdown", start);
     document.removeEventListener("pointermove", move);
