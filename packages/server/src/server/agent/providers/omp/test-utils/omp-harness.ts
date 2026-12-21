@@ -484,6 +484,10 @@ export class OmpHarness {
     return this.events.map((event) => event.type);
   }
 
+  eventsList(): readonly AgentStreamEvent[] {
+    return this.events;
+  }
+
   acceptFastOnNextRuntime(): void {
     this.omp.queueSessionSetup((runtime) => {
       runtime.fastModeResult = { enabled: true, active: true };
@@ -504,6 +508,12 @@ export class OmpHarness {
 
   completedTurnCount(): number {
     return this.events.filter((event) => event.type === "turn_completed").length;
+  }
+
+  completedTurnUsages() {
+    return this.events.flatMap((event) =>
+      event.type === "turn_completed" && event.usage ? [event.usage] : [],
+    );
   }
 
   usageUpdates() {

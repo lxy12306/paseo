@@ -197,6 +197,7 @@ export class PythonWorkflow {
   private readonly calls = new Map<number, Call>();
   private readonly validator = new Ajv({ strict: false, allErrors: true, addUsedSchema: false });
   private readonly events = new Set<Promise<void>>();
+  private readonly archives = new Set<Promise<void>>();
   private readonly history: Promise<unknown[]>;
   private stderr = "";
 
@@ -310,6 +311,7 @@ export class PythonWorkflow {
       signal.removeEventListener("abort", stop);
       lines.close();
       for (const id of this.calls.keys()) this.cancelCall(id);
+      await Promise.allSettled(this.archives);
       await Promise.allSettled(this.events);
       this.validator.removeSchema();
     }
@@ -320,7 +322,12 @@ export class PythonWorkflow {
     if (!call || call.canceled) return;
     call.canceled = true;
     call.worker.member.status = "canceled";
-    void call.worker.handle.then((h) => h.archive()).catch(() => {});
+    const archive = call.worker.handle
+      .then((handle) => handle.archive())
+      .then(() => undefined)
+      .catch(() => undefined);
+    this.archives.add(archive);
+    void archive.finally(() => this.archives.delete(archive));
   }
 
   private async turn(input: z.infer<typeof turnRequest>) {

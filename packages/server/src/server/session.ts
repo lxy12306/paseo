@@ -10901,7 +10901,7 @@ export class Session {
             result.started,
             this.delivery.requestSignal,
           );
-          if (msg.idleOnly && turnId) return { turnId };
+          if (turnId) return { turnId };
         }
       };
       let turnId: string | undefined;
@@ -11052,6 +11052,7 @@ export class Session {
           error,
           lastMessage: result.lastMessage,
           turnUnavailable: result.turnUnavailable,
+          ...(result.usage ? { usage: result.usage } : {}),
         },
       });
     } catch (error) {

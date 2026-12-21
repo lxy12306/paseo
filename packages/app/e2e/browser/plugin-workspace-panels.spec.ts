@@ -37,6 +37,8 @@ import {
   inspect,
   launch,
   listArtifacts,
+  listPolicies,
+  savePolicy,
   rerunWorkflow,
   reviseWorkflow,
 } from "../../../../plugins/agent-orchestration/shared/contracts";
@@ -1585,6 +1587,74 @@ test.describe("plugin workspace panels and Command Center", () => {
       await page.getByRole("button", { name: "Previous" }).click();
       await page.getByRole("button", { name: "Live", exact: true }).click();
       await capture(page, testInfo, "swarm-compact");
+    });
+  });
+
+  test("opens the standalone Chinese master-worker policy page, saves, detects conflicts and shows current run status", async ({
+    page,
+  }, testInfo) => {
+    test.setTimeout(45_000);
+    await withOrchestrationPanel(page, async ({ agentId, client }) => {
+      await runCommand(page, "打开主从策略");
+      await expect(page.getByText("主从策略", { exact: true }).first()).toBeVisible();
+      await page.getByRole("button", { name: "新建策略", exact: true }).click();
+      await expect(page.getByLabel("主 Agent 名称")).toHaveValue("coordinator");
+      await page.getByLabel("策略名称").fill("审查团队");
+      await page.getByRole("button", { name: "保存策略", exact: true }).click();
+      await expect(page.getByRole("button", { name: /审查团队 · v1/ })).toBeVisible();
+
+      const listed = listPolicies.output.parse(
+        await client.invokePluginRpc("agent-orchestration", listPolicies.name, { agentId }),
+      );
+      const saved = listed.policies[0]!;
+      savePolicy.output.parse(
+        await client.invokePluginRpc("agent-orchestration", savePolicy.name, {
+          agentId,
+          policy: { ...saved, name: "审查团队 v2" },
+          expectedRevision: saved.revision,
+        }),
+      );
+      await page.getByLabel("策略名称").fill("本地草稿");
+      await page.getByRole("button", { name: "保存策略", exact: true }).click();
+      await expect(page.getByText(/changed on disk/)).toBeVisible();
+      await expect(page.getByLabel("策略名称")).toHaveValue("本地草稿");
+      const launchButton = page.getByRole("button", { name: "使用此策略启动 Swarm", exact: true });
+      await expect(launchButton).toBeDisabled();
+      await capture(page, testInfo, "policy-conflict-merge");
+
+      await page.getByRole("button", { name: "基于 revision 2 合并保存", exact: true }).click();
+      await expect(page.getByText(/changed on disk/)).toHaveCount(0);
+      await page.getByRole("button", { name: "保存策略", exact: true }).click();
+      await expect(page.getByRole("button", { name: /本地草稿 · v3/ })).toBeVisible();
+      await expect(launchButton).toBeEnabled();
+      const listedAfterMerge = listPolicies.output.parse(
+        await client.invokePluginRpc("agent-orchestration", listPolicies.name, { agentId }),
+      );
+      let merged = listedAfterMerge.policies[0]!;
+      for (const policy of listedAfterMerge.policies) if (policy.id === saved.id) merged = policy;
+      expect(merged).toMatchObject({ name: "本地草稿", revision: 3 });
+      savePolicy.output.parse(
+        await client.invokePluginRpc("agent-orchestration", savePolicy.name, {
+          agentId,
+          policy: { ...merged, name: "审查团队 v3" },
+          expectedRevision: merged.revision,
+        }),
+      );
+      await page.getByLabel("策略名称").fill("第二次草稿");
+      await page.getByRole("button", { name: "保存策略", exact: true }).click();
+      await expect(page.getByText(/changed on disk/)).toBeVisible();
+      await expect(page.getByLabel("策略名称")).toHaveValue("第二次草稿");
+      await expect(launchButton).toBeDisabled();
+      await capture(page, testInfo, "policy-conflict-adopt");
+      await page.getByRole("button", { name: "采用服务端版本", exact: true }).click();
+      await expect(page.getByLabel("策略名称")).toHaveValue("审查团队 v3");
+      await expect(launchButton).toBeEnabled();
+
+      await page.getByLabel("任务描述").fill("界面启动任务");
+      await launchButton.click();
+      await expect(page.getByText("已使用该策略启动 Swarm。", { exact: true })).toBeVisible();
+      await expect(page.getByText(/策略：审查团队/)).toBeVisible();
+      await capture(page, testInfo, "policy-run-success-v2");
     });
   });
 

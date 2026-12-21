@@ -26,6 +26,15 @@ import {
   save,
   sendPost,
   swarmMember,
+  swarmBudget,
+  swarmEvidence,
+  swarmReadBoardInput,
+  listPolicies,
+  getPolicy,
+  savePolicy,
+  deletePolicy,
+  providerUsage,
+  setBudget,
 } from "./shared/contracts.js";
 import { Orchestration, workflowInstructions } from "./server/runner.js";
 import { canonicalWorkspace, piWorkspaceSandbox } from "./server/execution.js";
@@ -38,10 +47,11 @@ export default function contribute(server: PluginServerContext) {
 
   const readBoard = defineAgentTool({
     name: "swarm_read_board",
-    description: "Read the shared swarm board, briefs, reviews and current roster.",
-    input: z.object({}),
-    execute(_input, { agent }) {
-      const board = orchestration.board(agent.id);
+    description:
+      "Read the shared swarm board, briefs, reviews and current roster. Use sinceSeq/limit to page large boards.",
+    input: swarmReadBoardInput,
+    execute(input, { agent }) {
+      const board = orchestration.board(agent.id, input);
       return { text: JSON.stringify(board) };
     },
   });
@@ -59,20 +69,30 @@ export default function contribute(server: PluginServerContext) {
   const startSwarm = defineAgentTool({
     name: "swarm_start",
     description:
-      "Become the coordinator of a live swarm for the user's task. Then add named workers. Verifiers and an idle monitor are automatic.",
-    input: z.object({ task: z.string().min(1) }),
-    async execute({ task }, { paseo, agent }) {
-      await orchestration.launch(agent.id, { mode: "swarm", request: task }, paseo, true);
+      "Become the coordinator of a live swarm for the user's task. Then add named workers. Verifiers and an idle monitor are automatic. Pass policy as a saved policy ID or name to apply a master/worker policy.",
+    input: z.object({ task: z.string().min(1), policy: z.string().min(1).optional() }),
+    async execute({ task, policy }, { paseo, agent }) {
+      const resolved = policy ? await orchestration.resolvePolicy(policy) : undefined;
+      if (policy && !resolved) throw new Error(`Swarm policy "${policy}" was not found.`);
+      await orchestration.launch(
+        agent.id,
+        { mode: "swarm", request: task, policyId: resolved?.id },
+        paseo,
+        true,
+      );
       return { text: "Swarm ready. Use swarm_add to assign the work." };
     },
   });
   const add = defineAgentTool({
     name: "swarm_add",
     description:
-      "Coordinator: add a named worker or verifier with a brief. To use another agent provider, pass provider (for example pi) or a saved Paseo agent profile name or ID as profile. Pass model to pick a model ID from that provider, or omit it to use the provider default or profile model. With no provider or profile, inherit the coordinator's provider and model. Omit workspace for read-only tasks and plain directories. Use workspace branch for overlapping edits in a committed Git repository.",
+      "Coordinator: add a named worker or verifier with a brief. To use another agent provider, pass provider (for example pi) or a saved Paseo agent profile name or ID as profile. Pass model to pick a model ID from that provider, or omit it to use the provider default or profile model. With no provider or profile, inherit the coordinator's provider and model. Omit workspace for read-only tasks and plain directories. Use workspace branch for overlapping edits in a committed Git repository. Pass idempotencyKey to make retries safe.",
     input: swarmMember,
-    execute(input, { agent }) {
-      return { text: JSON.stringify(orchestration.swarmFor(agent.id, true).swarm.add(input)) };
+    async execute(input, { agent }) {
+      const { swarm } = orchestration.swarmFor(agent.id, true);
+      const board = swarm.add(input);
+      await swarm.flush();
+      return { text: JSON.stringify(board) };
     },
   });
   const remove = defineAgentTool({
@@ -97,11 +117,16 @@ export default function contribute(server: PluginServerContext) {
   const review = defineAgentTool({
     name: "swarm_review",
     description:
-      "Verifier: report whether the current work passed independent review and testing. Send required fixes to their authors with swarm_post.",
-    input: z.object({ approved: z.boolean(), details: z.string().min(1) }),
-    execute({ approved, details }, { agent }) {
+      "Verifier: report whether the current work passed independent review and testing. Include structured evidence (checks, diffRef, commitRef, ciRef) when possible; policies can require it. Send required fixes to their authors with swarm_post.",
+    input: z.object({
+      approved: z.boolean(),
+      details: z.string().min(1),
+      evidence: swarmEvidence.optional(),
+    }),
+    async execute({ approved, details, evidence }, { agent }) {
       const { swarm, name } = orchestration.swarmFor(agent.id);
-      swarm.review(name, approved, details);
+      swarm.review(name, approved, details, evidence);
+      await swarm.flush();
       return { text: "Review recorded." };
     },
   });
@@ -113,6 +138,18 @@ export default function contribute(server: PluginServerContext) {
     async execute(input, { agent }) {
       await orchestration.finishSwarm(agent.id, input.summary, input.success);
       return { text: "Report the outcome to the user in this conversation." };
+    },
+  });
+  const budgetTool = defineAgentTool({
+    name: "swarm_budget",
+    description:
+      "Coordinator: replace the live swarm budget. Raising the budget resumes paused work.",
+    input: z.object({ budget: swarmBudget }),
+    async execute({ budget }, { agent }) {
+      const run = orchestration.inspect(agent.id);
+      if (!run) throw new Error("No swarm run is available.");
+      await orchestration.setSwarmBudget(agent.id, run.id, budget);
+      return { text: "Swarm budget updated." };
     },
   });
   const draft = defineAgentTool({
@@ -202,7 +239,19 @@ export default function contribute(server: PluginServerContext) {
     if (request.reason === "import" || request.purpose === "history") return request;
     const child = request.labels["agent-orchestration/role"];
     if (child === "planner") return request;
-    let tools = [startSwarm, readBoard, post, add, remove, model, finish, draft, propose, runFile];
+    let tools = [
+      startSwarm,
+      readBoard,
+      post,
+      add,
+      remove,
+      model,
+      finish,
+      budgetTool,
+      draft,
+      propose,
+      runFile,
+    ];
     if (child === "optimizer") tools = [result, readShared];
     else if (child === "worker")
       tools =
@@ -240,6 +289,24 @@ export default function contribute(server: PluginServerContext) {
         turnId,
         outcome.kind === "failed" ? outcome.error.message : undefined,
       );
+  });
+  server.handle(listPolicies, async () => ({
+    policies: await orchestration.listPolicies(),
+  }));
+  server.handle(getPolicy, async ({ id }) => ({
+    policy: (await orchestration.getPolicy(id)) ?? null,
+  }));
+  server.handle(savePolicy, async ({ policy, expectedRevision }) => ({
+    policy: await orchestration.savePolicy(policy, expectedRevision),
+  }));
+  server.handle(deletePolicy, async ({ id, expectedRevision }) => {
+    await orchestration.deletePolicy(id, expectedRevision);
+    return {};
+  });
+  server.handle(providerUsage, (_input, { paseo }) => orchestration.providerUsage(paseo));
+  server.handle(setBudget, async ({ agentId, runId, budget: nextBudget }) => {
+    await orchestration.setSwarmBudget(agentId, runId, nextBudget);
+    return {};
   });
   server.handle(launch, async ({ agentId, ...input }, { paseo }) => {
     await orchestration.launch(agentId, input, paseo);

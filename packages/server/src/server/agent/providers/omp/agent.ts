@@ -29,6 +29,7 @@ import {
   type AgentResumeSessionOptions,
   type AgentRunOptions,
   type AgentRunResult,
+  type AgentUsage,
   type AgentRuntimeInfo,
   type AgentSession,
   type AgentSessionConfig,
@@ -737,6 +738,33 @@ class OmpHistorySession implements AgentSession {
   async close(): Promise<void> {}
 }
 
+const TURN_USAGE_COMPLETION_TIMEOUT_MS = 1000;
+
+interface SettledTurnUsage {
+  usage?: AgentUsage;
+  pending: boolean;
+}
+
+async function settleTurnUsage(
+  completion: Promise<AgentUsage | undefined>,
+  latest: () => AgentUsage | undefined,
+): Promise<SettledTurnUsage> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const outcome = await Promise.race([
+      completion.catch(() => undefined).then((usage) => ({ kind: "settled" as const, usage })),
+      new Promise<{ kind: "timeout" }>((resolve) => {
+        timer = setTimeout(() => resolve({ kind: "timeout" }), TURN_USAGE_COMPLETION_TIMEOUT_MS);
+      }),
+    ]);
+    return outcome.kind === "timeout"
+      ? { usage: latest(), pending: true }
+      : { usage: outcome.usage, pending: false };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 export class OmpAgentSession implements AgentSession {
   readonly provider: AgentProvider = OMP_PROVIDER;
   readonly capabilities: AgentCapabilityFlags = withOmpCapabilities();
@@ -755,6 +783,7 @@ export class OmpAgentSession implements AgentSession {
   // Set while the run has ended to wait on async work; holds what completes the turn.
   private messagesAwaitingAsyncWork: OmpAgentMessage[] | null = null;
   private activeTurnStarted = false;
+  private pendingTurnCompletion: Promise<void> | null = null;
   private outOfBandTurnStartAnnounced = false;
   private activeTurnHasUserMessage = false;
   private activeNoTurnPromptText: string | null = null;
@@ -964,6 +993,10 @@ export class OmpAgentSession implements AgentSession {
     streamingBehavior?: "steer" | "followUp";
     announceTurn?: boolean;
   }): Promise<StartTurnResult> {
+    while (this.pendingTurnCompletion) {
+      await this.pendingTurnCompletion;
+    }
+    if (this.closed) throw new Error("OMP session is closed");
     if (this.activeTurnId) {
       throw new Error("An OMP turn is already active");
     }
@@ -987,7 +1020,7 @@ export class OmpAgentSession implements AgentSession {
     if (this.activeTurnId !== turnId) return { turnId };
     this.rememberClientMessage(options?.clientMessageId ?? null, payload.text);
     this.activeNoTurnPromptText = payload.text;
-    this.usagePoller.startTurn();
+    this.usagePoller.startTurn(turnId);
     if (announceTurn) {
       this.outOfBandTurnStartAnnounced = true;
       this.emit({ type: "turn_started", provider: this.provider, turnId });
@@ -2553,7 +2586,10 @@ export class OmpAgentSession implements AgentSession {
     });
   }
 
-  private completeTurn(turnId: string | undefined, messages: OmpAgentMessage[]): void {
+  private async completeTurn(
+    turnId: string | undefined,
+    messages: OmpAgentMessage[],
+  ): Promise<void> {
     // OMP reports a stopped turn as a terminal response carrying its interrupt
     // text as an error. That is the user's own Stop, not a failed turn.
     if (isOmpAbortedTerminalResponse(messages)) {
@@ -2582,13 +2618,25 @@ export class OmpAgentSession implements AgentSession {
     const finalUsage = this.usagePoller.completeTurn(turnId);
     const metrics = measuredTurnMetrics(this.turnMeter.finish(Date.now()));
     this.resetActiveTurn({ terminalizeWork: false });
-    this.emit({
-      type: "turn_completed",
-      provider: this.provider,
-      turnId,
-      metrics,
+    const completion = (async () => {
+      const { usage, pending } = await settleTurnUsage(finalUsage, () =>
+        this.usagePoller.latestUsage(turnId),
+      );
+      this.emit({
+        type: "turn_completed",
+        provider: this.provider,
+        turnId,
+        ...(usage ? { usage } : {}),
+        ...(pending ? { usagePending: true } : {}),
+        metrics,
+      });
+      void this.refreshAfterTurn(finalUsage);
+    })();
+    const tracked = completion.finally(() => {
+      if (this.pendingTurnCompletion === tracked) this.pendingTurnCompletion = null;
     });
-    void this.refreshAfterTurn(finalUsage);
+    this.pendingTurnCompletion = tracked;
+    await tracked;
   }
 
   private async completeTurnAfterProviderIdle(
@@ -2672,7 +2720,7 @@ export class OmpAgentSession implements AgentSession {
     }
   }
 
-  private async refreshAfterTurn(finalUsage: Promise<void>): Promise<void> {
+  private async refreshAfterTurn(finalUsage: Promise<unknown>): Promise<void> {
     await Promise.all([this.refreshState().catch(() => undefined), finalUsage]);
   }
 }

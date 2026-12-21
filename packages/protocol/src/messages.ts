@@ -6199,6 +6199,9 @@ export const WaitForFinishResponseMessageSchema = z.object({
     error: z.string().nullable(),
     lastMessage: z.string().nullable(),
     turnUnavailable: z.literal(true).optional(),
+    // Per-turn usage reported by the provider while the turn ran, even when the
+    // provider's usage_updated event is not forwarded on the timeline wire.
+    usage: AgentUsageSchema.optional(),
   }),
 });
 

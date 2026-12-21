@@ -9,6 +9,7 @@ import {
 } from "./workflow-definition.js";
 
 export const maxParallel = 6;
+export const maxBoardText = 8000;
 export const maxTasks = 18;
 export const taskId = z.string().regex(/^[a-z][a-z0-9-]{0,23}$/);
 export const mode = z.enum(["swarm", "workflow"]);
@@ -42,6 +43,148 @@ const memberResult = z.object({
 });
 export const result = memberResult.extend({ summary: memberResult.shape.summary.max(6000) });
 export const placement = z.enum(["inherit", "branch", "share"]);
+
+export const swarmBudget = z.object({
+  maxTokens: z.number().int().nonnegative().optional(),
+  maxCostUsd: z.number().nonnegative().optional(),
+  maxTurns: z.number().int().nonnegative().optional(),
+  maxWallClockMs: z.number().int().nonnegative().optional(),
+  softRatio: z.number().positive().max(1).optional(),
+});
+export type SwarmBudget = z.infer<typeof swarmBudget>;
+
+export const swarmUsage = z.object({
+  inputTokens: z.number().nonnegative().optional(),
+  cachedInputTokens: z.number().nonnegative().optional(),
+  outputTokens: z.number().nonnegative().optional(),
+  totalCostUsd: z.number().nonnegative().optional(),
+  contextWindowMaxTokens: z.number().nonnegative().optional(),
+  contextWindowUsedTokens: z.number().nonnegative().optional(),
+  turns: z.number().int().nonnegative().optional(),
+});
+export type SwarmUsage = z.infer<typeof swarmUsage>;
+
+export const swarmCapabilities = z.object({
+  readOnly: z.boolean().optional(),
+  permissionMode: z.string().trim().min(1).optional(),
+  toolsAllow: z.array(z.string().trim().min(1)).optional(),
+  toolsDeny: z.array(z.string().trim().min(1)).optional(),
+  mcpServers: z.record(z.string(), z.json()).optional(),
+  workspace: placement.optional(),
+  enforced: z.boolean().optional(),
+  toolsEnforced: z.boolean().optional(),
+  notes: z.array(z.string()).optional(),
+});
+export type SwarmCapabilities = z.infer<typeof swarmCapabilities>;
+
+export const swarmEvidenceCheck = z.object({
+  name: z.string().trim().min(1),
+  command: z.string().optional(),
+  exitCode: z.number().int().optional(),
+  status: z.enum(["passed", "failed", "skipped", "unknown"]).optional(),
+  outputRef: z.string().optional(),
+  notes: z.string().optional(),
+});
+export const swarmEvidence = z.object({
+  checks: z.array(swarmEvidenceCheck).max(100).optional(),
+  diffRef: z.string().optional(),
+  commitRef: z.string().optional(),
+  ciRef: z.string().optional(),
+  unverified: z.array(z.string()).optional(),
+  notes: z.string().optional(),
+});
+export type SwarmEvidence = z.infer<typeof swarmEvidence>;
+
+export const swarmVerdict = z.object({
+  approved: z.boolean(),
+  revision: z.number().int().nonnegative(),
+  reviewer: z.string(),
+  at: z.number(),
+  details: z.string(),
+  evidence: swarmEvidence.optional(),
+  source: z.enum(["tool", "json-fallback", "manual"]).optional(),
+  provider: z.string().optional(),
+  model: z.string().optional(),
+});
+export type SwarmVerdict = z.infer<typeof swarmVerdict>;
+
+export const swarmPolicyRole = z.object({
+  id: z.string().trim().min(1).max(64).optional(),
+  name: z.string().trim().min(1).max(64).optional(),
+  role: z.enum(["worker", "verifier", "monitor"]).optional(),
+  count: z.number().int().positive().max(12).optional(),
+  group: z
+    .string()
+    .regex(/^[a-z][a-z0-9-]{0,47}$/)
+    .optional(),
+  provider: z.string().trim().min(1).optional(),
+  profile: z.string().trim().min(1).optional(),
+  model: z.string().trim().min(1).optional(),
+  workspace: placement.optional(),
+  readOnly: z.boolean().optional(),
+  permissionMode: z.string().trim().min(1).optional(),
+  toolsAllow: z.array(z.string().trim().min(1)).optional(),
+  toolsDeny: z.array(z.string().trim().min(1)).optional(),
+  mcpServers: z.record(z.string(), z.json()).optional(),
+  brief: z.string().trim().min(1).max(4000).optional(),
+  duties: z.string().trim().max(4000).optional(),
+  budget: swarmBudget.optional(),
+});
+export type SwarmPolicyRole = z.infer<typeof swarmPolicyRole>;
+
+export const swarmPolicy = z.object({
+  id: z.string().trim().min(1).max(100).optional(),
+  name: z.string().trim().min(1).max(160),
+  description: z.string().trim().max(4000).optional(),
+  version: z.number().int().positive().optional(),
+  revision: z.number().int().positive().optional(),
+  updatedAt: z.number().optional(),
+  coordinator: z
+    .object({
+      name: z.string().trim().min(1).max(80).optional(),
+      role: z.string().trim().min(1).max(80).optional(),
+      provider: z.string().trim().min(1).optional(),
+      profile: z.string().trim().min(1).optional(),
+      model: z.string().trim().min(1).optional(),
+      workspace: placement.optional(),
+      readOnly: z.boolean().optional(),
+      permissionMode: z.string().trim().min(1).optional(),
+      toolsAllow: z.array(z.string().trim().min(1)).optional(),
+      toolsDeny: z.array(z.string().trim().min(1)).optional(),
+      mcpServers: z.record(z.string(), z.json()).optional(),
+      brief: z.string().trim().max(4000).optional(),
+      duties: z.string().trim().max(4000).optional(),
+    })
+    .optional(),
+  members: z.array(swarmPolicyRole).max(32).optional(),
+  team: z
+    .object({
+      maxWorkers: z.number().int().positive().max(64).optional(),
+      maxMembers: z.number().int().positive().max(64).optional(),
+    })
+    .optional(),
+  budget: swarmBudget.optional(),
+  acceptance: z
+    .object({
+      requireEvidence: z.boolean().optional(),
+      allowZeroWorkers: z.boolean().optional(),
+      verifierProvider: z.string().trim().min(1).optional(),
+      verifierModel: z.string().trim().min(1).optional(),
+      verifierProfile: z.string().trim().min(1).optional(),
+      allowedPaths: z.array(z.string().trim().min(1)).max(100).optional(),
+      reviewTimeoutMs: z.number().int().positive().optional(),
+      rules: z.array(z.string().trim().min(1)).max(100).optional(),
+    })
+    .optional(),
+});
+export type SwarmPolicy = z.infer<typeof swarmPolicy>;
+export const storedSwarmPolicy = swarmPolicy.extend({
+  id: z.string().trim().min(1).max(100),
+  revision: z.number().int().positive(),
+  updatedAt: z.number(),
+});
+export type StoredSwarmPolicy = z.infer<typeof storedSwarmPolicy>;
+
 export const swarmMember = z
   .object({
     name: z.string().regex(/^[a-z][a-z0-9-]{0,47}$/),
@@ -50,11 +193,17 @@ export const swarmMember = z
       .string()
       .regex(/^[a-z][a-z0-9-]{0,47}$/)
       .optional(),
-    kind: z.enum(["worker", "verifier"]).optional(),
+    kind: z.enum(["worker", "verifier", "monitor"]).optional(),
     provider: z.string().trim().min(1).optional(),
     profile: z.string().trim().min(1).optional(),
     model: z.string().trim().min(1).optional(),
     workspace: placement.optional(),
+    readOnly: z.boolean().optional(),
+    permissionMode: z.string().trim().min(1).optional(),
+    toolsAllow: z.array(z.string().trim().min(1)).optional(),
+    toolsDeny: z.array(z.string().trim().min(1)).optional(),
+    mcpServers: z.record(z.string(), z.json()).optional(),
+    idempotencyKey: z.string().trim().min(1).max(200).optional(),
   })
   .refine(({ provider, profile }) => !provider || !profile, "Choose a provider or a profile.");
 export type SwarmMember = z.infer<typeof swarmMember>;
@@ -73,25 +222,89 @@ export const member = z.object({
     "canceled",
   ]),
   kind: z.enum(["worker", "verifier", "monitor"]).optional(),
+  role: z.string().optional(),
+  generation: z.number().int().positive().optional(),
+  idempotencyKey: z.string().optional(),
   group: z.string().optional(),
   model: z.string().optional(),
   provider: z.string().optional(),
+  profile: z.string().optional(),
   thinking: z.string().optional(),
   directory: z.string().optional(),
   brief: z.string().optional(),
   result: memberResult.optional(),
   error: z.string().optional(),
+  capabilities: swarmCapabilities.optional(),
+  permissionSnapshotAt: z.number().optional(),
+  budget: swarmBudget.optional(),
+  usage: swarmUsage.optional(),
+  verdict: swarmVerdict.optional(),
 });
 export const postInput = z.object({
   to: z.string().min(1).optional(),
-  text: z.string().trim().min(1),
+  text: z.string().trim().min(1).max(maxBoardText),
+  source: z.string().trim().min(1).max(80).optional(),
+  trust: z.enum(["trusted", "untrusted", "unknown"]).optional(),
+  taint: z.enum(["clean", "tainted"]).optional(),
+  evidenceRefs: z.array(z.string().trim().min(1).max(500)).max(50).optional(),
+  idempotencyKey: z.string().trim().min(1).max(200).optional(),
 });
-export const post = postInput.extend({
+// Stored posts stay readable for legacy runs whose text or evidence refs predate input limits.
+export const post = postInput.omit({ text: true, evidenceRefs: true }).extend({
+  text: z.string().trim().min(1),
+  evidenceRefs: z.array(z.string()).optional(),
   id: z.number(),
+  seq: z.number().int().positive().optional(),
   from: z.string(),
   at: z.number().optional(),
   recipients: z.array(z.string()).optional(),
+  sizeBytes: z.number().int().nonnegative().optional(),
 });
+export const swarmReadBoardInput = z.object({
+  sinceSeq: z.number().int().nonnegative().optional(),
+  limit: z.number().int().positive().max(200).optional(),
+});
+export const needsMeItem = z.object({
+  id: z.string().min(1),
+  kind: z.enum([
+    "permission",
+    "failed",
+    "verifier-timeout",
+    "approval",
+    "needs-signoff",
+    "budget",
+    "duplicate",
+    "continuation",
+  ]),
+  memberId: z.string().optional(),
+  summary: z.string().min(1),
+  status: z.enum(["open", "resolved"]),
+  createdAt: z.number(),
+  revision: z.number().int().nonnegative().optional(),
+  resolvedAt: z.number().optional(),
+});
+export type NeedsMeItem = z.infer<typeof needsMeItem>;
+export const swarmRuntimeState = z.object({
+  revision: z.number().int().nonnegative(),
+  notified: z.number().int().optional(),
+  monitored: z.number().int().optional(),
+  budgetPaused: z.boolean().optional(),
+  budgetWarning: z.boolean().optional(),
+  seats: z
+    .record(
+      z.string(),
+      z.object({
+        inbox: z.array(z.string()),
+        requested: z.number().int(),
+        approved: z.number().int(),
+        verdict: z.boolean().optional(),
+        generation: z.number().int().positive().optional(),
+        profile: z.string().optional(),
+      }),
+    )
+    .optional(),
+});
+export type SwarmRuntimeState = z.infer<typeof swarmRuntimeState>;
 const workflowRecovery = z.object({
   id: z.string().min(1),
   node: z.string(),
@@ -158,6 +371,8 @@ export const run = z.object({
     })
     .optional(),
   startedAt: z.number().optional(),
+  schemaVersion: z.number().int().positive().optional(),
+  eventsSeq: z.number().int().nonnegative().optional(),
   sharedDirectory: z.string().optional(),
   definition: workflowDefinition.optional(),
   execution: z.array(executionNode).optional(),
@@ -176,6 +391,13 @@ export const run = z.object({
   phase: z.number().optional(),
   members: z.array(member),
   posts: z.array(post),
+  policy: storedSwarmPolicy.optional(),
+  budget: swarmBudget.optional(),
+  usage: swarmUsage.optional(),
+  needsMe: z.array(needsMeItem).optional(),
+  verdicts: z.array(swarmVerdict).optional(),
+  evidenceRefs: z.array(z.string()).optional(),
+  swarm: swarmRuntimeState.optional(),
   error: z.string().optional(),
   coordinator: z.string().optional(),
   script: z.string().optional(),
@@ -205,6 +427,7 @@ export type Result = z.infer<typeof result>;
 export type Member = z.infer<typeof member>;
 export type BoardPost = z.infer<typeof post>;
 export type Run = z.infer<typeof run>;
+export type SwarmMemberInput = z.infer<typeof swarmMember>;
 
 export function pendingRetry(workflow: Run, entry: ExecutionNode) {
   const recovery = workflow.recovery;
@@ -298,6 +521,7 @@ export const launchInput = z.object({
   request: z.string().trim().min(1),
   script: z.string().min(1).max(256_000).optional(),
   args: z.record(z.string(), z.json()).optional(),
+  policyId: z.string().trim().min(1).max(100).optional(),
 });
 export const launch = defineRpc({
   name: "orchestration.launch",
@@ -335,6 +559,47 @@ export const observeRun = defineSubscription({
   name: "orchestration.observe",
   input: agent,
   event: z.object({ run: run.nullable() }),
+});
+
+export const listPolicies = defineRpc({
+  name: "orchestration.policy.list",
+  input: agent,
+  output: z.object({ policies: z.array(storedSwarmPolicy) }),
+});
+export const getPolicy = defineRpc({
+  name: "orchestration.policy.get",
+  input: agent.extend({ id: z.string().trim().min(1).max(100) }),
+  output: z.object({ policy: storedSwarmPolicy.nullable() }),
+});
+export const savePolicy = defineRpc({
+  name: "orchestration.policy.save",
+  input: agent.extend({
+    policy: swarmPolicy,
+    expectedRevision: z.number().int().positive().nullable().optional(),
+  }),
+  output: z.object({ policy: storedSwarmPolicy }),
+});
+export const deletePolicy = defineRpc({
+  name: "orchestration.policy.delete",
+  input: agent.extend({
+    id: z.string().trim().min(1).max(100),
+    expectedRevision: z.number().int().positive().nullable().optional(),
+  }),
+  output: z.object({}),
+});
+export const providerUsage = defineRpc({
+  name: "orchestration.usage",
+  input: agent,
+  output: z.object({
+    supported: z.boolean(),
+    providers: z.array(z.record(z.string(), z.json())).optional(),
+    error: z.string().optional(),
+  }),
+});
+export const setBudget = defineRpc({
+  name: "orchestration.budget",
+  input: runRef.extend({ budget: swarmBudget }),
+  output: z.object({}),
 });
 
 export const answerInput = defineRpc({

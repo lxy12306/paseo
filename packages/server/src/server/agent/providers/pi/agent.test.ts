@@ -199,6 +199,19 @@ async function flushTurnScheduling(): Promise<void> {
   await waitForImmediate();
 }
 
+function hasUsageUpdate(
+  events: readonly AgentStreamEvent[],
+  turnId: string | undefined,
+  inputTokens: number,
+): boolean {
+  return events.some(
+    (event) =>
+      event.type === "usage_updated" &&
+      event.turnId === turnId &&
+      event.usage.inputTokens === inputTokens,
+  );
+}
+
 async function createSession(
   pi = new FakePi(),
   usagePollScheduler?: PiUsagePollScheduler,
@@ -1649,6 +1662,7 @@ describe("PiRpcAgentSession", () => {
         content: [{ type: "text", text: "Extension command output" }],
       },
     });
+    await flushTurnScheduling();
 
     expect(events.timelineAndCompletionEvents()).toEqual([
       {
@@ -1789,6 +1803,7 @@ describe("PiRpcAgentSession", () => {
     ]);
 
     fakeSession.settleTurn();
+    await flushTurnScheduling();
 
     expect(events.turnLifecycleEvents()).toEqual([
       { type: "turn_started", turnId: AUTONOMOUS_TURN_ID },
@@ -1888,6 +1903,7 @@ describe("PiRpcAgentSession", () => {
 
       const { turnId } = await session.startTurn("follow-up");
       fakeSession.finishTurn({ role: "assistant", stopReason: "stop", content: [] });
+      await flushTurnScheduling();
       expect(events.turnLifecycleEvents().at(-1)).toEqual({ type: "turn_completed", turnId });
     },
   );
@@ -1911,11 +1927,12 @@ describe("PiRpcAgentSession", () => {
     abortFinished.resolve();
     await stopping;
     fakeSession.finishTurn({ role: "assistant", stopReason: "stop", content: [] });
+    await flushTurnScheduling();
 
     expect(events.turnLifecycleEvents()).toEqual([
       { type: "turn_started", turnId: AUTONOMOUS_TURN_ID },
-      { type: "turn_completed", turnId: AUTONOMOUS_TURN_ID },
       { type: "turn_started", turnId: AUTONOMOUS_TURN_ID },
+      { type: "turn_completed", turnId: AUTONOMOUS_TURN_ID },
       { type: "turn_completed", turnId: AUTONOMOUS_TURN_ID },
     ]);
   });
@@ -1938,12 +1955,13 @@ describe("PiRpcAgentSession", () => {
       errorMessage: "Autonomous run aborted",
       content: [],
     });
+    await flushTurnScheduling();
 
     expect(events.turnLifecycleEvents()).toEqual([
       { type: "turn_started", turnId },
-      { type: "turn_completed", turnId },
       { type: "turn_started", turnId: AUTONOMOUS_TURN_ID },
       { type: "turn_failed", turnId: AUTONOMOUS_TURN_ID },
+      { type: "turn_completed", turnId },
     ]);
   });
 
@@ -2114,6 +2132,7 @@ describe("PiRpcAgentSession", () => {
     });
     fakeSession.emit({ type: "auto_retry_end", success: true, attempt: 1 });
     fakeSession.settleTurn();
+    await flushTurnScheduling();
 
     expect(events.turnLifecycleEvents()).toEqual([
       { type: "turn_started", turnId },
@@ -2189,6 +2208,7 @@ describe("PiRpcAgentSession", () => {
       stopReason: "stop",
       content: [{ type: "text", text: "Legacy response" }],
     });
+    await flushTurnScheduling();
 
     expect(events.turnLifecycleEvents()).toEqual([
       { type: "turn_started", turnId },
@@ -2722,7 +2742,7 @@ describe("PiRpcAgentSession", () => {
     await session.setModel("kimi-coding/kimi-k3");
 
     expect(fakeSession.setModelRequests).toEqual([{ provider: "kimi-coding", modelId: "kimi-k3" }]);
-    expect(session.describePersistence()?.metadata).toEqual({
+    expect(session.describePersistence()?.metadata).toMatchObject({
       cwd: "/tmp/paseo-pi-rpc-test",
       model: "kimi-coding/kimi-k3",
       thinkingOptionId: "high",
@@ -3189,6 +3209,130 @@ describe("PiRpcAgentSession", () => {
     });
   });
 
+  test("waits for delayed final usage before turn_completed and includes it", async () => {
+    const { pi, session, events } = await createSession();
+    const fakeSession = pi.latestSession();
+    const statsGate = Promise.withResolvers<void>();
+    fakeSession.stats = {
+      tokens: { input: 10, cacheRead: 2, output: 4 },
+      cost: 0.25,
+      contextUsage: { contextWindow: 1000, tokens: 20 },
+    };
+    fakeSession.getSessionStats = async () => {
+      await statsGate.promise;
+      return fakeSession.stats;
+    };
+
+    const { turnId } = await session.startTurn("hello");
+    fakeSession.finishTurn();
+    await flushTurnScheduling();
+    expect(events.turnCompletedEvents()).toHaveLength(0);
+
+    statsGate.resolve();
+    const completion = await events.nextTurnCompletion();
+    expect(completion).toMatchObject({
+      type: "turn_completed",
+      turnId,
+      usage: {
+        inputTokens: 10,
+        cachedInputTokens: 2,
+        outputTokens: 4,
+        totalCostUsd: 0.25,
+        contextWindowMaxTokens: 1000,
+        contextWindowUsedTokens: 20,
+      },
+    });
+    expect(events.usageUpdatedEvents().some((event) => event.turnId === turnId)).toBe(true);
+  });
+
+  test("marks timed-out final usage pending and emits it when stats arrive late", async () => {
+    const { pi, session, events } = await createSession();
+    const fakeSession = pi.latestSession();
+    const statsGate = Promise.withResolvers<void>();
+    fakeSession.stats = {
+      tokens: { input: 10, cacheRead: 2, output: 4 },
+      cost: 0.25,
+      contextUsage: { contextWindow: 1000, tokens: 20 },
+    };
+    fakeSession.getSessionStats = async () => {
+      await statsGate.promise;
+      return fakeSession.stats;
+    };
+
+    const { turnId } = await session.startTurn("hello");
+    fakeSession.finishTurn();
+    const completion = await events.nextTurnCompletion();
+    expect(completion).toMatchObject({ type: "turn_completed", turnId, usagePending: true });
+    expect(completion).not.toHaveProperty("usage");
+
+    statsGate.resolve();
+    await vi.waitFor(() => {
+      expect(hasUsageUpdate(events.usageUpdatedEvents(), turnId, 10)).toBe(true);
+    });
+  });
+
+  test("serializes an overlapping next turn behind delayed final usage and keeps both usages paired", async () => {
+    const { pi, session, events } = await createSession();
+    const fakeSession = pi.latestSession();
+    const statsGate = Promise.withResolvers<void>();
+    let stats = {
+      tokens: { input: 10, cacheRead: 2, output: 4 },
+      cost: 0.25,
+      contextUsage: { contextWindow: 1000, tokens: 20 },
+    };
+    let statsCalls = 0;
+    fakeSession.getSessionStats = async () => {
+      statsCalls += 1;
+      const current = stats;
+      if (statsCalls === 1) await statsGate.promise;
+      return current;
+    };
+
+    const first = await session.startTurn("first");
+    fakeSession.emit({ type: "turn_start" });
+    fakeSession.finishTurn();
+    await flushTurnScheduling();
+    expect(events.turnCompletedEvents()).toHaveLength(0);
+
+    const secondStart = session.startTurn("second");
+    await flushTurnScheduling();
+    expect(fakeSession.prompts).toHaveLength(1);
+    stats = {
+      tokens: { input: 20, cacheRead: 4, output: 8 },
+      cost: 0.5,
+      contextUsage: { contextWindow: 1000, tokens: 40 },
+    };
+    statsGate.resolve();
+    const second = await secondStart;
+    fakeSession.emit({ type: "turn_start" });
+    fakeSession.finishTurn();
+    await flushTurnScheduling();
+    await vi.waitFor(() => expect(events.turnCompletedEvents()).toHaveLength(2));
+
+    expect(events.turnLifecycleEvents()).toEqual([
+      { type: "turn_started", turnId: first.turnId },
+      { type: "turn_completed", turnId: first.turnId },
+      { type: "turn_started", turnId: second.turnId },
+      { type: "turn_completed", turnId: second.turnId },
+    ]);
+    expect(events.turnCompletedEvents()[0]?.usage).toMatchObject({
+      inputTokens: 10,
+      cachedInputTokens: 2,
+      outputTokens: 4,
+      totalCostUsd: 0.25,
+      contextWindowMaxTokens: 1000,
+      contextWindowUsedTokens: 20,
+    });
+    expect(events.turnCompletedEvents()[1]?.usage).toMatchObject({
+      inputTokens: 10,
+      cachedInputTokens: 2,
+      outputTokens: 4,
+      totalCostUsd: 0.25,
+      contextWindowMaxTokens: 1000,
+      contextWindowUsedTokens: 40,
+    });
+  });
+
   test("stops scheduling polls after turn completion and close", async () => {
     const scheduler = new ManualUsagePollScheduler();
     const { pi, session } = await createSession(new FakePi(), scheduler);
@@ -3207,7 +3351,7 @@ describe("PiRpcAgentSession", () => {
     expect(scheduler.activePollCount()).toBe(0);
   });
 
-  test("dedupes unchanged usage across turns and emits when it changes", async () => {
+  test("emits per-turn usage across turns and updates the context snapshot", async () => {
     const scheduler = new ManualUsagePollScheduler();
     const { pi, session, events } = await createSession(new FakePi(), scheduler);
     const fakeSession = pi.latestSession();
@@ -3222,18 +3366,22 @@ describe("PiRpcAgentSession", () => {
       usage: { contextWindowUsedTokens: 130 },
     });
 
-    await session.startTurn("second");
+    const second = await session.startTurn("second");
     fakeSession.finishTurn();
     await flushTurnScheduling();
-    expect(events.usageUpdatedEvents()).toHaveLength(1);
+    expect(events.usageUpdatedEvents()).toHaveLength(2);
+    expect(events.usageUpdatedEvents()[1]).toMatchObject({
+      turnId: second.turnId,
+      usage: { contextWindowUsedTokens: 130 },
+    });
     expect(events.turnCompletedEvents()).toHaveLength(2);
 
     fakeSession.stats = { contextUsage: { contextWindow: 200_000, tokens: 160 } };
     const third = await session.startTurn("third");
     fakeSession.finishTurn();
     await flushTurnScheduling();
-    expect(events.usageUpdatedEvents()).toHaveLength(2);
-    expect(events.usageUpdatedEvents()[1]).toMatchObject({
+    expect(events.usageUpdatedEvents()).toHaveLength(3);
+    expect(events.usageUpdatedEvents()[2]).toMatchObject({
       turnId: third.turnId,
       usage: { contextWindowUsedTokens: 160 },
     });
@@ -4414,9 +4562,14 @@ describe("PiRpcAgentClient", () => {
   });
 
   test("registers the resumed session's MCP servers through Pi's built-in MCP", async () => {
+    const sessionDir = mkdtempSync(path.join(tmpdir(), "paseo-pi-mcp-resume-"));
+    onTestFinished(() => rmSync(sessionDir, { recursive: true, force: true }));
+    const sessionFile = path.join(sessionDir, "session.jsonl");
+    writeFileSync(sessionFile, "");
     const pi = new FakePi();
     const client = createClient(pi);
     const original = await client.createSession(createConfig());
+    pi.latestSession().state.sessionFile = sessionFile;
     const persistence = original.describePersistence()!;
     await original.close();
 
@@ -5158,6 +5311,13 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
   });
 
   test("a history resume of an agent whose folder is gone opens its session in a real Pi process started from the home directory", async () => {
+    const previousWorkflowProcessFile = process.env.PASEO_WORKFLOW_PROCESS_FILE;
+    delete process.env.PASEO_WORKFLOW_PROCESS_FILE;
+    onTestFinished(() => {
+      if (previousWorkflowProcessFile !== undefined) {
+        process.env.PASEO_WORKFLOW_PROCESS_FILE = previousWorkflowProcessFile;
+      }
+    });
     const archived = writeArchivedSession(createDeletedFolder(), { model: "openrouter/b" });
     const fakePiProcess = writeFakePiProcess();
     const logger = pino({ level: "silent" });

@@ -853,7 +853,12 @@ test("a background agent in an existing workspace is sent to a host with backgro
 });
 
 test("agent handles delegate create, send, timeline refetch, archive, and local updates", async () => {
-  const { client, ws } = await connectClient();
+  const { client, ws } = await connectClient({
+    providerUsageList: true,
+    providersSnapshotCwd: true,
+    ownedSubscriptions: true,
+    agentTurnResult: true,
+  });
   const createdAgent = createAgent();
 
   const createPromise = client.agents.create({
@@ -951,6 +956,7 @@ test("agent handles delegate create, send, timeline refetch, archive, and local 
         requestId: runSendRequest.requestId,
         agentId: "agent_sdk",
         accepted: true,
+        turnId: "turn-sdk",
         error: null,
       },
     }),
@@ -960,6 +966,7 @@ test("agent handles delegate create, send, timeline refetch, archive, and local 
   expect(waitRequest).toMatchObject({
     type: "wait_for_finish_request",
     agentId: "agent_sdk",
+    expectedTurnId: "turn-sdk",
     timeoutMs: 30_000,
   });
   const finishedAgent = createAgent({ title: "Finished" });
@@ -1000,6 +1007,53 @@ test("agent handles delegate create, send, timeline refetch, archive, and local 
     }),
   );
   await expect(defaultWaitPromise).resolves.toMatchObject({ status: "idle" });
+
+  const replacedRunPromise = agent.run("steer the active turn", {
+    messageId: "replaced-run-message-sdk",
+    activeTurnBehavior: "steer",
+    timeoutMs: 30_000,
+  });
+  const replacedSendRequest = parseSentSessionMessage(ws.sent.at(-1));
+  ws.message(
+    sessionMessage({
+      type: "send_agent_message_response",
+      payload: {
+        requestId: replacedSendRequest.requestId,
+        agentId: "agent_sdk",
+        accepted: true,
+        turnId: "turn-replaced",
+        error: null,
+      },
+    }),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const replacedWaitRequest = parseSentSessionMessage(ws.sent.at(-1));
+  expect(replacedWaitRequest).toMatchObject({
+    type: "wait_for_finish_request",
+    agentId: "agent_sdk",
+    expectedTurnId: "turn-replaced",
+    timeoutMs: 30_000,
+  });
+  ws.message(
+    sessionMessage({
+      type: "wait_for_finish_response",
+      payload: {
+        requestId: replacedWaitRequest.requestId,
+        agentId: "agent_sdk",
+        status: "error",
+        final: null,
+        error: "The requested Agent turn is no longer available.",
+        lastMessage: null,
+        turnUnavailable: true,
+      },
+    }),
+  );
+  await expect(replacedRunPromise).resolves.toMatchObject({
+    status: "error",
+    error: "The requested Agent turn is no longer available.",
+    turnUnavailable: true,
+  });
+  expect(agent.current()).toEqual(finishedAgent);
 
   const timelineAgent = createAgent({ title: "Timeline" });
   const timelinePromise = agent.timeline.refetch({ limit: 5 });

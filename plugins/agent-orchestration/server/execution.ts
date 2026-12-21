@@ -1,8 +1,14 @@
 import { existsSync } from "node:fs";
 import { realpath } from "node:fs/promises";
 import { execCommand } from "@getpaseo/plugin/server";
-import type { PaseoAgent, PaseoAgentHandle } from "@getpaseo/client";
+import type { PaseoAgent, PaseoAgentHandle, PaseoAgentRunResult } from "@getpaseo/client";
 import type { Member, Run } from "../shared/contracts.js";
+
+export type TurnUsage = NonNullable<NonNullable<PaseoAgentRunResult["final"]>["lastUsage"]>;
+export interface TurnResult {
+  text: string;
+  usage?: TurnUsage;
+}
 
 // Only the member preview is bounded. Turn results and Python return values stay intact.
 export function memberSummary(value: unknown) {
@@ -10,14 +16,29 @@ export function memberSummary(value: unknown) {
   return (text || "Completed").slice(0, 6000).trimEnd();
 }
 
+export interface WorkerTargetInfo {
+  provider: string;
+  model?: string;
+  profile?: string;
+  supportsMcpServers?: boolean;
+  modes?: Array<{ id: string; label?: string }>;
+}
+
 export interface WorkerConfig {
   provider?: string;
   model?: string;
   thinking?: string;
   readOnly?: boolean;
+  permissionMode?: string;
+  toolsAllow?: string[];
+  toolsDeny?: string[];
+  mcpServers?: Record<string, unknown>;
+  toolPolicy?: import("@getpaseo/client").PaseoAgentConfig["toolPolicy"];
   structured?: boolean;
   workspace?: "inherit" | "branch" | "share";
   type?: string;
+  swarmKind?: Member["kind"];
+  generation?: number;
   key: string;
 }
 
@@ -37,6 +58,7 @@ export interface Execution {
   publish(): void;
   ref(agentId: string): PaseoAgentHandle;
   create(title: string, config: WorkerConfig): Promise<PaseoAgentHandle>;
+  resolveWorker?(config: WorkerConfig): Promise<WorkerTargetInfo>;
   retire(agent: PaseoAgentHandle): Promise<void>;
   turn(
     agent: PaseoAgentHandle,
@@ -45,6 +67,15 @@ export interface Execution {
     hasSubmittedResult?: () => boolean,
     expectedTurnId?: string,
   ): Promise<string>;
+  turnWithUsage?(
+    agent: PaseoAgentHandle,
+    prompt: string | null,
+    member: Member,
+    hasSubmittedResult?: () => boolean,
+    expectedTurnId?: string,
+  ): Promise<TurnResult>;
+  persistSwarm?(type: string, payload?: unknown, idempotencyKey?: string): Promise<void> | void;
+  listAgents?(): Promise<PaseoAgent[]>;
   notify(text: string, sender?: string): Promise<void>;
   history(): Promise<unknown[]>;
   runIsExecuting?(id: string): boolean;

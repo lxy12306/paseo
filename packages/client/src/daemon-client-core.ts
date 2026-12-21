@@ -42,7 +42,7 @@ import {
   SyncRpcError,
   type SyncStore,
 } from "./sync/index.js";
-import type { JsonValue } from "@getpaseo/protocol/agent-types";
+import type { AgentUsage, JsonValue } from "@getpaseo/protocol/agent-types";
 import type { z } from "zod";
 import type { SessionEventSubscription, WSOutboundMessage } from "@getpaseo/protocol/messages";
 import type { WirePath } from "@getpaseo/protocol/validation/unknown-variants";
@@ -1320,6 +1320,7 @@ export interface WaitForFinishResult {
   final: AgentSnapshotPayload | null;
   error: string | null;
   lastMessage: string | null;
+  usage?: AgentUsage;
 }
 
 interface Waiter<T> {
@@ -8091,6 +8092,7 @@ export class DaemonClientCore {
       error: payload.error,
       lastMessage: payload.lastMessage,
       ...(payload.turnUnavailable ? { turnUnavailable: true } : {}),
+      ...(payload.usage ? { usage: payload.usage } : {}),
     };
   }
 

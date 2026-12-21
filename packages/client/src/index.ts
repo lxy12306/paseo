@@ -1327,10 +1327,11 @@ function createAgentHandleFactory(
       },
       run: async (text, options) => {
         const { timeoutMs, ...sendOptions } = options ?? {};
-        await daemonClient.sendAgentMessage(id, text, sendOptions);
+        const receipt = await daemonClient.sendAgentMessage(id, text, sendOptions);
         const result = await daemonClient.waitForFinish(
           id,
           timeoutMs ?? DEFAULT_WAIT_FOR_FINISH_MS,
+          receipt.turnId,
         );
         if (result.final) {
           current = result.final;

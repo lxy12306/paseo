@@ -1,5 +1,15 @@
 import type { AgentUsage } from "../../agent-sdk-types.js";
+import {
+  EMPTY_CUMULATIVE_USAGE,
+  isCumulativeUsageAtLeast,
+  mergeCumulativeUsage,
+  resolveTurnUsage,
+  type CumulativeUsage,
+  type ResolvedTurnUsage,
+} from "../usage-delta.js";
 import type { OmpSessionStats } from "./rpc-types.js";
+
+const MAX_REMEMBERED_TURNS = 50;
 
 export interface OmpUsagePollScheduler {
   schedulePoll(callback: () => void): () => void;
@@ -22,35 +32,6 @@ function createScheduler(): OmpUsagePollScheduler {
   };
 }
 
-function toAgentUsage(stats: OmpSessionStats): AgentUsage | undefined {
-  const inputTokens = stats.tokens?.input ?? 0;
-  const cachedInputTokens = stats.tokens?.cacheRead ?? 0;
-  const outputTokens = stats.tokens?.output ?? 0;
-  const totalCostUsd = stats.cost ?? 0;
-  const contextWindowMaxTokens = stats.contextUsage?.contextWindow ?? undefined;
-  const contextWindowUsedTokens = stats.contextUsage?.tokens ?? undefined;
-
-  if (
-    inputTokens === 0 &&
-    cachedInputTokens === 0 &&
-    outputTokens === 0 &&
-    totalCostUsd === 0 &&
-    contextWindowMaxTokens === undefined &&
-    contextWindowUsedTokens === undefined
-  ) {
-    return undefined;
-  }
-
-  return {
-    inputTokens,
-    cachedInputTokens,
-    outputTokens,
-    totalCostUsd,
-    ...(typeof contextWindowMaxTokens === "number" ? { contextWindowMaxTokens } : {}),
-    ...(typeof contextWindowUsedTokens === "number" ? { contextWindowUsedTokens } : {}),
-  };
-}
-
 function isSameUsage(left: AgentUsage, right: AgentUsage): boolean {
   return (
     left.inputTokens === right.inputTokens &&
@@ -69,16 +50,30 @@ export class OmpUsagePoller {
   private generation = 0;
   private cancelScheduledPoll: (() => void) | null = null;
   private lastUsage: AgentUsage | null = null;
+  private lastCumulative: CumulativeUsage = { ...EMPTY_CUMULATIVE_USAGE };
+  private readonly turnBaselines = new Map<string, CumulativeUsage>();
+  private activeTurnUsage: AgentUsage | null = null;
+  private lastCompletedUsage: AgentUsage | null = null;
+  private lastCompletedTurnId: string | undefined;
+  private activeTurnId: string | undefined;
+  private activeTurnKey: string | undefined;
+  private nextTurnKey = 0;
+  private readonly turnUsages = new Map<string, AgentUsage>();
 
   constructor(private readonly options: OmpUsagePollerOptions) {
     this.scheduler = options.scheduler ?? createScheduler();
   }
 
-  startTurn(): void {
+  startTurn(turnId?: string): void {
     if (this.closed || this.active) {
       return;
     }
     this.active = true;
+    this.activeTurnId = turnId;
+    this.activeTurnKey = turnId ?? `turn-${++this.nextTurnKey}`;
+    this.rememberTurnBaseline(this.activeTurnKey, this.lastCumulative);
+    this.lastUsage = null;
+    this.activeTurnUsage = null;
     this.generation += 1;
     this.schedule(this.generation);
   }
@@ -88,22 +83,45 @@ export class OmpUsagePoller {
     this.invalidatePendingWork();
   }
 
-  async completeTurn(turnId?: string): Promise<void> {
+  async completeTurn(turnId?: string): Promise<AgentUsage | undefined> {
     if (this.closed) {
-      return;
+      return undefined;
     }
     this.active = false;
     const completionGeneration = this.invalidatePendingWork();
+    const turnKey = turnId ?? this.activeTurnId ?? this.activeTurnKey;
+    const collected = turnKey
+      ? (this.turnUsages.get(turnKey) ?? this.activeTurnUsage)
+      : this.activeTurnUsage;
+    if (turnKey && collected) this.rememberTurnUsage(turnKey, collected);
     let stats: OmpSessionStats;
     try {
       stats = await this.options.readStats();
     } catch {
-      return;
+      return collected ?? this.latestUsage(turnId);
     }
-    if (this.closed || this.generation !== completionGeneration) {
-      return;
+    if (this.closed) {
+      return undefined;
     }
-    this.publishUsage(stats, turnId);
+    const resolved = this.applyResolvedUsage(stats, turnKey, turnId, completionGeneration);
+    const finalUsage = turnKey ? this.turnUsages.get(turnKey) : resolved.usage;
+    const result = finalUsage ?? collected ?? resolved.usage;
+    if (result) {
+      this.lastCompletedUsage = result;
+      this.lastCompletedTurnId = turnKey;
+    }
+    return result;
+  }
+
+  latestUsage(turnId?: string): AgentUsage | undefined {
+    if (turnId) {
+      const turnUsage = this.turnUsages.get(turnId);
+      if (turnUsage) return turnUsage;
+      if (this.activeTurnId === turnId) return this.activeTurnUsage ?? undefined;
+      if (this.lastCompletedTurnId === turnId) return this.lastCompletedUsage ?? undefined;
+      return undefined;
+    }
+    return this.activeTurnUsage ?? this.lastCompletedUsage ?? undefined;
   }
 
   async refresh(): Promise<void> {
@@ -121,6 +139,9 @@ export class OmpUsagePoller {
     this.closed = true;
     this.active = false;
     this.invalidatePendingWork();
+    this.turnBaselines.clear();
+    this.turnUsages.clear();
+    this.lastCumulative = { ...EMPTY_CUMULATIVE_USAGE };
   }
 
   private invalidatePendingWork(): number {
@@ -172,8 +193,85 @@ export class OmpUsagePoller {
     return usage;
   }
 
+  private rememberTurnUsage(turnKey: string, usage: AgentUsage): void {
+    this.turnUsages.set(turnKey, usage);
+    this.pruneTurnMap(this.turnUsages);
+  }
+
+  private rememberTurnBaseline(turnKey: string, baseline: CumulativeUsage): void {
+    this.turnBaselines.set(turnKey, { ...baseline });
+    this.pruneTurnMap(this.turnBaselines);
+  }
+
+  private pruneTurnMap<T>(map: Map<string, T>): void {
+    if (map.size <= MAX_REMEMBERED_TURNS) return;
+    for (const key of map.keys()) {
+      if (map.size <= MAX_REMEMBERED_TURNS) break;
+      if (key === this.activeTurnKey) continue;
+      map.delete(key);
+    }
+  }
+
+  private applyResolvedUsage(
+    stats: OmpSessionStats,
+    turnKey: string | undefined,
+    turnId: string | undefined,
+    completionGeneration: number,
+  ): ResolvedTurnUsage {
+    const resolved = resolveTurnUsage(stats, this.turnBaseline(turnKey));
+    if (resolved.reset && turnKey) this.rememberTurnBaseline(turnKey, EMPTY_CUMULATIVE_USAGE);
+    if (resolved.usage && turnKey) this.rememberTurnUsage(turnKey, resolved.usage);
+    this.rememberCumulative(resolved.cumulative, resolved.reset, turnKey);
+    if (this.generation === completionGeneration) {
+      if (resolved.usage) this.publishUsage(stats, turnId);
+    } else if (resolved.usage) {
+      this.options.onUsage(resolved.usage, turnId, stats);
+    }
+    return resolved;
+  }
+
+  private turnBaseline(turnKey: string | undefined): CumulativeUsage {
+    if (turnKey) {
+      const baseline = this.turnBaselines.get(turnKey);
+      if (baseline) return baseline;
+    }
+    return this.lastCumulative;
+  }
+
+  private rememberCumulative(cumulative: CumulativeUsage, reset: boolean, turnKey?: string): void {
+    this.lastCumulative = reset
+      ? { ...cumulative }
+      : mergeCumulativeUsage(this.lastCumulative, cumulative);
+    if (
+      turnKey &&
+      this.activeTurnKey &&
+      this.activeTurnKey !== turnKey &&
+      !this.turnUsages.has(this.activeTurnKey)
+    ) {
+      const activeBaseline = this.turnBaselines.get(this.activeTurnKey);
+      if (reset) {
+        this.rememberTurnBaseline(this.activeTurnKey, cumulative);
+      } else if (!activeBaseline) {
+        this.rememberTurnBaseline(this.activeTurnKey, cumulative);
+      } else if (isCumulativeUsageAtLeast(cumulative, activeBaseline)) {
+        this.rememberTurnBaseline(
+          this.activeTurnKey,
+          mergeCumulativeUsage(activeBaseline, cumulative),
+        );
+      }
+    }
+  }
+
   private publishUsage(stats: OmpSessionStats, turnId?: string): void {
-    const changedUsage = this.takeChangedUsage(toAgentUsage(stats));
+    const turnKey = turnId ?? this.activeTurnId ?? this.activeTurnKey;
+    const resolved = resolveTurnUsage(stats, this.turnBaseline(turnKey));
+    if (resolved.reset && turnKey) this.rememberTurnBaseline(turnKey, EMPTY_CUMULATIVE_USAGE);
+    this.rememberCumulative(resolved.cumulative, resolved.reset, turnKey);
+    const usage = resolved.usage;
+    if (!usage) return;
+    this.activeTurnUsage = usage;
+    if (turnKey) this.rememberTurnUsage(turnKey, usage);
+    const changedUsage = this.takeChangedUsage(usage);
     if (changedUsage) {
       this.options.onUsage(changedUsage, turnId, stats);
     }

@@ -1166,6 +1166,15 @@ function RunOutput({
       {run.mode === "swarm" && (run.posts.length > 0 || run.status === "running") && (
         <SwarmBoard agentId={agentId} run={run} styles={styles} disabled={disabled} />
       )}
+      {run.mode === "swarm" && (run.needsMe?.length ?? 0) > 0 && (
+        <SwarmNeedsMe
+          agentId={agentId}
+          run={run}
+          styles={styles}
+          disabled={disabled}
+          openAgent={navigation ? openAgent : undefined}
+        />
+      )}
       {run.mode === "swarm" && run.summary && (
         <Text selectable style={styles.text}>
           {run.summary}
@@ -1610,6 +1619,32 @@ function LiveResults({
               <Text selectable style={styles.muted}>
                 {[m.kind, m.group, m.provider, m.model, m.directory].filter(Boolean).join(" · ")}
               </Text>
+              <Text selectable style={styles.muted}>
+                {[
+                  capabilityLabel(m.capabilities),
+                  m.capabilities?.permissionMode,
+                  m.usage
+                    ? `用量：${[
+                        m.usage.inputTokens !== undefined
+                          ? `输入 ${m.usage.inputTokens}`
+                          : "输入未采集",
+                        m.usage.outputTokens !== undefined
+                          ? `输出 ${m.usage.outputTokens}`
+                          : "输出未采集",
+                        m.usage.totalCostUsd !== undefined
+                          ? `成本 $${m.usage.totalCostUsd}`
+                          : "成本未采集",
+                      ].join(" / ")}`
+                    : "用量：未采集 / 不支持",
+                  m.verdict
+                    ? `验证：${m.verdict.approved ? "通过" : "未通过"} · 修订 ${m.verdict.revision} · ${
+                        m.verdict.evidence?.unverified?.length ? "未验证" : "已附证据"
+                      }`
+                    : undefined,
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
+              </Text>
               <Text selectable style={styles.text}>
                 {m.brief}
               </Text>
@@ -1849,6 +1884,117 @@ function SwarmBoard({ agentId, run, styles, disabled }: SwarmBoardProps) {
             />
           </View>
         </>
+      )}
+    </View>
+  );
+}
+
+function capabilityLabel(
+  capabilities: NonNullable<Run["members"][number]["capabilities"]> | undefined,
+) {
+  if (!capabilities) return undefined;
+  let mode = "";
+  if (capabilities.readOnly) mode = capabilities.enforced ? "（已强制）" : "（未强制）";
+  const parts = [`${capabilities.readOnly ? "只读" : "可写"}${mode}`];
+  if (capabilities.toolsAllow?.length) parts.push(`允许工具 ${capabilities.toolsAllow.join(", ")}`);
+  if (capabilities.toolsDeny?.length) parts.push(`禁止工具 ${capabilities.toolsDeny.join(", ")}`);
+  if (capabilities.toolsEnforced !== undefined)
+    parts.push(capabilities.toolsEnforced ? "工具策略已映射" : "工具策略未强制");
+  if (capabilities.notes?.length) parts.push(...capabilities.notes);
+  return parts.join(" · ");
+}
+
+function SwarmNeedsMe({
+  agentId,
+  run,
+  styles,
+  disabled,
+  openAgent,
+}: Pick<RunDetailsProps, "agentId" | "run" | "styles"> & {
+  disabled: boolean;
+  openAgent?: ActionProps["onPress"];
+}) {
+  const post = useRpc(sendPost);
+  const [replying, setReplying] = useState<string>();
+  const [text, setText] = useState("");
+  const [error, setError] = useState("");
+  const send = useCallback(
+    async (memberId?: string) => {
+      if (!text.trim()) return;
+      setError("");
+      try {
+        await post({ agentId, runId: run.id, to: memberId, text: text.trim() });
+        setText("");
+        setReplying(undefined);
+      } catch (cause) {
+        setError(cause instanceof Error ? cause.message : String(cause));
+      }
+    },
+    [agentId, post, run.id, text],
+  );
+  const startReply = useCallback((id?: string) => {
+    if (!id) return;
+    setReplying(id);
+    setText("");
+  }, []);
+  const submitReply = useCallback(
+    (memberId?: string) => {
+      void send(memberId);
+    },
+    [send],
+  );
+  return (
+    <View style={styles.card} testID="swarm-needs-me">
+      <Text style={styles.section}>需要我处理（needs-me）</Text>
+      {(run.needsMe ?? []).map((item) => {
+        const member = item.memberId
+          ? run.members.find((candidate) => candidate.id === item.memberId)
+          : undefined;
+        return (
+          <View key={item.id} style={styles.entry}>
+            <Text style={item.status === "open" ? styles.text : styles.muted}>
+              [{item.kind}] {item.summary} · {item.status === "open" ? "待处理" : "已处理"}
+            </Text>
+            <View style={styles.row}>
+              {item.status === "open" && run.status === "running" && (
+                <Action styles={styles} label="回复" value={item.id} onPress={startReply} />
+              )}
+              {openAgent && member?.agentId && (
+                <Action
+                  styles={styles}
+                  label="打开 Agent"
+                  value={member.agentId}
+                  onPress={openAgent}
+                />
+              )}
+            </View>
+            {replying === item.id && (
+              <>
+                <TextInput
+                  accessibilityLabel={`回复 @${item.memberId ?? "coordinator"}`}
+                  placeholder="输入回复内容"
+                  placeholderTextColor={styles.muted.color}
+                  value={text}
+                  onChangeText={setText}
+                  style={styles.input}
+                />
+                <Action
+                  styles={styles}
+                  label="发送回复"
+                  primary
+                  disabled={disabled || !text.trim()}
+                  value={item.memberId}
+                  onPress={submitReply}
+                />
+              </>
+            )}
+          </View>
+        );
+      })}
+      {Boolean(error) && (
+        <Text accessibilityRole="alert" style={styles.danger}>
+          {error}
+        </Text>
       )}
     </View>
   );

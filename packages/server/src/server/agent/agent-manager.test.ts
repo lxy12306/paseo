@@ -9139,6 +9139,554 @@ test("waitForAgentEvent does not resolve idle until foreground turn is finalized
   await consumePromise;
 });
 
+test("waitForAgentEvent returns usage from usage_updated when turn_completed omits it", async () => {
+  const workdir = mkdtempSync(join(tmpdir(), "agent-manager-wait-usage-"));
+  const storagePath = join(workdir, "agents");
+  const storage = new AgentStorage(storagePath, logger);
+  const releaseTurnCompleted = deferred<void>();
+  const usagePushed = deferred<void>();
+  let turnSerial = 0;
+
+  class UsageSession extends TestAgentSession {
+    override async startTurn(): Promise<{ turnId: string }> {
+      const turnId = `usage-turn-${++turnSerial}`;
+      void (async () => {
+        this.pushEvent({ type: "turn_started", provider: this.provider, turnId });
+        this.pushEvent({
+          type: "usage_updated",
+          provider: this.provider,
+          usage: { inputTokens: 10, outputTokens: 4, contextWindowUsedTokens: 30 },
+        });
+        usagePushed.resolve();
+        await releaseTurnCompleted.promise;
+        this.pushEvent({ type: "turn_completed", provider: this.provider, turnId });
+      })();
+      return { turnId };
+    }
+  }
+
+  class UsageClient extends TestAgentClient {
+    override async createSession(config: AgentSessionConfig): Promise<AgentSession> {
+      return new UsageSession(config);
+    }
+  }
+
+  const manager = new AgentManager({
+    clients: {
+      codex: new UsageClient(),
+    },
+    registry: storage,
+    logger,
+    idFactory: () => "00000000-0000-4000-8000-000000000125",
+  });
+
+  const snapshot = await manager.createAgent(
+    {
+      provider: "codex",
+      cwd: workdir,
+    },
+    undefined,
+    { workspaceId: undefined },
+  );
+
+  const stream = manager.streamAgent(snapshot.id, "hello");
+  const consumePromise = (async () => {
+    for await (const _event of stream) {
+      // Drain events so manager lifecycle progresses naturally.
+    }
+  })();
+
+  await usagePushed.promise;
+  await vi.waitFor(() => {
+    expect(manager.getAgent(snapshot.id)?.lastUsage?.inputTokens).toBe(10);
+  });
+
+  const waitPromise = manager.waitForAgentEvent(snapshot.id);
+  releaseTurnCompleted.resolve();
+  const waited = await waitPromise;
+  expect(waited.status).toBe("idle");
+  expect(waited.usage).toEqual({
+    inputTokens: 10,
+    outputTokens: 4,
+    contextWindowUsedTokens: 30,
+  });
+
+  await consumePromise;
+});
+
+test("waitForAgentEvent immediate idle returns the latest turn usage without reusing an older turn", async () => {
+  const workdir = mkdtempSync(join(tmpdir(), "agent-manager-immediate-idle-usage-"));
+  const storagePath = join(workdir, "agents");
+  const storage = new AgentStorage(storagePath, logger);
+  let turnSerial = 0;
+  const startedTurnIds: string[] = [];
+
+  class ImmediateIdleUsageSession extends TestAgentSession {
+    override async startTurn(): Promise<{ turnId: string }> {
+      const turnId = `idle-usage-${++turnSerial}`;
+      startedTurnIds.push(turnId);
+      setTimeout(() => {
+        this.pushEvent({ type: "turn_started", provider: this.provider, turnId });
+        if (turnId.endsWith("1")) {
+          this.pushEvent({
+            type: "usage_updated",
+            provider: this.provider,
+            usage: { inputTokens: 7, outputTokens: 3 },
+            turnId,
+          });
+        }
+        this.pushEvent({ type: "turn_completed", provider: this.provider, turnId });
+      }, 0);
+      return { turnId };
+    }
+  }
+
+  class ImmediateIdleUsageClient extends TestAgentClient {
+    override async createSession(config: AgentSessionConfig): Promise<AgentSession> {
+      return new ImmediateIdleUsageSession(config);
+    }
+  }
+
+  const manager = new AgentManager({
+    clients: { codex: new ImmediateIdleUsageClient() },
+    registry: storage,
+    logger,
+    idFactory: () => "00000000-0000-4000-8000-000000000126",
+  });
+  const snapshot = await manager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+    workspaceId: undefined,
+  });
+
+  for await (const _event of manager.streamAgent(snapshot.id, "first")) {
+    // Drain the first turn.
+  }
+  const firstTurnId = startedTurnIds[0]!;
+  const firstImmediate = await manager.waitForAgentEvent(snapshot.id, { waitForActive: true });
+  expect(firstImmediate.usage).toEqual({ inputTokens: 7, outputTokens: 3 });
+  const firstExact = await manager.waitForAgentEvent(snapshot.id, {
+    expectedTurnId: firstTurnId,
+  });
+  expect(firstExact.usage).toEqual({ inputTokens: 7, outputTokens: 3 });
+
+  for await (const _event of manager.streamAgent(snapshot.id, "second")) {
+    // Drain the second turn, which reports no usage.
+  }
+  const secondImmediate = await manager.waitForAgentEvent(snapshot.id, { waitForActive: true });
+  expect(secondImmediate.usage).toBeUndefined();
+});
+
+test("late usage updates the ended turn outcome and previous-turn usage does not mix into the next turn", async () => {
+  const workdir = mkdtempSync(join(tmpdir(), "agent-manager-late-usage-"));
+  const storagePath = join(workdir, "agents");
+  const storage = new AgentStorage(storagePath, logger);
+  const startedTurnIds: string[] = [];
+
+  class ControlledUsageSession extends TestAgentSession {
+    override async startTurn(): Promise<{ turnId: string }> {
+      const turnId = `controlled-usage-${startedTurnIds.length + 1}`;
+      startedTurnIds.push(turnId);
+      this.pushEvent({ type: "turn_started", provider: this.provider, turnId });
+      return { turnId };
+    }
+  }
+
+  class ControlledUsageClient extends TestAgentClient {
+    session!: ControlledUsageSession;
+    override async createSession(config: AgentSessionConfig): Promise<AgentSession> {
+      this.session = new ControlledUsageSession(config);
+      return this.session;
+    }
+  }
+
+  const client = new ControlledUsageClient();
+  const manager = new AgentManager({
+    clients: { codex: client },
+    registry: storage,
+    logger,
+    idFactory: () => "00000000-0000-4000-8000-000000000127",
+  });
+  const snapshot = await manager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+    workspaceId: undefined,
+  });
+
+  const firstStream = manager.streamAgent(snapshot.id, "first");
+  const firstConsume = (async () => {
+    for await (const _event of firstStream) {
+      // Drain until the first turn completes.
+    }
+  })();
+  await vi.waitFor(() => expect(startedTurnIds).toHaveLength(1));
+  const firstTurnId = startedTurnIds[0]!;
+  client.session.pushEvent({ type: "turn_completed", provider: "codex", turnId: firstTurnId });
+  await firstConsume;
+
+  // The provider's stats read finishes after turn_completed.
+  client.session.pushEvent({
+    type: "usage_updated",
+    provider: "codex",
+    usage: { inputTokens: 5, outputTokens: 2 },
+    turnId: firstTurnId,
+  });
+  await vi.waitFor(() => {
+    expect(manager.getAgent(snapshot.id)?.lastUsage?.inputTokens).toBe(5);
+  });
+  const lateOutcome = await manager.waitForAgentEvent(snapshot.id, {
+    expectedTurnId: firstTurnId,
+  });
+  expect(lateOutcome.usage).toEqual({ inputTokens: 5, outputTokens: 2 });
+
+  const secondStream = manager.streamAgent(snapshot.id, "second");
+  const secondConsume = (async () => {
+    for await (const _event of secondStream) {
+      // Drain until the second turn completes.
+    }
+  })();
+  await vi.waitFor(() => expect(startedTurnIds).toHaveLength(2));
+  const secondTurnId = startedTurnIds[1]!;
+
+  // A late event from the previous turn arrives while the next turn is active.
+  client.session.pushEvent({
+    type: "usage_updated",
+    provider: "codex",
+    usage: { inputTokens: 99, outputTokens: 99 },
+    turnId: firstTurnId,
+  });
+  const secondWait = manager.waitForAgentEvent(snapshot.id, {
+    expectedTurnId: secondTurnId,
+  });
+  client.session.pushEvent({
+    type: "usage_updated",
+    provider: "codex",
+    usage: { inputTokens: 6, outputTokens: 1 },
+    turnId: secondTurnId,
+  });
+  client.session.pushEvent({
+    type: "turn_completed",
+    provider: "codex",
+    turnId: secondTurnId,
+  });
+  await secondConsume;
+  const secondOutcome = await secondWait;
+  expect(secondOutcome.usage).toEqual({ inputTokens: 6, outputTokens: 1 });
+});
+
+test("waitForAgentEvent waits a bounded window for late usage after a pending outcome", async () => {
+  const workdir = mkdtempSync(join(tmpdir(), "agent-manager-pending-usage-"));
+  const storagePath = join(workdir, "agents");
+  const storage = new AgentStorage(storagePath, logger);
+  const startedTurnIds: string[] = [];
+
+  class PendingUsageSession extends TestAgentSession {
+    override async startTurn(): Promise<{ turnId: string }> {
+      const turnId = `pending-usage-${startedTurnIds.length + 1}`;
+      startedTurnIds.push(turnId);
+      this.pushEvent({ type: "turn_started", provider: this.provider, turnId });
+      return { turnId };
+    }
+  }
+
+  class PendingUsageClient extends TestAgentClient {
+    session!: PendingUsageSession;
+    override async createSession(config: AgentSessionConfig): Promise<AgentSession> {
+      this.session = new PendingUsageSession(config);
+      return this.session;
+    }
+  }
+
+  const client = new PendingUsageClient();
+  const manager = new AgentManager({
+    clients: { codex: client },
+    registry: storage,
+    logger,
+    idFactory: () => "00000000-0000-4000-8000-000000000128",
+  });
+  const snapshot = await manager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+    workspaceId: undefined,
+  });
+
+  const firstStream = manager.streamAgent(snapshot.id, "first");
+  const firstConsume = (async () => {
+    for await (const _event of firstStream) {
+      // Drain until the first turn completes.
+    }
+  })();
+  await vi.waitFor(() => expect(startedTurnIds).toHaveLength(1));
+  const firstTurnId = startedTurnIds[0]!;
+  client.session.pushEvent({
+    type: "turn_completed",
+    provider: "codex",
+    turnId: firstTurnId,
+    usagePending: true,
+  });
+  await firstConsume;
+
+  const firstWait = manager.waitForAgentEvent(snapshot.id, { expectedTurnId: firstTurnId });
+  const early = await Promise.race([
+    firstWait.then(() => "resolved"),
+    new Promise<"pending">((resolve) => setTimeout(() => resolve("pending"), 30)),
+  ]);
+  expect(early).toBe("pending");
+  client.session.pushEvent({
+    type: "usage_updated",
+    provider: "codex",
+    usage: { inputTokens: 9, outputTokens: 3 },
+    turnId: firstTurnId,
+  });
+  await expect(firstWait).resolves.toMatchObject({
+    status: "idle",
+    usage: { inputTokens: 9, outputTokens: 3 },
+  });
+
+  const secondStream = manager.streamAgent(snapshot.id, "second");
+  const secondConsume = (async () => {
+    for await (const _event of secondStream) {
+      // Drain until the second turn completes.
+    }
+  })();
+  await vi.waitFor(() => expect(startedTurnIds).toHaveLength(2));
+  const secondTurnId = startedTurnIds[1]!;
+  client.session.pushEvent({
+    type: "turn_completed",
+    provider: "codex",
+    turnId: secondTurnId,
+    usagePending: true,
+  });
+  await secondConsume;
+  const startedAt = Date.now();
+  const bounded = await manager.waitForAgentEvent(snapshot.id, { expectedTurnId: secondTurnId });
+  const elapsed = Date.now() - startedAt;
+  expect(bounded.usage).toBeUndefined();
+  expect(elapsed).toBeGreaterThanOrEqual(900);
+  expect(elapsed).toBeLessThan(2000);
+
+  const startPendingTurn = async () => {
+    const turnNumber = startedTurnIds.length + 1;
+    const stream = manager.streamAgent(snapshot.id, `pending-${turnNumber}`);
+    const consume = (async () => {
+      for await (const _event of stream) {
+        // Drain until this turn completes.
+      }
+    })();
+    await vi.waitFor(() => expect(startedTurnIds).toHaveLength(turnNumber));
+    const turnId = startedTurnIds.at(-1)!;
+    client.session.pushEvent({
+      type: "turn_completed",
+      provider: "codex",
+      turnId,
+      usagePending: true,
+    });
+    await consume;
+    return turnId;
+  };
+
+  const thirdTurnId = await startPendingTurn();
+  const lifecycleWait = manager.waitForAgentEvent(snapshot.id);
+  const earlyLifecycle = await Promise.race([
+    lifecycleWait.then(() => "resolved"),
+    new Promise<"pending">((resolve) => setTimeout(() => resolve("pending"), 30)),
+  ]);
+  expect(earlyLifecycle).toBe("pending");
+  client.session.pushEvent({
+    type: "usage_updated",
+    provider: "codex",
+    usage: { inputTokens: 11, outputTokens: 4 },
+    turnId: thirdTurnId,
+  });
+  await expect(lifecycleWait).resolves.toMatchObject({
+    status: "idle",
+    usage: { inputTokens: 11, outputTokens: 4 },
+  });
+
+  await startPendingTurn();
+  const controller = new AbortController();
+  const abortWait = manager.waitForAgentEvent(snapshot.id, { signal: controller.signal });
+  const abortStarted = Date.now();
+  setTimeout(() => controller.abort(), 30);
+  await expect(abortWait).rejects.toThrow(/aborted/);
+  expect(Date.now() - abortStarted).toBeLessThan(500);
+
+  await startPendingTurn();
+  const fifthStartedAt = Date.now();
+  const fifthWait = manager.waitForAgentEvent(snapshot.id);
+  const fifth = await fifthWait;
+  const fifthElapsed = Date.now() - fifthStartedAt;
+  expect(fifth.usage).toBeUndefined();
+  expect(fifthElapsed).toBeGreaterThanOrEqual(900);
+  expect(fifthElapsed).toBeLessThan(2000);
+});
+
+test("waitForAgentEvent resolves late usage that arrives while the last message is read", async () => {
+  const workdir = mkdtempSync(join(tmpdir(), "agent-manager-pending-usage-await-"));
+  const storagePath = join(workdir, "agents");
+  const storage = new AgentStorage(storagePath, logger);
+  const startedTurnIds: string[] = [];
+
+  class PendingUsageSession extends TestAgentSession {
+    override async startTurn(): Promise<{ turnId: string }> {
+      const turnId = `pending-await-${startedTurnIds.length + 1}`;
+      startedTurnIds.push(turnId);
+      this.pushEvent({ type: "turn_started", provider: this.provider, turnId });
+      return { turnId };
+    }
+  }
+
+  class PendingUsageClient extends TestAgentClient {
+    session!: PendingUsageSession;
+    override async createSession(config: AgentSessionConfig): Promise<AgentSession> {
+      this.session = new PendingUsageSession(config);
+      return this.session;
+    }
+  }
+
+  const client = new PendingUsageClient();
+  const manager = new AgentManager({
+    clients: { codex: client },
+    registry: storage,
+    logger,
+    idFactory: () => "00000000-0000-4000-8000-000000000129",
+  });
+  const snapshot = await manager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+    workspaceId: undefined,
+  });
+
+  let messageGate = deferred<void>();
+  let messageEntered = deferred<void>();
+  const spy = vi.spyOn(manager, "getLastAssistantMessage").mockImplementation(async () => {
+    messageEntered.resolve();
+    await messageGate.promise;
+    return "done";
+  });
+
+  try {
+    const firstStream = manager.streamAgent(snapshot.id, "first");
+    const firstConsume = (async () => {
+      for await (const _event of firstStream) {
+        // Drain until the first turn completes.
+      }
+    })();
+    await vi.waitFor(() => expect(startedTurnIds).toHaveLength(1));
+    const firstTurnId = startedTurnIds[0]!;
+    client.session.pushEvent({
+      type: "turn_completed",
+      provider: "codex",
+      turnId: firstTurnId,
+      usagePending: true,
+    });
+    await firstConsume;
+
+    const immediateWait = manager.waitForAgentEvent(snapshot.id);
+    await messageEntered.promise;
+    client.session.pushEvent({
+      type: "usage_updated",
+      provider: "codex",
+      usage: { inputTokens: 11, outputTokens: 4 },
+      turnId: firstTurnId,
+    });
+    messageGate.resolve();
+    await expect(immediateWait).resolves.toMatchObject({
+      status: "idle",
+      usage: { inputTokens: 11, outputTokens: 4 },
+    });
+
+    messageGate = deferred<void>();
+    messageEntered = deferred<void>();
+    const secondStream = manager.streamAgent(snapshot.id, "second");
+    const secondConsume = (async () => {
+      for await (const _event of secondStream) {
+        // Drain until the second turn completes.
+      }
+    })();
+    await vi.waitFor(() => expect(startedTurnIds).toHaveLength(2));
+    const secondTurnId = startedTurnIds[1]!;
+    const lifecycleWait = manager.waitForAgentEvent(snapshot.id);
+    client.session.pushEvent({
+      type: "turn_completed",
+      provider: "codex",
+      turnId: secondTurnId,
+      usagePending: true,
+    });
+    await messageEntered.promise;
+    client.session.pushEvent({
+      type: "usage_updated",
+      provider: "codex",
+      usage: { inputTokens: 10, cachedInputTokens: 2, outputTokens: 4, totalCostUsd: 0.25 },
+      turnId: secondTurnId,
+    });
+    messageGate.resolve();
+    await expect(lifecycleWait).resolves.toMatchObject({
+      status: "idle",
+      usage: { inputTokens: 10, cachedInputTokens: 2, outputTokens: 4, totalCostUsd: 0.25 },
+    });
+    await secondConsume;
+  } finally {
+    spy.mockRestore();
+    await manager.closeAgent(snapshot.id).catch(() => undefined);
+    rmSync(workdir, { recursive: true, force: true });
+  }
+});
+
+test("waitForAgentEvent without expectedTurnId waits for late Pi usage after the timeout", async () => {
+  const runtime = new FakePi();
+  const manager = new AgentManager({
+    clients: {
+      pi: new PiRpcAgentClient({
+        runtime,
+        logger,
+        runtimeSettings: { command: { mode: "replace", argv: [process.execPath] } },
+      }),
+    },
+    logger,
+  });
+  const workdir = mkdtempSync(join(tmpdir(), "agent-manager-pi-pending-usage-"));
+  let agentId: string | null = null;
+
+  try {
+    const agent = await manager.createAgent({ provider: "pi", cwd: workdir }, undefined, {
+      workspaceId: undefined,
+    });
+    agentId = agent.id;
+    const fakeSession = runtime.latestSession();
+    const statsGate = Promise.withResolvers<void>();
+    fakeSession.stats = {
+      tokens: { input: 10, cacheRead: 2, output: 4 },
+      cost: 0.25,
+      contextUsage: { contextWindow: 1000, tokens: 20 },
+    };
+    fakeSession.getSessionStats = async () => {
+      await statsGate.promise;
+      return fakeSession.stats;
+    };
+    const stream = manager.streamAgent(agent.id, "hello");
+    const consume = (async () => {
+      for await (const _event of stream) {
+        // Drain until the provider turn completes.
+      }
+    })();
+    await vi.waitFor(() => expect(fakeSession.prompts.length).toBeGreaterThan(0));
+    fakeSession.finishTurn();
+    const wait = manager.waitForAgentEvent(agent.id);
+    await vi.waitFor(() => expect(manager.getAgent(agent.id)?.lifecycle).toBe("idle"), {
+      timeout: 2500,
+    });
+    statsGate.resolve();
+    await expect(wait).resolves.toMatchObject({
+      status: "idle",
+      usage: {
+        inputTokens: 10,
+        cachedInputTokens: 2,
+        outputTokens: 4,
+        totalCostUsd: 0.25,
+        contextWindowMaxTokens: 1000,
+        contextWindowUsedTokens: 20,
+      },
+    });
+    await consume;
+  } finally {
+    if (agentId) await manager.closeAgent(agentId).catch(() => undefined);
+    rmSync(workdir, { recursive: true, force: true });
+  }
+});
+
 test("waitForAgentRunStart resolves while a foreground run is still only pending", async () => {
   const workdir = mkdtempSync(join(tmpdir(), "agent-manager-fast-start-"));
   const storagePath = join(workdir, "agents");

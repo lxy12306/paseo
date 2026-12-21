@@ -9365,6 +9365,53 @@ test("waitForFinish with timeout=0 omits timeoutMs and has no client deadline", 
   }
 });
 
+test("waitForFinish returns optional per-turn usage from the daemon", async () => {
+  useHeartbeatClock();
+  try {
+    const mock = createMockTransport();
+    const client = new DaemonClient({
+      url: "ws://test",
+      clientId: "clsk_unit_test",
+      logger: createMockLogger(),
+      reconnect: { enabled: false },
+      transportFactory: () => mock.transport,
+    });
+    clients.push(client);
+
+    const connectPromise = client.connect();
+    mock.triggerOpen();
+    await connectPromise;
+
+    const waitPromise = client.waitForFinish("agent-wait-usage", 1000);
+    const request = parseSentFrame(mock.sent[0]);
+    expect(request.type).toBe("wait_for_finish_request");
+
+    mock.triggerMessage(
+      wrapSessionMessage({
+        type: "wait_for_finish_response",
+        payload: {
+          requestId: request.requestId,
+          status: "idle",
+          final: null,
+          error: null,
+          lastMessage: null,
+          usage: { inputTokens: 10, outputTokens: 4, contextWindowUsedTokens: 30 },
+        },
+      }),
+    );
+
+    await expect(waitPromise).resolves.toEqual({
+      status: "idle",
+      final: null,
+      error: null,
+      lastMessage: null,
+      usage: { inputTokens: 10, outputTokens: 4, contextWindowUsedTokens: 30 },
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 test("wire snapshot callers own expansion and receive hash references unchanged", async () => {
   const transport = createMockTransport();
   const client = new DaemonClient({

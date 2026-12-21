@@ -34,6 +34,19 @@ function isTurnLifecycle(type: AgentStreamEvent["type"]): boolean {
   return TURN_LIFECYCLE_EVENTS.has(type);
 }
 
+function hasUsageUpdate(
+  events: readonly AgentStreamEvent[],
+  turnId: string | undefined,
+  inputTokens: number,
+): boolean {
+  return events.some(
+    (event) =>
+      event.type === "usage_updated" &&
+      event.turnId === turnId &&
+      event.usage.inputTokens === inputTokens,
+  );
+}
+
 // What OMP reports for a turn the user stopped: an error message on a terminal
 // response whose stop reason says the request was aborted.
 const ABORTED_TERMINAL_RESPONSE: OmpAgentMessage = {
@@ -599,6 +612,192 @@ describe("OMP agent client and session", () => {
   const SLEEP_JOB = { id: "bg_1", type: "bash", label: "sleep 45", command: "sleep 45" };
   const WATCH_JOB = { id: "bg_2", type: "bash", label: "npm run watch" };
 
+  test("waits for delayed final usage before turn_completed and includes it", async () => {
+    const omp = new OmpHarness();
+    await omp.start();
+    const runtime = omp.runtime();
+    const statsGate = Promise.withResolvers<void>();
+    runtime.stats = {
+      tokens: { input: 10, cacheRead: 2, output: 4 },
+      cost: 0.25,
+      contextUsage: { contextWindow: 1000, tokens: 20 },
+    };
+    runtime.getSessionStats = async () => {
+      await statsGate.promise;
+      return runtime.stats;
+    };
+
+    const { completion } = await omp.startPromptUntilProviderIdle("hello", "done", {
+      isStreaming: false,
+      isCompacting: false,
+    });
+    await waitForImmediate();
+    expect(omp.completedTurnCount()).toBe(0);
+
+    statsGate.resolve();
+    await expect(completion).resolves.toMatchObject({
+      usage: {
+        inputTokens: 10,
+        cachedInputTokens: 2,
+        outputTokens: 4,
+        totalCostUsd: 0.25,
+        contextWindowMaxTokens: 1000,
+        contextWindowUsedTokens: 20,
+      },
+    });
+    expect(omp.completedTurnCount()).toBe(1);
+  });
+
+  test("converts cumulative session stats into per-turn deltas across turns", async () => {
+    const omp = new OmpHarness();
+    await omp.start();
+    const runtime = omp.runtime();
+    runtime.stats = {
+      tokens: { input: 10, cacheRead: 2, output: 4 },
+      cost: 0.25,
+      contextUsage: { contextWindow: 1000, tokens: 20 },
+    };
+    await expect(omp.runPrompt("first", "first done")).resolves.toMatchObject({
+      usage: {
+        inputTokens: 10,
+        cachedInputTokens: 2,
+        outputTokens: 4,
+        totalCostUsd: 0.25,
+        contextWindowMaxTokens: 1000,
+        contextWindowUsedTokens: 20,
+      },
+    });
+    runtime.stats = {
+      tokens: { input: 20, cacheRead: 4, output: 8 },
+      cost: 0.5,
+      contextUsage: { contextWindow: 1000, tokens: 40 },
+    };
+    await expect(omp.runPrompt("second", "second done")).resolves.toMatchObject({
+      usage: {
+        inputTokens: 10,
+        cachedInputTokens: 2,
+        outputTokens: 4,
+        totalCostUsd: 0.25,
+        contextWindowMaxTokens: 1000,
+        contextWindowUsedTokens: 40,
+      },
+    });
+  });
+
+  test("marks timed-out final usage pending and emits it when stats arrive late", async () => {
+    const omp = new OmpHarness();
+    await omp.start();
+    const runtime = omp.runtime();
+    const statsGate = Promise.withResolvers<void>();
+    runtime.stats = {
+      tokens: { input: 10, cacheRead: 2, output: 4 },
+      cost: 0.25,
+      contextUsage: { contextWindow: 1000, tokens: 20 },
+    };
+    runtime.getSessionStats = async () => {
+      await statsGate.promise;
+      return runtime.stats;
+    };
+
+    const { completion } = await omp.startPromptUntilProviderIdle("hello", "done", {
+      isStreaming: false,
+      isCompacting: false,
+    });
+    await delay(1100);
+    const completed = omp
+      .eventsList()
+      .filter(
+        (event): event is Extract<AgentStreamEvent, { type: "turn_completed" }> =>
+          event.type === "turn_completed",
+      );
+    expect(completed).toHaveLength(1);
+    expect(completed[0]).toMatchObject({ usagePending: true });
+    expect(completed[0]?.usage).toBeUndefined();
+    const started = omp
+      .eventsList()
+      .find(
+        (event): event is Extract<AgentStreamEvent, { type: "turn_started" }> =>
+          event.type === "turn_started",
+      );
+    statsGate.resolve();
+    await vi.waitFor(() => {
+      expect(hasUsageUpdate(omp.eventsList(), started?.turnId, 10)).toBe(true);
+    });
+    await expect(completion).resolves.toMatchObject({ finalText: "done" });
+  });
+
+  test("serializes an overlapping next turn behind delayed final usage and keeps both usages paired", async () => {
+    const omp = new OmpHarness();
+    await omp.start();
+    const runtime = omp.runtime();
+    const statsGate = Promise.withResolvers<void>();
+    let stats = {
+      tokens: { input: 10, cacheRead: 2, output: 4 },
+      cost: 0.25,
+      contextUsage: { contextWindow: 1000, tokens: 20 },
+    };
+    let statsCalls = 0;
+    runtime.getSessionStats = async () => {
+      statsCalls += 1;
+      const current = stats;
+      if (statsCalls === 1) await statsGate.promise;
+      return current;
+    };
+
+    const { completion: firstCompletion } = await omp.startPromptUntilProviderIdle(
+      "first",
+      "first done",
+      { isStreaming: false, isCompacting: false },
+    );
+    await waitForImmediate();
+    expect(omp.completedTurnCount()).toBe(0);
+
+    const secondStart = omp.startTurnDetached("second");
+    const secondStartedBeforeGate = await Promise.race([
+      secondStart.then(() => true),
+      waitForImmediate().then(() => false),
+    ]);
+    if (secondStartedBeforeGate) {
+      runtime.beginTurn();
+      runtime.acceptPrompt("second", "user-2");
+    }
+    stats = {
+      tokens: { input: 20, cacheRead: 4, output: 8 },
+      cost: 0.5,
+      contextUsage: { contextWindow: 1000, tokens: 40 },
+    };
+    statsGate.resolve();
+    await firstCompletion;
+    await secondStart;
+    if (!secondStartedBeforeGate) {
+      runtime.beginTurn();
+      runtime.acceptPrompt("second", "user-2");
+    }
+    runtime.streamAssistantText("second done");
+    runtime.finishTurn();
+    await vi.waitFor(() => expect(omp.completedTurnCount()).toBe(2));
+
+    const lifecycle = omp.eventTypes().filter(isTurnLifecycle);
+    expect(lifecycle).toEqual(["turn_started", "turn_completed", "turn_started", "turn_completed"]);
+    const usages = omp.completedTurnUsages();
+    expect(usages[0]).toMatchObject({
+      inputTokens: 10,
+      cachedInputTokens: 2,
+      outputTokens: 4,
+      totalCostUsd: 0.25,
+      contextWindowMaxTokens: 1000,
+      contextWindowUsedTokens: 20,
+    });
+    expect(usages[1]).toMatchObject({
+      inputTokens: 10,
+      cachedInputTokens: 2,
+      outputTokens: 4,
+      totalCostUsd: 0.25,
+      contextWindowMaxTokens: 1000,
+      contextWindowUsedTokens: 40,
+    });
+  });
+
   test("completes the turn waiting on a background job when Stop leaves nothing pending", async () => {
     const omp = new OmpHarness();
     await omp.start({ modeId: "ask" }, createToolCatalog());
@@ -606,6 +805,7 @@ describe("OMP agent client and session", () => {
     expect(omp.eventTypes().filter(isTurnLifecycle)).toEqual(["turn_started"]);
 
     await omp.stopBackgroundWork("bg_1");
+    await waitForImmediate();
 
     expect(omp.eventTypes().filter(isTurnLifecycle)).toEqual(["turn_started", "turn_completed"]);
     await omp.requireStartTurn("follow up");
@@ -621,6 +821,7 @@ describe("OMP agent client and session", () => {
     expect(omp.eventTypes().filter(isTurnLifecycle)).toEqual(["turn_started"]);
 
     await omp.stopBackgroundWork("bg_2");
+    await waitForImmediate();
     expect(omp.eventTypes().filter(isTurnLifecycle)).toEqual(["turn_started", "turn_completed"]);
   });
 
@@ -811,10 +1012,6 @@ describe("OMP agent client and session", () => {
     await waitForImmediate();
     expect(omp.usageUpdates()).toEqual([
       {
-        inputTokens: 0,
-        cachedInputTokens: 0,
-        outputTokens: 0,
-        totalCostUsd: 0,
         contextWindowMaxTokens: 200_000,
         contextWindowUsedTokens: 130,
       },

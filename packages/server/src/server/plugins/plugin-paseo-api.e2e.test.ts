@@ -7,6 +7,10 @@ import {
   inspect,
   launch,
   observeRun,
+  listPolicies,
+  savePolicy,
+  deletePolicy,
+  providerUsage,
   listWorkflowFiles,
   listWorkflowHistory,
   openWorkflow,
@@ -1209,6 +1213,254 @@ test("a live swarm assigns its own verifier and wakes the monitor once when revi
     await h.close();
   }
 }, 45_000);
+
+test("saves reusable master-worker policies, launches with a policy snapshot and supports zero-worker signoff", async () => {
+  const h = await setupOrchestration();
+  try {
+    const saved = savePolicy.output.parse(
+      await h.call(savePolicy.name, {
+        policy: {
+          name: "Empty Team",
+          members: [],
+          acceptance: { allowZeroWorkers: true },
+          budget: { maxTurns: 5 },
+        },
+      }),
+    );
+    expect(saved.policy).toMatchObject({ name: "Empty Team", revision: 1 });
+    await expect(
+      h.call(savePolicy.name, {
+        policy: { name: "Empty Team", members: [] },
+      }),
+    ).rejects.toThrow(/already exists/i);
+    await expect(
+      h.call(savePolicy.name, {
+        policy: { ...saved.policy, name: "Stale" },
+        expectedRevision: 99,
+      }),
+    ).rejects.toThrow(/changed on disk/i);
+    expect(listPolicies.output.parse(await h.call(listPolicies.name, {})).policies).toContainEqual(
+      expect.objectContaining({ id: saved.policy.id, name: "Empty Team" }),
+    );
+    await h.call(launch.name, {
+      mode: "swarm",
+      request: "Zero worker task",
+      policyId: saved.policy.id,
+    });
+    await expect
+      .poll(() => h.current()?.policy)
+      .toMatchObject({ id: saved.policy.id, name: "Empty Team", revision: 1 });
+    expect(h.current()?.budget).toMatchObject({ maxTurns: 5 });
+    expect(
+      await h.tool(h.agentId, "swarm_finish", { summary: "Signed off without workers" }),
+    ).not.toMatchObject({ isError: true });
+    await expect.poll(() => h.current()?.status).toBe("done");
+    await h.call(deletePolicy.name, { id: saved.policy.id, expectedRevision: 1 });
+    expect(listPolicies.output.parse(await h.call(listPolicies.name, {})).policies).toEqual([]);
+    expect(providerUsage.output.parse(await h.call(providerUsage.name, {}))).toMatchObject({
+      supported: expect.any(Boolean),
+    });
+  } finally {
+    await h.close();
+  }
+});
+
+test("a policy-created swarm records role defaults, usage, bounded board pages and evidence-backed review", async () => {
+  const reviewGate = Promise.withResolvers<void>();
+  const h = await setupOrchestration({
+    beforeTurnComplete: async (prompt) => {
+      if (typeof prompt === "string" && prompt.startsWith("You are @verifier"))
+        await reviewGate.promise;
+    },
+  });
+  try {
+    const saved = savePolicy.output.parse(
+      await h.call(savePolicy.name, {
+        policy: {
+          name: "Evidence Team",
+          members: [
+            {
+              name: "alpha",
+              role: "worker",
+              brief: "Respond with exactly: checked",
+              provider: "pi",
+              model: "test-model",
+              readOnly: true,
+              toolsAllow: ["read"],
+            },
+            {
+              name: "verifier",
+              role: "verifier",
+              brief: "Verify evidence",
+              toolsAllow: ["read"],
+            },
+          ],
+          acceptance: { requireEvidence: true },
+          budget: { maxTokens: 1000 },
+        },
+      }),
+    );
+    await h.call(launch.name, {
+      mode: "swarm",
+      request: "Verify the work",
+      policyId: saved.policy.id,
+    });
+    const alpha = () => h.current()?.members.find((member) => member.id === "alpha");
+    await expect.poll(() => alpha()?.status).toBe("waiting");
+    expect(alpha()).toMatchObject({
+      provider: "pi",
+      model: "test-model",
+      capabilities: { readOnly: true, enforced: false },
+      usage: { inputTokens: 1, outputTokens: 1 },
+    });
+    expect(h.current()?.usage).toMatchObject({ inputTokens: 1, outputTokens: 1 });
+    const alphaMember = alpha();
+    if (!alphaMember?.agentId) throw new Error("The worker was not spawned.");
+    const alphaId = alphaMember.agentId;
+    expect(h.daemon.daemon.agentManager.getAgent(alphaId)?.config.toolPolicy).toMatchObject({
+      unmatched: "deny",
+      preapproved: expect.arrayContaining([
+        { kind: "tool", name: "read" },
+        { kind: "mcp", server: "paseo", tool: "swarm_read_board" },
+        { kind: "mcp", server: "paseo", tool: "swarm_post" },
+      ]),
+    });
+    expect(await h.tool(alphaId, "swarm_read_board", { limit: 2 })).not.toMatchObject({
+      isError: true,
+    });
+    expect(
+      await h.tool(alphaId, "swarm_post", { to: "coordinator", text: "worker ready" }),
+    ).not.toMatchObject({ isError: true });
+    const verifier = h.current()!.members.find((member) => member.kind === "verifier")!;
+    await expect
+      .poll(() => h.current()?.members.find((member) => member.id === verifier.id)?.status)
+      .toBe("running");
+
+    for (let i = 0; i < 4; i++) {
+      await h.call(sendPost.name, {
+        runId: h.current()!.id,
+        to: "coordinator",
+        text: "board note " + i,
+      });
+    }
+    const pageResult = await h.tool(h.agentId, "swarm_read_board", { sinceSeq: 0, limit: 2 });
+    const content = Array.isArray(pageResult.content)
+      ? pageResult.content.find((item) => item.type === "text")
+      : undefined;
+    if (!content || content.type !== "text") throw new Error("No board returned.");
+    const page = JSON.parse(content.text) as {
+      posts: Array<{ seq?: number; text: string }>;
+      hasMore: boolean;
+    };
+    expect(page.posts).toHaveLength(2);
+    expect(page.hasMore).toBe(true);
+
+    await expect
+      .poll(() => h.current()?.members.find((member) => member.kind === "verifier")?.agentId)
+      .toEqual(expect.any(String));
+    const reviewerId = h.current()!.members.find((member) => member.kind === "verifier")!.agentId!;
+    expect(h.daemon.daemon.agentManager.getAgent(reviewerId)?.config.toolPolicy).toMatchObject({
+      unmatched: "deny",
+      preapproved: expect.arrayContaining([
+        { kind: "tool", name: "read" },
+        { kind: "mcp", server: "paseo", tool: "swarm_read_board" },
+        { kind: "mcp", server: "paseo", tool: "swarm_post" },
+        { kind: "mcp", server: "paseo", tool: "swarm_review" },
+      ]),
+    });
+    expect(await h.tool(reviewerId, "swarm_read_board", { limit: 2 })).not.toMatchObject({
+      isError: true,
+    });
+    const reviewed = await h.tool(reviewerId, "swarm_review", {
+      approved: true,
+      details: "Checks passed",
+      evidence: {
+        checks: [{ name: "unit", command: "npm test", exitCode: 0, status: "passed" }],
+        commitRef: "abc123",
+      },
+    });
+    expect(reviewed).not.toMatchObject({ isError: true });
+    reviewGate.resolve();
+    await expect
+      .poll(() => h.current()?.members.find((member) => member.id === "verifier")?.status)
+      .toBe("waiting");
+    expect(h.current()?.verdicts?.at(-1)).toMatchObject({
+      approved: true,
+      source: "tool",
+      evidence: {
+        commitRef: "abc123",
+        checks: [{ name: "unit", status: "passed" }],
+      },
+    });
+    await expect
+      .poll(() => h.current()?.needsMe?.some((item) => item.kind === "needs-signoff"))
+      .toBe(true);
+    expect(
+      await h.tool(h.agentId, "swarm_finish", { summary: "Evidence verified" }),
+    ).not.toMatchObject({ isError: true });
+    await expect.poll(() => h.current()?.status).toBe("done");
+  } finally {
+    reviewGate.resolve();
+    await h.close();
+  }
+}, 45_000);
+
+test("a swarm rebuilds archived or deleted member agents and branch workspaces with a new generation", async () => {
+  const h = await setupOrchestration();
+  const cwd = h.daemon.workDir;
+  const execute = promisify(execFile);
+  try {
+    await execute("git", ["init", "-b", "main"], { cwd });
+    await execute(
+      "git",
+      [
+        "-c",
+        "user.email=test@example.test",
+        "-c",
+        "user.name=Test",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "Initial",
+      ],
+      { cwd },
+    );
+    await h.call(launch.name, { mode: "swarm", request: "Rebuild members" });
+    await h.tool(h.agentId, "swarm_add", {
+      name: "local",
+      brief: "Respond with exactly: local",
+      workspace: "inherit",
+    });
+    await h.tool(h.agentId, "swarm_add", {
+      name: "isolated",
+      brief: "Respond with exactly: isolated",
+      workspace: "branch",
+    });
+    const member = (name: string) => h.current()?.members.find((entry) => entry.id === name);
+    await expect.poll(() => member("local")?.status).toBe("waiting");
+    await expect.poll(() => member("isolated")?.status).toBe("waiting");
+    const localOld = member("local")!.agentId!;
+    const isolatedOld = member("isolated")!.agentId!;
+    const isolatedDirectory = member("isolated")!.directory;
+    await h.client.archiveAgent(localOld);
+    await h.client.deleteAgent(isolatedOld);
+    const runId = h.current()!.id;
+    await h.call(sendPost.name, { runId, to: "local", text: "resend local" });
+    await h.call(sendPost.name, { runId, to: "isolated", text: "resend isolated" });
+    await expect.poll(() => member("local")?.agentId).not.toBe(localOld);
+    await expect.poll(() => member("isolated")?.agentId).not.toBe(isolatedOld);
+    await expect.poll(() => member("local")?.status).toBe("waiting");
+    await expect.poll(() => member("isolated")?.status).toBe("waiting");
+    expect(member("local")?.generation).toBe(2);
+    expect(member("isolated")?.generation).toBe(2);
+    expect(member("local")?.result?.summary).toContain("local");
+    expect(member("isolated")?.result?.summary).toContain("isolated");
+    expect(member("isolated")?.directory).not.toBe(isolatedDirectory);
+    await h.call(cancel.name, { runId });
+  } finally {
+    await h.close();
+  }
+}, 60_000);
 
 test("remembered workspace approval follows the reviewed bytes even if the file changes on disk", async () => {
   const h = await setupOrchestration();

@@ -2,6 +2,7 @@ import { workflowMessages } from "./client/workflow-messages.js";
 import { useCallback } from "react";
 import type { PluginClientContext, PluginAgentPanelProps } from "@getpaseo/plugin/client";
 import { OrchestrationPanel, WorkflowLibraryPanel } from "./client/panel.js";
+import { SwarmPolicyPanel } from "./client/policy-panel.js";
 import { REVIEW_PANEL, reviewParams, WorkflowReview } from "./client/workflow-review.js";
 import {
   WORKFLOW_ARTIFACT_PANEL,
@@ -71,6 +72,28 @@ export default function contribute(client: PluginClientContext) {
     context: "agent",
     onSubmit: ({ openPanel }) => openPanel(library),
   });
+  const policyPanel = "swarm-policy";
+  const removePolicyPanel = client.addAgentPanel({
+    id: policyPanel,
+    title: "主从策略",
+    icon: "Users",
+    Component: SwarmPolicyPanel,
+  });
+  const removeOpenPolicy = client.addCommandCenterItem({
+    id: "open-swarm-policy",
+    title: "打开主从策略",
+    icon: "Users",
+    keywords: ["swarm", "policy", "master", "worker", "主从", "策略"],
+    context: "agent",
+    onSelect: ({ openPanel }) => openPanel(policyPanel),
+  });
+  const removePolicyCommand = client.addSlashCommand({
+    name: "swarm-policy",
+    argumentHint: "",
+    description: "打开主从策略页面",
+    context: "agent",
+    onSubmit: ({ openPanel }) => openPanel(policyPanel),
+  });
   const removeCommands = (["swarm", "run-workflow", "paseo-swarm", "paseo-workflow"] as const).map(
     (name) =>
       client.addSlashCommand({
@@ -90,6 +113,9 @@ export default function contribute(client: PluginClientContext) {
       }),
   );
   return () => {
+    removePolicyCommand();
+    removeOpenPolicy();
+    removePolicyPanel();
     for (const remove of removeCommands) remove();
     removeOpenCommand();
     removeOpenWorkflow();

@@ -1,13 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import type {
   PaseoAgent,
   PaseoAgentHandle,
   PaseoAgentRunResult,
+  PaseoAgentTimelineEvent,
   PaseoApi,
   PaseoWorkspaceAgentCreateOptions,
 } from "@getpaseo/client";
@@ -28,8 +29,10 @@ import {
 } from "./workflow-version.js";
 import { parseDecision } from "../shared/approval.js";
 import { assertWorkflowWorker, resolveWorkflowTarget } from "./workflow-target.js";
-import { workerConfig } from "./worker-config.js";
+import { resolveWorkerTarget, workerConfig } from "./worker-config.js";
 import { LiveSwarm } from "./swarm.js";
+import { PolicyStore } from "./policy-store.js";
+import { SwarmStore } from "./swarm-store.js";
 import {
   AgentStepFailure,
   syncRecoveryTarget,
@@ -80,6 +83,10 @@ import type {
   Result,
   Run,
   RunOptions,
+  StoredSwarmPolicy,
+  SwarmBudget,
+  SwarmPolicy,
+  SwarmRuntimeState,
   WorkflowOpenSource,
   WorkflowRecovery,
 } from "../shared/contracts.js";
@@ -350,6 +357,43 @@ interface DeferredRun {
   stopFailed?: boolean;
 }
 
+type AgentUsage = NonNullable<NonNullable<PaseoAgentRunResult["final"]>["lastUsage"]>;
+
+function mergeReportedUsage(
+  current: AgentUsage | undefined,
+  incoming: AgentUsage | undefined,
+): AgentUsage | undefined {
+  if (!incoming) return current;
+  const next: AgentUsage = { ...current };
+  for (const key of [
+    "inputTokens",
+    "cachedInputTokens",
+    "outputTokens",
+    "totalCostUsd",
+    "contextWindowMaxTokens",
+    "contextWindowUsedTokens",
+  ] as const) {
+    const value = incoming[key];
+    if (value !== undefined) next[key] = value;
+  }
+  return next;
+}
+
+function copyUsage(usage: AgentUsage | undefined): AgentUsage | undefined {
+  return usage ? { ...usage } : undefined;
+}
+
+function sameReportedUsage(left: AgentUsage, right: AgentUsage): boolean {
+  return (
+    left.inputTokens === right.inputTokens &&
+    left.cachedInputTokens === right.cachedInputTokens &&
+    left.outputTokens === right.outputTokens &&
+    left.totalCostUsd === right.totalCostUsd &&
+    left.contextWindowMaxTokens === right.contextWindowMaxTokens &&
+    left.contextWindowUsedTokens === right.contextWindowUsedTokens
+  );
+}
+
 export class Orchestration {
   private readonly cleanups = new Map<string, Promise<void>>();
   private readonly runUpdates = new Map<string, Promise<unknown>>();
@@ -359,12 +403,20 @@ export class Orchestration {
   private restoring?: Promise<void>;
   private readonly deferred = new Map<string, DeferredRun>();
   private readonly store: WorkflowStore;
+  private readonly policies: PolicyStore;
+  private readonly swarms: SwarmStore;
   private readonly optimizations?: OptimizationStore;
+  private readonly detachTimeoutMs: number;
 
-  constructor(private readonly dataDirectory?: string) {
-    this.store = new WorkflowStore(
-      dataDirectory ?? mkdtempSync(join(tmpdir(), "paseo-workflows-")),
-    );
+  constructor(
+    private readonly dataDirectory?: string,
+    options?: { detachTimeoutMs?: number },
+  ) {
+    const root = dataDirectory ?? mkdtempSync(join(tmpdir(), "paseo-workflows-"));
+    this.store = new WorkflowStore(root);
+    this.policies = new PolicyStore(root);
+    this.swarms = new SwarmStore(root);
+    this.detachTimeoutMs = options?.detachTimeoutMs ?? 5000;
     if (dataDirectory) this.optimizations = new OptimizationStore(dataDirectory);
   }
 
@@ -463,11 +515,20 @@ export class Orchestration {
     this.publish(state);
   }
 
+  // eslint-disable-next-line complexity
   private async restoreSaved(paseo: PaseoApi) {
     const records = this.deferred.size ? [...this.deferred.values()] : await this.store.records();
     const latest = new Map<string, Run>();
     for (const record of records) {
       if (!("current" in record) || record.current) latest.set(record.owner, record.run);
+    }
+    const swarmSnapshots = new Map<string, { run: Run; swarm?: SwarmRuntimeState }>();
+    const swarmRecords = this.deferred.size ? [] : await this.swarms.records();
+    for (const record of swarmRecords) {
+      const current = latest.get(record.owner);
+      if (current && (current.startedAt ?? 0) > (record.run.startedAt ?? 0)) continue;
+      latest.set(record.owner, record.run);
+      swarmSnapshots.set(record.run.id, { run: record.run, swarm: record.swarm });
     }
     // A newer run can own the panel while an earlier removal is still staged.
     for (const record of records) {
@@ -521,10 +582,150 @@ export class Orchestration {
           isolated: new Set(),
         };
         this.states.set(id, state);
+        const swarmSnapshot = swarmSnapshots.get(run.id);
+        if (swarmSnapshot) {
+          state.swarm = new LiveSwarm(this.execution(state), run.policy, swarmSnapshot.swarm);
+          if (run.status === "running") await state.swarm.reconcile();
+          else await state.swarm.flush();
+          this.publish(state);
+          return;
+        }
         const unresolved = Boolean(this.store.publicationFailure(run.id));
         await this.resumeRestoredState(state, unresolved);
       }),
     );
+  }
+
+  private assertAllowedWorkspace(policy: StoredSwarmPolicy | undefined, cwd: string) {
+    const allowed = policy?.acceptance?.allowedPaths;
+    if (!allowed?.length) return;
+    const workspace = resolve(cwd);
+    const ok = allowed.some((entry) => {
+      const target = isAbsolute(entry) ? resolve(entry) : resolve(cwd, entry);
+      const rel = relative(target, workspace);
+      return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+    });
+    if (!ok)
+      throw new Error(
+        `Workspace "${cwd}" is outside the allowed paths of policy "${policy?.name ?? ""}".`,
+      );
+  }
+
+  private async persistSwarmEvent(
+    state: State,
+    type: string,
+    payload?: unknown,
+    idempotencyKey?: string,
+  ) {
+    if (!state.swarm) return;
+    const snapshot = state.swarm.snapshot();
+    state.run.swarm = snapshot;
+    try {
+      const event = await this.swarms.append(state.run.id, {
+        type,
+        run: state.run,
+        swarm: snapshot,
+        payload: payload === undefined ? undefined : (JSON.parse(JSON.stringify(payload)) as never),
+        idempotencyKey,
+      });
+      state.run.eventsSeq = Math.max(state.run.eventsSeq ?? 0, event.seq);
+      if (
+        type === "run.finished" ||
+        type === "run.canceled" ||
+        type === "run.started" ||
+        event.seq % 10 === 0
+      ) {
+        await this.swarms.saveSnapshot(state.run.id, {
+          seq: event.seq,
+          run: state.run,
+          swarm: snapshot,
+        });
+      }
+    } catch (error) {
+      console.warn("Swarm persistence failed; keeping state in memory:", errorText(error));
+    }
+  }
+
+  private async saveSwarmSnapshot(state: State, type: string) {
+    if (!state.swarm) return;
+    const snapshot = state.swarm.snapshot();
+    state.run.swarm = snapshot;
+    try {
+      const event = await this.swarms.append(state.run.id, {
+        type,
+        run: state.run,
+        swarm: snapshot,
+      });
+      state.run.eventsSeq = Math.max(state.run.eventsSeq ?? 0, event.seq);
+      await this.swarms.saveSnapshot(state.run.id, {
+        seq: event.seq,
+        run: state.run,
+        swarm: snapshot,
+      });
+    } catch (error) {
+      console.warn("Swarm persistence failed; keeping state in memory:", errorText(error));
+    }
+  }
+
+  private async backupRunSnapshot(run: Run) {
+    const swarm = await this.swarms.readSnapshot(run.id).catch(() => undefined);
+    const saved = swarm ?? (await this.store.load(run.id).catch(() => undefined));
+    if (saved) {
+      await this.swarms.backup(
+        run.id,
+        JSON.stringify({ runId: run.id, backedUpAt: Date.now(), snapshot: saved }),
+      );
+    }
+  }
+
+  async listPolicies() {
+    return this.policies.list();
+  }
+
+  async getPolicy(id: string) {
+    return this.policies.get(id);
+  }
+
+  async resolvePolicy(nameOrId: string) {
+    return this.policies.find(nameOrId);
+  }
+
+  async savePolicy(policy: SwarmPolicy, expectedRevision?: number | null) {
+    return this.policies.save(policy, expectedRevision);
+  }
+
+  async deletePolicy(id: string, expectedRevision?: number | null) {
+    return this.policies.delete(id, expectedRevision);
+  }
+
+  async providerUsage(paseo: PaseoApi) {
+    try {
+      const result = await paseo.providers.listUsage();
+      return {
+        supported: true,
+        providers: (result.providers ?? []) as unknown as Array<Record<string, never>>,
+      };
+    } catch (error) {
+      return { supported: false, error: errorText(error) };
+    }
+  }
+
+  async setSwarmBudget(agentId: string, runId: string, budget: SwarmBudget) {
+    const state = this.get(agentId, runId);
+    if (!state.swarm) throw new Error("This run is not a live swarm.");
+    state.swarm.setBudget(budget);
+    await state.swarm.flush();
+    await this.saveSwarmSnapshot(state, "budget.updated");
+  }
+
+  async flushSwarm(agentId: string) {
+    for (const state of this.states.values()) {
+      if (!state.swarm) continue;
+      if (state.swarm.identity(agentId)) {
+        await state.swarm.flush();
+        return;
+      }
+    }
   }
 
   private async resumeCleanup(owner: string, run: Run) {
@@ -1238,15 +1439,20 @@ ${JSON.stringify(evidence, null, 2)}`,
     if (step?.status === "done") return;
     const existing = this.cleanups.get(run.id);
     if (existing) return existing;
-    const job = step
-      ? this.finishCleanup(agentId, run, step).then(() => {
-          if (step.error) throw new Error(step.error);
-          return;
-        })
-      : this.store.deleteSharedDirectory(
-          run.id,
-          confirmation ? { owner: agentId, confirmation } : "manual",
-        );
+    const job = (async () => {
+      await this.backupRunSnapshot(run).catch((error: unknown) => {
+        console.warn("Could not back up run snapshot before deletion:", errorText(error));
+      });
+      if (step) {
+        await this.finishCleanup(agentId, run, step);
+        if (step.error) throw new Error(step.error);
+        return;
+      }
+      await this.store.deleteSharedDirectory(
+        run.id,
+        confirmation ? { owner: agentId, confirmation } : "manual",
+      );
+    })();
     this.cleanups.set(run.id, job);
     try {
       await job;
@@ -1370,6 +1576,7 @@ ${JSON.stringify(evidence, null, 2)}`,
     replacement?: Pick<ReplaceWorkflowReview, "runId" | "digest">,
     completedRunId?: string,
     openTarget?: Run["target"],
+    policy?: StoredSwarmPolicy,
   ) {
     await this.restore(paseo);
     const previous = this.states.get(agentId);
@@ -1396,17 +1603,22 @@ ${JSON.stringify(evidence, null, 2)}`,
       mode === "workflow"
         ? (await resolveWorkflowTarget(paseo, parent, expectedTarget)).target
         : undefined;
+    this.assertAllowedWorkspace(policy, parent.cwd);
     this.assertAvailable(agentId, replacement);
     const state: State = {
       run: {
         target,
         id: randomUUID(),
         startedAt: Date.now(),
+        schemaVersion: 1,
+        eventsSeq: 0,
         mode,
         request,
         status: "planning",
         members: [],
         posts: [],
+        ...(policy ? { policy, budget: policy.budget } : {}),
+        needsMe: [],
       },
       parent,
       paseo,
@@ -1465,6 +1677,29 @@ ${JSON.stringify(evidence, null, 2)}`,
     return null;
   }
 
+  private swarmLaunchPrompt(state: State, request: string) {
+    const runPolicy = state.run.policy;
+    const notes = runPolicy
+      ? [
+          runPolicy.coordinator?.name || runPolicy.coordinator?.role
+            ? "Coordinator: " +
+              [runPolicy.coordinator?.name, runPolicy.coordinator?.role].filter(Boolean).join(" / ")
+            : "",
+          runPolicy.coordinator?.brief ? "Coordinator brief: " + runPolicy.coordinator.brief : "",
+          runPolicy.coordinator?.duties
+            ? "Coordinator duties: " + runPolicy.coordinator.duties
+            : "",
+          ...(runPolicy.acceptance?.rules ?? []).map((rule) => "Acceptance rule: " + rule),
+          "Keep this conversation's current provider and model as coordinator; the policy coordinator provider/profile/model fields are recorded for reference.",
+        ].filter(Boolean)
+      : [];
+    return [
+      "Coordinate a live Paseo swarm for the following task. Call swarm_add on the Paseo tool server to assign named workers with distinct briefs. Honor any requested provider, saved agent profile or model for each member using the corresponding swarm_add fields. For Pi, use provider: pi. Omit model unless a particular model is requested. The board is shared within this swarm. Independent verifiers and the idle monitor are provided. Use swarm_read_board, swarm_post, swarm_remove and swarm_model as the task evolves. End this turn while workers run. When verified, call swarm_finish and report to the user.",
+      ...notes,
+      "[Paseo swarm " + state.run.id + "]\n" + request,
+    ].join("\n\n");
+  }
+
   async launch(
     agentId: string,
     input: {
@@ -1476,10 +1711,14 @@ ${JSON.stringify(evidence, null, 2)}`,
       path?: string;
       replaceReview?: Pick<ReplaceWorkflowReview, "runId" | "digest">;
       target?: Run["target"];
+      policyId?: string;
     },
     paseo: PaseoApi,
     fromAgent = false,
   ) {
+    const policy = input.policyId ? await this.policies.get(input.policyId) : undefined;
+    if (input.policyId && !policy)
+      throw new Error(`Swarm policy "${input.policyId}" was not found.`);
     const state = await this.initialize(
       agentId,
       input.mode,
@@ -1488,6 +1727,7 @@ ${JSON.stringify(evidence, null, 2)}`,
       input.replaceReview,
       undefined,
       input.target,
+      policy,
     );
     const ctx = this.execution(state);
     const sendUserRequest = (text: string) =>
@@ -1497,14 +1737,8 @@ ${JSON.stringify(evidence, null, 2)}`,
       if (input.mode === "swarm") {
         state.run.status = "running";
         state.swarm = new LiveSwarm(ctx);
-        if (!fromAgent)
-          await sendUserRequest(
-            "Coordinate a live Paseo swarm for the following task. Call swarm_add on the Paseo tool server to assign named workers with distinct briefs. Honor any requested provider, saved agent profile or model for each member using the corresponding swarm_add fields. For Pi, use provider: pi. Omit model unless a particular model is requested. The board is shared within this swarm. Independent verifiers and the idle monitor are provided. Use swarm_read_board, swarm_post, swarm_remove and swarm_model as the task evolves. End this turn while workers run. When verified, call swarm_finish and report to the user.\n\n" +
-              "[Paseo swarm " +
-              state.run.id +
-              "]\n" +
-              input.request,
-          );
+        await this.saveSwarmSnapshot(state, "run.started");
+        if (!fromAgent) await sendUserRequest(this.swarmLaunchPrompt(state, input.request));
       } else {
         state.run.logs = [];
         state.run.phases = [];
@@ -1688,6 +1922,8 @@ ${JSON.stringify(evidence, null, 2)}`,
     const { swarm } = this.swarmFor(agentId, true);
     const state = this.states.get(agentId)!;
     swarm.finish(summary, success);
+    await swarm.flush();
+    await this.saveSwarmSnapshot(state, "run.finished");
     if (!success) {
       state.abort.abort();
       await this.stopWorkers(state);
@@ -1809,6 +2045,7 @@ ${JSON.stringify(evidence, null, 2)}`,
       publish: () => this.publish(state),
       ref: (id) => state.paseo.agents.ref(id),
       create: (title, config) => this.create(state, title, "worker", config),
+      resolveWorker: (config) => resolveWorkerTarget(state.paseo, state.parent, config),
       retire: async (worker) => {
         const id = worker.workspaceId;
         if (id && worker.cwd && state.isolated.has(id)) {
@@ -1837,6 +2074,17 @@ ${JSON.stringify(evidence, null, 2)}`,
         const target = state.pythonTargets?.get(worker.id);
         if (target) await this.verifyPythonWorker(state, worker, target);
         return this.turn(state, worker, prompt, member, hasSubmittedResult, expectedTurnId);
+      },
+      turnWithUsage: async (worker, prompt, member, hasSubmittedResult, expectedTurnId) => {
+        const target = state.pythonTargets?.get(worker.id);
+        if (target) await this.verifyPythonWorker(state, worker, target);
+        return this.turnResult(state, worker, prompt, member, hasSubmittedResult, expectedTurnId);
+      },
+      persistSwarm: (type, payload, idempotencyKey) =>
+        this.persistSwarmEvent(state, type, payload, idempotencyKey),
+      listAgents: async () => {
+        const listed = await state.paseo.agents.list({});
+        return listed.entries.map((entry) => entry.agent);
       },
       runIsExecuting: (runId) =>
         [...this.states.values()].some(
@@ -2260,6 +2508,7 @@ ${JSON.stringify(evidence, null, 2)}`,
 
   private checkpointCancellation(state: State) {
     if (state.structured) return state.structured.checkpoint();
+    if (state.swarm) return this.saveSwarmSnapshot(state, "run.canceled");
     if (state.run.mode === "workflow") return this.store.save(state.parent.id, state.run);
   }
 
@@ -2784,6 +3033,15 @@ ${JSON.stringify(evidence, null, 2)}`,
             this.stopWorkers(state),
           ]);
         }
+        if (state.swarm) {
+          // A plugin reload detaches a live swarm instead of marking it canceled.
+          // Wait for in-flight turns to requeue their messages before saving the snapshot.
+          state.abort.abort();
+          return (async () => {
+            await state.swarm?.detach(this.detachTimeoutMs);
+            await this.saveSwarmSnapshot(state, "run.detached");
+          })();
+        }
         if (!state.structured) return this.cancel(state.parent.id, state.run.id);
         state.abort.abort();
         return Promise.allSettled([state.job, state.stop, state.structured.settle()]);
@@ -2791,10 +3049,9 @@ ${JSON.stringify(evidence, null, 2)}`,
     );
   }
 
-  board(agentId: string) {
+  board(agentId: string, input?: { sinceSeq?: number; limit?: number }) {
     for (const state of this.states.values())
-      if (state.swarm?.identity(agentId) && state.run.status === "running")
-        return state.swarm.board();
+      if (state.swarm?.identity(agentId)) return state.swarm.board(input);
     const match = this.findWorker(agentId);
     return { members: [...match.phase.work.keys()], posts: match.state.run.posts };
   }
@@ -2803,7 +3060,7 @@ ${JSON.stringify(evidence, null, 2)}`,
     for (const state of this.states.values()) {
       const name = state.swarm?.identity(agentId);
       if (name && state.swarm && state.run.status === "running")
-        return state.swarm.post(name, input.text, input.to);
+        return state.swarm.post(name, input.text, input.to, input);
     }
     const { state, worker } = this.findWorker(agentId);
     this.post(state, { ...input, from: worker.member.id });
@@ -2812,7 +3069,7 @@ ${JSON.stringify(evidence, null, 2)}`,
   postAsUser(agentId: string, runId: string, input: Omit<BoardPost, "from" | "id">) {
     const state = this.get(agentId, runId);
     if (state.swarm && state.run.status === "running")
-      state.swarm.post("You", input.text, input.to);
+      state.swarm.post("You", input.text, input.to, input);
     else this.post(state, { ...input, from: "You" });
   }
 
@@ -2910,6 +3167,7 @@ ${JSON.stringify(evidence, null, 2)}`,
     }
   }
 
+  // eslint-disable-next-line complexity
   private async create(
     state: State,
     title: string,
@@ -2918,10 +3176,12 @@ ${JSON.stringify(evidence, null, 2)}`,
   ) {
     state.abort.signal.throwIfAborted();
     const { parent, run, paseo } = state;
+    const generation = config?.generation ?? 1;
+    const generationSuffix = generation > 1 ? `:g${generation}` : "";
     const options = {
       parent: parent.id,
       title: `${run.mode === "swarm" ? "Swarm" : "Workflow"} · ${title}`,
-      idempotencyKey: `orchestration:${run.id}:${role}:${config?.key ?? title}`,
+      idempotencyKey: `orchestration:${run.id}:${role}:${config?.key ?? title}${generationSuffix}`,
       config: await workerConfig(
         paseo,
         parent,
@@ -2932,6 +3192,7 @@ ${JSON.stringify(evidence, null, 2)}`,
         "agent-orchestration/mode": run.mode,
         "agent-orchestration/run": run.id,
         "agent-orchestration/role": role,
+        "agent-orchestration/member": config?.key ?? title,
         ...(config?.readOnly ? { "agent-orchestration/access": "read-only" } : {}),
         ...(config?.structured
           ? {
@@ -2967,6 +3228,7 @@ ${JSON.stringify(evidence, null, 2)}`,
     config?: WorkerConfig,
   ) {
     const { parent, run, paseo } = state;
+    const generation = config?.generation ?? 1;
     const binding = run.mode === "workflow" ? await this.verifyWorkflowTarget(state) : undefined;
     const cwd = binding?.target.directory ?? parent.cwd;
     const workspace = binding?.workspace ?? parent.workspaceId;
@@ -2987,7 +3249,9 @@ ${JSON.stringify(evidence, null, 2)}`,
           { cause: error },
         );
       }
-      const branchName = `paseo/${run.id.slice(0, 8)}-${config.key}`;
+      const branchName = `paseo/${run.id.slice(0, 8)}-${config.key}${
+        generation > 1 ? `-g${generation}` : ""
+      }`;
       space = await paseo.workspaces.create({
         title: options.title,
         idempotencyKey: options.idempotencyKey + ":workspace",
@@ -3046,6 +3310,13 @@ ${JSON.stringify(evidence, null, 2)}`,
     }
   }
 
+  private turnTimeout(state: State, member?: Member) {
+    if (state.run.mode === "workflow") return workflowTurnTimeout;
+    if (state.run.mode === "swarm" && member?.kind === "verifier")
+      return state.run.policy?.acceptance?.reviewTimeoutMs ?? swarmTurnTimeout;
+    return swarmTurnTimeout;
+  }
+
   private async turn(
     state: State,
     agent: PaseoAgentHandle,
@@ -3053,21 +3324,50 @@ ${JSON.stringify(evidence, null, 2)}`,
     member?: Member,
     hasSubmittedResult?: () => boolean,
     expectedTurnId?: string,
-    timeout = state.run.mode === "workflow" ? workflowTurnTimeout : swarmTurnTimeout,
+    timeout?: number,
   ) {
+    return (
+      await this.turnResult(
+        state,
+        agent,
+        prompt,
+        member,
+        hasSubmittedResult,
+        expectedTurnId,
+        timeout,
+      )
+    ).text;
+  }
+
+  // eslint-disable-next-line complexity
+  private async turnResult(
+    state: State,
+    agent: PaseoAgentHandle,
+    prompt: string | null,
+    member?: Member,
+    hasSubmittedResult?: () => boolean,
+    expectedTurnId?: string,
+    timeout?: number,
+  ): Promise<{
+    text: string;
+    usage?: NonNullable<NonNullable<PaseoAgentRunResult["final"]>["lastUsage"]>;
+  }> {
+    const effectiveTimeout = timeout ?? this.turnTimeout(state, member);
     const signal = state.abort.signal;
     signal.throwIfAborted();
     state.active.set(agent.id, agent);
+    const usageBefore = copyUsage(agent.current?.()?.lastUsage ?? agent.lastUsage ?? undefined);
+    let subscription: ReturnType<PaseoAgentHandle["timeline"]["subscribe"]> | undefined;
     try {
       // The SDK treats zero as an indefinite wait. Keep the exact turn and abort signal.
-      const deadline = timeout > 0 ? Date.now() + timeout : Infinity;
+      const deadline = effectiveTimeout > 0 ? Date.now() + effectiveTimeout : Infinity;
       // A lost response is safe to query again only for the exact same turn.
       const workerTurn = Boolean(expectedTurnId && member && state.structured);
       const wait = () => {
         const request = () =>
           untilAbort(
             agent.waitForFinish(
-              timeout > 0 ? Math.max(1, deadline - Date.now()) : 0,
+              effectiveTimeout > 0 ? Math.max(1, deadline - Date.now()) : 0,
               expectedTurnId,
             ),
             signal,
@@ -3081,15 +3381,59 @@ ${JSON.stringify(evidence, null, 2)}`,
           hasSubmittedResult,
         );
       };
+      const usageByTurn = new Map<string, AgentUsage>();
+      let activeTurnId: string | undefined;
+      const adoptTurnId = (turnId?: string) => {
+        if (!turnId || activeTurnId !== undefined) return;
+        activeTurnId = turnId;
+        const pending = usageByTurn.get("current");
+        if (pending) {
+          usageByTurn.set(turnId, mergeReportedUsage(pending, usageByTurn.get(turnId)) ?? pending);
+          usageByTurn.delete("current");
+        }
+      };
+      const captureUsage = (event: PaseoAgentTimelineEvent) => {
+        if (event.agentId !== agent.id || !("type" in event.event)) return;
+        // The timeline wire schema currently forwards turn_completed usage, while some hosts
+        // also forward usage_updated during a turn. Read both shapes at runtime.
+        const stream = event.event as {
+          type?: string;
+          turnId?: string;
+          usage?: AgentUsage;
+        };
+        if (stream.type === "turn_started") {
+          adoptTurnId(stream.turnId);
+          return;
+        }
+        if (stream.type !== "usage_updated" && stream.type !== "turn_completed") return;
+        if (!stream.usage) return;
+        adoptTurnId(stream.turnId);
+        const key = stream.turnId ?? activeTurnId ?? "current";
+        usageByTurn.set(
+          key,
+          mergeReportedUsage(usageByTurn.get(key), stream.usage) ?? stream.usage,
+        );
+      };
+      if (typeof agent.timeline?.subscribe === "function") {
+        const candidate = agent.timeline.subscribe(captureUsage);
+        try {
+          await candidate.ready;
+          subscription = candidate;
+        } catch {
+          await candidate.release().catch(() => {});
+        }
+      }
       let response =
         prompt === null
           ? await wait()
-          : await untilAbort(agent.run(prompt, { timeoutMs: timeout }), signal);
+          : await untilAbort(agent.run(prompt, { timeoutMs: effectiveTimeout }), signal);
       while (response.status === "permission") {
         if (member) member.status = "permission";
+        if (member && state.swarm) state.swarm.notePermission(member.id, true);
         this.publish(state);
         await waitForPermission(agent, signal, deadline, expectedTurnId);
         if (member) member.status = "running";
+        if (member && state.swarm) state.swarm.notePermission(member.id, false);
         this.publish(state);
         response = await wait();
       }
@@ -3100,8 +3444,23 @@ ${JSON.stringify(evidence, null, 2)}`,
           throw new Error("The agent timed out waiting for a permission decision.");
         throw new AgentTurnFailure("The agent timed out.");
       }
-      return turnReply(response, workerTurn, hasSubmittedResult);
+      const text = turnReply(response, workerTurn, hasSubmittedResult);
+      let capturedUsage: AgentUsage | undefined;
+      if (subscription) {
+        capturedUsage = activeTurnId
+          ? usageByTurn.get(activeTurnId)
+          : [...usageByTurn.values()].at(-1);
+      }
+      let usage = response.usage ?? capturedUsage;
+      if (!usage) {
+        const usageAfter = response.final?.lastUsage ?? agent.lastUsage ?? undefined;
+        if (usageAfter && (!usageBefore || !sameReportedUsage(usageBefore, usageAfter))) {
+          usage = usageAfter;
+        }
+      }
+      return { text, ...(usage ? { usage } : {}) };
     } finally {
+      await subscription?.release().catch(() => {});
       if (!signal.aborted) state.active.delete(agent.id);
     }
   }

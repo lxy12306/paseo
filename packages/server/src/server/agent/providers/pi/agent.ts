@@ -31,6 +31,7 @@ import {
   type AgentResumeSessionOptions,
   type AgentRunOptions,
   type AgentRunResult,
+  type AgentUsage,
   type AgentRuntimeInfo,
   type AgentSelectOption,
   type AgentSession,
@@ -1264,6 +1265,33 @@ function createRuntime(
   });
 }
 
+const TURN_USAGE_COMPLETION_TIMEOUT_MS = 1000;
+
+interface SettledTurnUsage {
+  usage?: AgentUsage;
+  pending: boolean;
+}
+
+async function settleTurnUsage(
+  completion: Promise<AgentUsage | undefined>,
+  latest: () => AgentUsage | undefined,
+): Promise<SettledTurnUsage> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const outcome = await Promise.race([
+      completion.catch(() => undefined).then((usage) => ({ kind: "settled" as const, usage })),
+      new Promise<{ kind: "timeout" }>((resolve) => {
+        timer = setTimeout(() => resolve({ kind: "timeout" }), TURN_USAGE_COMPLETION_TIMEOUT_MS);
+      }),
+    ]);
+    return outcome.kind === "timeout"
+      ? { usage: latest(), pending: true }
+      : { usage: outcome.usage, pending: false };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 export class PiRpcAgentSession implements AgentSession {
   readonly provider: AgentProvider;
   readonly capabilities: AgentCapabilityFlags;
@@ -1278,6 +1306,7 @@ export class PiRpcAgentSession implements AgentSession {
   private readonly activeAssistantContent = new MessageContentStream();
   private activeTurnStarted = false;
   private activeTurnStartedEmitted = false;
+  private pendingTurnCompletion: Promise<void> | null = null;
   // A run Pi starts by itself (extension message, process exit notice, answered ask) has no
   // Paseo turn. This id names it, so the manager can steer it like a Paseo turn.
   private autonomousTurnId: string | null = null;
@@ -1406,6 +1435,10 @@ export class PiRpcAgentSession implements AgentSession {
     if (this.runtimeExit === "unexpected") {
       throw new Error("Pi process exited. Reload agent before sending another message.");
     }
+    while (this.pendingTurnCompletion) {
+      await this.pendingTurnCompletion;
+    }
+    if (this.closed) throw new Error("Pi session is closed");
     if (this.activeTurnId) {
       throw new Error("A Pi turn is already active");
     }
@@ -1413,7 +1446,7 @@ export class PiRpcAgentSession implements AgentSession {
     const turnId = randomUUID();
     this.activeTurnId = turnId;
     this.turnMeter.begin(Date.now());
-    this.usagePoller.startTurn();
+    this.usagePoller.startTurn(turnId);
     this.activeClientMessageId = options?.clientMessageId ?? null;
     this.activeAssistantMessageId = null;
     this.activeAssistantContent.reset();
@@ -2817,7 +2850,10 @@ export class PiRpcAgentSession implements AgentSession {
     return true;
   }
 
-  private completeTurn(turnId: string | undefined, messages: PiAgentMessage[]): void {
+  private async completeTurn(
+    turnId: string | undefined,
+    messages: PiAgentMessage[],
+  ): Promise<void> {
     this.flushActiveAssistantContent(turnId);
     this.activeAssistantMessageId = null;
     const errorMessage = latestPiErrorMessage(messages);
@@ -2852,13 +2888,25 @@ export class PiRpcAgentSession implements AgentSession {
       return;
     }
     const finalUsage = this.usagePoller.completeTurn(turnId);
-    this.emit({
-      type: "turn_completed",
-      provider: this.provider,
-      turnId,
-      metrics: measuredTurnMetrics(measured),
+    const completion = (async () => {
+      const { usage, pending } = await settleTurnUsage(finalUsage, () =>
+        this.usagePoller.latestUsage(turnId),
+      );
+      this.emit({
+        type: "turn_completed",
+        provider: this.provider,
+        turnId,
+        ...(usage ? { usage } : {}),
+        ...(pending ? { usagePending: true } : {}),
+        metrics: measuredTurnMetrics(measured),
+      });
+      void this.refreshAfterTurn(finalUsage);
+    })();
+    const tracked = completion.finally(() => {
+      if (this.pendingTurnCompletion === tracked) this.pendingTurnCompletion = null;
     });
-    void this.refreshAfterTurn(finalUsage);
+    this.pendingTurnCompletion = tracked;
+    await tracked;
   }
 
   private async refreshState(): Promise<void> {
@@ -2866,7 +2914,7 @@ export class PiRpcAgentSession implements AgentSession {
     this.config.thinkingOptionId = this.state.thinkingLevel;
   }
 
-  private async refreshAfterTurn(finalUsage: Promise<void>): Promise<void> {
+  private async refreshAfterTurn(finalUsage: Promise<unknown>): Promise<void> {
     await Promise.all([this.refreshState().catch(() => undefined), finalUsage]);
   }
 }

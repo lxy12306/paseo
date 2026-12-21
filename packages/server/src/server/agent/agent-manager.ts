@@ -700,6 +700,7 @@ export interface WaitForAgentResult {
   permission: AgentPermissionRequest | null;
   lastMessage: string | null;
   error?: string;
+  usage?: AgentUsage;
 }
 
 export interface WaitForAgentStartOptions {
@@ -1002,6 +1003,28 @@ type TurnTerminalEvent = Extract<
   AgentStreamEvent,
   { type: "turn_completed" | "turn_failed" | "turn_canceled" }
 >;
+
+const LATE_TURN_USAGE_WAIT_MS = 1000;
+
+function mergeAgentUsage(
+  current: AgentUsage | undefined,
+  incoming: AgentUsage | undefined,
+): AgentUsage | undefined {
+  if (!incoming) return current;
+  const next: AgentUsage = { ...current };
+  for (const key of [
+    "inputTokens",
+    "cachedInputTokens",
+    "outputTokens",
+    "totalCostUsd",
+    "contextWindowMaxTokens",
+    "contextWindowUsedTokens",
+  ] as const) {
+    const value = incoming[key];
+    if (value !== undefined) next[key] = value;
+  }
+  return next;
+}
 
 function isTurnTerminalEvent(event: AgentStreamEvent): event is TurnTerminalEvent {
   return (
@@ -1361,7 +1384,14 @@ export class AgentManager {
   private readonly previousStatuses = new Map<string, AgentLifecycleStatus>();
   private readonly backgroundTasks = new Set<Promise<void>>();
   private readonly agentRegistrationTasks = new Set<Promise<void>>();
-  private readonly turnOutcomes = new WeakMap<ManagedAgent, Map<string, string | null>>();
+  private readonly turnOutcomes = new WeakMap<
+    ManagedAgent,
+    Map<string, { error: string | null; usage?: AgentUsage; usagePending?: boolean }>
+  >();
+  private readonly activeTurnUsages = new WeakMap<
+    ManagedAgent,
+    { turnId: string; usage: AgentUsage }
+  >();
   private readonly inFlightAgentCloses = new Map<
     string,
     { promise: Promise<void>; expectedTurnId: string | null | undefined }
@@ -6811,19 +6841,171 @@ export class AgentManager {
     let error: string | null = null;
     if (event.type === "turn_failed") error = event.error;
     if (event.type === "turn_canceled") error = "The requested Agent turn was canceled.";
-    turns.set(turnId, error);
+    const active = this.activeTurnUsages.get(agent);
+    const activeUsage = active?.turnId === turnId ? active.usage : undefined;
+    const usage = mergeAgentUsage(
+      activeUsage,
+      event.type === "turn_completed" ? event.usage : undefined,
+    );
+    const usagePending =
+      event.type === "turn_completed" && event.usagePending === true ? true : undefined;
+    turns.set(turnId, {
+      error,
+      ...(usage ? { usage } : {}),
+      ...(usagePending ? { usagePending } : {}),
+    });
     if (turns.size > 50) turns.delete(turns.keys().next().value!);
+  }
+
+  private async immediateIdleWaitResult(
+    agentId: string,
+    status: AgentLifecycleStatus,
+    signal?: AbortSignal,
+  ): Promise<WaitForAgentResult> {
+    const pendingTurnIdBeforeRead = this.pendingUsageTurnId(agentId);
+    const lastMessage = await this.getLastAssistantMessage(agentId);
+    // Late usage may arrive while the last message is read: re-read both the outcome usage and
+    // the pending turn id after the await, and keep the pre-await pending id so a cleared flag
+    // still resolves the freshly arrived usage through waitForPendingTurnUsage.
+    const usage = this.latestTurnOutcomeUsage(agentId);
+    const result: WaitForAgentResult = {
+      status,
+      permission: null,
+      lastMessage,
+      ...(usage ? { usage } : {}),
+    };
+    const pendingTurnId = pendingTurnIdBeforeRead ?? this.pendingUsageTurnId(agentId);
+    return pendingTurnId
+      ? this.waitForPendingTurnUsage(agentId, pendingTurnId, result, signal)
+      : result;
+  }
+
+  private latestTurnOutcomeUsage(agentId: string): AgentUsage | undefined {
+    const agent = this.agents.get(agentId);
+    if (!agent) return undefined;
+    const turns = this.turnOutcomes.get(agent);
+    if (turns?.size) return [...turns.values()].at(-1)?.usage;
+    return this.activeTurnUsages.get(agent)?.usage;
+  }
+
+  private updateTurnOutcomeUsage(
+    agent: ManagedAgent,
+    turnId: string,
+    incoming: AgentUsage | undefined,
+  ): boolean {
+    const turns = this.turnOutcomes.get(agent);
+    const outcome = turns?.get(turnId);
+    if (!turns || !outcome || !incoming) return false;
+    const usage = mergeAgentUsage(outcome.usage, incoming);
+    if (!usage) return false;
+    turns.set(turnId, { ...outcome, usage, usagePending: false });
+    return true;
+  }
+
+  private turnOutcomePendingUsage(agentId: string, turnId: string): boolean {
+    const agent = this.agents.get(agentId);
+    return Boolean(agent && this.turnOutcomes.get(agent)?.get(turnId)?.usagePending);
+  }
+
+  private pendingUsageTurnId(agentId: string, preferredTurnId?: string): string | undefined {
+    const agent = this.agents.get(agentId);
+    const turns = agent ? this.turnOutcomes.get(agent) : undefined;
+    if (!turns?.size) return undefined;
+    if (preferredTurnId) {
+      return turns.get(preferredTurnId)?.usagePending ? preferredTurnId : undefined;
+    }
+    const latest = [...turns.entries()].at(-1);
+    return latest?.[1].usagePending ? latest[0] : undefined;
+  }
+
+  private withPendingResultMessage(
+    observed: WaitForAgentResult,
+    initial: WaitForAgentResult,
+  ): WaitForAgentResult {
+    return observed.lastMessage === null && initial.lastMessage !== null
+      ? { ...observed, lastMessage: initial.lastMessage }
+      : observed;
+  }
+
+  private waitForPendingTurnUsage(
+    agentId: string,
+    turnId: string,
+    initial: WaitForAgentResult,
+    signal?: AbortSignal,
+  ): Promise<WaitForAgentResult> {
+    return new Promise((resolvePromise, reject) => {
+      let finished = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let unsubscribe: (() => void) | null = null;
+      const cleanup = () => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        unsubscribe?.();
+        unsubscribe = null;
+        signal?.removeEventListener("abort", abort);
+      };
+      const finish = (result: WaitForAgentResult) => {
+        if (finished) return;
+        finished = true;
+        cleanup();
+        resolvePromise(result);
+      };
+      const abort = () => {
+        if (finished) return;
+        finished = true;
+        cleanup();
+        reject(createAbortError(signal!, "wait_for_agent aborted"));
+      };
+      const observe = () =>
+        this.withPendingResultMessage(this.readTurnOutcome(agentId, turnId) ?? initial, initial);
+      const check = () => {
+        const observed = observe();
+        if (!this.turnOutcomePendingUsage(agentId, turnId)) {
+          finish(observed);
+          return;
+        }
+        if (!timer) {
+          timer = setTimeout(() => {
+            finish(observe());
+          }, LATE_TURN_USAGE_WAIT_MS);
+          timer.unref?.();
+        }
+      };
+      if (signal?.aborted) {
+        reject(createAbortError(signal, "wait_for_agent aborted"));
+        return;
+      }
+      signal?.addEventListener("abort", abort, { once: true });
+      unsubscribe = this.subscribe(check, { agentId, replayState: false });
+      check();
+    });
+  }
+
+  private settleLifecycleWaitResult(
+    agentId: string,
+    turnId: string | undefined,
+    result: WaitForAgentResult,
+    signal?: AbortSignal,
+    pendingTurnIdBeforeRead?: string,
+  ): Promise<WaitForAgentResult> {
+    const pendingTurnId = this.pendingUsageTurnId(agentId, turnId) ?? pendingTurnIdBeforeRead;
+    return pendingTurnId
+      ? this.waitForPendingTurnUsage(agentId, pendingTurnId, result, signal)
+      : Promise.resolve(result);
   }
 
   private readTurnOutcome(agentId: string, turnId: string): WaitForAgentResult | null {
     const agent = this.agents.get(agentId);
-    const error = agent && this.turnOutcomes.get(agent)?.get(turnId);
-    if (error !== undefined) {
+    const outcome = agent && this.turnOutcomes.get(agent)?.get(turnId);
+    if (outcome !== undefined) {
       return {
-        status: error === null ? "idle" : "error",
+        status: outcome.error === null ? "idle" : "error",
         permission: null,
         lastMessage: null,
-        error: error ?? undefined,
+        error: outcome.error ?? undefined,
+        ...(outcome.usage ? { usage: outcome.usage } : {}),
       };
     }
     if (!agent || (agent.activeForegroundTurnId ?? agent.activeTurnId) !== turnId) {
@@ -6860,9 +7042,12 @@ export class AgentManager {
         };
         signal?.addEventListener("abort", abort, { once: true });
       }));
-    return outcome.status === "idle" && !outcome.permission
-      ? { ...outcome, lastMessage: await this.getLastAssistantMessage(agentId, turnId) }
+    const settled = this.turnOutcomePendingUsage(agentId, turnId)
+      ? await this.waitForPendingTurnUsage(agentId, turnId, outcome, signal)
       : outcome;
+    return settled.status === "idle" && !settled.permission
+      ? { ...settled, lastMessage: await this.getLastAssistantMessage(agentId, turnId) }
+      : settled;
   }
 
   waitForAgentEvent(agentId: string, options?: WaitForAgentOptions): Promise<WaitForAgentResult> {
@@ -6908,19 +7093,8 @@ export class AgentManager {
     const initialStatus = snapshot.lifecycle;
     const initialBusy = isStartingOrRunning(initialStatus) || hasForegroundTurn;
     const waitForActive = options?.waitForActive ?? false;
-    if (!waitForActive && !initialBusy) {
-      return {
-        status: initialStatus,
-        permission: null,
-        lastMessage: await this.getLastAssistantMessage(agentId),
-      };
-    }
-    if (waitForActive && !initialBusy && !hasForegroundTurn) {
-      return {
-        status: initialStatus,
-        permission: null,
-        lastMessage: await this.getLastAssistantMessage(agentId),
-      };
+    if (!initialBusy) {
+      return await this.immediateIdleWaitResult(agentId, initialStatus, options?.signal);
     }
 
     if (options?.signal?.aborted) {
@@ -6942,6 +7116,11 @@ export class AgentManager {
         pendingForegroundRun?.start.status === "started";
       let terminalStatusOverride: AgentLifecycleStatus | null = null;
       let finished = false;
+      let activeTurnId: string | undefined =
+        snapshot.activeForegroundTurnId ?? snapshot.activeTurnId ?? undefined;
+      let completedTurnId: string | undefined;
+      let turnUsage: AgentUsage | undefined;
+      let completedUsage: AgentUsage | undefined;
 
       // Bug #3 Fix: Declare unsubscribe and abortHandler upfront so cleanup can reference them
       let unsubscribe: (() => void) | null = null;
@@ -6978,15 +7157,35 @@ export class AgentManager {
         // The status is the one that finished the wait, not whatever arrives while the
         // last message is read.
         const status = currentStatus;
+        if (!completedUsage) {
+          const agent = this.agents.get(agentId);
+          const tracked = agent ? this.activeTurnUsages.get(agent) : undefined;
+          if (tracked && (!activeTurnId || tracked.turnId === activeTurnId)) {
+            completedUsage = tracked.usage;
+          }
+          if (!completedUsage && agent && activeTurnId) {
+            completedUsage = this.turnOutcomes.get(agent)?.get(activeTurnId)?.usage;
+          }
+        }
+        const completedWaitTurnId = completedTurnId ?? activeTurnId;
+        const pendingTurnIdBeforeRead = this.pendingUsageTurnId(agentId, completedWaitTurnId);
         void this.getLastAssistantMessage(agentId)
           .then((lastMessage) => {
-            resolvePromise({
+            const result: WaitForAgentResult = {
               status,
               permission,
               lastMessage,
-            });
-            return;
+              ...(completedUsage ? { usage: completedUsage } : {}),
+            };
+            return this.settleLifecycleWaitResult(
+              agentId,
+              completedWaitTurnId,
+              result,
+              options?.signal,
+              pendingTurnIdBeforeRead,
+            );
           })
+          .then(resolvePromise)
           .catch(reject);
       };
 
@@ -6999,6 +7198,60 @@ export class AgentManager {
         };
         options.signal.addEventListener("abort", abortHandler, { once: true });
       }
+
+      const observeStreamEvent = (
+        streamEvent: Extract<AgentManagerEvent, { type: "agent_stream" }>["event"],
+      ) => {
+        if (streamEvent.type === "turn_started") {
+          activeTurnId = streamEvent.turnId;
+          completedTurnId = undefined;
+          turnUsage = undefined;
+          completedUsage = undefined;
+          return;
+        }
+        if (streamEvent.type === "usage_updated") {
+          const eventTurnId = streamEvent.turnId;
+          const matches =
+            !eventTurnId ||
+            (activeTurnId !== undefined
+              ? eventTurnId === activeTurnId
+              : completedTurnId !== undefined && eventTurnId === completedTurnId);
+          if (matches) {
+            turnUsage = mergeAgentUsage(turnUsage, streamEvent.usage);
+            if (completedTurnId && (!eventTurnId || eventTurnId === completedTurnId)) {
+              completedUsage = mergeAgentUsage(completedUsage, streamEvent.usage);
+            }
+          }
+          return;
+        }
+        if (streamEvent.type === "permission_requested") {
+          finish(streamEvent.request);
+          return;
+        }
+        if (streamEvent.type === "turn_failed") {
+          hasStarted = true;
+          completedUsage = turnUsage;
+          terminalStatusOverride = "error";
+          return;
+        }
+        if (streamEvent.type === "turn_completed") {
+          const agent = this.agents.get(agentId);
+          const tracked = agent ? this.activeTurnUsages.get(agent) : undefined;
+          const turnId = streamEvent.turnId ?? activeTurnId;
+          if (tracked && (!turnId || tracked.turnId === turnId)) {
+            turnUsage = mergeAgentUsage(turnUsage, tracked.usage);
+          }
+          turnUsage = mergeAgentUsage(turnUsage, streamEvent.usage);
+          completedTurnId = turnId;
+          completedUsage = turnUsage;
+          hasStarted = true;
+          return;
+        }
+        if (streamEvent.type === "turn_canceled") {
+          hasStarted = true;
+          completedUsage = turnUsage;
+        }
+      };
 
       // Bug #3 Fix: Now subscribe with cleanup handlers already in place
       // This prevents race condition if callback fires synchronously with replayState: true
@@ -7023,24 +7276,7 @@ export class AgentManager {
             }
             return;
           }
-
-          if (event.type === "agent_stream") {
-            if (event.event.type === "permission_requested") {
-              finish(event.event.request);
-              return;
-            }
-            if (event.event.type === "turn_failed") {
-              hasStarted = true;
-              terminalStatusOverride = "error";
-              return;
-            }
-            if (event.event.type === "turn_completed") {
-              hasStarted = true;
-            }
-            if (event.event.type === "turn_canceled") {
-              hasStarted = true;
-            }
-          }
+          if (event.type === "agent_stream") observeStreamEvent(event.event);
         },
         { agentId, replayState: true },
       );
@@ -8121,6 +8357,46 @@ export class AgentManager {
     return event;
   }
 
+  private recordStreamUsage(
+    agent: ActiveManagedAgent,
+    event: Extract<AgentStreamEvent, { type: "usage_updated" }>,
+    eventTurnId: string | undefined,
+  ) {
+    const activeTurnId = agent.activeForegroundTurnId ?? agent.activeTurnId;
+    const explicitTurnId = eventTurnId ?? event.turnId;
+    const turnId = explicitTurnId ?? activeTurnId;
+    if (!turnId) {
+      agent.lastUsage = event.usage;
+      return;
+    }
+    if (!explicitTurnId || !activeTurnId || explicitTurnId === activeTurnId) {
+      agent.lastUsage = event.usage;
+    }
+    const updatedOutcome = this.updateTurnOutcomeUsage(agent, turnId, event.usage);
+    if (activeTurnId && turnId === activeTurnId) {
+      const previous = this.activeTurnUsages.get(agent);
+      const usage =
+        previous?.turnId === turnId ? mergeAgentUsage(previous.usage, event.usage) : event.usage;
+      if (usage) this.activeTurnUsages.set(agent, { turnId, usage });
+      return;
+    }
+    if (activeTurnId) return;
+    if (!updatedOutcome) {
+      const previous = this.activeTurnUsages.get(agent);
+      if (previous && previous.turnId !== turnId) return;
+      const usage =
+        previous?.turnId === turnId ? mergeAgentUsage(previous.usage, event.usage) : event.usage;
+      if (usage) this.activeTurnUsages.set(agent, { turnId, usage });
+    }
+  }
+
+  private resetActiveTurnUsage(agent: ActiveManagedAgent, eventTurnId: string | undefined) {
+    const previous = this.activeTurnUsages.get(agent);
+    if (eventTurnId && previous && previous.turnId !== eventTurnId) {
+      this.activeTurnUsages.delete(agent);
+    }
+  }
+
   private dispatchStreamEventByType(params: StreamEventDispatch): Promise<void> | undefined {
     const { agent, event, options, isForegroundEvent, eventTurnId, terminalDisposition, flags } =
       params;
@@ -8129,7 +8405,7 @@ export class AgentManager {
         this.onStreamThreadStarted(agent);
         return undefined;
       case "usage_updated":
-        agent.lastUsage = event.usage;
+        this.recordStreamUsage(agent, event, eventTurnId);
         this.emitState(agent);
         return undefined;
       case "session_metrics_updated":
@@ -8195,6 +8471,7 @@ export class AgentManager {
         });
         return undefined;
       case "turn_started":
+        this.resetActiveTurnUsage(agent, eventTurnId);
         this.onStreamTurnStarted({ agent, eventTurnId, isForegroundEvent, flags });
         return undefined;
       case "permission_requested":

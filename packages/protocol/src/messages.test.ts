@@ -761,3 +761,35 @@ describe("push notification preferences protocol compatibility", () => {
     expect(parsed.features?.pushNotificationPreferences).toBe(true);
   });
 });
+
+describe("wait_for_finish_response usage compatibility", () => {
+  test("accepts an optional per-turn usage field and old responses without it", () => {
+    const legacy = {
+      type: "wait_for_finish_response",
+      payload: {
+        requestId: "request-1",
+        status: "idle",
+        final: null,
+        error: null,
+        lastMessage: null,
+      },
+    };
+    expect(SessionOutboundMessageSchema.parse(legacy)).toEqual(legacy);
+
+    const modern = {
+      type: "wait_for_finish_response",
+      payload: {
+        ...legacy.payload,
+        usage: {
+          inputTokens: 10,
+          cachedInputTokens: 2,
+          outputTokens: 4,
+          totalCostUsd: 0.25,
+          contextWindowMaxTokens: 200_000,
+          contextWindowUsedTokens: 128,
+        },
+      },
+    };
+    expect(SessionOutboundMessageSchema.parse(modern)).toEqual(modern);
+  });
+});

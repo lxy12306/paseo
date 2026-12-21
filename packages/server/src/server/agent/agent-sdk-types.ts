@@ -465,6 +465,8 @@ export type AgentStreamEvent =
       metrics?: AgentMetric[];
       /** True when a claimed replacement or ready queued follow-up is starting next. */
       nextTurnPending?: boolean;
+      /** True when the provider timed out waiting for final usage and will report it later. */
+      usagePending?: boolean;
     }
   | { type: "usage_updated"; provider: AgentProvider; usage: AgentUsage; turnId?: string }
   /** Full replacement of the metrics shown for the session. An empty list clears them. */

@@ -1,5 +1,5 @@
 import type { PaseoAgent, PaseoAgentConfig, PaseoApi } from "@getpaseo/client";
-import type { WorkerConfig } from "./execution.js";
+import type { WorkerConfig, WorkerTargetInfo } from "./execution.js";
 
 export const workflowWorkerTools = {
   finish: "workflow_finish",
@@ -7,6 +7,7 @@ export const workflowWorkerTools = {
   write: "workflow_write_artifact",
 } as const;
 
+// eslint-disable-next-line complexity
 export async function workerConfig(
   paseo: PaseoApi,
   parent: PaseoAgent,
@@ -19,7 +20,13 @@ export async function workerConfig(
     model: requestedModel,
     thinking,
     readOnly,
+    permissionMode,
+    mcpServers,
+    toolPolicy,
+    toolsAllow,
+    toolsDeny,
     structured,
+    swarmKind,
   } = selection ?? {};
   const { provider, model, ...settings } = await workerDefaults(
     paseo,
@@ -34,19 +41,25 @@ export async function workerConfig(
     selectedModel && !checkCatalog
       ? selectedModel
       : await selectModel(paseo, provider, parent.cwd, selectedModel, thinking);
+  const configuredPolicy = configuredToolPolicy(toolPolicy, toolsAllow, toolsDeny, swarmKind);
   const config: PaseoAgentConfig = {
     ...settings,
     provider: `${provider}/${modelId}`,
     ...(thinking ? { thinkingOptionId: thinking } : {}),
+    ...(permissionMode ? { modeId: permissionMode } : {}),
+    ...(mcpServers ? { mcpServers: mcpServers as PaseoAgentConfig["mcpServers"] } : {}),
+    ...(configuredPolicy ? { toolPolicy: configuredPolicy } : {}),
   };
   // Codex rejects unapproved MCP calls under "never", even for shared workflow metadata.
   if (unattended && provider === "codex") {
+    const workflowTools = Object.values(workflowWorkerTools).map((tool) => ({
+      kind: "mcp" as const,
+      server: "paseo",
+      tool,
+    }));
     config.toolPolicy = {
-      preapproved: Object.values(workflowWorkerTools).map((tool) => ({
-        kind: "mcp",
-        server: "paseo",
-        tool,
-      })),
+      ...config.toolPolicy,
+      preapproved: dedupeToolRefs([...(config.toolPolicy?.preapproved ?? []), ...workflowTools]),
     };
   }
   if (readOnly && provider === "codex") {
@@ -58,6 +71,144 @@ export async function workerConfig(
   }
   if (!unattended || readOnly || type === "research") return config;
   return unattendedConfig(paseo, provider, parent.cwd, config);
+}
+
+function parseToolRef(value: string) {
+  const trimmed = value.trim();
+  if (trimmed.startsWith("mcp:")) {
+    const rest = trimmed.slice("mcp:".length).trim();
+    let separator: string | undefined;
+    if (rest.includes("/")) separator = "/";
+    else if (rest.includes(":")) separator = ":";
+    if (separator) {
+      const [server, ...tool] = rest.split(separator);
+      if (server?.trim() && tool.join(separator).trim())
+        return { kind: "mcp" as const, server: server.trim(), tool: tool.join(separator).trim() };
+    }
+  }
+  if (trimmed.includes("/")) {
+    const [server, ...tool] = trimmed.split("/");
+    if (server?.trim() && tool.join("/").trim())
+      return { kind: "mcp" as const, server: server.trim(), tool: tool.join("/").trim() };
+  }
+  return { kind: "tool" as const, name: trimmed };
+}
+
+function dedupeToolRefs<T extends { kind: string }>(refs: T[]) {
+  const seen = new Set<string>();
+  const unique: T[] = [];
+  for (const ref of refs) {
+    const key = JSON.stringify(ref);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(ref);
+  }
+  return unique;
+}
+
+export function swarmCollaborationTools(kind: WorkerConfig["swarmKind"]) {
+  if (!kind) return [];
+  return kind === "verifier"
+    ? ["swarm_read_board", "swarm_post", "swarm_review"]
+    : ["swarm_read_board", "swarm_post"];
+}
+
+function toolRefKey(ref: { kind: string; server?: string; tool?: string; name?: string }) {
+  return ref.kind === "mcp" ? `mcp:${ref.server}/${ref.tool}` : `tool:${ref.name}`;
+}
+
+function configuredToolPolicy(
+  existing: PaseoAgentConfig["toolPolicy"],
+  toolsAllow: string[] | undefined,
+  toolsDeny: string[] | undefined,
+  swarmKind?: WorkerConfig["swarmKind"],
+) {
+  if (!toolsAllow?.length) return existing;
+  const deniedRefs = (toolsDeny ?? []).map(parseToolRef);
+  const denied = new Set(deniedRefs.map(toolRefKey));
+  const required = swarmCollaborationTools(swarmKind).map((tool) => ({
+    kind: "mcp" as const,
+    server: "paseo",
+    tool,
+  }));
+  for (const ref of required) {
+    const conflict = deniedRefs.find(
+      (deniedRef) =>
+        toolRefKey(deniedRef) === toolRefKey(ref) ||
+        (deniedRef.kind === "tool" && deniedRef.name === ref.tool),
+    );
+    if (conflict)
+      throw new Error(
+        `Swarm collaboration tool "${ref.tool}" (mcp:paseo/${ref.tool}) is denied by toolsDeny.`,
+      );
+  }
+  const allowed = [...toolsAllow.map(parseToolRef), ...required].filter(
+    (ref) => !denied.has(toolRefKey(ref)),
+  );
+  const preapproved = dedupeToolRefs([...(existing?.preapproved ?? []), ...allowed]);
+  return {
+    ...existing,
+    preapproved,
+    // Host toolPolicy has no individual deny list: the allow list becomes the
+    // preapproved boundary, and deny entries remove matching allow entries.
+    unmatched: existing?.unmatched ?? ("deny" as const),
+    ...(toolsDeny?.length
+      ? {
+          denyMessage:
+            existing?.denyMessage ?? "Tool denied by swarm policy: " + toolsDeny.join(", "),
+        }
+      : {}),
+  };
+}
+
+export async function resolveWorkerTarget(
+  paseo: PaseoApi,
+  parent: PaseoAgent,
+  selection?: WorkerConfig,
+): Promise<WorkerTargetInfo> {
+  const { type = "self", provider: requestedProvider, model: requestedModel } = selection ?? {};
+  const defaults = await workerDefaults(paseo, parent, type, requestedProvider);
+  const provider = defaults.provider;
+  const model = requestedModel && requestedModel !== "inherit" ? requestedModel : defaults.model;
+  let modes: Array<{ id: string; label?: string }> | undefined;
+  try {
+    const result = await paseo.providers.listModes(provider, { cwd: parent.cwd });
+    if (!result.error) modes = result.modes;
+  } catch {
+    modes = undefined;
+  }
+  if (!modes) {
+    try {
+      const snapshot = await paseo.providers.snapshot({ cwd: parent.cwd });
+      modes = snapshot.entries.find((entry) => entry.provider === provider)?.modes;
+    } catch {
+      modes = undefined;
+    }
+  }
+  if (!modes && provider === parent.provider) modes = parent.availableModes;
+  let supportsMcpServers =
+    provider === parent.provider ? parent.capabilities?.supportsMcpServers : undefined;
+  if (supportsMcpServers === undefined) {
+    try {
+      const listed = await paseo.agents.list({});
+      const match = listed.entries
+        .map((entry) => entry.agent)
+        .find(
+          (agent) =>
+            agent.provider === provider && agent.capabilities?.supportsMcpServers !== undefined,
+        );
+      supportsMcpServers = match?.capabilities?.supportsMcpServers;
+    } catch {
+      supportsMcpServers = undefined;
+    }
+  }
+  return {
+    provider,
+    model,
+    profile: type !== "self" && type !== "research" ? type : undefined,
+    supportsMcpServers,
+    modes,
+  };
 }
 
 function isBypassMode(value: string) {
