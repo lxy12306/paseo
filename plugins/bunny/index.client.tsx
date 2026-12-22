@@ -30,7 +30,7 @@ export default function contribute(client: PluginClientContext) {
   const removePanel = client.addAgentPanel({
     id: panel,
     title: "Bunny",
-    icon: "Rabbit",
+    icon: "Layers",
     params: panelParams,
     Component: BunnyPanel,
   });
@@ -49,7 +49,7 @@ export default function contribute(client: PluginClientContext) {
   const removeCenter = client.addCommandCenterItem({
     id: "open-bunny",
     title: "Open Bunny",
-    icon: "Rabbit",
+    icon: "Layers",
     context: "agent",
     onSelect: (context) => openBunny(context),
   });

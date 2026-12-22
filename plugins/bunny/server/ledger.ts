@@ -1,6 +1,7 @@
 import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
+import { z } from "zod";
 import {
   assignment,
   attentionItem,
@@ -126,6 +127,100 @@ function emptyBucket(): Bucket {
     attention: [],
     audit: [],
     reviewBatches: [],
+  };
+}
+
+const ledgerDate = z.iso.date();
+const legacyMonths = "jan feb mar apr may jun jul aug sep oct nov dec".split(" ");
+const legacyWeekdays = "sun mon tue wed thu fri sat".split(" ");
+
+function normalizedAssignmentOffset(zone: string): string | undefined {
+  if (!zone || /^(?:Z|GMT|UTC)$/i.test(zone)) return zone ? "Z" : "";
+  const compact = zone.replace(":", "");
+  const hour = compact.slice(1, 3);
+  const minute = compact.slice(3);
+  if (Number(hour) > 23 || Number(minute) > 59) return undefined;
+  return `${compact[0]}${hour}:${minute}`;
+}
+
+const isoAssignmentDate =
+  /^(\d{4}-\d{2}-\d{2})(?:[T ](?<hour>\d{2}):(\d{2})(?::(\d{2})(\.\d+)?)?(?<zone>Z|[+-]\d{2}:?\d{2})?)?$/i;
+
+function isoAssignmentTimestamp(date: string): number | undefined {
+  const match = isoAssignmentDate.exec(date);
+  if (!match) return undefined;
+  const [, calendar, hour, minute = "00", second = "00", fraction = "", zone = ""] = match;
+  if (!ledgerDate.safeParse(calendar).success) return NaN;
+  if (hour === undefined) return Date.parse(calendar!);
+  const offset = normalizedAssignmentOffset(zone);
+  if (offset === undefined || Number(hour) > 24 || Number(minute) > 59 || Number(second) > 59)
+    return NaN;
+  // ISO permits 24:00 only at the exact end-of-day boundary.
+  if (hour === "24" && (minute !== "00" || second !== "00" || /[1-9]/.test(fraction))) return NaN;
+  return Date.parse(`${calendar}T${hour}:${minute}:${second}${fraction}${offset}`);
+}
+
+function rfcAssignmentTimestamp(date: string): number | undefined {
+  const match =
+    /^(?:(Mon|Tue|Wed|Thu|Fri|Sat|Sun), )?(\d{1,2}) ([a-z]{3}) (\d{4}) (\d{2}):(\d{2})(?::(\d{2}))? (GMT|UTC|[+-]\d{4})$/i.exec(
+      date,
+    );
+  if (!match) return undefined;
+  const [, weekday, day, name, year, hour, minute, second = "00", zone] = match;
+  if (Number(year) < 1900 || Number(hour) > 23 || Number(minute) > 59 || Number(second) > 59)
+    return NaN;
+  const offset = normalizedAssignmentOffset(zone!);
+  if (offset === undefined) return NaN;
+  const month = legacyMonths.indexOf(name!.toLowerCase()) + 1;
+  const calendar = `${year}-${String(month).padStart(2, "0")}-${day!.padStart(2, "0")}`;
+  if (!ledgerDate.safeParse(calendar).success) return NaN;
+  // Verify the weekday against the source date before applying its offset.
+  const weekdayIndex = new Date(`${calendar}T00:00:00Z`).getUTCDay();
+  if (weekday && legacyWeekdays[weekdayIndex] !== weekday.toLowerCase()) return NaN;
+  return Date.parse(`${calendar}T${hour}:${minute}:${second}${offset}`);
+}
+
+const slashAssignmentDate = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/;
+
+function slashAssignmentTimestamp(date: string): number | undefined {
+  const match = slashAssignmentDate.exec(date);
+  if (!match) return undefined;
+  const [, month, day, year] = match;
+  // Legacy slash parsing can reinterpret a zero-padded year as 19xx or 20xx.
+  if (Number(year) < 100) return NaN;
+  const calendar = `${year}-${month!.padStart(2, "0")}-${day!.padStart(2, "0")}`;
+  return ledgerDate.safeParse(calendar).success ? Date.parse(`${calendar}T00:00:00`) : NaN;
+}
+
+function assignmentTimestamp(value: unknown, mode: "read" | "cleanup"): number {
+  if (typeof value !== "string") return NaN;
+  const date = value.trim();
+  if (/^[+-]?0+$/.test(date)) return NaN;
+  // NaN means a supported format with invalid fields, so never try to reinterpret it.
+  const timestamp =
+    isoAssignmentTimestamp(date) ??
+    rfcAssignmentTimestamp(date) ??
+    slashAssignmentTimestamp(date) ??
+    (mode === "read" ? Date.parse(date) : NaN);
+  return timestamp === 0 ? NaN : timestamp;
+}
+
+function normalizeAssignmentDate(value: string): string {
+  const timestamp = assignmentTimestamp(value, "read");
+  if (!Number.isFinite(timestamp)) return "";
+  const date = value.trim();
+  const iso = isoAssignmentDate.exec(date)?.groups;
+  // Share the ledger's resolved instant with clients in other time zones.
+  return slashAssignmentDate.test(date) || (iso?.hour !== undefined && iso.zone === undefined)
+    ? new Date(timestamp).toISOString()
+    : value;
+}
+
+function assignmentForRead(item: Assignment) {
+  return {
+    ...item,
+    createdAt: normalizeAssignmentDate(item.createdAt),
+    updatedAt: normalizeAssignmentDate(item.updatedAt),
   };
 }
 
@@ -654,7 +749,7 @@ export class Ledger {
         return {
           workspaceId,
           spaceId: found.spaceId,
-          assignment: assignment.parse(found),
+          assignment: assignment.parse(assignmentForRead(found)),
         };
     }
     return undefined;
@@ -664,7 +759,7 @@ export class Ledger {
     return bunnyView.parse({
       segment: bucket.segments.at(-1) ?? null,
       spaces: bucket.spaces,
-      assignments: bucket.assignments,
+      assignments: bucket.assignments.map(assignmentForRead),
       deliverables: bucket.deliverables,
       decisions: bucket.decisions ?? [],
       attention: bucket.attention ?? [],
@@ -1139,7 +1234,7 @@ export class Ledger {
           (!input.spaceId || item.spaceId === input.spaceId) &&
           !isOpen(item) &&
           !longTasks.has(item.id) &&
-          Date.parse(item.createdAt) < cutoff,
+          assignmentTimestamp(item.createdAt, "cleanup") < cutoff,
       );
       if (!removed.length)
         return { removedAssignmentIds: [], removedDeliverableIds: [], removedCount: 0 };
@@ -1170,7 +1265,7 @@ export class Ledger {
       current.error = null;
       current.attempt = (current.attempt ?? 0) + 1;
       current.updatedAt = now();
-      return assignment.parse(current);
+      return assignment.parse(assignmentForRead(current));
     });
   }
 
@@ -1267,7 +1362,7 @@ export class Ledger {
       current.status = "running";
       current.error = null;
       current.updatedAt = now();
-      return assignment.parse(current);
+      return assignment.parse(assignmentForRead(current));
     });
   }
 
@@ -1301,7 +1396,7 @@ export class Ledger {
           createdAt: now(),
         });
       }
-      return assignment.parse(current);
+      return assignment.parse(assignmentForRead(current));
     });
   }
 
@@ -1324,7 +1419,7 @@ export class Ledger {
         current.turnId = turnId ?? null;
         current.status = "running";
         current.updatedAt = now();
-        return assignment.parse(current);
+        return assignment.parse(assignmentForRead(current));
       },
       true,
     );
@@ -1352,7 +1447,7 @@ export class Ledger {
         current.status = status;
         current.error = error;
         current.updatedAt = now();
-        return assignment.parse(current);
+        return assignment.parse(assignmentForRead(current));
       },
       true,
     );

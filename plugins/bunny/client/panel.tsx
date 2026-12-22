@@ -6,8 +6,19 @@ import {
   useWorkspaceLayout,
   type PluginAgentPanelProps,
 } from "@getpaseo/plugin/client";
+import { Modal } from "@getpaseo/plugin/client/ui";
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
+import {
+  Pressable,
+  ScrollView,
+  Text,
+  TextInput,
+  View,
+  type LayoutChangeEvent,
+  type StyleProp,
+  type ViewStyle,
+} from "react-native";
+import { OrbitBanner, OrbitEmblem, OrbitIcon, type OrbitIconName } from "./orbit.js";
 import { useFormDraft } from "./form-drafts.js";
 import { useBriefDrafts } from "./brief-drafts.js";
 import {
@@ -87,11 +98,11 @@ const blankTask: { title: string; brief: string; role: Role } = {
 };
 const emptyAttention: AttentionItem[] = [];
 
-const views: { id: ViewName; label: string }[] = [
-  { id: "spaces", label: "事项" },
-  { id: "tasks", label: "任务" },
-  { id: "library", label: "交付物" },
-  { id: "decisions", label: "决策" },
+const views: { id: ViewName; label: string; icon: OrbitIconName }[] = [
+  { id: "spaces", label: "事项", icon: "layers" },
+  { id: "tasks", label: "任务", icon: "tasks" },
+  { id: "library", label: "交付物", icon: "file" },
+  { id: "decisions", label: "决策", icon: "decision" },
 ];
 const roles: { id: Role; label: string }[] = [
   { id: "worker", label: "实现" },
@@ -787,15 +798,14 @@ function DecisionCard({
   const rejectOption = item.options.find((option) => decisionOptionSide(option.kind) === "reject");
   const materials = materialLines(item);
   const selectionState = useMemo(() => ({ selected }), [selected]);
-  const onChangeNote = useCallback(
-    (value: string) => queue.setNote(item.id, value),
-    [queue, item.id],
-  );
   const onCancel = useCallback(() => queue.runCancel(item), [queue, item]);
   const onToggle = useCallback(() => queue.toggleSelected(item.id), [queue, item.id]);
   return (
     <View style={selected ? styles.cardSelected : styles.card}>
-      <Text style={styles.title}>{item.title}</Text>
+      <View style={styles.cardHeading}>
+        <OrbitEmblem name="decision" color={styles.activeNavText.color} />
+        <Text style={styles.cardTitle}>{item.title}</Text>
+      </View>
       <Text style={styles.meta}>
         {item.workspaceName} · {item.spaceName} · {item.taskTitle ?? "未关联任务"} ·{" "}
         {decisionStatusLabel(item.status)} · 风险 {item.risk.level} · {item.kind}
@@ -830,17 +840,9 @@ function DecisionCard({
       {attention.map((entry) => (
         <AttentionRow key={entry.id} styles={styles} item={entry} queue={queue} live={live} />
       ))}
+      <DecisionNote styles={styles} item={item} queue={queue} pending={pending} busy={busy} />
       {pending ? (
         <View>
-          <TextInput
-            accessibilityLabel={`备注 ${item.title}`}
-            value={queue.notes.get(item.id) ?? ""}
-            editable={!busy}
-            onChangeText={onChangeNote}
-            placeholder="批准/拒绝备注"
-            placeholderTextColor={styles.placeholder.color}
-            style={styles.input}
-          />
           <View style={styles.createActions}>
             {item.options.map((option) => (
               <DecisionOptionButton
@@ -887,6 +889,52 @@ function DecisionCard({
   );
 }
 
+function DecisionNote({
+  styles,
+  item,
+  queue,
+  pending,
+  busy,
+}: {
+  styles: Styles;
+  item: Decision;
+  queue: ReturnType<typeof useDecisionQueue>;
+  pending: boolean;
+  busy: boolean;
+}) {
+  const note = queue.notes.get(item.id) ?? "";
+  const onChangeNote = useCallback(
+    (value: string) => queue.setNote(item.id, value),
+    [queue, item.id],
+  );
+  const onDiscardNote = useCallback(() => queue.setNote(item.id, ""), [queue, item.id]);
+  return (
+    <>
+      {pending || note ? (
+        <TextInput
+          accessibilityLabel={`备注 ${item.title}`}
+          value={note}
+          editable={pending && !busy}
+          onChangeText={onChangeNote}
+          placeholder="批准/拒绝备注"
+          placeholderTextColor={styles.placeholder.color}
+          style={styles.input}
+        />
+      ) : null}
+      {!pending && note && !busy ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`丢弃备注 ${item.title}`}
+          onPress={onDiscardNote}
+          style={styles.secondary}
+        >
+          <Text style={styles.secondaryText}>丢弃备注</Text>
+        </Pressable>
+      ) : null}
+    </>
+  );
+}
+
 export function BunnyPanel({
   theme,
   layout,
@@ -900,6 +948,17 @@ export function BunnyPanel({
   const child = useAgent(params.agentId, isBunnyChild);
   const workspaceLayout = useWorkspaceLayout(workspaceId);
   const [view, setView] = useState<ViewName>(params.view ?? "spaces");
+  const [dispatchFirst, setDispatchFirst] = useState(false);
+  const contentScroll = useRef<ScrollView>(null);
+  const selectView = useCallback((target: ViewName) => {
+    setDispatchFirst(false);
+    setView(target);
+  }, []);
+  const openDispatch = useCallback(() => {
+    setDispatchFirst(true);
+    setView("tasks");
+    contentScroll.current?.scrollTo({ y: 0, animated: false });
+  }, []);
   const [filter, setFilter] = useState("all");
   const [needsReopen, setNeedsReopen] = useState(params.notice === "reopen");
   const { snapshot, stopped, live, reconnect, setCreated, notice, failure } = useBunnyFleet();
@@ -907,8 +966,13 @@ export function BunnyPanel({
   const [error, setError] = useState("");
   const enable = useRpc(enableBunny);
   const startSegment = useRpc(newSegment);
-  const compact = layout.compact;
+  const [panelWidth, setPanelWidth] = useState(0);
+  const compact = panelWidth ? panelWidth < 580 : layout.compact;
   const styles = useMemo(() => createStyles(theme.colors, compact), [theme, compact]);
+  const onLayout = useCallback(
+    (event: LayoutChangeEvent) => setPanelWidth(event.nativeEvent.layout.width),
+    [],
+  );
 
   useEffect(() => {
     if (params.view) setView(params.view);
@@ -976,12 +1040,21 @@ export function BunnyPanel({
   const beginSegment = useCallback(() => recordSegment(targetId), [recordSegment, targetId]);
 
   return (
-    <View style={styles.screen}>
+    <View style={styles.screen} onLayout={onLayout}>
+      <PanelHeader
+        styles={styles}
+        compact={compact}
+        view={view}
+        targetLabel={targetLabel}
+        onSelect={selectView}
+        onDispatch={openDispatch}
+        canDispatch={Boolean(live && selection.writable && !child)}
+      />
       <ScrollView
         horizontal
         style={styles.workspaceBar}
         showsHorizontalScrollIndicator={false}
-        contentContainerStyle={styles.tabs}
+        contentContainerStyle={styles.workspaceChoices}
       >
         <Choice
           styles={styles}
@@ -1003,18 +1076,6 @@ export function BunnyPanel({
           />
         ))}
       </ScrollView>
-      <View style={styles.tabs}>
-        {views.map((item) => (
-          <Choice
-            key={item.id}
-            styles={styles}
-            value={item.id}
-            current={view}
-            label={item.label}
-            onSelect={setView}
-          />
-        ))}
-      </View>
       {enabled === false && !child ? (
         <Pressable
           accessibilityRole="button"
@@ -1046,7 +1107,7 @@ export function BunnyPanel({
         </View>
       ) : null}
       {error ? <Text style={styles.error}>{error}</Text> : null}
-      <ScrollView contentContainerStyle={styles.content}>
+      <ScrollView ref={contentScroll} contentContainerStyle={styles.content}>
         {!live && !stopped ? <Text style={styles.meta}>正在读取账本…</Text> : null}
         {snapshot ? (
           <PanelContent
@@ -1057,6 +1118,8 @@ export function BunnyPanel({
             workspaceId={workspaceId}
             workspaces={workspaces}
             styles={styles}
+            compact={compact}
+            dispatchFirst={dispatchFirst}
             view={view}
             filter={filter}
             selection={selection}
@@ -1083,6 +1146,93 @@ export function BunnyPanel({
   );
 }
 
+function PanelHeader({
+  styles,
+  compact,
+  view,
+  targetLabel,
+  onSelect,
+  onDispatch,
+  canDispatch,
+}: {
+  styles: Styles;
+  compact: boolean;
+  view: ViewName;
+  targetLabel: string;
+  onSelect: (view: ViewName) => void;
+  onDispatch: () => void;
+  canDispatch: boolean;
+}) {
+  return (
+    <>
+      <View style={styles.header}>
+        <View style={styles.logo}>
+          <OrbitIcon name="layers" color="#6ff4ff" size={24} />
+        </View>
+        <Text accessibilityRole="header" style={styles.brand}>
+          Bunny
+        </Text>
+        {!compact ? (
+          <Text numberOfLines={1} style={styles.headerContext}>
+            {targetLabel}
+          </Text>
+        ) : null}
+        {canDispatch ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="打开派发表单"
+            onPress={onDispatch}
+            style={styles.dispatch}
+          >
+            <Text style={styles.primaryText}>＋ 派发任务</Text>
+          </Pressable>
+        ) : null}
+      </View>
+      <View style={styles.navigation}>
+        {views.map(({ id, label, icon }) => {
+          const selected = id === view;
+          const text = selected ? styles.activeNavText : styles.navText;
+          return (
+            <ActionFor
+              key={id}
+              value={id}
+              onSelect={onSelect}
+              selected={selected}
+              accessibilityLabel={label}
+              style={selected ? styles.navSelected : styles.navItem}
+            >
+              <OrbitIcon name={icon} color={text.color} size={16} />
+              <Text style={text}>{label}</Text>
+            </ActionFor>
+          );
+        })}
+      </View>
+    </>
+  );
+}
+
+function ContextBanner({
+  view,
+  compact,
+  selected,
+  tasks,
+}: {
+  view: ViewName;
+  compact: boolean;
+  selected: Placed<Space> | null;
+  tasks: Placed<Assignment>[];
+}) {
+  if (view !== "spaces" && (view !== "tasks" || !selected)) return null;
+  return (
+    <OrbitBanner
+      title={selected?.name}
+      done={tasks.filter((item) => item.status === "succeeded").length}
+      total={tasks.length}
+      compact={compact}
+    />
+  );
+}
+
 function PanelContent({
   agentId,
   setModified,
@@ -1091,6 +1241,8 @@ function PanelContent({
   workspaceId,
   workspaces,
   styles,
+  compact,
+  dispatchFirst,
   view,
   filter,
   selection,
@@ -1107,6 +1259,8 @@ function PanelContent({
   workspaceId: string;
   workspaces: FleetWorkspace[];
   styles: Styles;
+  compact: boolean;
+  dispatchFirst: boolean;
   view: ViewName;
   filter: string;
   selection: ReturnType<typeof useSelection>;
@@ -1264,6 +1418,7 @@ function PanelContent({
   return (
     <>
       {error ? <Text style={styles.error}>{error}</Text> : null}
+      <ContextBanner view={view} compact={compact} selected={selected} tasks={tasks} />
       <SelectionInfo
         styles={styles}
         view={view}
@@ -1307,7 +1462,9 @@ function PanelContent({
       {view === "tasks" ? (
         <Tasks
           styles={styles}
+          dispatchFirst={dispatchFirst}
           tasks={tasks}
+          workspaceFilter={filter}
           selected={selected}
           showWorkspace={filter === "all"}
           writable={writable && !child}
@@ -1481,7 +1638,7 @@ function ActionFor<T>({
   selected?: boolean;
   children: ReactNode;
   accessibilityLabel: string;
-  style?: Styles["secondary"] | Styles["card"] | Styles["tab"];
+  style?: StyleProp<ViewStyle>;
 }) {
   const press = useCallback(() => onSelect(value), [onSelect, value]);
   const state = useMemo(() => (selected === undefined ? undefined : { selected }), [selected]);
@@ -1861,26 +2018,29 @@ function Spaces({
           )}
         </View>
       ) : null}
-      {spaces.length === 0 ? (
-        <Text style={styles.meta}>还没有事项。一个事项比单次任务活得更久。</Text>
-      ) : null}
-      {spaces.map((item) => (
-        <ActionFor
-          key={item.id}
-          accessibilityLabel={item.name}
-          selected={item.id === selectedId}
-          value={item.id}
-          onSelect={onSelect}
-          style={item.id === selectedId ? styles.cardSelected : styles.card}
-        >
-          <Text style={styles.title}>{item.name}</Text>
-          <Text style={styles.body}>{item.goal}</Text>
-          <Text style={styles.meta}>
-            {showWorkspace ? `${item.workspaceName} · ` : ""}
-            {item.status === "done" ? "已完成" : "进行中"} · 简报 v{item.revision}
-          </Text>
-        </ActionFor>
-      ))}
+      {spaces.length === 0 ? <Text style={styles.meta}>还没有事项。</Text> : null}
+      <View style={styles.grid}>
+        {spaces.map((item) => (
+          <ActionFor
+            key={item.id}
+            accessibilityLabel={item.name}
+            selected={item.id === selectedId}
+            value={item.id}
+            onSelect={onSelect}
+            style={item.id === selectedId ? styles.gridSelected : styles.gridCard}
+          >
+            <View style={styles.cardHeading}>
+              <OrbitEmblem name="layers" color={styles.activeNavText.color} />
+              <Text style={styles.cardTitle}>{item.name}</Text>
+            </View>
+            <Text style={styles.body}>{item.goal}</Text>
+            <Text style={styles.meta}>
+              {showWorkspace ? `${item.workspaceName} · ` : ""}
+              {item.status === "done" ? "已完成" : "进行中"} · 简报 v{item.revision}
+            </Text>
+          </ActionFor>
+        ))}
+      </View>
     </View>
   );
 }
@@ -2037,13 +2197,51 @@ function NewTargetFields({
   );
 }
 
+function useTaskDetail(
+  tasks: Placed<Assignment>[],
+  workspaceFilter: string,
+  selectedSpaceId: string | undefined,
+) {
+  const [detail, setDetail] = useState<{
+    workspaceId: string;
+    assignmentId: string;
+    workspaceFilter: string;
+    selectedSpaceId: string | undefined;
+  } | null>(null);
+  const detailTask =
+    detail &&
+    detail.workspaceFilter === workspaceFilter &&
+    detail.selectedSpaceId === selectedSpaceId
+      ? tasks.find(
+          (item) => item.workspaceId === detail.workspaceId && item.id === detail.assignmentId,
+        )
+      : undefined;
+  const openDetail = useCallback(
+    (item: Placed<Assignment>) =>
+      setDetail({
+        workspaceId: item.workspaceId,
+        assignmentId: item.id,
+        workspaceFilter,
+        selectedSpaceId,
+      }),
+    [workspaceFilter, selectedSpaceId],
+  );
+  const closeDetail = useCallback(() => setDetail(null), []);
+  useEffect(() => {
+    if (detail && !detailTask) closeDetail();
+  }, [detail, detailTask, closeDetail]);
+  return { detailTask, openDetail, closeDetail };
+}
+
 function Tasks({
   styles,
+  dispatchFirst,
   child,
   agentId,
   cleanupTarget,
   longTaskIds,
   tasks,
+  workspaceFilter,
   writable,
   selected,
   showWorkspace,
@@ -2058,7 +2256,9 @@ function Tasks({
   onOpen,
 }: {
   styles: Styles;
+  dispatchFirst: boolean;
   tasks: Placed<Assignment>[];
+  workspaceFilter: string;
   child: boolean;
   agentId: string;
   cleanupTarget: { workspaceId: string; spaceId?: string } | null;
@@ -2078,6 +2278,11 @@ function Tasks({
 }) {
   const [showOld, setShowOld] = useState(false);
   const [cleanupError, setCleanupError] = useState("");
+  const { detailTask, openDetail, closeDetail } = useTaskDetail(
+    tasks,
+    workspaceFilter,
+    selected?.id,
+  );
   const cleanup = useRpc(cleanupAssignments);
   const cleanupMutation = useMutation({
     mutationFn: (target: { workspaceId: string; spaceId?: string }) =>
@@ -2094,11 +2299,25 @@ function Tasks({
   const isStale = (item: Assignment) =>
     !longTasks.has(item.id) && Date.parse(item.createdAt) < staleBefore;
   const currentTasks = tasks.filter((item) => !isStale(item));
-  const oldTasks = tasks.filter((item) => isStale(item));
+  const oldTasks = tasks.filter(isStale);
+  const groups = [
+    {
+      label: "待处理",
+      items: currentTasks.filter((item) =>
+        ["failed", "canceled", "needs_summary"].includes(item.status),
+      ),
+    },
+    {
+      label: "进行中",
+      items: currentTasks.filter((item) => item.status === "running" || item.status === "queued"),
+    },
+    { label: "已完成", items: currentTasks.filter((item) => item.status === "succeeded") },
+  ];
   const runCleanup = useCallback(() => {
     if (cleanupTarget) cleanupMutation.mutate(cleanupTarget);
   }, [cleanupMutation, cleanupTarget]);
   const toggleOld = useCallback(() => setShowOld((value) => !value), []);
+  const oldState = useMemo(() => ({ expanded: showOld }), [showOld]);
   const renderTask = (item: Placed<Assignment>) => (
     <TaskCard
       key={item.id}
@@ -2110,41 +2329,44 @@ function Tasks({
       showWorkspace={showWorkspace}
       longTask={longTasks.has(item.id)}
       onOpen={onOpen}
+      onDetail={openDetail}
     />
   );
+  const dispatchForm =
+    selected && writable ? (
+      <View style={styles.card}>
+        <Text style={styles.meta}>
+          派到「{selected.name}」· {selected.workspaceName} · 探查和核验只读
+        </Text>
+        <Field styles={styles} label="标题" value={title} onChange={onTitle} />
+        <Field styles={styles} label="说明" value={brief} onChange={onBrief} multiline />
+        <View style={styles.tabs}>
+          {roles.map((item) => (
+            <Choice
+              key={item.id}
+              styles={styles}
+              value={item.id}
+              current={role}
+              label={item.label}
+              onSelect={onRole}
+            />
+          ))}
+        </View>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="派发任务"
+          disabled={pending}
+          onPress={onCreate}
+          style={styles.primary}
+        >
+          <Text style={styles.primaryText}>{pending ? "派发中…" : "派发"}</Text>
+        </Pressable>
+      </View>
+    ) : null;
+
   return (
     <View>
-      {selected && writable ? (
-        <View style={styles.card}>
-          <Text style={styles.meta}>
-            派到「{selected.name}」· {selected.workspaceName}
-            。探查和核验只读，实现沿用主管或事项上的模型。任务在这个事项所在的工作区里跑。
-          </Text>
-          <Field styles={styles} label="标题" value={title} onChange={onTitle} />
-          <Field styles={styles} label="说明" value={brief} onChange={onBrief} multiline />
-          <View style={styles.tabs}>
-            {roles.map((item) => (
-              <Choice
-                key={item.id}
-                styles={styles}
-                value={item.id}
-                current={role}
-                label={item.label}
-                onSelect={onRole}
-              />
-            ))}
-          </View>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="派发任务"
-            disabled={pending}
-            onPress={onCreate}
-            style={styles.primary}
-          >
-            <Text style={styles.primaryText}>{pending ? "派发中…" : "派发"}</Text>
-          </Pressable>
-        </View>
-      ) : null}
+      {dispatchFirst ? dispatchForm : null}
       {child ? <Text style={styles.meta}>请回到主管会话派发任务。</Text> : null}
       {!child && !selected ? <Text style={styles.meta}>先选择一个事项，再派发任务。</Text> : null}
       {cleanupTarget ? (
@@ -2164,12 +2386,25 @@ function Tasks({
         </View>
       ) : null}
       {tasks.length === 0 ? <Text style={styles.meta}>还没有任务。</Text> : null}
-      {currentTasks.map(renderTask)}
+      {groups
+        .filter(({ items }) => items.length > 0)
+        .map(({ label, items }) => (
+          <View key={label} style={styles.taskGroup}>
+            <View style={styles.cardHeading}>
+              <Text accessibilityRole="header" style={styles.title}>
+                {label}
+              </Text>
+              <Text style={styles.count}>{items.length}</Text>
+            </View>
+            <View style={styles.grid}>{items.map(renderTask)}</View>
+          </View>
+        ))}
       {oldTasks.length ? (
         <View>
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={showOld ? "收起超过一天的任务" : "展开超过一天的任务"}
+            accessibilityState={oldState}
             onPress={toggleOld}
             style={styles.secondary}
           >
@@ -2179,9 +2414,11 @@ function Tasks({
                 : `展开超过一天的任务 (${oldTasks.length})`}
             </Text>
           </Pressable>
-          {showOld ? oldTasks.map(renderTask) : null}
+          {showOld ? <View style={styles.grid}>{oldTasks.map(renderTask)}</View> : null}
         </View>
       ) : null}
+      {dispatchFirst ? null : dispatchForm}
+      <TaskDetail styles={styles} item={detailTask} onClose={closeDetail} />
     </View>
   );
 }
@@ -2216,6 +2453,7 @@ function TaskCard({
   showWorkspace,
   longTask,
   onOpen,
+  onDetail,
 }: {
   styles: Styles;
   item: Placed<Assignment>;
@@ -2225,28 +2463,39 @@ function TaskCard({
   showWorkspace: boolean;
   longTask: boolean;
   onOpen: (agentId: string) => void;
+  onDetail: (item: Placed<Assignment>) => void;
 }) {
   const agent = useAgent(item.agentId ?? "");
   const agentState = agent ? agentStatusLabel(agent) : null;
   const failed = item.status === "failed" || item.status === "canceled";
   const agentError = agent?.status === "error" && !item.error;
+  const restingTone =
+    item.status === "needs_summary" ? styles.taskWarning.color : styles.activeNavText.color;
+  const tone = failed ? styles.taskDanger.color : restingTone;
   return (
-    <View style={styles.card}>
-      <Text style={styles.title}>{item.title}</Text>
-      <Text style={styles.meta}>
-        {showWorkspace ? `${item.workspaceName} · ` : ""}
-        {roles.find((entry) => entry.id === item.role)?.label} · {taskStatus[item.status]}
-        {item.attempt ? ` · 第 ${item.attempt + 1} 次尝试` : ""}
-        {item.model ? ` · ${item.model}` : ""}
-      </Text>
-      {longTask ? <Text style={styles.meta}>长任务线</Text> : null}
-      {agentState ? <Text style={styles.meta}>子代理：{agentState}</Text> : null}
-      {item.error ? <Text style={styles.error}>{item.error}</Text> : null}
-      {agentError ? <Text style={styles.error}>子代理执行异常。</Text> : null}
-      {item.status === "needs_summary" ? (
-        <Text style={styles.meta}>尚未收到总结。打开任务请子代理补交，或由主管核实后登记。</Text>
-      ) : null}
-      {item.summary ? <Text style={styles.body}>{item.summary}</Text> : null}
+    <View style={styles.gridCard}>
+      <ActionFor accessibilityLabel={`查看任务详情 ${item.title}`} value={item} onSelect={onDetail}>
+        <View style={styles.cardHeading}>
+          <OrbitEmblem name="tasks" color={tone} />
+          <View style={styles.cardCopy}>
+            <Text style={styles.title}>{item.title}</Text>
+            <Text style={styles.meta}>
+              {showWorkspace ? `${item.workspaceName} · ` : ""}
+              {roles.find((entry) => entry.id === item.role)?.label} · {taskStatus[item.status]}
+              {item.attempt ? ` · 第 ${item.attempt + 1} 次尝试` : ""}
+              {item.model ? ` · ${item.model}` : ""}
+            </Text>
+          </View>
+        </View>
+        {longTask ? <Text style={styles.meta}>长任务线</Text> : null}
+        {agentState ? <Text style={styles.meta}>子代理：{agentState}</Text> : null}
+        {item.error ? <Text style={styles.error}>{item.error}</Text> : null}
+        {agentError ? <Text style={styles.error}>子代理执行异常。</Text> : null}
+        {item.status === "needs_summary" ? (
+          <Text style={styles.meta}>尚未收到总结。打开任务请子代理补交，或由主管核实后登记。</Text>
+        ) : null}
+        {item.summary ? <Text style={styles.body}>{item.summary}</Text> : null}
+      </ActionFor>
       <TaskActions
         styles={styles}
         item={item}
@@ -2258,6 +2507,51 @@ function TaskCard({
         onOpen={onOpen}
       />
     </View>
+  );
+}
+
+function TaskDetail({
+  styles,
+  item,
+  onClose,
+}: {
+  styles: Styles;
+  item: Placed<Assignment> | undefined;
+  onClose: () => void;
+}) {
+  if (!item) return null;
+  return (
+    <Modal title={item.title} open onOpenChange={onClose}>
+      <Modal.Content>
+        <Text style={styles.meta}>
+          {taskStatus[item.status]} · {item.workspaceName}
+        </Text>
+        <Text accessibilityRole="header" style={styles.title}>
+          任务说明
+        </Text>
+        <Text selectable style={styles.body}>
+          {item.brief}
+        </Text>
+        {item.summary ? (
+          <>
+            <Text accessibilityRole="header" style={styles.title}>
+              任务总结
+            </Text>
+            <Text selectable style={styles.body}>
+              {item.summary}
+            </Text>
+          </>
+        ) : null}
+        {item.error ? (
+          <Text selectable style={styles.error}>
+            {item.error}
+          </Text>
+        ) : null}
+        <Pressable accessibilityRole="button" onPress={onClose} style={styles.secondary}>
+          <Text style={styles.secondaryText}>关闭任务详情</Text>
+        </Pressable>
+      </Modal.Content>
+    </Modal>
   );
 }
 
@@ -2370,19 +2664,15 @@ function Library({
   onOpen: (file: Placed<Deliverable>) => void;
   onAgent: (agentId: string) => void;
 }) {
-  if (files.length === 0)
-    return (
-      <Text style={styles.meta}>
-        还没有交付物。任务用 bunny_assignment_summary 登记路径后会出现在这里。
-      </Text>
-    );
+  if (files.length === 0) return <Text style={styles.meta}>还没有交付物。</Text>;
   return (
-    <View>
+    <View style={styles.grid}>
       {files.map((file) => {
         const task = assignments.find((item) => item.id === file.assignmentId);
         const local = file.workspaceId === here;
         return (
-          <View key={file.id} style={styles.card}>
+          <View key={file.id} style={styles.gridCard}>
+            <OrbitEmblem name="file" color={styles.activeNavText.color} />
             {local || canOpenElsewhere ? (
               <ActionFor
                 accessibilityLabel={
@@ -2545,7 +2835,18 @@ function stamp(value: string) {
 type Styles = ReturnType<typeof createStyles>;
 
 function createStyles(colors: Colors, compact: boolean) {
-  const pad = compact ? 12 : 16;
+  const pad = compact ? 12 : 20;
+  const foreground = colors.foreground.match(/^#([\da-f]{6})$/i)?.[1];
+  const dark = foreground
+    ? Number.parseInt(foreground.slice(0, 2), 16) +
+        Number.parseInt(foreground.slice(2, 4), 16) +
+        Number.parseInt(foreground.slice(4), 16) >
+      382
+    : false;
+  const surface = dark ? "#0b1421" : "#f2f7fb";
+  const panel = dark ? "#121e2d" : "#fcfdff";
+  const border = dark ? "#263952" : "#ccddeb";
+  const active = dark ? "#56def8" : "#006d9d";
   const primary = {
     alignSelf: "flex-start" as const,
     marginTop: 4,
@@ -2553,14 +2854,119 @@ function createStyles(colors: Colors, compact: boolean) {
     paddingVertical: 8,
     paddingHorizontal: 12,
     borderRadius: 8,
-    backgroundColor: colors.accent,
+    backgroundColor: dark ? "#53dff7" : "#006fa7",
   };
+  const navItem = {
+    minHeight: 44,
+    gap: 4,
+    alignItems: "center" as const,
+    justifyContent: "center" as const,
+    flexDirection: "row" as const,
+    borderBottomWidth: 2,
+    borderColor: "transparent",
+  };
+  const card = {
+    marginBottom: 8,
+    padding: pad,
+    borderRadius: 12,
+    backgroundColor: panel,
+    borderWidth: 1,
+    borderColor: border,
+  };
+  const cardSelected = {
+    marginBottom: 8,
+    padding: pad,
+    borderRadius: 8,
+    backgroundColor: colors.surface2,
+    borderWidth: 1,
+    borderColor: colors.accent,
+  };
+  const title = {
+    color: colors.foreground,
+    fontSize: compact ? 15 : 16,
+    fontWeight: "600" as const,
+    marginBottom: 4,
+  };
+  const gridWidth = compact ? ("100%" as const) : ("49%" as const);
   return {
-    screen: { flex: 1, backgroundColor: colors.surface0 },
+    screen: { flex: 1, minHeight: 0, backgroundColor: surface },
+    header: {
+      flexDirection: "row" as const,
+      alignItems: "center" as const,
+      gap: 9,
+      paddingHorizontal: pad,
+      paddingVertical: 12,
+    },
+    logo: {
+      width: 36,
+      height: 36,
+      borderRadius: 9,
+      borderWidth: 1,
+      borderColor: "#3985a6",
+      backgroundColor: "#112e4b",
+      alignItems: "center" as const,
+      justifyContent: "center" as const,
+    },
+    brand: { fontSize: compact ? 19 : 22, fontWeight: "700" as const, color: colors.foreground },
+    headerContext: { flex: 1, color: colors.foregroundMuted, fontSize: 12 },
+    dispatch: {
+      ...primary,
+      marginTop: 0,
+      marginBottom: 0,
+      marginLeft: "auto" as const,
+      alignSelf: "center" as const,
+    },
+    navigation: {
+      flexDirection: "row" as const,
+      alignItems: "center" as const,
+      justifyContent: compact ? ("space-between" as const) : ("flex-start" as const),
+      gap: compact ? 2 : 20,
+      paddingHorizontal: pad,
+      borderBottomWidth: 1,
+      borderColor: border,
+    },
+    navItem,
+    navSelected: { ...navItem, borderColor: active },
+    navText: { color: colors.foregroundMuted, fontSize: 13 },
+    activeNavText: { color: active, fontSize: 13, fontWeight: "600" as const },
+    grid: {
+      flexDirection: "row" as const,
+      flexWrap: "wrap" as const,
+      gap: 8,
+      alignItems: "flex-start" as const,
+    },
+    gridCard: { ...card, width: gridWidth, minWidth: 0 },
+    gridSelected: { ...cardSelected, width: gridWidth, minWidth: 0 },
+    cardTitle: { ...title, flex: 1, minWidth: 0 },
+    cardHeading: {
+      flexDirection: "row" as const,
+      alignItems: "center" as const,
+      gap: 10,
+      marginBottom: 6,
+    },
+    cardCopy: { flex: 1, minWidth: 0 },
+    taskGroup: { marginTop: 12 },
+    count: {
+      color: colors.foregroundMuted,
+      fontSize: 12,
+      backgroundColor: colors.surface2,
+      paddingHorizontal: 6,
+      paddingVertical: 2,
+      borderRadius: 4,
+    },
+    taskDanger: { color: dark ? "#ff8994" : "#b6333c" },
+    taskWarning: { color: dark ? "#ffbc60" : "#955200" },
     content: { padding: pad, paddingTop: 0 },
     workspaceBar: { flexGrow: 0, flexShrink: 0 },
     createActions: { flexDirection: "row" as const, flexWrap: "wrap" as const, gap: 8 },
-    tabs: { flexDirection: "row" as const, padding: pad, paddingBottom: 8 },
+    tabs: {
+      flexDirection: "row" as const,
+      flexWrap: "wrap" as const,
+      gap: 4,
+      padding: pad,
+      paddingBottom: 8,
+    },
+    workspaceChoices: { flexDirection: "row" as const, paddingHorizontal: pad, paddingVertical: 8 },
     tab: {
       marginRight: 8,
       paddingVertical: 6,
@@ -2577,23 +2983,9 @@ function createStyles(colors: Colors, compact: boolean) {
     },
     tabText: { color: colors.foreground, fontSize: 13 },
     tabSelectedText: { color: colors.accentForeground, fontSize: 13 },
-    card: {
-      marginBottom: 8,
-      padding: pad,
-      borderRadius: 8,
-      backgroundColor: colors.surface1,
-      borderWidth: 1,
-      borderColor: colors.border,
-    },
-    cardSelected: {
-      marginBottom: 8,
-      padding: pad,
-      borderRadius: 8,
-      backgroundColor: colors.surface2,
-      borderWidth: 1,
-      borderColor: colors.accent,
-    },
-    title: { color: colors.foreground, fontSize: compact ? 15 : 16, marginBottom: 4 },
+    card,
+    cardSelected,
+    title,
     body: { color: colors.foreground, fontSize: 14, marginBottom: 4 },
     meta: { color: colors.foregroundMuted, fontSize: 12, marginBottom: 6 },
     error: { color: colors.statusDanger, fontSize: 13, marginHorizontal: pad, marginBottom: 8 },
@@ -2625,7 +3017,7 @@ function createStyles(colors: Colors, compact: boolean) {
     placeholder: { color: colors.foregroundMuted },
     primary,
     primaryDisabled: { ...primary, opacity: 0.5 },
-    primaryText: { color: colors.accentForeground, fontSize: 14 },
+    primaryText: { color: dark ? "#04213a" : "#ffffff", fontSize: 14, fontWeight: "600" as const },
     secondary: {
       alignSelf: "flex-start" as const,
       marginTop: 4,

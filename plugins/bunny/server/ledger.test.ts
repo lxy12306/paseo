@@ -382,6 +382,270 @@ describe("Bunny ledger", () => {
     }
   });
 
+  it("keeps old assignments with unknown timestamps readable across failed cleanup and retry", async () => {
+    const { ledger, file } = await createLedgerWithFile();
+    const space = await ledger.createSpace("ws", { name: "History", goal: "Keep old tasks" });
+    const task = await ledger.createAssignment("ws", {
+      spaceId: space.id,
+      title: "Historical task",
+      brief: "Read the old ledger",
+      role: "worker",
+      coordinatorAgentId: "chief",
+    });
+    const stored = JSON.parse(await readFile(file, "utf8"));
+    await ledger.createSpace("other", { name: "Other", goal: "Keep its records" });
+    const other = JSON.parse(await readFile(file, "utf8")).workspaces.other;
+    stored.workspaces.other = other;
+    const invalidIsoOffsets: [string, string][] = [];
+    for (const [label, separator] of [
+      ["space", " "],
+      ["t", "T"],
+    ]) {
+      for (const [index, offset] of [
+        "+0060",
+        "-0060",
+        "+00:60",
+        "-00:60",
+        "+2400",
+        "-24:00",
+      ].entries()) {
+        invalidIsoOffsets.push([
+          `invalid-iso-offset-${label}-${index}`,
+          `2025-01-01${separator}00:00:00${offset}`,
+        ]);
+      }
+    }
+    const validIsoOffsets = [
+      ["iso-compact-positive", "2026-01-01 00:00:00+2359", true],
+      ["iso-colon-positive", "2026-01-01T00:00:00+23:59", true],
+      ["iso-compact-negative", "2025-12-31T23:59:59-2359", false],
+      ["iso-colon-negative", "2025-12-31 23:59:59-23:59", false],
+    ] as const;
+    const assignments = [
+      ["zero-number", 0],
+      ["zero-string", "0"],
+      ["epoch", "1970-01-01T00:00:00.000Z"],
+      ["epoch-offset", "1970-01-01T01:00:00+01:00"],
+      ["missing", undefined],
+      ["invalid", "bad date"],
+      ["invalid-calendar", "2025-02-30T00:00:00Z"],
+      ["invalid-slash", "02/30/2025"],
+      ["invalid-rfc", "Sun, 30 Feb 2025 00:00:00 GMT"],
+      ["invalid-rfc-hour", "Sat, 01 Mar 2025 24:00:00 GMT"],
+      ["invalid-rfc-offset", "Thu, 01 Jan 2026 00:00:00 +0060"],
+      ["invalid-rfc-weekday", "Fri, 01 Jan 2026 00:00:00 GMT"],
+      ["invalid-rfc-minute", "Thu, 01 Jan 2026 00:60:00 GMT"],
+      ["invalid-rfc-second", "Thu, 01 Jan 2026 00:00:60 GMT"],
+      ["invalid-rfc-offset-hour", "Thu, 01 Jan 2026 00:00:00 +2400"],
+      ["invalid-rfc-year-zero", "01 Jan 0000 00:00:00 GMT"],
+      ["invalid-rfc-year-1899", "31 Dec 1899 23:59:59 GMT"],
+      ["unrecognized-legacy", "March 1, 2025"],
+      ["legacy-recent", "Sat, 03 Jan 2026 00:00:00 GMT"],
+      ["legacy-expired", "Wed, 31 Dec 2025 00:00:00 GMT"],
+      ["offset-expired", "Thu, 01 Jan 2026 00:00:00 +2359"],
+      ["offset-recent", "Wed, 31 Dec 2025 23:59:59 -2359"],
+      ["rfc-year-1900", "Mon, 01 Jan 1900 00:00:00 GMT"],
+      ["iso-year-zero", "0000-01-01T00:00:00Z"],
+      ["ambiguous-slash-49", "01/01/0049"],
+      ["ambiguous-slash-50", "01/01/0050"],
+      ["slash-expired", "02/29/2024"],
+      ["slash-recent", "01/02/2026"],
+      ["recent", "2026-01-01T00:00:00.000Z"],
+      ["expired", "2025-12-31T00:00:00.000Z"],
+      ["long", "2025-12-31T00:00:00.000Z"],
+      ...invalidIsoOffsets,
+      ...validIsoOffsets,
+    ] as const;
+    stored.workspaces.ws.assignments = assignments.map(([id, stamp]) => ({
+      ...task,
+      id,
+      status: "succeeded",
+      createdAt: stamp,
+      updatedAt: stamp,
+    }));
+    stored.workspaces.ws.spaces[0].longTaskId = "long";
+    const retainedDeliverables = [
+      "invalid-slash",
+      "invalid-rfc",
+      "invalid-rfc-hour",
+      "invalid-rfc-offset",
+      "invalid-rfc-weekday",
+      "invalid-iso-offset-space-0",
+      "invalid-rfc-year-zero",
+      "ambiguous-slash-49",
+      "ambiguous-slash-50",
+    ];
+    stored.workspaces.ws.deliverables = [...retainedDeliverables, "expired"].map((id) => ({
+      id: `file-${id}`,
+      spaceId: space.id,
+      assignmentId: id,
+      path: `${id}.md`,
+      createdAt: "2026-01-01T00:00:00.000Z",
+    }));
+    other.assignments = stored.workspaces.ws.assignments.map((item: Record<string, unknown>) => ({
+      ...item,
+      spaceId: other.spaces[0].id,
+    }));
+    const original = JSON.stringify(stored);
+    const originalWorkspaces = JSON.parse(original).workspaces;
+    await writeFile(file, original);
+
+    const history = new Ledger(file);
+    const readIds = async (source: Ledger) =>
+      (await source.readView("ws")).assignments.map((item) => item.id);
+    const ids = assignments.map(([id]) => id);
+    await history.newSegment("ws", "Ordinary save");
+    const afterSave = await readFile(file, "utf8");
+    expect(JSON.parse(afterSave).workspaces.ws.assignments).toStrictEqual(
+      originalWorkspaces.ws.assignments,
+    );
+    expect(JSON.parse(afterSave).workspaces.other).toStrictEqual(originalWorkspaces.other);
+    expect(JSON.parse(afterSave).workspaces.ws.deliverables).toStrictEqual(
+      originalWorkspaces.ws.deliverables,
+    );
+    expect(await readIds(history)).toEqual(ids);
+    expect(await history.locateAssignment("legacy-recent")).toMatchObject({
+      assignment: { createdAt: "Sat, 03 Jan 2026 00:00:00 GMT" },
+    });
+    expect(await history.locateAssignment("missing")).toMatchObject({
+      assignment: { id: "missing", createdAt: "", updatedAt: "" },
+    });
+    expect(await history.locateAssignment("absent")).toBeUndefined();
+
+    const cutoff = "2026-01-01T00:00:00.000Z";
+    const temporary = `${file}.${process.pid}.tmp`;
+    await mkdir(temporary);
+    await expect(history.cleanup("ws", { cutoff })).rejects.toMatchObject({ code: "EISDIR" });
+    expect(await readFile(file, "utf8")).toBe(afterSave);
+    expect(await readIds(history)).toEqual(ids);
+    await rm(temporary, { recursive: true });
+
+    const removedIds = [
+      "legacy-expired",
+      "offset-expired",
+      "rfc-year-1900",
+      "iso-year-zero",
+      "slash-expired",
+      "expired",
+      ...validIsoOffsets.filter(([, , expired]) => expired).map(([id]) => id),
+    ];
+    expect(await history.cleanup("ws", { cutoff })).toEqual({
+      removedAssignmentIds: removedIds,
+      removedDeliverableIds: ["file-expired"],
+      removedCount: removedIds.length,
+    });
+    const kept = (id: string) => !removedIds.includes(id);
+    const afterCleanup = JSON.parse(await readFile(file, "utf8")).workspaces;
+    expect(afterCleanup.ws.assignments).toStrictEqual(
+      originalWorkspaces.ws.assignments.filter((item: { id: string }) => kept(item.id)),
+    );
+    expect(afterCleanup.other).toStrictEqual(originalWorkspaces.other);
+    expect(afterCleanup.ws.deliverables).toStrictEqual(
+      originalWorkspaces.ws.deliverables.slice(0, retainedDeliverables.length),
+    );
+    const reloaded = new Ledger(file);
+    expect(await readIds(reloaded)).toEqual(ids.filter(kept));
+    expect((await reloaded.readView("ws")).deliverables).toStrictEqual(
+      afterCleanup.ws.deliverables,
+    );
+    expect(await reloaded.locateAssignment("unrecognized-legacy")).toMatchObject({
+      assignment: { createdAt: "March 1, 2025" },
+    });
+    expect(await reloaded.locateAssignment("offset-recent")).toMatchObject({
+      assignment: { createdAt: "Wed, 31 Dec 2025 23:59:59 -2359" },
+    });
+    expect(await reloaded.locateAssignment("slash-recent")).toMatchObject({
+      assignment: { createdAt: new Date("2026-01-02T00:00:00").toISOString() },
+    });
+    for (const id of retainedDeliverables) {
+      expect(await reloaded.locateAssignment(id)).toMatchObject({
+        assignment: { createdAt: "", updatedAt: "" },
+      });
+    }
+    expect((await reloaded.readView("other")).assignments.map((item) => item.id)).toEqual(ids);
+    expect((await history.cleanup("ws", { cutoff })).removedCount).toBe(0);
+  });
+
+  it("projects local timestamps as the same instant used for cleanup", async () => {
+    vi.stubEnv("TZ", "Asia/Shanghai");
+    try {
+      const { ledger, file } = await createLedgerWithFile();
+      const space = await ledger.createSpace("ws", { name: "Dates", goal: "Keep history" });
+      const task = await ledger.createAssignment("ws", {
+        spaceId: space.id,
+        title: "Task",
+        brief: "Review",
+        role: "worker",
+        coordinatorAgentId: "chief",
+      });
+      const dates = [
+        ["local-t", "2026-01-02T00:00:00", "2026-01-01T16:00:00.000Z"],
+        ["local-space", "2026-01-02 03:59:59", "2026-01-01T19:59:59.000Z"],
+        ["equal", "2026-01-02T04:00:00", "2026-01-01T20:00:00.000Z"],
+        ["later", "2026-01-02 04:00:01", "2026-01-01T20:00:01.000Z"],
+        ["offset", "2026-01-02T00:00:00+08:00", "2026-01-02T00:00:00+08:00"],
+        ["pure", "2026-01-02", "2026-01-02"],
+        ["unknown", "invalid", ""],
+        ["long", "2026-01-02T00:00:00", "2026-01-01T16:00:00.000Z"],
+      ] as const;
+      const stored = JSON.parse(await readFile(file, "utf8"));
+      const bucket = stored.workspaces.ws;
+      bucket.spaces[0].longTaskId = "long";
+      bucket.assignments = dates.map(([id, date]) => ({
+        ...task,
+        id,
+        status: "succeeded",
+        createdAt: date,
+        updatedAt: date,
+      }));
+      bucket.deliverables = dates.map(([id]) => ({
+        id: `file-${id}`,
+        spaceId: space.id,
+        assignmentId: id,
+        path: `${id}.md`,
+        createdAt: "2026-01-01T16:00:00.000Z",
+      }));
+      await writeFile(file, JSON.stringify(stored));
+
+      const history = new Ledger(file);
+      await history.newSegment("ws", "Ordinary save");
+      const afterSave = await readFile(file, "utf8");
+      expect(JSON.parse(afterSave).workspaces.ws).toMatchObject({
+        assignments: bucket.assignments,
+        deliverables: bucket.deliverables,
+      });
+      const cutoff = "2026-01-01T20:00:00Z";
+      const before = await history.readView("ws");
+      const temporary = `${file}.${process.pid}.tmp`;
+      await mkdir(temporary);
+      await expect(history.cleanup("ws", { cutoff })).rejects.toMatchObject({ code: "EISDIR" });
+      expect(await readFile(file, "utf8")).toBe(afterSave);
+      expect(await history.readView("ws")).toStrictEqual(before);
+      await rm(temporary, { recursive: true });
+
+      const removed = await history.cleanup("ws", { cutoff });
+      expect(removed).toEqual({
+        removedAssignmentIds: ["local-t", "local-space", "offset"],
+        removedDeliverableIds: ["file-local-t", "file-local-space", "file-offset"],
+        removedCount: 3,
+      });
+      const kept = (item: { id: string }) => !removed.removedAssignmentIds.includes(item.id);
+      const afterCleanup = JSON.parse(await readFile(file, "utf8")).workspaces.ws;
+      expect(afterCleanup.assignments).toStrictEqual(bucket.assignments.filter(kept));
+      const retained = bucket.deliverables.filter(keptFile);
+      function keptFile(item: { assignmentId: string }) {
+        return !removed.removedAssignmentIds.includes(item.assignmentId);
+      }
+      expect(afterCleanup.deliverables).toStrictEqual(retained);
+      expect((await new Ledger(file).readView("ws")).deliverables).toStrictEqual(retained);
+      expect(
+        before.assignments.map(({ id, createdAt, updatedAt }) => [id, createdAt, updatedAt]),
+      ).toEqual(dates.map(([id, , projected]) => [id, projected, projected]));
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("keeps one long task line per space and validates ownership", async () => {
     const directory = await mkdtemp(path.join(tmpdir(), "bunny-long-"));
     directories.push(directory);
