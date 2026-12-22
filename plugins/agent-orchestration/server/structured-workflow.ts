@@ -34,6 +34,14 @@ import { PublicationFailure, type WorkflowStore } from "./workflow-store.js";
 
 type CreateAgent = Extract<WorkflowNode, { kind: "create-agent" }>;
 type AgentTurn = Extract<WorkflowNode, { kind: "agent-turn" }>;
+function fieldAt(value: unknown, path?: string): unknown {
+  for (const key of path?.split(".") ?? []) {
+    if (value === null || typeof value !== "object" || !Object.hasOwn(value, key)) return undefined;
+    value = (value as Record<string, unknown>)[key];
+  }
+  return value;
+}
+
 type Condition = Extract<WorkflowNode, { kind: "condition" }>["condition"];
 
 class WriterStillActive extends Error {}
@@ -520,7 +528,7 @@ export class StructuredWorkflow {
     });
   }
 
-  private async complete(entry: ExecutionNode) {
+  private async complete(entry: ExecutionNode, outcome?: AgentTurn["outcome"]) {
     await this.enqueueWrite(async () => {
       this.assertRunning();
       const { run, parent } = this.ctx;
@@ -535,6 +543,7 @@ export class StructuredWorkflow {
       };
       const snapshot = {
         ...run,
+        ...(outcome ? { outcome } : {}),
         members: completedMember
           ? run.members.map((item) => (item === member ? completedMember : item))
           : run.members,
@@ -546,6 +555,7 @@ export class StructuredWorkflow {
       this.assertRunning();
       entry.status = "done";
       entry.interrupted = undefined;
+      if (outcome) run.outcome = outcome;
       if (completedMember) Object.assign(member, completedMember);
       syncRecoveryTarget(run, entry);
       this.ctx.publish();
@@ -566,7 +576,7 @@ export class StructuredWorkflow {
       switch (node.kind) {
         case "end":
           // The runner commits success with this step still running before removing any files.
-          if (node.cleanupSharedDirectory) return;
+          if (node.cleanupSharedDirectory && !this.ctx.run.outcome) return;
           break;
         case "create-agent":
           await this.createAgent(entry, node);
@@ -650,12 +660,13 @@ export class StructuredWorkflow {
     } catch {
       value = text.trim();
     }
-    for (const key of condition.key?.split(".") ?? [])
-      value =
-        value !== null && typeof value === "object" && Object.hasOwn(value, key)
-          ? (value as Record<string, unknown>)[key]
-          : undefined;
-    return isDeepStrictEqual(value, condition.equals);
+    return (
+      isDeepStrictEqual(fieldAt(value, condition.key), condition.equals) &&
+      (condition.requiredText ?? []).every((key) => {
+        const field = fieldAt(value, key);
+        return typeof field === "string" && field.trim().length > 0;
+      })
+    );
   }
 
   private async loop(
@@ -857,6 +868,7 @@ export class StructuredWorkflow {
   private turnPrompt(entry: ExecutionNode, node: AgentTurn, recovering: boolean) {
     const { ctx } = this;
     const recovery = ctx.run.recovery;
+    const owner = findWorkflowNode(ctx.run.definition!.nodes, node.agent);
     const optimization = ctx.run.autoOptimize
       ? ctx.optimizationContext?.({ nodeId: node.id, agentId: node.agent })
       : undefined;
@@ -873,6 +885,9 @@ export class StructuredWorkflow {
         : "",
       "Call workflow_finish with your result, or end with a short summary.",
       optimization ?? "",
+      owner?.kind === "create-agent" && owner.access === "read-only"
+        ? "Your read-only access applies to this Agent only. Do not test writes or infer whether later Agents can write from your sandbox. Leave write checks to the assigned writer."
+        : "",
       node.prompt,
       recovery?.status === "retrying" && recovery.node === entry.key
         ? [
@@ -1102,7 +1117,7 @@ export class StructuredWorkflow {
         this.turnFailures.delete(agentId);
         if (!readOnly && safeToRelease) await this.store.release(workspace, owner);
       }
-      await this.complete(entry);
+      await this.complete(entry, node.outcome);
     } finally {
       this.active.delete(agentId);
     }

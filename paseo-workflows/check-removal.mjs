@@ -28,6 +28,10 @@ if (argument === "--filter") {
     const title = `legacy staged removal stays actionable with ${kind} journal`;
     if (!cases.some((test) => test.title === title)) missing.push(title);
   }
+  for (const phase of ["staged", "pending"]) {
+    const title = `legacy staged removal stays actionable when a later ${phase} target has a mismatched identity`;
+    if (!cases.some((test) => test.title === title)) missing.push(title);
+  }
   const incomplete = cases.filter((test) => test.status !== "passed").map((test) => test.title);
   const passed =
     report.success === true &&

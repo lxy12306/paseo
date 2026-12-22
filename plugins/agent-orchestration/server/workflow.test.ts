@@ -1441,6 +1441,40 @@ test.each(["   ", "x".repeat(6001), { large: "字".repeat(6100) }])(
   },
 );
 
+test.each(["staged", "pending"] as const)(
+  "legacy staged removal stays actionable when a later %s target has a mismatched identity",
+  async (phase) => {
+    const { root, store, parent, run, id, shared, checkIsolation } = await pendingCleanup();
+    await store.save(parent.id, run);
+    const staging = path.join(root, "shared-removals");
+    await mkdir(staging);
+    const edits = path.join(root, "runs", id, "artifact-edits");
+    const journal = path.join(root, "runs", id, "shared-cleanup.json");
+    const targets = [];
+    const moved = [];
+    for (const [key, source] of [
+      ["edits", edits],
+      ["shared", shared],
+    ] as const) {
+      const stat = await lstat(source, { bigint: true });
+      const targetPhase = key === "shared" ? phase : "staged";
+      // A crash can leave the journal pending after the directory was already moved.
+      const destination = path.join(staging, [id, stat.dev, stat.ino].join("."));
+      await rename(source, destination);
+      moved.push(destination);
+      const birth = stat.birthtimeNs + (key === "shared" ? 1n : 0n);
+      targets.push({ key, phase: targetPhase, identity: [stat.dev, stat.ino, birth].join(".") });
+    }
+    const contents = JSON.stringify({ runId: id, targets });
+    await writeFile(journal, contents);
+    await expect(store.deleteSharedDirectory(id)).rejects.toThrow(/directory changed/i);
+    expect(await readFile(journal, "utf8")).toBe(contents);
+    expect((await lstat(moved[0]!)).isDirectory()).toBe(true);
+    expect(await readFile(path.join(moved[1]!, "notes"), "utf8")).toBe("edited");
+    await checkIsolation();
+  },
+);
+
 test.each(["absent", "empty", "mismatch", "zero-birthtime mismatch"])(
   "legacy staged removal stays actionable with %s journal",
   async (kind) => {
@@ -8707,6 +8741,122 @@ async function expectWorkflowGate(
   }
 }
 
+test("GPT preflight leaves write checks to the engineer, including for a read-only scout", async () => {
+  const template = await gptWorkflowNodes();
+  expect(findWorkflowNode(template, "scout")).toMatchObject({ access: "read-only" });
+  expect(findWorkflowNode(template, "engineer")).toMatchObject({ access: "write" });
+  const gate = findWorkflowNode(template, "ready");
+  if (gate?.kind !== "condition") throw new Error("Missing preflight gate");
+  const facts = { binding: true, repository: true, scope: true, preserve: true };
+  await expectWorkflowGate(gate, { preflight: facts, scoutWritable: false, ready: false }, true);
+  for (const key of Object.keys(facts)) {
+    await expectWorkflowGate(gate, { preflight: { ...facts, [key]: false }, ready: true }, false);
+  }
+  await expectWorkflowGate(gate, { ready: true }, false);
+  expect(findWorkflowNode(template, "baseline")).toMatchObject({
+    prompt: expect.stringContaining("不得用自己的只读权限"),
+  });
+  expect(findWorkflowNode(template, "implement")).toMatchObject({
+    agent: "engineer",
+    prompt: expect.stringContaining("实际写权限"),
+    inputs: expect.arrayContaining(["request.json"]),
+  });
+  for (const id of ["preflight_stop", "blocked", "checks_mismatch", "regression_blocked"]) {
+    expect(findWorkflowNode(template, id)).toMatchObject({
+      outcome: "blocked",
+      outputs: ["delivery.md"],
+    });
+  }
+});
+
+test("a blocked outcome cannot precede a delivery step or end a parallel branch", () => {
+  const worker = { kind: "create-agent", id: "worker", label: "Worker", access: "read-only" };
+  const turn = {
+    kind: "agent-turn",
+    id: "work",
+    agent: "worker",
+    label: "Report",
+    prompt: "Report",
+    outcome: "blocked",
+  };
+  const next = { ...turn, id: "next", outcome: undefined };
+  for (const sequence of [
+    [turn, next],
+    [{ kind: "parallel", id: "fork", label: "Fork", branches: [[turn], [next]] }],
+  ]) {
+    expect(() => workflowDefinition.parse({ version: 1, nodes: [worker, ...sequence] })).toThrow(
+      /terminal branch/,
+    );
+  }
+});
+
+test.each([true, false])(
+  "a completed branch reports its declared outcome and preserves blocked evidence (%s)",
+  async (blocked) => {
+    const { runner, nodes, parent, handle, launch, inspect, store } = await retryFixture();
+    const work = nodes[1]!;
+    if (work.kind !== "agent-turn") throw new Error("Missing agent turn");
+    work.outputs = ["baseline.json"];
+    nodes.push(
+      {
+        kind: "condition",
+        id: "check",
+        label: "Check",
+        condition: { file: "baseline.json", key: "ready", equals: true },
+        whenTrue: [],
+        otherwise: [
+          {
+            ...work,
+            id: "explain",
+            label: "Explain",
+            outcome: "blocked",
+            outputs: ["delivery.md"],
+          },
+        ],
+      },
+      { kind: "end", id: "end", label: "End", cleanupSharedDirectory: true },
+    );
+    handle.waitForFinish
+      .mockImplementationOnce(async (_, turnId) => {
+        await runner.writeArtifact(
+          handle.id,
+          "baseline.json",
+          JSON.stringify({ ready: !blocked }),
+          { turnId },
+        );
+        return { status: "idle", lastMessage: "Checked" };
+      })
+      .mockImplementationOnce(async (_, turnId) => {
+        await runner.writeArtifact(
+          handle.id,
+          "delivery.md",
+          "Cannot verify the selected checkout",
+          { turnId },
+        );
+        return { status: "idle", lastMessage: "Reported" };
+      });
+    try {
+      const id = await launch();
+      await expect.poll(() => inspect().status).toBe("done");
+      const expected = blocked ? "blocked" : undefined;
+      expect(inspect().outcome).toBe(expected);
+      expect((await store.load(id))?.run.outcome).toBe(expected);
+      expect(runner.workflowDraft(parent.id).outcome).toBe(expected);
+      expect((await runner.workflowHistory(parent.id))[0].outcome).toBe(expected);
+      expect(inspect().recovery).toBeUndefined();
+      expect(handle.startTurn).toHaveBeenCalledTimes(blocked ? 2 : 1);
+      expect(handle.startTurn.mock.calls[0][0]).toContain(
+        "read-only access applies to this Agent only",
+      );
+      if (blocked)
+        expect(await store.read(id, "delivery.md")).toBe("Cannot verify the selected checkout");
+      else expect(await store.sharedDirectoryStatus(id)).toBe("missing");
+    } finally {
+      await runner.dispose();
+    }
+  },
+);
+
 test("GPT workflow isolates browser and daemon state beginning with implementation", async () => {
   const template = await gptWorkflowNodes();
   for (const id of ["verify", "review_evidence"]) {
@@ -8723,39 +8873,183 @@ test("GPT workflow isolates browser and daemon state beginning with implementati
   }
 });
 
+const completeCoverage = { cases: true, gestures: true, baseline: true, isolation: true };
+const coverageEvidence = {
+  cases: "All 17 removal cases passed in removal.json",
+  gestures: "No UI changes",
+  baseline: "No unresolved failures on the base revision",
+  isolation: "Temporary home removed",
+};
+
 test.each([
-  ["complete", { cases: true, gestures: true, baseline: true, isolation: true }, true],
-  ["missing isolation", { cases: true, gestures: true, baseline: true }, false],
-  ["unsafe home", { cases: true, gestures: true, baseline: true, isolation: false }, false],
-  ["omitted", undefined, false],
-  ["missed tests", { cases: false, gestures: true, baseline: true, isolation: true }, false],
-  ["missing gestures", { cases: true, baseline: true, isolation: true }, false],
-  ["wrong target", { cases: true, gestures: false, baseline: true, isolation: true }, false],
-  ["baseline not checked", { cases: true, gestures: true, isolation: true }, false],
+  ["complete", {}, "reviews"],
+  ["failed checks", { passed: false }, "triage"],
   [
-    "unresolved baseline failure",
-    { cases: true, gestures: true, baseline: false, isolation: true },
-    false,
+    "missed tests",
+    { passed: false, coverage: { ...completeCoverage, cases: false } },
+    "coverage_repair",
   ],
+  ["omitted coverage", { coverage: undefined }, "coverage_repair"],
+  [
+    "missing isolation",
+    { coverage: { ...completeCoverage, isolation: undefined } },
+    "coverage_repair",
+  ],
+  ["unsafe home", { coverage: { ...completeCoverage, isolation: false } }, "coverage_repair"],
+  ["wrong target", { coverage: { ...completeCoverage, gestures: false } }, "coverage_repair"],
+  [
+    "missing gestures",
+    { coverage: { ...completeCoverage, gestures: undefined } },
+    "coverage_repair",
+  ],
+  [
+    "unresolved baseline",
+    { coverage: { ...completeCoverage, baseline: false } },
+    "coverage_repair",
+  ],
+  [
+    "baseline not checked",
+    { coverage: { ...completeCoverage, baseline: undefined } },
+    "coverage_repair",
+  ],
+  ["no evidence", { coverageEvidence: undefined }, "coverage_repair"],
+  ["empty evidence", { coverageEvidence: {} }, "coverage_repair"],
+  [
+    "partial evidence",
+    { coverageEvidence: { ...coverageEvidence, cases: undefined } },
+    "coverage_repair",
+  ],
+  [
+    "blank evidence",
+    { coverageEvidence: { ...coverageEvidence, gestures: "  " } },
+    "coverage_repair",
+  ],
+  [
+    "flag as evidence",
+    { coverageEvidence: { ...coverageEvidence, baseline: true } },
+    "coverage_repair",
+  ],
+  ["failed without evidence", { passed: false, coverageEvidence: null }, "coverage_repair"],
 ] as const)(
-  "GPT workflow checks regression coverage before review (%s)",
-  async (_, coverage, pass) => {
+  "GPT workflow routes verification from device review (%s)",
+  async (_scenario, overrides, expected) => {
     const template = await gptWorkflowNodes();
-    const verified = findWorkflowNode(template, "verified");
-    const verify = findWorkflowNode(template, "verify");
-    if (verified?.kind !== "condition" || verify?.kind !== "agent-turn")
-      throw new Error("Missing verification step");
-    const gate = verified.whenTrue[0];
-    if (gate?.kind !== "condition") throw new Error("Missing coverage check");
-    expect(gate.whenTrue.map((node) => node.id)).toEqual(["reviews", "adjudicate", "cr_approved"]);
-    expect(gate.otherwise[0]).toMatchObject({
-      id: "coverage_repair",
-      outputs: ["next.md", "gate.json"],
+    const gate = findWorkflowNode(template, "device_review");
+    if (gate?.kind !== "condition") throw new Error("Missing device review");
+    // Preserve the actual nested decisions, substituting only the first action on each path.
+    function route(branch: WorkflowDefinition["nodes"]): WorkflowDefinition["nodes"] {
+      const node = branch[0]!;
+      if (node.kind === "condition")
+        return [{ ...node, whenTrue: route(node.whenTrue), otherwise: route(node.otherwise) }];
+      return [
+        {
+          kind: "agent-turn",
+          id: node.id,
+          label: node.label,
+          agent: "worker",
+          prompt: "Report branch",
+        },
+      ];
+    }
+    const { runner, nodes, handle, launch, inspect } = await retryFixture();
+    const work = nodes[1]!;
+    if (work.kind !== "agent-turn") throw new Error("Missing worker");
+    work.outputs = ["device-acceptance.json", "checks.json"];
+    nodes.push(...route([gate]));
+    const report = { passed: true, coverage: completeCoverage, coverageEvidence, ...overrides };
+    handle.waitForFinish.mockImplementationOnce(async (_, turnId) => {
+      await runner.writeArtifact(
+        handle.id,
+        "device-acceptance.json",
+        JSON.stringify({ passed: true }),
+        { turnId },
+      );
+      await runner.writeArtifact(handle.id, "checks.json", JSON.stringify(report), { turnId });
+      return { status: "idle", lastMessage: "Checked" };
     });
-    expect(verify.outputs).toContain(gate.condition.file);
-    await expectWorkflowGate(gate, { passed: true, coverage }, pass);
+    try {
+      await launch();
+      await expect.poll(() => inspect().status).toBe("done");
+      expect(inspect().execution?.at(-1)?.nodeId).toBe(expected);
+    } finally {
+      await runner.dispose();
+    }
   },
 );
+
+test("GPT delivery rechecks the approved coverage before selecting a publisher", async () => {
+  const template = await gptWorkflowNodes();
+  const before = findWorkflowNode(template, "verify_before_accept");
+  const review = findWorkflowNode(template, "coverage_check");
+  if (before?.kind !== "condition" || review?.kind !== "condition")
+    throw new Error("Missing coverage gate");
+  const [approval, delivery] = before.whenTrue;
+  expect(approval?.id).toBe("accept");
+  if (delivery?.kind !== "condition") throw new Error("Missing delivery check");
+  expect(delivery.condition).toEqual(review.condition);
+  expect(delivery.whenTrue[0]?.id).toBe("publish_choice");
+  expect(delivery.otherwise[0]).toMatchObject({ id: "coverage_blocked", outcome: "blocked" });
+  const report = { passed: true, coverage: completeCoverage, coverageEvidence };
+  await expectWorkflowGate(before, { ...report, coverageEvidence: undefined }, false);
+  await expectWorkflowGate(
+    delivery,
+    { ...report, coverage: { ...completeCoverage, cases: false } },
+    false,
+  );
+  await expectWorkflowGate(
+    delivery,
+    { ...report, coverageEvidence: { ...coverageEvidence, isolation: " " } },
+    false,
+  );
+  await expectWorkflowGate(delivery, report, true);
+});
+
+test("GPT approval rejects corrected coverage evidence at the same version before publishing", async () => {
+  const template = await gptWorkflowNodes();
+  const accept = findWorkflowNode(template, "accept");
+  if (accept?.kind !== "approval") throw new Error("Missing approval");
+  const { runner, inspect, store, run, submit } = await reviewFixture([accept]);
+  try {
+    await expect.poll(() => inspect().execution?.at(-1)?.status).toBe("waiting");
+    const report = { passed: true, version: "same", coverage: completeCoverage, coverageEvidence };
+    const revisions: Record<string, string> = {};
+    expect(accept.inputs).toEqual(
+      expect.arrayContaining([
+        "checks.json",
+        "device-acceptance.json",
+        "regression.json",
+        "gate.json",
+        "round.json",
+        "changes.json",
+      ]),
+    );
+    for (const name of accept.inputs ?? []) {
+      revisions[name] = (
+        await store.write(run.id, name, name === "checks.json" ? JSON.stringify(report) : "{}")
+      ).revision;
+    }
+    const corrected = {
+      ...report,
+      coverageEvidence: { ...coverageEvidence, cases: "Corrected report path" },
+    };
+    await writeFile(
+      path.join(inspect().sharedDirectory!, "checks.json"),
+      JSON.stringify(corrected),
+    );
+    const answer = JSON.stringify({
+      approved: true,
+      values: { delivery: "提交并推送到 fork/main" },
+    });
+    await expect(submit("accept", answer, revisions)).rejects.toThrow("checks.json changed");
+    expect(await store.list(run.id)).not.toContain("acceptance.json");
+    expect(inspect().execution?.at(-1)?.status).toBe("waiting");
+    revisions["checks.json"] = (await store.readVersioned(run.id, "checks.json")).revision;
+    await submit("accept", answer, revisions);
+    await expect.poll(() => inspect().status).toBe("done");
+  } finally {
+    await runner.dispose();
+  }
+});
 
 test.each([
   ["passed", { passed: true, complete: true, sameVersion: true, isolation: true }, true],
@@ -8813,7 +9107,7 @@ test.each(["simulation", "not_applicable", "failed", "missing"])(
     expect(verify.prompt).toContain("node paseo-workflows/canvas-qa/simulate.mjs");
     expect(findWorkflowNode(template, "device_accept")).toBeUndefined();
     expect(delivery.whenTrue[0]?.id).toBe("accept");
-    expect(gate.whenTrue[0]?.id).toBe("verified");
+    expect(gate.whenTrue[0]?.id).toBe("coverage_check");
     expect(gate.otherwise[0]).toMatchObject({
       kind: "agent-turn",
       id: "device_repair",

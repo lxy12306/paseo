@@ -227,6 +227,32 @@ function panelFixture(locale: string) {
   return { props, panel, mount, publish, invoke, dispose, observers, openAgent };
 }
 
+test("the panel distinguishes a blocked delivery from successful completion and still offers rerun", async () => {
+  const { panel, mount, publish, dispose } = panelFixture("en");
+  const run: Run = {
+    id: crypto.randomUUID(),
+    request: "Publish",
+    mode: "workflow",
+    status: "done",
+    script: workflowSource(definition),
+    definition,
+    digest: "approved",
+    members: [],
+    posts: [],
+  };
+  try {
+    await mount(panel);
+    publish({ ...run, outcome: "blocked" });
+    await screen.findByText("Blocked");
+    expect(screen.getByRole("button", { name: "Run from start" })).toBeTruthy();
+    publish(run);
+    await screen.findByText("Completed");
+    expect(screen.queryByText("Blocked")).toBeNull();
+  } finally {
+    dispose();
+  }
+});
+
 test("the run and rerun controls default on and preserve a saved retry choice", async () => {
   const { panel, mount, publish, invoke, dispose } = panelFixture("en");
   const agentId = "agent";

@@ -42,6 +42,7 @@ const condition = z.strictObject({
   file: artifactPath,
   key: z.string().optional(),
   equals: z.json(),
+  requiredText: z.array(z.string().trim().min(1).max(240)).min(1).max(20).optional(),
 });
 const action = z.discriminatedUnion("kind", [
   fields
@@ -60,6 +61,7 @@ const action = z.discriminatedUnion("kind", [
   fields
     .extend({
       kind: z.literal("agent-turn"),
+      outcome: z.literal("blocked").optional(),
       agent: id,
       prompt: z.string().trim().min(1).max(40_000),
       inputs: z.array(artifactPath).max(50).optional(),
@@ -242,6 +244,17 @@ function reviewConflict(node: WorkflowNode) {
   }
 }
 
+// Only the final action of a selected branch may decide the delivery outcome.
+// Parallel branches and loop iterations can still be followed by other work.
+function terminalTurns(nodes: WorkflowNode[]): WorkflowNode[] {
+  const last = nodes.at(-1);
+  if (!last) return [];
+  if (last.kind === "end") return terminalTurns(nodes.slice(0, -1));
+  if (last.kind === "condition")
+    return [...terminalTurns(last.whenTrue), ...terminalTurns(last.otherwise)];
+  return [last];
+}
+
 export const workflowDefinition = z
   .strictObject({
     version: z.literal(1),
@@ -249,6 +262,7 @@ export const workflowDefinition = z
     autoOptimize: z.boolean().optional(),
   })
   .superRefine(({ nodes }, context) => {
+    const terminals = new Set(terminalTurns(nodes));
     const visited = new Set<string>(["shared-directory"]);
     const agents = new Set<string>();
     const calls: string[] = [];
@@ -276,7 +290,15 @@ export const workflowDefinition = z
             message: node.label + " must select a provider or a profile.",
           });
       }
-      if (node.kind === "agent-turn") calls.push(node.agent);
+      if (node.kind === "agent-turn") {
+        if (node.outcome && !terminals.has(node)) {
+          context.addIssue({
+            code: "custom",
+            message: "A blocked outcome must be the last action in a terminal branch.",
+          });
+        }
+        calls.push(node.agent);
+      }
       for (const list of childLists(node)) pending.push(...list);
     }
     for (const agentId of calls)

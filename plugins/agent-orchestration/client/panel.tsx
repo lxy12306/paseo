@@ -364,7 +364,8 @@ function displayRunStatus(run: Run) {
 
 function runStatusLabel(run: Run, t: WorkflowTranslate) {
   if (run.recovery?.nextRetryAt !== undefined) return t("retryWaiting");
-  return t(`status.${displayRunStatus(run)}`);
+  const status = displayRunStatus(run);
+  return t(`status.${status === "done" ? (run.outcome ?? status) : status}`);
 }
 
 function RunDetails({

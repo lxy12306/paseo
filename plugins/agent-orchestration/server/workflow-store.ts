@@ -140,6 +140,12 @@ const removalRecord = z.object({
 function directoryIdentity(stat: import("node:fs").BigIntStats) {
   return `${stat.dev}.${stat.ino}.${stat.birthtimeNs}`;
 }
+async function checkedRemovalDirectory(file: string, identity: string) {
+  const stat = await directoryInfo(file);
+  if (stat && directoryIdentity(stat) !== identity)
+    throw new Error(`The shared directory changed during removal. Files are preserved at ${file}.`);
+  return stat;
+}
 function pendingEditIdentity(record: z.infer<typeof removalRecord>) {
   return record.targets.find((t) => t.key === "edits" && t.phase === "pending")?.identity;
 }
@@ -405,22 +411,28 @@ export class WorkflowStore {
     return { identity, files, confirmation: hash.digest("hex") };
   }
 
+  private async verifyStagedRemovals(
+    runId: string,
+    staging: string,
+    saved?: z.infer<typeof removalRecord>,
+  ) {
+    const staged = await this.stagedRemovals(staging, runId);
+    // Staging names omit birth time. Validate the entire batch before removing any target.
+    for (const name of staged) {
+      const target = saved?.targets.find(
+        (t) => t.phase !== "removed" && name === stagedName(runId, t.identity),
+      );
+      if (!target) throw new Error("Unrecognized staged directory. Files were preserved.");
+      await checkedRemovalDirectory(path.join(staging, name), target.identity);
+    }
+  }
+
   // Created objects and permission to remove them are independent. In particular, a
   // running end checkpoint must never adopt a replacement found on recovery.
   private async prepareRemoval(runId: string, mode: RemovalMode) {
     const locations = await this.sharedLocation(runId);
     const saved = await this.removal(runId);
-    const staged = await this.stagedRemovals(locations.staging, runId);
-    if (
-      staged.some(
-        (name) =>
-          !saved?.targets.some(
-            (t) => t.phase !== "removed" && name === stagedName(runId, t.identity),
-          ),
-      )
-    ) {
-      throw new Error("Unrecognized staged directory. Files were preserved.");
-    }
+    await this.verifyStagedRemovals(runId, locations.staging, saved);
     if (saved) {
       if (typeof mode === "object")
         throw new Error("Cleanup changed. Reopen the directory to confirm.");
@@ -752,14 +764,7 @@ export class WorkflowStore {
         if (target.phase === "removed") continue;
         const source = locations[target.key];
         const destination = path.join(staging, stagedName(runId, target.identity));
-        const check = async (file: string) => {
-          const stat = await directoryInfo(file);
-          if (stat && directoryIdentity(stat) !== target.identity)
-            throw new Error(
-              `The shared directory changed during removal. Files are preserved at ${file}.`,
-            );
-          return stat;
-        };
+        const check = (file: string) => checkedRemovalDirectory(file, target.identity);
         if (target.phase === "pending") {
           // rename can have committed even when its journal update did not.
           if (!(await check(destination))) {

@@ -412,7 +412,10 @@ function HistoricalWorkflowRow({
         styles={styles}
         title={title}
         value={runId}
-        detail={[t(`status.${status}`), startedAt && new Date(startedAt).toLocaleString(locale)]
+        detail={[
+          t(`status.${status === "done" ? (entry.outcome ?? status) : status}`),
+          startedAt && new Date(startedAt).toLocaleString(locale),
+        ]
           .filter(Boolean)
           .join(" · ")}
         disabled={disabled}

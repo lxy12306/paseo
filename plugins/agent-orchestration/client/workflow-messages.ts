@@ -101,6 +101,7 @@ export const workflowMessages = defineTranslations({
       status: {
         planning: "Planning",
         approval: "Ready to review",
+        blocked: "Blocked",
         running: "Running",
         done: "Completed",
         failed: "Failed",
@@ -376,6 +377,7 @@ export const workflowMessages = defineTranslations({
       status: {
         planning: "规划中",
         approval: "待审查",
+        blocked: "已阻塞",
         running: "运行中",
         done: "已完成",
         failed: "失败",

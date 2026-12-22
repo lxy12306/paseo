@@ -375,6 +375,7 @@ export const run = z.object({
   eventsSeq: z.number().int().nonnegative().optional(),
   sharedDirectory: z.string().optional(),
   definition: workflowDefinition.optional(),
+  outcome: z.literal("blocked").optional(),
   execution: z.array(executionNode).optional(),
   recovery: workflowRecovery.optional(),
   autoRetry: z.enum(["enabled", "used", "disabled"]).optional(),
@@ -451,6 +452,7 @@ export function reservedRetryId(workflow: Run) {
 }
 
 export function cleanupNode(workflow: Run) {
+  if (workflow.outcome === "blocked") return;
   const end = workflow.definition?.nodes.at(-1);
   if (workflow.mode === "workflow" && end?.kind === "end" && end.cleanupSharedDirectory) return end;
 }
@@ -682,6 +684,7 @@ export const listWorkflowHistory = defineRpc({
         sharedDirectory: z.string().optional(),
         startedAt: z.number().optional(),
         status: run.shape.status,
+        outcome: run.shape.outcome,
         cleanupError: z.string().optional(),
       }),
     ),
