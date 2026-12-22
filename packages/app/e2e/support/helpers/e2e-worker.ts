@@ -1,3 +1,4 @@
+import { assertOutsideGitCheckout } from "./isolated-path";
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -167,10 +168,13 @@ export async function startE2EWorker(
   workerIndex: number,
   options: E2EWorkerOptions = {},
 ): Promise<E2EWorker> {
+  assertOutsideGitCheckout(tmpdir());
   const requestedRoot = resolveOptionalHome(process.env.E2E_PASEO_HOME);
   const paseoHome = requestedRoot
     ? path.join(requestedRoot, `worker-${workerIndex}`)
     : await mkdtemp(path.join(tmpdir(), `paseo-e2e-worker-${workerIndex}-`));
+  assertOutsideGitCheckout(paseoHome);
+  assertOutsideGitCheckout(paseoHome + "-bunny-workspaces");
   const preserveHome = Boolean(requestedRoot) || process.env.E2E_KEEP_PASEO_HOME === "1";
   const fakeEditorBin = await createFakeEditorBin();
   const editorRecordPath = path.join(paseoHome, "editor-open-records.jsonl");

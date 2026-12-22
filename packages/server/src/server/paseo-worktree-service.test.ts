@@ -231,6 +231,7 @@ test("creates a worktree workspace at the selected project subdirectory", async 
   expect(result.workspace).toMatchObject({
     projectId: project.projectId,
     cwd: path.join(result.worktree.worktreePath, "packages", "app"),
+    createdWorktreeRoot: result.worktree.worktreePath,
     worktreeRoot: result.worktree.worktreePath,
     kind: "worktree",
   });

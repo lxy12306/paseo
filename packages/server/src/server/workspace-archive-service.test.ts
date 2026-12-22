@@ -991,6 +991,52 @@ describe("archiveByScope", () => {
     expect(existsSync(worktree.worktreePath)).toBe(true);
   });
 
+  test.each(["nested", "foreign home", "archive by path", "Bunny worker"] as const)(
+    "archive preserves the enclosing worktree and its ignored files (%s)",
+    async (scenario) => {
+      const { tempDir, repoDir } = createGitRepo();
+      const ownerHome = path.join(tempDir, "owner");
+      const { worktreePath } = await createPaseoOwnedWorktree(repoDir, ownerHome, "outer");
+      const home = path.join(worktreePath, ".dev", "worker-0");
+      const nested = path.join(home + "-bunny-workspaces", "workspace-0123456789abcdef01234567");
+      mkdirSync(nested, { recursive: true });
+      mkdirSync(home, { recursive: true });
+      const note = path.join(home, "keep.txt");
+      writeFileSync(note, "preserve");
+      mkdirSync(path.join(repoDir, ".git", "info"), { recursive: true });
+      writeFileSync(path.join(repoDir, ".git", "info", "exclude"), "\n.dev/\n", { flag: "a" });
+      expect(
+        execFileSync("git", ["status", "--porcelain"], { cwd: worktreePath, encoding: "utf8" }),
+      ).toBe("");
+      const workspaceId = "nested-import";
+      const deps = createArchiveDeps({
+        paseoHome: scenario === "nested" ? ownerHome : home,
+        activeWorkspaces: [
+          {
+            workspaceId,
+            cwd: scenario === "nested" || scenario === "Bunny worker" ? nested : worktreePath,
+            kind: "worktree",
+            worktreeRoot: worktreePath,
+            mainRepoRoot: repoDir,
+            isPaseoOwnedWorktree: true,
+          },
+        ],
+      });
+      const result = await archiveByScope(deps, {
+        scope:
+          scenario === "archive by path"
+            ? { kind: "worktree", targetPath: worktreePath }
+            : { kind: "workspace", workspaceId },
+        force: scenario !== "Bunny worker",
+        requestId: "protect-parent",
+      });
+      assertArchiveResult(result, { archivedWorkspaceIds: [workspaceId], removedDirectory: false });
+      expect(readFileSync(note, "utf8")).toBe("preserve");
+      expect(existsSync(nested)).toBe(true);
+      expect(await listPaseoWorktrees({ cwd: repoDir, paseoHome: ownerHome })).toHaveLength(1);
+    },
+  );
+
   test("workspace scope runs teardown from the exact nested workspace before deleting its worktree", async () => {
     const { tempDir, repoDir } = createGitRepo();
     const nestedRelative = path.join("packages", "app");
@@ -1025,6 +1071,7 @@ describe("archiveByScope", () => {
           {
             workspaceId,
             cwd: workspaceCwd,
+            createdWorktreeRoot: worktree.worktreePath,
             kind: "worktree",
             worktreeRoot: worktree.worktreePath,
             isPaseoOwnedWorktree: true,

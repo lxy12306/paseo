@@ -115,6 +115,7 @@ async function createPaseoWorktreeWithPriority(
       repoRoot: createdWorktree.repoRoot,
       cwd: workspaceCwd,
       worktreeRoot: createdWorktree.worktree.worktreePath,
+      createdWorktree: createdWorktree.created,
       branch: createdWorktree.worktree.branchName || null,
       baseBranch: createdWorktree.worktree.comparisonBaseRef,
       worktreeManagerPluginId: createdWorktree.worktree.worktreeManagerPluginId ?? null,

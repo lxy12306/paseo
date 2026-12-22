@@ -8707,14 +8707,36 @@ async function expectWorkflowGate(
   }
 }
 
+test("GPT workflow isolates browser and daemon state beginning with implementation", async () => {
+  const template = await gptWorkflowNodes();
+  for (const id of ["verify", "review_evidence"]) {
+    expect(findWorkflowNode(template, id)).toMatchObject({
+      inputs: expect.arrayContaining(["changes.md"]),
+    });
+  }
+  for (const id of ["implement", "verify", "final_regression"]) {
+    const node = findWorkflowNode(template, id);
+    if (node?.kind !== "agent-turn") throw new Error("Missing step " + id);
+    for (const guard of ["mktemp -d", "TMPDIR", "E2E_PASEO_HOME", "--output", "归档或清理前"]) {
+      expect(node.prompt).toContain(guard);
+    }
+  }
+});
+
 test.each([
-  ["complete", { cases: true, gestures: true, baseline: true }, true],
+  ["complete", { cases: true, gestures: true, baseline: true, isolation: true }, true],
+  ["missing isolation", { cases: true, gestures: true, baseline: true }, false],
+  ["unsafe home", { cases: true, gestures: true, baseline: true, isolation: false }, false],
   ["omitted", undefined, false],
-  ["missed tests", { cases: false, gestures: true, baseline: true }, false],
-  ["missing gestures", { cases: true, baseline: true }, false],
-  ["wrong target", { cases: true, gestures: false, baseline: true }, false],
-  ["baseline not checked", { cases: true, gestures: true }, false],
-  ["unresolved baseline failure", { cases: true, gestures: true, baseline: false }, false],
+  ["missed tests", { cases: false, gestures: true, baseline: true, isolation: true }, false],
+  ["missing gestures", { cases: true, baseline: true, isolation: true }, false],
+  ["wrong target", { cases: true, gestures: false, baseline: true, isolation: true }, false],
+  ["baseline not checked", { cases: true, gestures: true, isolation: true }, false],
+  [
+    "unresolved baseline failure",
+    { cases: true, gestures: true, baseline: false, isolation: true },
+    false,
+  ],
 ] as const)(
   "GPT workflow checks regression coverage before review (%s)",
   async (_, coverage, pass) => {
@@ -8736,10 +8758,12 @@ test.each([
 );
 
 test.each([
-  ["passed", { passed: true, complete: true, sameVersion: true }, true],
-  ["failed", { passed: false, complete: true, sameVersion: true }, false],
-  ["skipped cases", { passed: true, complete: false, sameVersion: true }, false],
-  ["stale version", { passed: true, complete: true, sameVersion: false }, false],
+  ["passed", { passed: true, complete: true, sameVersion: true, isolation: true }, true],
+  ["failed", { passed: false, complete: true, sameVersion: true, isolation: true }, false],
+  ["skipped cases", { passed: true, complete: false, sameVersion: true, isolation: true }, false],
+  ["stale version", { passed: true, complete: true, sameVersion: false, isolation: true }, false],
+  ["missing isolation", { passed: true, complete: true, sameVersion: true }, false],
+  ["unsafe cleanup", { passed: true, complete: true, sameVersion: true, isolation: false }, false],
   ["missing evidence", undefined, false],
 ] as const)(
   "GPT workflow requires final regression after CR and before delivery (%s)",

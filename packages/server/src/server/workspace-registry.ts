@@ -94,6 +94,8 @@ const PersistedWorkspaceRecordSchema = z.object({
   isPaseoOwnedWorktree: z.boolean().default(false),
   isPaseoOwnedDirectory: z.boolean().default(false),
   mainRepoRoot: z.string().nullable().default(null),
+  // Git discovery can identify a checkout but cannot authorize deleting it for a subdirectory.
+  createdWorktreeRoot: z.string().min(1).optional(),
   worktreeManagerPluginId: z.string().min(1).optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
@@ -996,6 +998,7 @@ export function createPersistedWorkspaceRecord(input: {
   isPaseoOwnedWorktree?: boolean;
   isPaseoOwnedDirectory?: boolean;
   mainRepoRoot?: string | null;
+  createdWorktreeRoot?: string;
   worktreeManagerPluginId?: string | null;
   createdAt: string;
   updatedAt: string;

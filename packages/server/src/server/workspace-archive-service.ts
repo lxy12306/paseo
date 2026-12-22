@@ -33,11 +33,18 @@ import {
   type UntrustedWorkspaceSource,
 } from "./workspace-automation-gate.js";
 import type { PluginWorktreeManagerRuntime } from "./plugins/runtime.js";
+import { resolvePaseoHome } from "./paseo-home.js";
 import type { WorkspaceArchiveOperations } from "./workspace-archive-operations.js";
 
 export type ActiveWorkspaceRef = Pick<
   PersistedWorkspaceRecord,
-  "workspaceId" | "cwd" | "kind" | "worktreeRoot" | "isPaseoOwnedWorktree" | "mainRepoRoot"
+  | "workspaceId"
+  | "cwd"
+  | "kind"
+  | "worktreeRoot"
+  | "createdWorktreeRoot"
+  | "isPaseoOwnedWorktree"
+  | "mainRepoRoot"
 > & {
   isPaseoOwnedDirectory?: boolean;
   worktreeManagerPluginId?: string | null;
@@ -319,6 +326,16 @@ function firstUntrustedSource(
   );
 }
 
+// Opening an existing subdirectory never grants ownership of its parent checkout.
+function isDiscoveredParent(record: ActiveWorkspaceRef, backing: BackingDirectory): boolean {
+  if (!backing.isPaseoOwnedWorktree) return false;
+  const matchesRoot = createRealpathAwarePathMatcher(backing.path);
+  return (
+    !matchesRoot(record.cwd) &&
+    !(record.createdWorktreeRoot && matchesRoot(record.createdWorktreeRoot))
+  );
+}
+
 async function resolveArchiveTarget(
   dependencies: ArchiveDependencies,
   scope: ArchiveScope,
@@ -345,16 +362,23 @@ async function resolveArchiveTarget(
     }
     const isArchived = "archivedAt" in record && Boolean(record.archivedAt);
     const backing = await resolveWorkspaceBackingDirectory(record, dependencies);
+    const workspaceIds = isArchived ? [] : [workspaceId];
+    if (isDiscoveredParent(record, backing)) {
+      return {
+        backing: null,
+        teardownTargets: [],
+        checkoutWorkspaceIds: [],
+        setupWorkspaceIds: [workspaceId],
+        workspaceIds,
+      };
+    }
     const activeOnCheckout = await listActiveWorkspacesOnBacking(
       activeWorkspaces,
       backing.path,
       dependencies,
     );
     const checkoutWorkspaceIds = Array.from(
-      new Set([
-        ...(isArchived ? [] : [workspaceId]),
-        ...activeOnCheckout.map((workspace) => workspace.workspaceId),
-      ]),
+      new Set([...workspaceIds, ...activeOnCheckout.map((workspace) => workspace.workspaceId)]),
     );
     return {
       backing: {
@@ -367,7 +391,7 @@ async function resolveArchiveTarget(
       teardownTargets: isArchived ? [] : [{ workspaceId, cwd: record.cwd }],
       checkoutWorkspaceIds,
       setupWorkspaceIds: [workspaceId],
-      workspaceIds: isArchived ? [] : [workspaceId],
+      workspaceIds,
     };
   }
 
@@ -603,6 +627,16 @@ async function maybeRemoveDirectory(
       };
     }
     return { removedDirectory: false };
+  }
+
+  if (isRealpathInsideRoot(backing.path, dependencies.paseoHome ?? resolvePaseoHome())) {
+    return {
+      removedDirectory: false,
+      directoryLeftBehind: {
+        path: backing.path,
+        reason: "Worktree contains the running daemon's home",
+      },
+    };
   }
 
   const archivedWorkspaceIdSet = new Set(archivedWorkspaceIds);

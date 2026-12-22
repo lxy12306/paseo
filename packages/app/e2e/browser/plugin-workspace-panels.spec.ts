@@ -1,6 +1,18 @@
+import { assertOutsideGitCheckout } from "../support/helpers/isolated-path";
 import { approveClientPluginsInUi } from "../support/helpers/plugin-execution-approval";
 import { pluginRequirements } from "../support/helpers/plugin-fixture";
-import { lstat, mkdir, mkdtemp, readFile, rename, rm, rmdir, writeFile } from "node:fs/promises";
+import {
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  rmdir,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { TestInfo } from "@playwright/test";
@@ -617,13 +629,52 @@ function bunnyWorkspaceRequests(gate: Awaited<ReturnType<typeof installDaemonWeb
     );
 }
 
-async function cleanBunnyWorkspace(client: SeededWorkspace["client"], title: string) {
+test("Bunny rejects test homes inside a checkout even through a symlink", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "bunny-isolation-"));
+  try {
+    const checkout = path.join(root, "checkout");
+    await mkdir(checkout);
+    await writeFile(path.join(checkout, ".git"), "gitdir: ../metadata");
+    const link = path.join(root, "alias");
+    await symlink(checkout, link, "junction");
+    for (const dir of [checkout, link]) {
+      expect(() => assertOutsideGitCheckout(path.join(dir, ".dev", "worker-0"))).toThrow(
+        /outside Git/,
+      );
+    }
+    assertOutsideGitCheckout(path.join(root, "safe", "worker-0"));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+async function cleanBunnyWorkspace(
+  client: SeededWorkspace["client"],
+  title: string,
+  kind: "directory" | "worktree",
+) {
   const created = await findBunnyWorkspace(client, title);
   if (!created) return;
+  const home = process.env.E2E_PASEO_HOME;
+  if (!home) throw new Error("Missing E2E worker home");
+  const directory = created.workspaceDirectory;
+  const base = kind === "directory" ? home + "-bunny-workspaces" : path.join(home, "worktrees");
+  assertOutsideGitCheckout(base);
+  const relative = path.relative(await realpath(base), await realpath(directory)).split(path.sep);
+  expect((await lstat(directory)).isDirectory()).toBe(true);
+  expect((await lstat(base)).isDirectory()).toBe(true);
+  if (kind === "directory") {
+    assertOutsideGitCheckout(directory);
+    expect(relative).toEqual([expect.stringMatching(/^workspace-[a-f0-9]{24}$/)]);
+  } else {
+    expect(relative).toHaveLength(2);
+    expect(relative[0]).not.toBe("..");
+    expect(path.isAbsolute(relative.join(path.sep))).toBe(false);
+    expect((await lstat(path.join(directory, ".git"))).isFile()).toBe(true);
+  }
   await client.archiveWorkspace(created.id);
-  const base = process.env.E2E_PASEO_HOME + "-bunny-workspaces";
-  if (path.dirname(created.workspaceDirectory) === base) {
-    await rmdir(created.workspaceDirectory);
+  if (kind === "directory") {
+    await rmdir(directory);
     await rmdir(base).catch(() => undefined);
   }
 }
@@ -762,7 +813,7 @@ test.describe("plugin workspace panels and Command Center", () => {
         await button("新建事项").click();
         await expect(field("名称")).toHaveValue("原工作区草稿");
       } finally {
-        await cleanBunnyWorkspace(client, title);
+        await cleanBunnyWorkspace(client, title, "directory");
       }
     });
   });
@@ -819,7 +870,7 @@ test.describe("plugin workspace panels and Command Center", () => {
           }
         }
       } finally {
-        await cleanBunnyWorkspace(client, title);
+        await cleanBunnyWorkspace(client, title, "worktree");
       }
     });
   });

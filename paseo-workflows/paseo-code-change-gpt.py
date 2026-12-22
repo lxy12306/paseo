@@ -144,7 +144,7 @@ await workflow(r"""
               "label": "实现需求或复现并修复上轮问题",
               "kind": "agent-turn",
               "agent": "engineer",
-              "prompt": "仅在 baseline.json 核实的 root 工作，遵守适用的 AGENTS.md。保护原有改动，不切分支、不另建工作区、不提交或推送、不操作生产会话、6767 主服务、在用插件或桌面安装，不派生 Agent。按节点路径 cycle:N 取轮次，覆盖本轮声明产物，中文简报。\n先读 next.md，首轮按 plan.md 的验收编号实施，后续只针对裁决中的问题和受影响路径读 diff、复现、补测试、修根因。复用同会话已有计划，不重复扫描。核对分支、HEAD 和用户改动，冲突、范围不清或计划要求暂停时停止写入。恢复时先核实已完成工作。按需查协议、路由、插件规范，保留跨平台兼容。按计划只复现相关风险。涉及拖放时区分点击、拖动、取消和松手，检查残留拖动与误选。禁止放宽断言、吞错、延长等待来掩盖失败。\nchanges.json 写 round、status（implemented/unchanged/blocked）、本次累计 files（相对路径，含新建、删除）、本轮变动与阻塞原因。changes.md 用短表记录验收编号、改动位置、上轮问题处置和剩余风险，不贴源码和日志。如 next.md 列有最终回归失败，先核对失败报告并修复授权范围内的根因。修复后重新定向验证、三方 CR 和最终回归，不得沿用旧版本的通过结论。",
+              "prompt": "仅在 baseline.json 核实的 root 工作，遵守适用的 AGENTS.md。保护原有改动，不切分支、不另建工作区、不提交或推送、不操作生产会话、6767 主服务、在用插件或桌面安装，不派生 Agent。按节点路径 cycle:N 取轮次，覆盖本轮声明产物，中文简报。\n启动测试守护进程或浏览器前，在仓库外用 mktemp -d 新建本轮独占目录，显式设置 TMPDIR、E2E_PASEO_HOME、Playwright --output 和日志到其不同子目录。核对真实路径及全部祖先，禁止落入任何 Git 检出、.dev、生产目录或经符号链接指回这些位置，不复用旧脚本中的目录。归档或清理前核对工作区 ID、实际目录和所属 worktree，限本轮创建的临时目标，绝不删除上级检出。无法确认隔离或发现意外删除时立即停止，保留现场并报告阻塞。\n先读 next.md，首轮按 plan.md 的验收编号实施，后续只针对裁决中的问题和受影响路径读 diff、复现、补测试、修根因。复用同会话已有计划，不重复扫描。核对分支、HEAD 和用户改动，冲突、范围不清或计划要求暂停时停止写入。恢复时先核实已完成工作。按需查协议、路由、插件规范，保留跨平台兼容。按计划只复现相关风险。涉及拖放时区分点击、拖动、取消和松手，检查残留拖动与误选。禁止放宽断言、吞错、延长等待来掩盖失败。\nchanges.json 写 round、status（implemented/unchanged/blocked）、本次累计 files（相对路径，含新建、删除）、本轮变动与阻塞原因。changes.md 用短表记录验收编号、改动位置、上轮问题处置和剩余风险，不贴源码和日志。如 next.md 列有最终回归失败，先核对失败报告并修复授权范围内的根因。修复后重新定向验证、三方 CR 和最终回归，不得沿用旧版本的通过结论。在 changes.md 记录实际隔离路径、归档目标和清理结果，没启动相关测试时注明。",
               "inputs": [
                 "baseline.json",
                 "plan.md",
@@ -160,12 +160,13 @@ await workflow(r"""
               "label": "验证改动，AI 模拟触屏和触控板",
               "kind": "agent-turn",
               "agent": "engineer",
-              "prompt": "仅在 baseline.json 核实的 root 工作，遵守适用的 AGENTS.md。保护原有改动，不切分支、不另建工作区、不提交或推送、不操作生产会话、6767 主服务、在用插件或桌面安装，不派生 Agent。按节点路径 cycle:N 取轮次，覆盖本轮声明产物，中文简报。\n只做格式化与验证。核对本轮状态和基线，有冲突或 blocked 时不执行项目操作，仍写齐失败结果。先核对 Node 和 engines，按需用 .dev/tools 的 Node 22。用仓库 npm 脚本格式化本次文件，不动无关内容。只跑本次修改对应的具体测试文件或用例，禁止全量测试和重复跑同版已通过套件。执行 npm run typecheck、npm run lint、git diff --check，核对暂存区与新文件。跨包声明过期先按仓库说明重建。长输出留在本次隔离日志中，只读失败段和摘要。\n按 plan.md 和 experience.md 验证适用场景。界面改动用隔离主机跑定向浏览器用例，确认命中，保留入口、填写、成功及相关异常态截图，按需覆盖窄屏和暗色。涉及插件分发时核对 build-plugins.mjs 和 scripts/builtin-plugins-dist.test.mjs，把构建产物复制到仓库外验证独立启动，清除 NODE_PATH 后测内置加载器，区分隔离构建和生产安装。涉及拖放时用真实指针事件，保留拖前、落点、松手后三张截图，核对保存顺序、取消后无残拖和运行态只读。桌面打包改动须验证最终包，不操作生产环境。\nchecks.json 记录 round、head、version、files（相对路径到最终 SHA-256 的映射，删除记 deleted）、命令、退出码、适用场景与证据、阻塞原因、布尔 passed。用按路径排序的 files 紧凑 JSON（UTF-8，中文不转义，无空格或尾换行）的 SHA-256 作 version。按 changes.json 逐项核对摘要，关联本轮 round、head、version。仅复用同版本已通过的检查，命令标明 reused 或 executed，优先补测未覆盖的失败路径。范围扩大时补查新增风险。自动验证失败、缺证、未验证、轮次或版本不符一律不通过。触控模拟失败或缺证必须判失败，已知实机故障也不得放行。checks.md 按验收编号给出预期、实际结果、证据路径和限制，区分实测、模拟、推断。round.json 只写 round、head、version、passed（与 checks.json 一致）、status、各验收编号的结论、关键证据位置、失败原因和上轮修复结果，说明文字尽量在 350 字内。不贴日志、diff 或逐文件摘要。\nAI 在隔离浏览器中自行模拟触屏和触控板，不等待人工操作。涉及工作流画布或编辑器手势时，在 root 运行 node paseo-workflows/canvas-qa/simulate.mjs，核对退出码、输出目录的 result.json 和截图。其他触控改动用等效脚本覆盖实际改动入口。用浏览器触摸输入点选、拖放、边缘平移、touchCancel；触控板用滚轮和带 Ctrl 的滚轮模拟双指平移和捏合，检查锚点、恢复视图、松手与 Esc 取消。核对合法落点只移动一次、非法落点不变、无残拖、运行态只读。不得仅用鼠标冒充触屏或把模拟称为实机实测。\n每轮覆盖 device-acceptance.json，写 round、head、version、mode、touchscreen、trackpad、证据路径、失败原因和布尔 passed。mode=simulation 时两类模拟均命中适用断言且有同版证据才通过。仅当需求和改动均与触控无关，允许 mode=not_applicable 并写明依据后设 passed=true。未执行、环境异常或证据不全时设 false，将原因同步到 checks.md 和 round.json，交给自动修复。\n覆盖核对：按 plan.md 和相对基线的累计改动列出必测用例，包含受影响的既有用例及参数化分支。将测试报告的实际通过用例名与清单比对。仅有退出码、文件名或部分命中不能证明覆盖。漏选、跳过、超时或版本不符时只补跑缺项，不扩大到全量测试。修改复盘重试时，定向覆盖 workflow.test.ts 的 post-run optimization retry、structured review retry resolves、legacy Python review retry 和 review backoff doubles，分别核实默认、旧开关关闭、双向独立覆盖、退避取消与实际尝试次数。\n涉及画布滚动时，在隔离宿主跑 plugin-workspace-panels.spec.ts 的 scrolls the compact panel through 和 opens a workflow from Command Center, edits a canvas node 两例。模拟脚本须同时记录直接窄屏和宽转窄的 compact-wheel、compact-touch，核对画布空白命中、起点和外层位移。宽屏核对节点相对画布位移与外层静止。区分触摸惯性和滚轮，不降低阈值掩盖失败。\n基线核对：记录适用的已知失败、基线与当前结果、运行环境及证据。基线也失败只能说明问题可能已存在，不能豁免。失败仍在、已知阻塞未复验或范围外待处理时 baseline=false，写入 round.json 并交修复或阻塞分支。在授权范围内修复并复验通过，或没有适用的基线失败且写明依据，才设 baseline=true。不得为核对基线切换工作树或覆盖本地修改。\nchecks.json 另写 coverage（仅含 cases、gestures、baseline 三个布尔值）与 coverageEvidence（必测清单、实际通过用例、缺项、手势命中与位移、对应同版报告路径或不适用依据）。cases 仅在必测用例全部命中通过时为 true，gestures 仅在全部相关输入断言通过时为 true。确实不适用的项需写明原因才可为 true。任一为 false 或缺证则 checks.json 和 round.json 的 passed=false，并在 round.json 写明漏项。\n本节点只做定向检查。每轮用当前 round、head、version 重置 regression.json，写 status=\"pending\"、verdict={passed:false,complete:false,sameVersion:false}，防止误用上轮最终回归。完整适用用例集由三方 CR 通过后的最终回归节点执行。",
+              "prompt": "仅在 baseline.json 核实的 root 工作，遵守适用的 AGENTS.md。保护原有改动，不切分支、不另建工作区、不提交或推送、不操作生产会话、6767 主服务、在用插件或桌面安装，不派生 Agent。按节点路径 cycle:N 取轮次，覆盖本轮声明产物，中文简报。\n启动测试守护进程或浏览器前，在仓库外用 mktemp -d 新建本轮独占目录，显式设置 TMPDIR、E2E_PASEO_HOME、Playwright --output 和日志到其不同子目录。核对真实路径及全部祖先，禁止落入任何 Git 检出、.dev、生产目录或经符号链接指回这些位置，不复用旧脚本中的目录。归档或清理前核对工作区 ID、实际目录和所属 worktree，限本轮创建的临时目标，绝不删除上级检出。无法确认隔离或发现意外删除时立即停止，保留现场并报告阻塞。\n只做格式化与验证。核对本轮状态和基线，有冲突或 blocked 时不执行项目操作，仍写齐失败结果。先核对 Node 和 engines，按需用 .dev/tools 的 Node 22。用仓库 npm 脚本格式化本次文件，不动无关内容。只跑本次修改对应的具体测试文件或用例，禁止全量测试和重复跑同版已通过套件。执行 npm run typecheck、npm run lint、git diff --check，核对暂存区与新文件。跨包声明过期先按仓库说明重建。长输出留在本次隔离日志中，只读失败段和摘要。\n按 plan.md 和 experience.md 验证适用场景。界面改动用隔离主机跑定向浏览器用例，确认命中，保留入口、填写、成功及相关异常态截图，按需覆盖窄屏和暗色。涉及插件分发时核对 build-plugins.mjs 和 scripts/builtin-plugins-dist.test.mjs，把构建产物复制到仓库外验证独立启动，清除 NODE_PATH 后测内置加载器，区分隔离构建和生产安装。涉及拖放时用真实指针事件，保留拖前、落点、松手后三张截图，核对保存顺序、取消后无残拖和运行态只读。桌面打包改动须验证最终包，不操作生产环境。\nchecks.json 记录 round、head、version、files（相对路径到最终 SHA-256 的映射，删除记 deleted）、命令、退出码、适用场景与证据、阻塞原因、布尔 passed。用按路径排序的 files 紧凑 JSON（UTF-8，中文不转义，无空格或尾换行）的 SHA-256 作 version。按 changes.json 逐项核对摘要，关联本轮 round、head、version。仅复用同版本已通过的检查，命令标明 reused 或 executed，优先补测未覆盖的失败路径。范围扩大时补查新增风险。自动验证失败、缺证、未验证、轮次或版本不符一律不通过。触控模拟失败或缺证必须判失败，已知实机故障也不得放行。checks.md 按验收编号给出预期、实际结果、证据路径和限制，区分实测、模拟、推断。round.json 只写 round、head、version、passed（与 checks.json 一致）、status、各验收编号的结论、关键证据位置、失败原因和上轮修复结果，说明文字尽量在 350 字内。不贴日志、diff 或逐文件摘要。\nAI 在隔离浏览器中自行模拟触屏和触控板，不等待人工操作。涉及工作流画布或编辑器手势时，在 root 运行 node paseo-workflows/canvas-qa/simulate.mjs，核对退出码、输出目录的 result.json 和截图。其他触控改动用等效脚本覆盖实际改动入口。用浏览器触摸输入点选、拖放、边缘平移、touchCancel；触控板用滚轮和带 Ctrl 的滚轮模拟双指平移和捏合，检查锚点、恢复视图、松手与 Esc 取消。核对合法落点只移动一次、非法落点不变、无残拖、运行态只读。不得仅用鼠标冒充触屏或把模拟称为实机实测。\n每轮覆盖 device-acceptance.json，写 round、head、version、mode、touchscreen、trackpad、证据路径、失败原因和布尔 passed。mode=simulation 时两类模拟均命中适用断言且有同版证据才通过。仅当需求和改动均与触控无关，允许 mode=not_applicable 并写明依据后设 passed=true。未执行、环境异常或证据不全时设 false，将原因同步到 checks.md 和 round.json，交给自动修复。\n覆盖核对：按 plan.md 和相对基线的累计改动列出必测用例，包含受影响的既有用例及参数化分支。将测试报告的实际通过用例名与清单比对。仅有退出码、文件名或部分命中不能证明覆盖。漏选、跳过、超时或版本不符时只补跑缺项，不扩大到全量测试。修改复盘重试时，定向覆盖 workflow.test.ts 的 post-run optimization retry、structured review retry resolves、legacy Python review retry 和 review backoff doubles，分别核实默认、旧开关关闭、双向独立覆盖、退避取消与实际尝试次数。\n涉及画布滚动时，在隔离宿主跑 plugin-workspace-panels.spec.ts 的 scrolls the compact panel through 和 opens a workflow from Command Center, edits a canvas node 两例。模拟脚本须同时记录直接窄屏和宽转窄的 compact-wheel、compact-touch，核对画布空白命中、起点和外层位移。宽屏核对节点相对画布位移与外层静止。区分触摸惯性和滚轮，不降低阈值掩盖失败。\n基线核对：记录适用的已知失败、基线与当前结果、运行环境及证据。基线也失败只能说明问题可能已存在，不能豁免。失败仍在、已知阻塞未复验或范围外待处理时 baseline=false，写入 round.json 并交修复或阻塞分支。在授权范围内修复并复验通过，或没有适用的基线失败且写明依据，才设 baseline=true。不得为核对基线切换工作树或覆盖本地修改。\nchecks.json 另写 coverage（仅含 cases、gestures、baseline、isolation 四个布尔值）与 coverageEvidence（必测清单、实际通过用例、缺项、手势命中与位移、对应同版报告路径或不适用依据）。在 coverageEvidence 中核对实施与验证的实际隔离路径、归档目标和清理结果，全部安全或有明确不适用依据才设 isolation=true。cases 仅在必测用例全部命中通过时为 true，gestures 仅在全部相关输入断言通过时为 true。确实不适用的项需写明原因才可为 true。任一为 false 或缺证则 checks.json 和 round.json 的 passed=false，并在 round.json 写明漏项。\n本节点只做定向检查。每轮用当前 round、head、version 重置 regression.json，写 status=\"pending\"、verdict={passed:false,complete:false,sameVersion:false,isolation:false}，防止误用上轮最终回归。完整适用用例集由三方 CR 通过后的最终回归节点执行。",
               "inputs": [
                 "baseline.json",
                 "plan.md",
                 "changes.json",
-                "experience.md"
+                "experience.md",
+                "changes.md"
               ],
               "outputs": [
                 "checks.json",
@@ -205,7 +206,8 @@ await workflow(r"""
                         "equals": {
                           "cases": true,
                           "gestures": true,
-                          "baseline": true
+                          "baseline": true,
+                          "isolation": true
                         }
                       },
                       "whenTrue": [
@@ -255,7 +257,7 @@ await workflow(r"""
                                 "label": "测试与回归复审",
                                 "kind": "agent-turn",
                                 "agent": "evidence",
-                                "prompt": "只读 baseline.json 指定仓库，遵守 AGENTS.md，不执行测试、不改项目或 Git、不派生 Agent。按节点路径 cycle:N 对照 checks.json，独立核对实际 HEAD、文件清单及哈希（含新建和删除），按路径排序的 files 紧凑 JSON（UTF-8，中文不转义，无空格或尾换行）取 SHA-256 复核 version。首轮查实际 diff 和必要上下文，后续按变化的文件和受影响调用链增量复查，缺上下文再补读。对照 experience.md 与 checks.md 核查用例是否命中、断言能否捕获原故障、证据版本与实际结果、截图及独立分发环境。核对 round.json 是否忠实反映验证结果。\n覆盖本轮 evidence.json，写 round、head、version、passed 布尔值、findings、未核实范围。版本不符、缺少适用的模拟证据或错误跳过触控验收均不通过。只列有证据的实质问题，附验收编号、文件行号、触发条件、影响和修复建议。无问题写空数组，结论简短，不复制代码、日志或哈希清单。核实 device-acceptance.json 中的触屏与触控板模拟确实执行、断言命中，或不适用理由成立。从累计 diff 独立反查受影响旧用例和参数化分支，逐项比对 coverageEvidence 与原始用例报告。核对手势目标和实际滚动容器，检查宽转窄及惯性干扰。发现漏选、错靶、跳过或以整页滚动代替画布平移，判不通过。独立核对已知基线失败是否消除。评估改动对相邻旧用例和跨平台夹具的影响。将需要补跑的同文件与关联用例写入 evidence.json 的 regressionScope，供最终回归使用。",
+                                "prompt": "只读 baseline.json 指定仓库，遵守 AGENTS.md，不执行测试、不改项目或 Git、不派生 Agent。按节点路径 cycle:N 对照 checks.json，独立核对实际 HEAD、文件清单及哈希（含新建和删除），按路径排序的 files 紧凑 JSON（UTF-8，中文不转义，无空格或尾换行）取 SHA-256 复核 version。首轮查实际 diff 和必要上下文，后续按变化的文件和受影响调用链增量复查，缺上下文再补读。对照 experience.md 与 checks.md 核查用例是否命中、断言能否捕获原故障、证据版本与实际结果、截图及独立分发环境。核对 round.json 是否忠实反映验证结果。\n覆盖本轮 evidence.json，写 round、head、version、passed 布尔值、findings、未核实范围。版本不符、缺少适用的模拟证据或错误跳过触控验收均不通过。只列有证据的实质问题，附验收编号、文件行号、触发条件、影响和修复建议。无问题写空数组，结论简短，不复制代码、日志或哈希清单。核实 device-acceptance.json 中的触屏与触控板模拟确实执行、断言命中，或不适用理由成立。从累计 diff 独立反查受影响旧用例和参数化分支，逐项比对 coverageEvidence 与原始用例报告。核对手势目标和实际滚动容器，检查宽转窄及惯性干扰。发现漏选、错靶、跳过或以整页滚动代替画布平移，判不通过。独立核对已知基线失败是否消除。评估改动对相邻旧用例和跨平台夹具的影响。将需要补跑的同文件与关联用例写入 evidence.json 的 regressionScope，供最终回归使用。对照 changes.md 和 coverageEvidence 核实测试目录与归档边界，隔离证据缺失或异常删除未查清时不通过。",
                                 "inputs": [
                                   "baseline.json",
                                   "plan.md",
@@ -263,7 +265,8 @@ await workflow(r"""
                                   "experience.md",
                                   "checks.md",
                                   "round.json",
-                                  "device-acceptance.json"
+                                  "device-acceptance.json",
+                                  "changes.md"
                                 ],
                                 "outputs": [
                                   "evidence.json"
@@ -317,7 +320,7 @@ await workflow(r"""
                               "outputs": [
                                 "regression.json"
                               ],
-                              "prompt": "三方 CR 已通过。仅在 baseline.json 核实的 root 验证，不改源码、Git 状态或生产环境，不派生 Agent。遵守 AGENTS.md，禁用本机全库或整工作区套件。先核实 cycle:N、HEAD、分支、文件清单和逐文件摘要与 checks.json、gate.json 完全一致。遇漂移停止，禁止复用旧版本。用 workflow_read_artifact 读取输入，用 workflow_write_artifact 覆盖本轮 regression.json。\n按累计改动、plan.md、受影响调用链、同文件旧用例、参数化分支及 evidence.json 的 regressionScope 枚举全部可执行用例。不得只挑本轮新增用例或用关键字冒充覆盖。按仓库约束逐个运行对应测试文件（Vitest 使用 --bail=1 和 JSON 报告），浏览器用隔离主机、单 worker，覆盖适用的静态与 Metro、直接窄屏和宽转窄、失败恢复及旧数据。仅逐例复用同一版本、环境、配置有原始报告的已通过结果。若已有部分通过或遇首错停止，用清单差集分批跑完剩余可执行用例，不重复成功操作。逐项核对实际名称、退出码及结果。需要外部授权、真实服务、其他平台或 CI 的项目单列原因与状态，不擅自触发；必测项不可执行、跳过、缺失、超时、未解决的基线失败均不能通过。\n合并验收（含阶段 3）、涉及共享目录删除、暂存恢复、文件身份或修改 workflow-store.ts、workflow.test.ts 时，必须核实旧版 staged-removal。用 node paseo-workflows/check-removal.mjs --filter 获取用例过滤表达式，按文件执行受限时用它选取整组。若同版报告已覆盖，则直接核对已有报告。需补跑时，在隔离目录保存 npx vitest run plugins/agent-orchestration/server/workflow.test.ts --bail=1 -t \"<合并后的表达式>\" --reporter=json --outputFile=<报告路径> 的同版报告。执行 node paseo-workflows/check-removal.mjs <报告路径>，核对退出码和 passed。覆盖 absent、empty、mismatch、zero-birthtime mismatch 及相邻恢复场景，确认不匹配时文件和 journal 未被删除或改写。命令失败、漏测或跳过均不得放行。核对测试夹具的错误身份确实不同，不能假设时间戳非零。\n核实执行后 HEAD、分支、摘要未变。隔离日志留本地。regression.json 写 round、head、version、status、测试清单和报告路径、执行/复用/通过/失败/未执行计数、失败用例和原因、环境限制、CI 状态。verdict 仅含 passed、complete、sameVersion 三个布尔值，分别表示无失败、全部适用用例有通过证据、与 CR 同版。三项全真才可交付。代码故障写明确复现步骤交回修复，不在本节点直接修改。"
+                              "prompt": "三方 CR 已通过。仅在 baseline.json 核实的 root 验证，不改源码、Git 状态或生产环境，不派生 Agent。遵守 AGENTS.md，禁用本机全库或整工作区套件。先核实 cycle:N、HEAD、分支、文件清单和逐文件摘要与 checks.json、gate.json 完全一致。遇漂移停止，禁止复用旧版本。用 workflow_read_artifact 读取输入，用 workflow_write_artifact 覆盖本轮 regression.json。\n启动测试守护进程或浏览器前，在仓库外用 mktemp -d 新建本轮独占目录，显式设置 TMPDIR、E2E_PASEO_HOME、Playwright --output 和日志到其不同子目录。核对真实路径及全部祖先，禁止落入任何 Git 检出、.dev、生产目录或经符号链接指回这些位置，不复用旧脚本中的目录。归档或清理前核对工作区 ID、实际目录和所属 worktree，限本轮创建的临时目标，绝不删除上级检出。无法确认隔离或发现意外删除时立即停止，保留现场并报告阻塞。\n按累计改动、plan.md、受影响调用链、同文件旧用例、参数化分支及 evidence.json 的 regressionScope 枚举全部可执行用例。不得只挑本轮新增用例或用关键字冒充覆盖。按仓库约束逐个运行对应测试文件（Vitest 使用 --bail=1 和 JSON 报告），浏览器用隔离主机、单 worker，覆盖适用的静态与 Metro、直接窄屏和宽转窄、失败恢复及旧数据。仅逐例复用同一版本、环境、配置有原始报告的已通过结果。若已有部分通过或遇首错停止，用清单差集分批跑完剩余可执行用例，不重复成功操作。逐项核对实际名称、退出码及结果。需要外部授权、真实服务、其他平台或 CI 的项目单列原因与状态，不擅自触发；必测项不可执行、跳过、缺失、超时、未解决的基线失败均不能通过。\n合并验收（含阶段 3）、涉及共享目录删除、暂存恢复、文件身份或修改 workflow-store.ts、workflow.test.ts 时，必须核实旧版 staged-removal。用 node paseo-workflows/check-removal.mjs --filter 获取用例过滤表达式，按文件执行受限时用它选取整组。若同版报告已覆盖，则直接核对已有报告。需补跑时，在隔离目录保存 npx vitest run plugins/agent-orchestration/server/workflow.test.ts --bail=1 -t \"<合并后的表达式>\" --reporter=json --outputFile=<报告路径> 的同版报告。执行 node paseo-workflows/check-removal.mjs <报告路径>，核对退出码和 passed。覆盖 absent、empty、mismatch、zero-birthtime mismatch 及相邻恢复场景，确认不匹配时文件和 journal 未被删除或改写。命令失败、漏测或跳过均不得放行。核对测试夹具的错误身份确实不同，不能假设时间戳非零。\n核实执行后 HEAD、分支、摘要未变。隔离日志留本地。regression.json 写 round、head、version、status、测试清单和报告路径、执行/复用/通过/失败/未执行计数、失败用例和原因、环境限制、CI 状态。verdict 仅含 passed、complete、sameVersion、isolation 四个布尔值，分别表示无失败、全部适用用例有通过证据、与 CR 同版、测试隔离已核实。将实际隔离路径、归档目标与清理结果或不适用依据写入 regression.json，缺证时 isolation=false。四项全真才可交付。代码故障写明确复现步骤交回修复，不在本节点直接修改。"
                             },
                             {
                               "id": "regression_passed",
@@ -329,7 +332,8 @@ await workflow(r"""
                                 "equals": {
                                   "passed": true,
                                   "complete": true,
-                                  "sameVersion": true
+                                  "sameVersion": true,
+                                  "isolation": true
                                 }
                               },
                               "whenTrue": [],
@@ -362,7 +366,7 @@ await workflow(r"""
                           "label": "补齐漏测用例与手势证据",
                           "kind": "agent-turn",
                           "agent": "lead",
-                          "prompt": "只读本轮声明材料，不执行命令、不修改项目。覆盖 next.md，列出缺失或未通过的回归用例、手势证据与基线阻塞项，下一轮只补缺项。最后覆盖 gate.json，写 round、head、version、reason、passed=false，可继续时 done=false，外部阻塞或连续两轮同一问题无新证据和进展时 done=true。",
+                          "prompt": "只读本轮声明材料，不执行命令、不修改项目。覆盖 next.md，列出缺失或未通过的回归用例、手势证据、基线阻塞项与隔离证据，下一轮只补缺项。最后覆盖 gate.json，写 round、head、version、reason、passed=false，可继续时 done=false，外部阻塞或连续两轮同一问题无新证据和进展时 done=true。",
                           "inputs": [
                             "plan.md",
                             "round.json",
@@ -475,7 +479,8 @@ await workflow(r"""
                 "equals": {
                   "passed": true,
                   "complete": true,
-                  "sameVersion": true
+                  "sameVersion": true,
+                  "isolation": true
                 }
               },
               "whenTrue": [
