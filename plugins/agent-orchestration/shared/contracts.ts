@@ -355,9 +355,21 @@ export const workflowOptimization = z.object({
     })
     .optional(),
   versionError: z.string().optional(),
-  versionDestination: z.object({ directory: z.string().optional() }).optional(),
+  versionDestination: z
+    .object({
+      directory: z.string().optional(),
+      originalSourceOnly: z.boolean().optional(),
+    })
+    .optional(),
 });
 export type WorkflowOptimization = z.infer<typeof workflowOptimization>;
+
+export const optimizationSourceApprovalError =
+  "Cannot verify the original workflow approval constraints in the revised source.";
+
+export function canPublishOriginalWorkflow(run: Pick<Run, "definition" | "optimization">) {
+  return !run.definition && run.optimization?.versionError === optimizationSourceApprovalError;
+}
 
 export const run = z.object({
   id: z.string(),
@@ -563,6 +575,26 @@ export const observeRun = defineSubscription({
   event: z.object({ run: run.nullable() }),
 });
 
+const workflowIndicator = z.enum(["running", "failed"]);
+export type WorkflowIndicator = z.infer<typeof workflowIndicator>;
+
+export function runIndicator(workflow: Run | null): WorkflowIndicator | undefined {
+  if (workflow?.mode !== "workflow") return;
+  if (
+    workflow.status === "running" ||
+    workflow.recovery?.status === "diagnosing" ||
+    isOptimizing(workflow)
+  )
+    return "running";
+  if (workflow.status === "failed") return "failed";
+}
+
+export const observeWorkspaceWorkflows = defineSubscription({
+  name: "orchestration.workspace-status.observe",
+  input: z.object({}),
+  event: z.object({ workspaces: z.record(z.string(), workflowIndicator) }),
+});
+
 export const listPolicies = defineRpc({
   name: "orchestration.policy.list",
   input: agent,
@@ -647,7 +679,10 @@ export const retryOptimization = defineRpc({
 
 export const retryVersionPublication = defineRpc({
   name: "orchestration.workflow.version.publish.request",
-  input: diagnoseWorkflow.input.extend({ destinationDirectory: workflowSourceDirectory }),
+  input: diagnoseWorkflow.input.extend({
+    destinationDirectory: workflowSourceDirectory,
+    originalSourceOnly: z.boolean().optional(),
+  }),
   output: z.object({}),
 });
 

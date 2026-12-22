@@ -8,10 +8,15 @@ import {
   optimizationScript,
   type OptimizationRecord,
 } from "./optimization-store.js";
+import { workflowSourceLimit } from "./workflow-source-limit.js";
 import { serialize } from "./workflow-store.js";
+import { optimizationSourceApprovalError } from "../shared/contracts.js";
 import { approvalNumber } from "../shared/approval.js";
 import {
+  childLists,
   normalizeWorkflowPublicationText,
+  parseWorkflowSource,
+  type WorkflowNode,
   workflowSourceForPublicationScan,
 } from "../shared/workflow-definition.js";
 
@@ -78,6 +83,17 @@ function reusable(record: OptimizationRecord): Reusable {
       }))
       .sort((a, b) => a.id.localeCompare(b.id)),
   };
+}
+
+function hasReusableChanges(updated: Reusable, before: OptimizationRecord | undefined) {
+  if (!updated.lessons.length && !updated.scripts.length) return false;
+  return !before || !sameReusable(reusable(before), updated);
+}
+
+function submittedVerifiedAssets(record: OptimizationRecord, reviewRunId: string | undefined) {
+  return [...record.lessons, ...record.scripts].some(
+    (asset) => asset.status === "verified" && asset.sourceRunId === reviewRunId,
+  );
 }
 
 export async function readVersionManifest(directory: string) {
@@ -215,6 +231,84 @@ function publicationChecks(runText: readonly string[]) {
   return { checkPortableText, checkWorkflowSource };
 }
 
+// Keep executable inputs and routes stable where the original has an approval.
+// Display labels may change without changing the approval or what it gates.
+function approvalGraph(nodes: WorkflowNode[]): unknown[] {
+  return nodes.map(({ label: _label, ...node }) => {
+    switch (node.kind) {
+      case "parallel":
+        return { ...node, branches: node.branches.map(approvalGraph) };
+      case "condition":
+        return {
+          ...node,
+          whenTrue: approvalGraph(node.whenTrue),
+          otherwise: approvalGraph(node.otherwise),
+        };
+      case "loop":
+        return { ...node, body: approvalGraph(node.body), onLimit: approvalGraph(node.onLimit) };
+      default:
+        return node;
+    }
+  });
+}
+
+function hasApproval(nodes: WorkflowNode[]): boolean {
+  return nodes.some((node) => node.kind === "approval" || childLists(node).some(hasApproval));
+}
+
+function nodeIndex(nodes: WorkflowNode[], index = new Map<string, WorkflowNode>()) {
+  for (const node of nodes) {
+    index.set(node.id, node);
+    const branches = node.kind === "loop" ? [node.body, node.onLimit] : childLists(node);
+    for (const branch of branches) nodeIndex(branch, index);
+  }
+  return index;
+}
+
+function verifyNodeIdentityAndAccess(original: WorkflowNode[], revised: WorkflowNode[]) {
+  const before = nodeIndex(original);
+  const after = nodeIndex(revised);
+  for (const [id, node] of before) {
+    const next = after.get(id);
+    if (!next || next.kind !== node.kind)
+      throw new Error("The revised workflow must preserve existing node IDs and types: " + id);
+    if (
+      node.kind === "create-agent" &&
+      node.access === "read-only" &&
+      next.kind === "create-agent" &&
+      next.access !== "read-only"
+    )
+      throw new Error("The revised workflow must preserve read-only Agent access: " + id);
+    if (node.kind === "agent-turn" && next.kind === "agent-turn") {
+      const agent = before.get(node.agent);
+      const replacement = after.get(next.agent);
+      if (
+        agent?.kind === "create-agent" &&
+        agent.access === "read-only" &&
+        (replacement?.kind !== "create-agent" || replacement.access !== "read-only")
+      )
+        throw new Error("The revised workflow must preserve read-only Agent access: " + id);
+    }
+  }
+}
+
+export function verifyOptimizedSource(source: string | undefined, revised: string | undefined) {
+  if (revised === undefined) return;
+  if (Buffer.byteLength(revised) > workflowSourceLimit)
+    throw new Error("Revised workflow source exceeds 256 KB.");
+  if (source === revised) return;
+  const original = source === undefined ? undefined : parseWorkflowSource(source);
+  const next = parseWorkflowSource(revised);
+  if (
+    !original ||
+    !next ||
+    (hasApproval(original.nodes) &&
+      !isDeepStrictEqual(approvalGraph(original.nodes), approvalGraph(next.nodes)))
+  )
+    throw new Error(optimizationSourceApprovalError);
+  verifyNodeIdentityAndAccess(original.nodes, next.nodes);
+}
+
 async function matchesPublishedVersion(
   directory: string,
   output: string,
@@ -240,6 +334,7 @@ export async function publishWorkflowVersion(options: {
   destinationDirectory?: string;
   source: string;
   before?: OptimizationRecord;
+  reviewRunId?: string;
   reuseExisting?: boolean;
   commitPublication?(replace: () => Promise<void>): Promise<void>;
   after: OptimizationRecord;
@@ -249,12 +344,17 @@ export async function publishWorkflowVersion(options: {
   signal: AbortSignal;
 }) {
   const { workspace, sourcePath, source, before, after, signal } = options;
+  const publishedSource = after.revisedSource ?? source;
+  const sourceChanged = publishedSource !== source;
   signal.throwIfAborted();
+  verifyOptimizedSource(source, after.revisedSource);
   const { checkPortableText, checkWorkflowSource } = publicationChecks(options.privateText ?? []);
   const updated = reusable(after);
   let verified = updated;
-  if (!verified.lessons.length && !verified.scripts.length) return;
-  if (before && sameReusable(reusable(before), updated)) return;
+  // Inherited assets alone do not publish a summary-only review. A verified
+  // resubmission can still need publication if the previous write failed.
+  const submittedAssets = submittedVerifiedAssets(after, options.reviewRunId);
+  if (!sourceChanged && !submittedAssets && !hasReusableChanges(updated, before)) return;
   if (!sourcePath)
     throw new Error("Save the workflow in its launch workspace before publishing a version.");
   const sourceFile = path.resolve(workspace, sourcePath);
@@ -288,7 +388,7 @@ export async function publishWorkflowVersion(options: {
         ...updated.scripts,
       ],
     };
-    if (sameReusable(old, verified)) return;
+    if (!sourceChanged && sameReusable(old, verified)) return;
   }
   const defaultDirectory = previous ? path.dirname(parent) : parent;
   const requestedDirectory = path.resolve(
@@ -317,6 +417,7 @@ export async function publishWorkflowVersion(options: {
     signal.throwIfAborted();
   }
   const stem = filename.slice(0, -3);
+  const reuseMatching = options.reuseExisting || sourceChanged || submittedAssets;
   return serialize(writes, path.join(family, filename), async () => {
     const version = (previous?.manifest.version ?? 0) + 1;
     const directory = path.join(family, stem + "-v" + version);
@@ -324,11 +425,11 @@ export async function publishWorkflowVersion(options: {
     const manifest: Manifest = {
       format: 1,
       entry: filename,
-      sourceDigest: digest(source),
+      sourceDigest: digest(publishedSource),
       version,
       ...verified,
     };
-    checkWorkflowSource(source);
+    checkWorkflowSource(publishedSource);
     // The directory repeats the checked source name with a generated version suffix.
     checkPortableText(filename);
     for (const { id, title, guidance, nodes } of manifest.lessons)
@@ -349,10 +450,11 @@ export async function publishWorkflowVersion(options: {
       signal.throwIfAborted();
     }
     await verifyPublicationLocation();
-    const summary = `Verified lessons: ${manifest.lessons.length}. Verified helpers: ${manifest.scripts.length}.`;
+    const assets = `Verified lessons: ${manifest.lessons.length}. Verified helpers: ${manifest.scripts.length}.`;
+    const summary = sourceChanged ? `Source revised for review. ${assets}` : assets;
     if (
-      options.reuseExisting &&
-      (await matchesPublishedVersion(directory, output, source, manifest))
+      reuseMatching &&
+      (await matchesPublishedVersion(directory, output, publishedSource, manifest))
     ) {
       await verifyPublicationLocation();
       return { version, path: output, directory, summary };
@@ -361,7 +463,7 @@ export async function publishWorkflowVersion(options: {
     let published = false;
     try {
       await mkdir(path.join(stage, "scripts"));
-      await writeFile(path.join(stage, filename), source);
+      await writeFile(path.join(stage, filename), publishedSource);
       await writeFile(
         path.join(stage, manifestName),
         JSON.stringify(manifestSchema.parse(manifest), null, 2) + "\n",

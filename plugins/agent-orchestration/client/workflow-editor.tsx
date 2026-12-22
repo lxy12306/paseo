@@ -1,11 +1,12 @@
 /* eslint-disable react-perf/jsx-no-new-function-as-prop, react-perf/jsx-no-new-array-as-prop, react-perf/jsx-no-new-object-as-prop -- The recursive editor binds controls to the current local document and renders them together. */
+import { WorkflowSetting } from "./workflow-setting.js";
 import { useWorkflowTranslation, type WorkflowTranslate } from "./workflow-messages.js";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { z } from "zod";
 import { PanResponder, Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import { usePaseo, type PluginAgentPanelProps } from "@getpaseo/plugin/client";
-import { TextInput } from "@getpaseo/plugin/client/ui";
-import { branchLabel, WorkflowCanvas } from "./workflow-canvas.js";
+import { Icon, TextInput } from "@getpaseo/plugin/client/ui";
+import { branchLabel, nodeIcons, WorkflowCanvas } from "./workflow-canvas.js";
 import { attachPointerDrag } from "./web.js";
 import { WorkflowLibrary } from "./workflow-library.js";
 import { convertInput, type ApprovalNode } from "../shared/approval.js";
@@ -64,12 +65,14 @@ function allAgents(nodes: WorkflowNode[]): AgentNode[] {
 }
 
 function Button({
+  icon,
   label,
   onPress,
   selected,
   disabled,
   styles,
 }: {
+  icon?: string;
   label: string;
   onPress(): void;
   selected?: boolean;
@@ -84,6 +87,13 @@ function Button({
       onPress={onPress}
       style={[styles.button, selected && styles.selected, disabled && styles.disabled]}
     >
+      {icon && (
+        <Icon
+          name={icon}
+          color={selected ? styles.selected.borderColor : styles.muted.color}
+          size={15}
+        />
+      )}
       <Text style={styles.text}>{label}</Text>
     </Pressable>
   );
@@ -1085,6 +1095,7 @@ function CanvasEditor({
           {kinds.map((kind) => (
             <Button
               key={kind}
+              icon={nodeIcons[kind]}
               label={t(`node.${kind}`)}
               disabled={disabled || (kind === "end" && !canEnd)}
               styles={styles}
@@ -1106,36 +1117,29 @@ function editorError(t: WorkflowTranslate, error: EditorError) {
 function DefaultAutoOptimizeToggle({
   graph,
   disabled,
-  styles,
+  colors,
   onChange,
 }: {
   graph: WorkflowDefinition;
   disabled: boolean;
-  styles: Styles;
+  colors: Theme;
   onChange(next: WorkflowDefinition): void;
 }) {
   const { t } = useWorkflowTranslation();
   const autoOptimize = graph.autoOptimize ?? true;
   return (
-    <>
-      <Pressable
-        accessibilityRole="checkbox"
-        accessibilityLabel={t("defaultAutoOptimize")}
-        aria-checked={autoOptimize}
-        disabled={disabled}
-        style={[styles.button, autoOptimize && styles.selected]}
-        onPress={() => {
-          const { autoOptimize: _previous, ...rest } = graph;
-          onChange(autoOptimize ? { ...rest, autoOptimize: false } : rest);
-        }}
-      >
-        <Text style={styles.text}>
-          {autoOptimize ? "☑ " : "☐ "}
-          {t("defaultAutoOptimize")}
-        </Text>
-      </Pressable>
-      <Text style={styles.muted}>{t("autoOptimizeHint")}</Text>
-    </>
+    <WorkflowSetting
+      colors={colors}
+      icon="Sparkles"
+      label={t("defaultAutoOptimize")}
+      hint={t("autoOptimizeHint")}
+      checked={autoOptimize}
+      disabled={disabled}
+      onPress={() => {
+        const { autoOptimize: _previous, ...rest } = graph;
+        onChange(autoOptimize ? { ...rest, autoOptimize: false } : rest);
+      }}
+    />
   );
 }
 
@@ -1238,14 +1242,22 @@ export function WorkflowEditor({
   return (
     <View style={styles.node}>
       <View style={styles.buttons}>
-        <Button label={t("canvas")} selected={view === "canvas"} onPress={canvas} styles={styles} />
         <Button
+          icon="Workflow"
+          label={t("canvas")}
+          selected={view === "canvas"}
+          onPress={canvas}
+          styles={styles}
+        />
+        <Button
+          icon="CodeXml"
           label="Python"
           selected={view === "python"}
           onPress={() => setView("python")}
           styles={styles}
         />
         <Button
+          icon="Check"
           label={t("apply")}
           disabled={!changed || locked}
           onPress={() => save(source, base.digest)}
@@ -1302,7 +1314,7 @@ export function WorkflowEditor({
             <DefaultAutoOptimizeToggle
               graph={graph}
               disabled={locked}
-              styles={styles}
+              colors={theme}
               onChange={(next) => {
                 setGraph(next);
                 changeSource(workflowSource(next));
@@ -1336,6 +1348,7 @@ export function WorkflowEditor({
       />
       <View style={styles.buttons}>
         <Button
+          icon="Sparkles"
           label={t("askAi")}
           styles={styles}
           disabled={locked || !instruction.trim()}
@@ -1369,16 +1382,20 @@ function stylesFor(colors: Theme) {
     },
     buttons: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
     button: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 6,
+      minHeight: 36,
       backgroundColor: colors.surface2,
       padding: 8,
       borderRadius: 6,
       borderWidth: 1,
       borderColor: colors.border,
     },
-    selected: { borderColor: colors.accent },
+    selected: { borderColor: colors.accent, backgroundColor: colors.surface0 },
     disabled: { opacity: 0.5 },
     text: { color: colors.foreground },
-    muted: { color: colors.foregroundMuted },
+    muted: { color: colors.foregroundMuted, fontSize: 13, lineHeight: 19 },
     error: { color: colors.statusDanger },
     field: { gap: 4 },
     input: {

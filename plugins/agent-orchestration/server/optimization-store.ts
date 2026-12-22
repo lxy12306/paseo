@@ -4,6 +4,7 @@ import path from "node:path";
 import { z } from "zod";
 import type { OptimizationContextQuery } from "./execution.js";
 import { readJson } from "./planning.js";
+import { workflowSourceLimit } from "./workflow-source-limit.js";
 import { serialize } from "./workflow-store.js";
 
 const maxScriptBytes = 128_000;
@@ -76,11 +77,18 @@ export const optimizationHistoryEntry = z.object({
 });
 export type OptimizationHistoryEntry = z.infer<typeof optimizationHistoryEntry>;
 
+const revisedSource = z
+  .string()
+  .max(workflowSourceLimit)
+  .refine((source) => source.trim().length > 0)
+  .optional();
+
 export const optimizationRecord = z.object({
   version: z.literal(1),
   workflowKey: workflowKeySchema,
   workflowPath: z.string().optional(),
   workflowDigest: z.string().optional(),
+  revisedSource,
   revision: z.number().int().positive(),
   revisionScripts: z.union([z.literal(true), z.literal("nested")]).optional(),
   updatedAt: z.number(),
@@ -120,6 +128,10 @@ export const optimizationScriptProposal = z.object({
 
 export const optimizationProposal = z.object({
   summary: z.string().trim().min(1).max(2000),
+  revisedSource: revisedSource.refine(
+    (source) => source === undefined || Buffer.byteLength(source) <= workflowSourceLimit,
+    "Revised workflow source exceeds 256 KB.",
+  ),
   lessons: z.array(optimizationLessonProposal).max(20).default([]),
   scripts: z.array(optimizationScriptProposal).max(10).default([]),
 });
@@ -918,6 +930,7 @@ export class OptimizationStore {
       workflowKey: key,
       ...(workflowPath ? { workflowPath } : {}),
       ...(workflowDigest ? { workflowDigest } : {}),
+      revisedSource: proposal.revisedSource,
       revision: nextRevision,
       revisionScripts: "nested",
       updatedAt: now,

@@ -1,6 +1,11 @@
 import { workflowMessages } from "./client/workflow-messages.js";
-import { useCallback } from "react";
-import type { PluginClientContext, PluginAgentPanelProps } from "@getpaseo/plugin/client";
+import { useCallback, useSyncExternalStore } from "react";
+import type {
+  PluginClientContext,
+  PluginAgentPanelProps,
+  PluginWorkspaceRowBadgeItemProps,
+} from "@getpaseo/plugin/client";
+import { WorkspaceRowBadge } from "@getpaseo/plugin/client/ui";
 import { OrchestrationPanel, WorkflowLibraryPanel } from "./client/panel.js";
 import { SwarmPolicyPanel } from "./client/policy-panel.js";
 import { REVIEW_PANEL, reviewParams, WorkflowReview } from "./client/workflow-review.js";
@@ -9,9 +14,54 @@ import {
   WorkflowArtifactPanel,
   artifactPanelParams,
 } from "./client/shared-artifacts.js";
-import { launch } from "./shared/contracts.js";
+import { launch, observeWorkspaceWorkflows, type WorkflowIndicator } from "./shared/contracts.js";
+import { useWorkflowTranslation } from "./client/workflow-messages.js";
 
 export default function contribute(client: PluginClientContext) {
+  let indicators: Record<string, WorkflowIndicator> = {};
+  const listeners = new Set<() => void>();
+  const subscribe = (listener: () => void) => {
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+    };
+  };
+  const updateIndicators = (next: Record<string, WorkflowIndicator>) => {
+    indicators = next;
+    for (const listener of listeners) listener();
+  };
+  function WorkflowBadge({ workspaceId }: PluginWorkspaceRowBadgeItemProps) {
+    const { t } = useWorkflowTranslation();
+    const read = () =>
+      Object.hasOwn(indicators, workspaceId) ? indicators[workspaceId] : undefined;
+    const status = useSyncExternalStore(subscribe, read, read);
+    if (!status) return null;
+    return (
+      <WorkspaceRowBadge
+        icon={status === "failed" ? "CircleAlert" : "CirclePlay"}
+        label={t(status === "failed" ? "workflowFailedIndicator" : "workflowRunningIndicator")}
+        tone={status === "failed" ? "danger" : "info"}
+      />
+    );
+  }
+  const removeBadge = client.addWorkspaceRowBadgeItem?.({
+    id: "workflow-status",
+    title: workflowMessages.message("workflow"),
+    icon: "Workflow",
+    Component: WorkflowBadge,
+  });
+  const stopIndicators =
+    typeof client.addWorkspaceRowBadgeItem === "function"
+      ? client.subscribe(
+          observeWorkspaceWorkflows,
+          {},
+          ({ workspaces }) => updateIndicators(workspaces),
+          {
+            onClosed: () => updateIndicators({}),
+          },
+        )
+      : undefined;
+  void stopIndicators?.ready.catch(() => updateIndicators({}));
   const panel = "orchestration";
   const removePanel = client.addAgentPanel({
     id: panel,
@@ -113,6 +163,8 @@ export default function contribute(client: PluginClientContext) {
       }),
   );
   return () => {
+    stopIndicators?.();
+    removeBadge?.();
     removePolicyCommand();
     removeOpenPolicy();
     removePolicyPanel();

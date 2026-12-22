@@ -1,5 +1,6 @@
 /* eslint-disable react-perf/jsx-no-new-function-as-prop, react-perf/jsx-no-new-array-as-prop, react-perf/jsx-no-new-object-as-prop -- The canvas positions graph primitives from its current document and viewport. */
-import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Icon } from "@getpaseo/plugin/client/ui";
+import { Fragment, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   PanResponder,
   Platform,
@@ -48,7 +49,7 @@ interface Point {
   y: number;
 }
 type Card = Point & {
-  group?: boolean;
+  kind: WorkflowNode["kind"] | "start";
   cleanup?: boolean;
   id: string;
   label: string;
@@ -56,18 +57,26 @@ type Card = Point & {
 };
 interface Branch {
   width: number;
-  nodes: { node: WorkflowNode; branches: Branch[]; width: number }[];
+  nodes: { node: WorkflowNode; branches: (Branch & { closed?: boolean })[]; width: number }[];
 }
 
-const cardWidth = 194;
-const cardHeight = 62;
-const gap = 68;
+const cardWidth = 284;
+const cardHeight = 74;
+const gap = 44;
 const column = cardWidth + 56;
 const padding = 24;
+const graphControl = '[id^="workflow-card:"], [id^="workflow-branch:"]';
+const laneKey = (id: string, index: number) => `${id}:${index}`;
 
-function measure(nodes: WorkflowNode[]): Branch {
+function measure(nodes: WorkflowNode[], expanded: Set<string>): Branch {
   const measured = nodes.map((node) => {
-    const branches = childLists(node).map(measure);
+    const branches = expanded.has(node.id)
+      ? childLists(node).map((list, index) =>
+          expanded.has(laneKey(node.id, index))
+            ? { width: column, nodes: [], closed: true }
+            : measure(list, expanded),
+        )
+      : [];
     return {
       node,
       branches,
@@ -80,21 +89,22 @@ function measure(nodes: WorkflowNode[]): Branch {
   return { width: Math.max(column, ...measured.map(({ width }) => width)), nodes: measured };
 }
 
-function layoutWorkflow(nodes: WorkflowNode[], t: WorkflowTranslate) {
-  const root = measure(nodes);
+function layoutWorkflow(nodes: WorkflowNode[], t: WorkflowTranslate, expanded: Set<string>) {
+  const root = measure(nodes, expanded);
   const center = padding + root.width / 2;
   const cards: Card[] = [
     {
       id: "shared-directory",
       label: t("createDirectory"),
       subtitle: t("start"),
-      group: true,
+      kind: "start",
       x: center,
       y: padding,
     },
   ];
   const segments = new Map<string, [Point, Point]>();
-  const labels: (Point & { label: string })[] = [];
+  const labels: (Point & { label: string; groupId: string; laneId: string; closed: boolean })[] =
+    [];
   function segment(from: Point, to: Point) {
     if (from.x === to.x && from.y === to.y) return;
     segments.set(`${from.x}:${from.y}:${to.x}:${to.y}`, [from, to]);
@@ -112,7 +122,7 @@ function layoutWorkflow(nodes: WorkflowNode[], t: WorkflowTranslate) {
     for (const { node, branches, width } of lane.nodes) {
       cards.push({
         id: node.id,
-        group: branches.length > 0,
+        kind: node.kind,
         cleanup: node.kind === "end" && node.cleanupSharedDirectory,
         label: node.label || t(`node.${node.kind}`),
         subtitle: t(`node.${node.kind}`),
@@ -126,8 +136,15 @@ function layoutWorkflow(nodes: WorkflowNode[], t: WorkflowTranslate) {
         const exits = branches.map((branch, index) => {
           const branchX = left + branch.width / 2;
           left += branch.width;
-          labels.push({ x: branchX, y: previous.y + 32, label: branchLabel(t, node, index) });
-          const port = { x: branchX, y: previous.y + gap };
+          labels.push({
+            x: branchX,
+            y: previous.y + 18,
+            label: branchLabel(t, node, index),
+            groupId: node.id,
+            laneId: laneKey(node.id, index),
+            closed: branch.closed ?? false,
+          });
+          const port = { x: branchX, y: previous.y + gap + 8 };
           wire(previous, port);
           return place(branch, branchX, port, port.y + 14);
         });
@@ -172,17 +189,7 @@ function cardColor(
   return colors.border;
 }
 
-export function WorkflowCanvas({
-  nodes,
-  allowFreePan = false,
-  colors,
-  selected,
-  select,
-  openReview,
-  execution,
-  runStatus,
-  reorder,
-}: {
+interface CanvasProps {
   nodes: WorkflowNode[];
   allowFreePan?: boolean;
   colors: Colors;
@@ -192,9 +199,258 @@ export function WorkflowCanvas({
   execution?: ExecutionNode[];
   runStatus?: Run["status"];
   reorder?(source: string, destination: string, commit: boolean): "before" | "after" | undefined;
+}
+
+export const nodeIcons = {
+  start: "FolderPlus",
+  "create-agent": "Bot",
+  "agent-turn": "Terminal",
+  approval: "ShieldCheck",
+  "user-input": "MessageSquare",
+  end: "Flag",
+  parallel: "Split",
+  condition: "GitBranch",
+  loop: "Repeat",
+};
+
+function nodeTint(kind: Card["kind"], colors: Colors) {
+  if (kind === "approval" || kind === "user-input") return colors.statusWarning;
+  if (kind === "start" || kind === "end") return colors.statusSuccess;
+  if (kind === "create-agent" || kind === "agent-turn") return colors.foreground;
+  return colors.accent;
+}
+
+function indexGraph(nodes: WorkflowNode[]) {
+  const parents = new Map<string, { group: string; lane: string }[]>();
+  const groups = new Map<string, number>();
+  function visit(list: WorkflowNode[], ancestors: { group: string; lane: string }[]) {
+    for (const node of list) {
+      parents.set(node.id, ancestors);
+      const children = childLists(node);
+      if (!children.length) continue;
+      const start = parents.size;
+      for (const [index, branch] of children.entries())
+        visit(branch, [...ancestors, { group: node.id, lane: laneKey(node.id, index) }]);
+      groups.set(node.id, parents.size - start);
+    }
+  }
+  visit(nodes, []);
+  return { parents, groups };
+}
+
+function revealGraphPath(graph: ReturnType<typeof indexGraph>, expanded: Set<string>, id: string) {
+  const next = new Set(expanded);
+  for (const { group, lane } of graph.parents.get(id) ?? []) {
+    next.add(group);
+    next.delete(lane);
+  }
+  return next;
+}
+
+export function WorkflowCanvas(props: CanvasProps) {
+  const { nodes, colors, execution, runStatus } = props;
+  const { t } = useWorkflowTranslation();
+  const [open, setOpen] = useState(false);
+  const [expanded, setExpanded] = useState(new Set<string>());
+  const [focus, setFocus] = useState<{ id: string }>();
+  const styles = useMemo(() => makeStyles(colors), [colors]);
+  const graph = useMemo(() => indexGraph(nodes), [nodes]);
+  const { steps } = graphActivity(execution, graph, expanded);
+  const active = [...steps.values()].filter(
+    (step) => graph.parents.has(step.nodeId) && !step.interrupted,
+  );
+  const current =
+    active.findLast((step) => step.status === "failed") ??
+    active.findLast((step) => step.status === "waiting") ??
+    active.findLast((step) => step.status === "running");
+  const currentActivity = cardActivity(t, current, runStatus);
+  let activityIcon = "CirclePlay";
+  if (current?.status === "failed") activityIcon = "CircleAlert";
+  else if (currentActivity.waiting) activityIcon = "MessageSquare";
+  const label = t(open ? "hideGraph" : "showGraph");
+  const preview = nodes.length > 6 ? [...nodes.slice(0, 4), undefined, nodes.at(-1)] : nodes;
+  return (
+    <View style={styles.shell}>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={label}
+        aria-expanded={open}
+        onPress={() => {
+          setFocus(undefined);
+          setOpen(!open);
+        }}
+        style={({ pressed }) => [styles.header, pressed && styles.pressed]}
+      >
+        <View style={styles.row}>
+          <View style={styles.emblem}>
+            <Icon name="Workflow" color={colors.accentForeground} size={19} />
+          </View>
+          <View style={styles.copy}>
+            <Text style={styles.title}>{t("graphTitle")}</Text>
+            <Text style={styles.caption}>
+              {t("graphCount", { main: nodes.length, total: graph.parents.size })}
+            </Text>
+          </View>
+          <Icon
+            name={open ? "ChevronUp" : "ChevronDown"}
+            color={colors.foregroundMuted}
+            size={18}
+          />
+        </View>
+        {!open && nodes.length > 0 && (
+          <View style={styles.preview}>
+            {preview.map((node, i) => (
+              <Fragment key={node?.id ?? "..."}>
+                {i > 0 && <View style={styles.link} />}
+                {node ? (
+                  <View style={styles.tile}>
+                    <Icon
+                      name={nodeIcons[node.kind]}
+                      size={17}
+                      color={
+                        steps.get(node.id)?.status === "done"
+                          ? colors.statusSuccess
+                          : nodeTint(node.kind, colors)
+                      }
+                    />
+                  </View>
+                ) : (
+                  <Text style={styles.caption}>+{nodes.length - 5}</Text>
+                )}
+              </Fragment>
+            ))}
+          </View>
+        )}
+      </Pressable>
+      {current && (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={t("locateGraphStep", { label: current.label })}
+          onPress={() => {
+            setExpanded(revealGraphPath(graph, expanded, current.nodeId));
+            setFocus({ id: current.nodeId });
+            setOpen(true);
+          }}
+          style={({ pressed }) => [styles.activity, pressed && styles.pressed]}
+        >
+          <Icon
+            name={activityIcon}
+            size={18}
+            color={cardColor(colors, current.status, false, currentActivity.waiting)}
+          />
+          <View style={styles.copy}>
+            <Text style={styles.caption}>{currentActivity.status}</Text>
+            <Text numberOfLines={2} style={styles.title}>
+              {current.label}
+            </Text>
+          </View>
+          <Icon name="LocateFixed" size={17} color={colors.foregroundMuted} />
+        </Pressable>
+      )}
+      {open && (
+        <Graph
+          {...props}
+          graph={graph}
+          expanded={expanded}
+          setExpanded={setExpanded}
+          focus={focus}
+        />
+      )}
+    </View>
+  );
+}
+
+function graphActivity(
+  execution: ExecutionNode[] | undefined,
+  graph: ReturnType<typeof indexGraph>,
+  expanded: Set<string>,
+) {
+  const steps = new Map(execution?.map((step) => [step.nodeId, step]));
+  const highlighted = new Map<string, ExecutionNode>();
+  for (const step of steps.values()) {
+    if (step.interrupted || step.status === "done" || step.status === "queued") continue;
+    for (const { group, lane } of graph.parents.get(step.nodeId) ?? []) {
+      if (expanded.has(group) && !expanded.has(lane)) continue;
+      const previous = highlighted.get(group)?.status;
+      if (previous === "failed" || (previous === "waiting" && step.status === "running")) continue;
+      highlighted.set(group, step);
+    }
+  }
+  return { steps, highlighted };
+}
+
+function CardContent({
+  card,
+  colors,
+  styles,
+  status,
+  color,
+  nested,
+}: {
+  card: Card;
+  colors: Colors;
+  styles: ReturnType<typeof makeStyles>;
+  status?: string;
+  color: string;
+  nested?: number;
 }) {
   const { t } = useWorkflowTranslation();
-  const layout = useMemo(() => layoutWorkflow(nodes, t), [nodes, t]);
+  return (
+    <>
+      <View style={styles.tile}>
+        <Icon name={nodeIcons[card.kind]} size={19} color={nodeTint(card.kind, colors)} />
+      </View>
+      <View style={styles.copy}>
+        <Text numberOfLines={2} style={styles.title}>
+          {card.label}
+        </Text>
+        <View style={styles.metadata}>
+          {status && <View style={[styles.dot, { backgroundColor: color }]} />}
+          <Text numberOfLines={1} style={styles.caption}>
+            {status ?? card.subtitle}
+            {nested ? " · " + t("nestedCount", { count: nested }) : ""}
+          </Text>
+        </View>
+      </View>
+    </>
+  );
+}
+
+function cardActivity(
+  t: WorkflowTranslate,
+  step: ExecutionNode | undefined,
+  runStatus: Run["status"] | undefined,
+  cleanup?: boolean,
+) {
+  const status =
+    step && (step.interrupted ? t("interrupted") : stepStatus(t, step.status, runStatus, cleanup));
+  const waiting =
+    runStatus === "running" && step?.status === "waiting" && step.answer === undefined;
+  return { status, waiting };
+}
+
+function Graph({
+  nodes,
+  allowFreePan = false,
+  colors,
+  selected,
+  select,
+  openReview,
+  execution,
+  runStatus,
+  reorder,
+  graph,
+  expanded,
+  setExpanded,
+  focus,
+}: CanvasProps & {
+  graph: ReturnType<typeof indexGraph>;
+  expanded: Set<string>;
+  setExpanded(next: Set<string>): void;
+  focus?: { id: string };
+}) {
+  const { t } = useWorkflowTranslation();
+  const layout = useMemo(() => layoutWorkflow(nodes, t, expanded), [nodes, t, expanded]);
   const styles = useMemo(() => makeStyles(colors), [colors]);
   const { height: windowHeight } = useWindowDimensions();
   const [overview, setOverview] = useState<{ zoom: number; pan: Point }>();
@@ -211,7 +467,7 @@ export function WorkflowCanvas({
   const drag = useRef(pan);
   const surface = useRef<View>(null);
   const renderedZoom = useRef({ zoom, x: 0, y: 0, scale: 1 });
-  const baseScale = Math.min(1, Math.max(0.55, size.width / layout.width));
+  const baseScale = Math.min(1, Math.max(0.8, size.width / layout.width));
   const scale = baseScale * zoom;
   const freePan = allowFreePan && Platform.OS === "web";
   const originX = (size.width - layout.width * scale) / 2;
@@ -222,6 +478,19 @@ export function WorkflowCanvas({
     layout.height * scale - size.height,
   );
   const downwardLimit = freePan ? size.height / 2 : 0;
+  const lastFocus = useRef<typeof focus>(undefined);
+  useLayoutEffect(() => {
+    if (!focus || focus === lastFocus.current || !hasLayout) return;
+    const card = layout.cards.find(({ id }) => id === focus.id);
+    if (!card) return;
+    lastFocus.current = focus;
+    setOverview(undefined);
+    setZoom(1);
+    setPan({
+      x: (layout.width / 2 - card.x) * baseScale,
+      y: size.height / 2 - (card.y + cardHeight / 2) * baseScale,
+    });
+  }, [baseScale, focus, hasLayout, layout, size.height]);
   const viewport = useRef({
     pan,
     maxX: horizontalLimit,
@@ -248,7 +517,7 @@ export function WorkflowCanvas({
           if (
             event.pointerType === "touch" ||
             !(event.target instanceof Element) ||
-            event.target.closest('[id^="workflow-card:"]')
+            event.target.closest(graphControl)
           )
             return false;
           start = { x: event.clientX, pan: viewport.current.pan };
@@ -332,10 +601,7 @@ export function WorkflowCanvas({
     let touch: ReturnType<typeof measureTouches>;
     let moved = false;
     const onTouchStart = (event: TouchEvent) => {
-      if (
-        touch ||
-        (event.target instanceof Element && !event.target.closest('[id^="workflow-card:"]'))
-      ) {
+      if (touch || (event.target instanceof Element && !event.target.closest(graphControl))) {
         touch = measureTouches(event);
         moved = false;
       }
@@ -392,6 +658,7 @@ export function WorkflowCanvas({
     const cards = [...element.querySelectorAll<HTMLElement>('[id^="workflow-card:"]')];
     for (const card of cards) card.style.cursor = "grab";
     let source: string | undefined;
+    let movingCard: { element: HTMLElement; anchor: Point; offset: Point } | undefined;
     let pointer: PointerEvent | undefined;
     let frame = 0;
     const cardAt = (target: EventTarget | null) =>
@@ -403,6 +670,12 @@ export function WorkflowCanvas({
     const stop = () => {
       browser.cancelAnimationFrame(frame);
       frame = 0;
+      if (movingCard) {
+        movingCard.element.style.removeProperty("translate");
+        movingCard.element.style.removeProperty("pointer-events");
+        movingCard.element.style.removeProperty("z-index");
+        movingCard = undefined;
+      }
       source = undefined;
       pointer = undefined;
       cardPointer.current = false;
@@ -410,7 +683,14 @@ export function WorkflowCanvas({
       setInsertion(undefined);
     };
     const track = () => {
-      if (!pointer || !source) return;
+      if (!pointer || !source || !movingCard) return;
+      const cardBounds = movingCard.element.getBoundingClientRect();
+      const { scale: cardScale } = renderedZoom.current;
+      movingCard.offset.x += (pointer.clientX - movingCard.anchor.x - cardBounds.left) / cardScale;
+      movingCard.offset.y += (pointer.clientY - movingCard.anchor.y - cardBounds.top) / cardScale;
+      movingCard.element.style.translate = `${movingCard.offset.x}px ${movingCard.offset.y}px`;
+      movingCard.element.style.pointerEvents = "none";
+      movingCard.element.style.zIndex = "1";
       const bounds = element.getBoundingClientRect();
       const edge = (value: number, min: number, max: number) =>
         value < min || value >= max
@@ -442,6 +722,15 @@ export function WorkflowCanvas({
       {
         start(event) {
           source = cardAt(event.target);
+          const card = source && cards.find(({ id }) => id === "workflow-card:" + source);
+          if (card) {
+            const { left, top } = card.getBoundingClientRect();
+            movingCard = {
+              element: card,
+              anchor: { x: event.clientX - left, y: event.clientY - top },
+              offset: { x: 0, y: 0 },
+            };
+          }
           cardPointer.current = Boolean(source);
           return cardPointer.current;
         },
@@ -463,7 +752,7 @@ export function WorkflowCanvas({
       detach?.();
       for (const card of cards) card.style.cursor = "";
     };
-  }, [canReorder, nodes, hasLayout]);
+  }, [canReorder, layout, hasLayout]);
 
   const responder = useMemo(
     () =>
@@ -494,13 +783,57 @@ export function WorkflowCanvas({
     [],
   );
   const insertionCard = insertion && layout.cards.find((card) => card.id === insertion.id);
-  const steps = new Map(execution?.map((step) => [step.nodeId, step]));
+  const { steps, highlighted } = graphActivity(execution, graph, expanded);
+  function setBranches(next: Set<string>, anchorId?: string) {
+    const nextLayout = layoutWorkflow(nodes, t, next);
+    const card = nextLayout.cards.find((item) => item.id === anchorId);
+    const last = layout.cards.find((item) => item.id === anchorId);
+    const nextBase = Math.min(1, Math.max(0.8, size.width / nextLayout.width));
+    const nextScale = last && !overview ? scale : nextBase;
+    setOverview(undefined);
+    setZoom(nextScale / nextBase);
+    setPan(
+      card
+        ? {
+            x:
+              (nextLayout.width / 2 - card.x) * nextScale +
+              (last && !overview
+                ? (last.x - layout.width / 2) * scale + bound(pan.x, horizontalLimit)
+                : 0),
+            y:
+              (last && !overview
+                ? last.y * scale + Math.max(-verticalLimit, Math.min(downwardLimit, pan.y))
+                : size.height / 2 - (cardHeight * nextScale) / 2) -
+              card.y * nextScale,
+          }
+        : { x: 0, y: 0 },
+    );
+    setExpanded(next);
+  }
+  const allExpanded =
+    expanded.size === graph.groups.size && [...graph.groups.keys()].every((id) => expanded.has(id));
   const grid = Array.from(
     { length: Math.ceil(Math.max(size.width, size.height) / 24) },
     (_, i) => i * 24,
   );
   return (
     <View style={styles.group}>
+      {graph.groups.size > 0 && (
+        <View style={styles.toolbar}>
+          <Pressable
+            accessibilityRole="button"
+            style={styles.button}
+            onPress={() => setBranches(allExpanded ? new Set() : new Set(graph.groups.keys()))}
+          >
+            <Icon
+              name={allExpanded ? "ChevronsDownUp" : "ChevronsUpDown"}
+              size={16}
+              color={colors.foregroundMuted}
+            />
+            <Text style={styles.caption}>{t(allExpanded ? "hideBranches" : "showBranches")}</Text>
+          </Pressable>
+        </View>
+      )}
       <View
         ref={surface}
         style={[
@@ -553,57 +886,98 @@ export function WorkflowCanvas({
                   ]}
                 />
               ))}
-              {layout.labels.map((label) => (
-                <Text
-                  key={label.x + ":" + label.y}
-                  style={[styles.branch, { left: label.x - cardWidth / 2, top: label.y }]}
-                >
+            </View>
+            {layout.labels.map((label) => (
+              <Pressable
+                key={label.laneId}
+                nativeID={"workflow-branch:" + label.laneId}
+                accessibilityRole="button"
+                accessibilityLabel={t(label.closed ? "showBranch" : "hideBranch", {
+                  label: label.label,
+                })}
+                aria-expanded={!label.closed}
+                style={[styles.branch, { left: label.x - cardWidth / 2, top: label.y }]}
+                onPress={() => {
+                  const next = new Set(expanded);
+                  if (label.closed) next.delete(label.laneId);
+                  else next.add(label.laneId);
+                  setBranches(next, label.groupId);
+                }}
+              >
+                <Icon
+                  name={label.closed ? "ChevronRight" : "ChevronDown"}
+                  color={colors.foregroundMuted}
+                  size={16}
+                />
+                <Text numberOfLines={1} style={styles.caption}>
                   {label.label}
                 </Text>
-              ))}
-            </View>
+              </Pressable>
+            ))}
             {layout.cards.map((card) => {
-              const step = steps.get(card.id);
-              const status =
-                step &&
-                (step.interrupted
-                  ? t("interrupted")
-                  : stepStatus(t, step.status, runStatus, card.cleanup));
-              const waiting =
-                runStatus === "running" && step?.status === "waiting" && step.answer === undefined;
-              const review = step && openReview && canReview(step, waiting);
-              const color = cardColor(
-                colors,
-                step?.status,
-                card.id === selected,
-                Boolean(review && waiting),
-              );
+              const child = highlighted.get(card.id);
+              const step = child ?? steps.get(card.id);
+              const nested = graph.groups.get(card.id);
+              const opened = expanded.has(card.id);
+              const { status, waiting } = cardActivity(t, step, runStatus, card.cleanup);
+              const review = !child && step && openReview && canReview(step, waiting);
+              const color = cardColor(colors, step?.status, card.id === selected, waiting);
               return (
-                <Pressable
-                  key={card.id}
-                  nativeID={"workflow-card:" + card.id}
-                  accessibilityRole={select || review ? "button" : undefined}
-                  accessibilityLabel={[card.label, status].filter(Boolean).join(", ")}
-                  accessibilityState={{ selected: card.id === selected }}
-                  onPress={review ? () => openReview(step) : select && (() => select(card.id))}
-                  style={[
-                    styles.card,
-                    { left: card.x - cardWidth / 2, top: card.y, borderColor: color },
-                    card.group && styles.groupCard,
-                    card.id === selected && styles.selectedCard,
-                    canReorder && styles.draggable,
-                    card.id === grabbed && styles.grabbed,
-                  ]}
-                >
-                  <View style={[styles.port, styles.inputPort, { backgroundColor: color }]} />
-                  <Text numberOfLines={2} style={styles.title}>
-                    {card.label}
-                  </Text>
-                  <Text numberOfLines={1} style={styles.caption}>
-                    {status ?? card.subtitle}
-                  </Text>
-                  <View style={[styles.port, styles.outputPort, { backgroundColor: color }]} />
-                </Pressable>
+                <Fragment key={card.id}>
+                  <Pressable
+                    nativeID={"workflow-card:" + card.id}
+                    accessibilityRole={select || review ? "button" : undefined}
+                    accessibilityLabel={[card.label, status].filter(Boolean).join(", ")}
+                    accessibilityState={{ selected: card.id === selected }}
+                    onPress={review ? () => openReview(step) : select && (() => select(card.id))}
+                    style={[
+                      styles.card,
+                      { left: card.x - cardWidth / 2, top: card.y, borderColor: color },
+                      nested !== undefined && styles.groupCard,
+                      card.id === selected && styles.selectedCard,
+                      canReorder && styles.draggable,
+                      card.id === grabbed && styles.grabbed,
+                    ]}
+                  >
+                    <View style={[styles.port, styles.inputPort, { backgroundColor: color }]} />
+                    <CardContent
+                      card={card}
+                      colors={colors}
+                      styles={styles}
+                      status={status}
+                      color={color}
+                      nested={nested}
+                    />
+                    <View style={[styles.port, styles.outputPort, { backgroundColor: color }]} />
+                  </Pressable>
+                  {nested !== undefined && (
+                    <Pressable
+                      nativeID={"workflow-branch:" + card.id}
+                      accessibilityRole="button"
+                      accessibilityLabel={t(opened ? "hideBranch" : "showBranch", {
+                        label: card.label,
+                      })}
+                      aria-expanded={opened}
+                      style={[
+                        styles.disclosure,
+                        card.id === grabbed && styles.hiddenDisclosure,
+                        { left: card.x + cardWidth / 2 - 46, top: card.y + (cardHeight - 40) / 2 },
+                      ]}
+                      onPress={() => {
+                        const next = new Set(expanded);
+                        if (opened) next.delete(card.id);
+                        else next.add(card.id);
+                        setBranches(next, card.id);
+                      }}
+                    >
+                      <Icon
+                        name={opened ? "ChevronUp" : "ChevronDown"}
+                        size={18}
+                        color={colors.foreground}
+                      />
+                    </Pressable>
+                  )}
+                </Fragment>
               );
             })}
             {insertion && insertionCard && (
@@ -678,7 +1052,10 @@ export function WorkflowCanvas({
             style={styles.button}
             onPress={() => {
               const card = layout.cards.find((item) => item.id === selected);
-              if (!card) return;
+              if (!card) {
+                setBranches(revealGraphPath(graph, expanded, selected), selected);
+                return;
+              }
               const readingScale = Math.max(0.85, baseScale);
               setZoom(readingScale / baseScale);
               setPan({
@@ -701,16 +1078,69 @@ const webDragStyle = { cursor: "pointer", touchAction: "none", userSelect: "none
 
 function makeStyles(colors: Colors) {
   return StyleSheet.create({
+    shell: {
+      borderRadius: 12,
+      borderWidth: 1,
+      borderColor: colors.border,
+      backgroundColor: colors.surface0,
+      overflow: "hidden",
+    },
+    header: { padding: 14, gap: 12 },
+    pressed: { backgroundColor: colors.surface2 },
+    activity: {
+      marginHorizontal: 12,
+      marginBottom: 10,
+      borderRadius: 8,
+      backgroundColor: colors.surface1,
+      padding: 10,
+      minHeight: 44,
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 10,
+    },
+    row: { flexDirection: "row", alignItems: "center", gap: 10 },
+    emblem: {
+      backgroundColor: colors.accent,
+      width: 34,
+      height: 34,
+      borderRadius: 10,
+      alignItems: "center",
+      justifyContent: "center",
+    },
+    preview: { flexDirection: "row", alignItems: "center", maxWidth: 480, gap: 4 },
+    link: { flex: 1, height: 1, backgroundColor: colors.border },
+    tile: {
+      width: 32,
+      height: 32,
+      borderRadius: 9,
+      backgroundColor: colors.surface2,
+      alignItems: "center",
+      justifyContent: "center",
+    },
+    copy: { flex: 1, minWidth: 0, gap: 3 },
+    metadata: { flexDirection: "row", alignItems: "center", gap: 6 },
+    dot: { width: 6, height: 6, borderRadius: 3 },
+    disclosure: {
+      position: "absolute",
+      width: 40,
+      height: 40,
+      alignItems: "center",
+      justifyContent: "center",
+      borderRadius: 10,
+      backgroundColor: colors.surface2,
+    },
+    hiddenDisclosure: { opacity: 0 },
+    toolbar: { paddingHorizontal: 12, alignItems: "flex-start", marginBottom: 4 },
     group: { gap: 6 },
     viewport: {
       overflow: "hidden",
       backgroundColor: colors.surface0,
       borderColor: colors.border,
-      borderWidth: 1,
-      borderRadius: 8,
+      borderTopWidth: 1,
+      borderBottomWidth: 1,
     },
     draggable: Platform.OS === "web" ? webDragStyle : {},
-    grabbed: { opacity: 0.55 },
+    grabbed: { backgroundColor: colors.surface2, borderColor: colors.accent, borderWidth: 2 },
     insertion: {
       position: "absolute",
       width: cardWidth,
@@ -723,7 +1153,7 @@ function makeStyles(colors: Colors) {
       right: 0,
       height: 1,
       backgroundColor: colors.border,
-      opacity: 0.36,
+      opacity: 0.19,
     },
     gridVertical: {
       position: "absolute",
@@ -731,37 +1161,41 @@ function makeStyles(colors: Colors) {
       bottom: 0,
       width: 1,
       backgroundColor: colors.border,
-      opacity: 0.36,
+      opacity: 0.19,
     },
     card: {
       position: "absolute",
       width: cardWidth,
       height: cardHeight,
-      borderRadius: 6,
-      borderWidth: 2,
-      justifyContent: "center",
-      paddingHorizontal: 10,
-      backgroundColor: colors.surface2,
-      gap: 3,
+      borderRadius: 12,
+      borderWidth: 1,
+      flexDirection: "row",
+      alignItems: "center",
+      paddingHorizontal: 12,
+      backgroundColor: colors.surface1,
+      gap: 10,
     },
-    groupCard: { backgroundColor: colors.surface1 },
-    selectedCard: { backgroundColor: colors.surface1, borderWidth: 3 },
-    wire: { position: "absolute", backgroundColor: colors.foregroundMuted, opacity: 0.7 },
-    port: { position: "absolute", width: 8, height: 8, borderRadius: 4, left: cardWidth / 2 - 6 },
+    groupCard: { paddingRight: 52 },
+    selectedCard: { borderWidth: 2 },
+    wire: { position: "absolute", backgroundColor: colors.foregroundMuted, opacity: 0.45 },
+    port: { position: "absolute", width: 8, height: 8, borderRadius: 4, left: cardWidth / 2 - 5 },
     inputPort: { top: -5 },
     outputPort: { bottom: -5 },
-    title: { color: colors.foreground, fontWeight: "600" },
+    title: { color: colors.foreground, fontWeight: "600", fontSize: 14, lineHeight: 18 },
     caption: { color: colors.foregroundMuted, fontSize: 12 },
     branch: {
       position: "absolute",
       width: cardWidth,
-      textAlign: "center",
-      color: colors.foreground,
-      backgroundColor: colors.surface0,
-      fontSize: 12,
-      fontWeight: "600",
+      height: 34,
+      flexDirection: "row",
+      justifyContent: "center",
+      alignItems: "center",
+      gap: 4,
+      backgroundColor: colors.surface1,
+      borderRadius: 6,
     },
     controls: {
+      padding: 10,
       flexWrap: "wrap",
       flexDirection: "row",
       alignItems: "center",
@@ -769,6 +1203,10 @@ function makeStyles(colors: Colors) {
       gap: 8,
     },
     button: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 6,
+      minHeight: 34,
       paddingHorizontal: 12,
       paddingVertical: 6,
       backgroundColor: colors.surface2,

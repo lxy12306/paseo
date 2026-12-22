@@ -1,3 +1,4 @@
+import { WorkflowSetting } from "./workflow-setting.js";
 import { useRunSubscription } from "./use-run-subscription.js";
 import {
   formatOptimizationMaterialError,
@@ -14,17 +15,19 @@ import {
   useWorkspaceLayout,
   type PluginAgentPanelProps,
 } from "@getpaseo/plugin/client";
-import { ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
+import { Icon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import {
   approve,
   cancel,
   canRerunWorkflow,
+  canPublishOriginalWorkflow,
   cleanupNode,
   diagnoseWorkflow,
   failedAgentSteps,
   findFailedAgentStep,
   isOptimizing,
   reservedRetryId,
+  runIndicator,
   retryWorkflowWithAi,
   launch,
   observeRun,
@@ -179,13 +182,19 @@ function RunPanel({
   );
   const resumeDraft = useCallback(() => setRecoveringDraft(true), []);
   const closeRecoveredDraft = useCallback(() => setRecoveringDraft(false), []);
-  const { setModified } = tab;
+  const { setModified, setTitle } = tab;
   useEffect(() => {
     setModified(
       Boolean(artifactState.draft) || (modifiedWorkflowId !== null && modifiedWorkflowId === runId),
     );
   }, [artifactState.draft, modifiedWorkflowId, runId, setModified]);
   const { subscription, live, canReconnect, reconnect } = useRunSubscription(agentId, setRun);
+  const indicator = live ? runIndicator(run) : undefined;
+  useEffect(() => {
+    if (indicator === "running") setTitle?.(`◉ ${t("workflowRunningIndicator")}`);
+    else if (indicator === "failed") setTitle?.(`⚠ ${t("workflowFailedIndicator")}`);
+    else setTitle?.(null);
+  }, [indicator, setTitle, t]);
   const styles = useMemo(() => createStyles(colors, layout.compact), [colors, layout.compact]);
   const create = useRpc(launch);
   const [error, setError] = useState("");
@@ -368,6 +377,37 @@ function runStatusLabel(run: Run, t: WorkflowTranslate) {
   return t(`status.${status === "done" ? (run.outcome ?? status) : status}`);
 }
 
+function RunHeading({ run, colors, styles }: Pick<RunDetailsProps, "run" | "colors" | "styles">) {
+  const { t } = useWorkflowTranslation();
+  const status = displayRunStatus(run);
+  const visual = {
+    failed: { color: colors.statusDanger, icon: "CircleAlert" },
+    running: { color: colors.accent, icon: "CirclePlay" },
+    approval: { color: colors.statusWarning, icon: "ShieldAlert" },
+    blocked: { color: colors.statusWarning, icon: "CircleSlash" },
+    done: { color: colors.statusSuccess, icon: "CircleCheck" },
+    canceled: { color: colors.foregroundMuted, icon: "Circle" },
+    planning: { color: colors.foregroundMuted, icon: "Circle" },
+  }[status === "done" ? (run.outcome ?? status) : status];
+  return (
+    <View style={styles.runHeader}>
+      <View style={styles.runIdentity}>
+        <Icon name={run.mode === "swarm" ? "Users" : "Workflow"} size={20} color={colors.accent} />
+        <Text style={styles.title}>{run.mode === "swarm" ? "Swarm" : t("dynamic")}</Text>
+      </View>
+      <View style={styles.runStatus}>
+        <Icon name={visual.icon} size={15} color={visual.color} />
+        <Text accessibilityLiveRegion="polite" style={styles.muted} testID="workflow-run-status">
+          {runStatusLabel(run, t)}
+        </Text>
+      </View>
+      <Text selectable style={styles.request}>
+        {run.request}
+      </Text>
+    </View>
+  );
+}
+
 function RunDetails({
   agentId,
   run,
@@ -444,13 +484,7 @@ function RunDetails({
   return (
     <>
       <View style={styles.group}>
-        <Text style={styles.title}>{run.mode === "swarm" ? "Swarm" : t("dynamic")}</Text>
-        <Text selectable style={styles.text}>
-          {run.request}
-        </Text>
-        <Text accessibilityLiveRegion="polite" style={styles.muted} testID="workflow-run-status">
-          {runStatusLabel(run, t)}
-        </Text>
+        <RunHeading run={run} colors={colors} styles={styles} />
         {(error || run.error) && (
           <Text accessibilityRole="alert" style={styles.danger}>
             {formatOptimizationMaterialError(error || run.error, t)}
@@ -466,6 +500,7 @@ function RunDetails({
         />
         <CleanupWarning run={run} styles={styles} />
         <RunControls
+          colors={colors}
           key={run.id + ":" + run.status}
           agentId={agentId}
           run={run}
@@ -575,6 +610,7 @@ function runSettings(run: Run, retryChoice?: boolean, optimizeChoice?: boolean) 
 }
 
 function RunControls({
+  colors,
   agentId,
   run,
   styles,
@@ -584,6 +620,7 @@ function RunControls({
   remember,
   children,
 }: RunActionProps & {
+  colors: RunDetailsProps["colors"];
   children: ReactNode;
   busy: boolean;
   remember?: "conversation" | "workspace";
@@ -639,22 +676,15 @@ function RunControls({
     <View style={styles.group}>
       <RunTarget run={run} styles={styles} />
       {retrySupported && (
-        <>
-          <Pressable
-            accessibilityRole="checkbox"
-            accessibilityLabel={retryLabel}
-            aria-checked={checked}
-            disabled={disabled}
-            style={styles.button}
-            onPress={toggle}
-          >
-            <Text style={styles.text}>
-              {checked ? "☑ " : "☐ "}
-              {retryLabel}
-            </Text>
-          </Pressable>
-          {run.definition && <Text style={styles.muted}>{t("autoRetryHint")}</Text>}
-        </>
+        <WorkflowSetting
+          colors={colors}
+          icon="RotateCcw"
+          label={retryLabel}
+          hint={run.definition ? t("autoRetryHint") : undefined}
+          checked={checked}
+          disabled={disabled}
+          onPress={toggle}
+        />
       )}
       {run.script && !run.definition && <Text style={styles.muted}>{t("pythonRetryHint")}</Text>}
       {run.script && !optimizationSupported && (
@@ -662,34 +692,24 @@ function RunControls({
       )}
       {run.script && optimizationSupported && (
         <>
-          <Pressable
-            accessibilityRole="checkbox"
-            accessibilityLabel={t("autoOptimize")}
-            aria-checked={autoOptimize}
+          <WorkflowSetting
+            colors={colors}
+            icon="Sparkles"
+            label={t("autoOptimize")}
+            hint={t("autoOptimizeHint")}
+            checked={autoOptimize}
             disabled={disabled}
-            style={styles.button}
             onPress={toggleOptimize}
-          >
-            <Text style={styles.text}>
-              {autoOptimize ? "☑ " : "☐ "}
-              {t("autoOptimize")}
-            </Text>
-          </Pressable>
-          <Text style={styles.muted}>{t("autoOptimizeHint")}</Text>
+          />
           {autoOptimize && (
-            <Pressable
-              accessibilityRole="checkbox"
-              accessibilityLabel={t("optimizationRetry")}
-              aria-checked={optimizationRetry}
+            <WorkflowSetting
+              colors={colors}
+              icon="TimerReset"
+              label={t("optimizationRetry")}
+              checked={optimizationRetry}
               disabled={disabled}
-              style={styles.button}
               onPress={toggleOptimizationRetry}
-            >
-              <Text style={styles.text}>
-                {optimizationRetry ? "☑ " : "☐ "}
-                {t("optimizationRetry")}
-              </Text>
-            </Pressable>
+            />
           )}
         </>
       )}
@@ -757,8 +777,10 @@ function WorkflowRunActions({
     [act, agentId, reopen],
   );
   const onRetryVersion = useCallback(
-    (destinationDirectory?: string) =>
-      void act(() => retryVersion({ agentId, runId: run.id, destinationDirectory })),
+    (destinationDirectory?: string, originalSourceOnly?: boolean) =>
+      void act(() =>
+        retryVersion({ agentId, runId: run.id, destinationDirectory, originalSourceOnly }),
+      ),
     [act, agentId, retryVersion, run.id],
   );
   const onRetryReview = useCallback(
@@ -1022,7 +1044,7 @@ function OptimizationDetails({
 }: Pick<RunDetailsProps, "run" | "styles"> & {
   openAgent?: ActionProps["onPress"];
   openVersion?(path: string, directory: string): void;
-  retryVersion?(destinationDirectory?: string): void;
+  retryVersion?(destinationDirectory?: string, originalSourceOnly?: boolean): void;
   retryReview(): void;
   disabled?: boolean;
 }) {
@@ -1033,9 +1055,14 @@ function OptimizationDetails({
     if (version) openVersion?.(version.path, version.directory);
   }, [openVersion, version]);
   const [versionFolder, setVersionFolder] = useState("");
+  const [confirmedRun, setConfirmedRun] = useState<string>();
+  const originalSourceOnly = canPublishOriginalWorkflow(run);
+  const confirming = originalSourceOnly && confirmedRun === run.id;
+  const requestOriginal = useCallback(() => setConfirmedRun(run.id), [run.id]);
+  const cancelOriginal = useCallback(() => setConfirmedRun(undefined), []);
   const onRetryVersion = useCallback(
-    () => retryVersion?.(versionFolder.trim() || undefined),
-    [retryVersion, versionFolder],
+    () => retryVersion?.(versionFolder.trim() || undefined, originalSourceOnly || undefined),
+    [retryVersion, versionFolder, originalSourceOnly],
   );
   const hasCounts = [
     optimization.lessonsAdded,
@@ -1084,12 +1111,36 @@ function OptimizationDetails({
             autoCapitalize="none"
             autoCorrect={false}
           />
-          <Action
-            styles={styles}
-            label={t(versionFolder.trim() ? "saveVersionToFolder" : "retryVersionPublication")}
-            disabled={disabled || !retryVersion}
-            onPress={onRetryVersion}
-          />
+          {originalSourceOnly ? (
+            <View style={styles.group}>
+              <Text style={styles.muted}>{t("originalVersionExplanation")}</Text>
+              {confirming ? (
+                <View style={styles.row}>
+                  <Action
+                    styles={styles}
+                    label={t("confirmOriginalVersion")}
+                    disabled={disabled || !retryVersion}
+                    onPress={onRetryVersion}
+                  />
+                  <Action styles={styles} label={t("cancel")} onPress={cancelOriginal} />
+                </View>
+              ) : (
+                <Action
+                  styles={styles}
+                  label={t("saveOriginalWithAssets")}
+                  disabled={disabled || !retryVersion}
+                  onPress={requestOriginal}
+                />
+              )}
+            </View>
+          ) : (
+            <Action
+              styles={styles}
+              label={t(versionFolder.trim() ? "saveVersionToFolder" : "retryVersionPublication")}
+              disabled={disabled || !retryVersion}
+              onPress={onRetryVersion}
+            />
+          )}
         </>
       )}
       {hasCounts && (
@@ -1143,6 +1194,7 @@ function RunOutput({
     <>
       {run.definition && run.status !== "approval" && (
         <WorkflowCanvas
+          key={run.id}
           nodes={run.definition.nodes}
           allowFreePan={!compact}
           colors={colors}
@@ -2008,6 +2060,18 @@ function createStyles(colors: PluginAgentPanelProps["theme"]["colors"], compact:
     wrapper: { gap: 16, padding: compact ? 12 : 20 },
     group: { gap: 8 },
     title: { fontSize: 20, fontWeight: "600", color: colors.foreground },
+    runHeader: {
+      padding: compact ? 10 : 14,
+      flexDirection: "row",
+      alignItems: "center",
+      flexWrap: "wrap",
+      gap: 10,
+      backgroundColor: colors.surface1,
+      borderRadius: 10,
+    },
+    runIdentity: { flexDirection: "row", alignItems: "center", gap: 8, flexGrow: 1 },
+    runStatus: { flexDirection: "row", alignItems: "center", gap: 6, maxWidth: "100%" },
+    request: { flexBasis: "100%", flexShrink: 1, color: colors.foreground, lineHeight: 20 },
     section: { fontSize: 15, fontWeight: "600", color: colors.foreground },
     card: {
       gap: 10,

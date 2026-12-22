@@ -21,6 +21,7 @@ import {
   inspect,
   launch,
   observeRun,
+  observeWorkspaceWorkflows,
   postInput,
   prepare,
   save,
@@ -341,9 +342,14 @@ export default function contribute(server: PluginServerContext) {
   });
   server.handle(
     retryVersionPublication,
-    async ({ agentId, runId, destinationDirectory }, { paseo }) => {
+    async ({ agentId, runId, destinationDirectory, originalSourceOnly }, { paseo }) => {
       await orchestration.restore(paseo);
-      await orchestration.retryVersionPublication(agentId, runId, destinationDirectory);
+      await orchestration.retryVersionPublication(
+        agentId,
+        runId,
+        destinationDirectory,
+        originalSourceOnly,
+      );
       return {};
     },
   );
@@ -409,6 +415,16 @@ export default function contribute(server: PluginServerContext) {
       },
       signal,
     );
+  });
+
+  server.handle(observeWorkspaceWorkflows, (_input, { push, paseo }) => {
+    const stop = orchestration.observeWorkspaceIndicators((workspaces) => {
+      void push({ workspaces }).catch(() => {});
+    });
+    void orchestration.restore(paseo).catch((error) => {
+      console.error("Could not restore workflow indicators", error);
+    });
+    return stop;
   });
 
   return () => orchestration.dispose();

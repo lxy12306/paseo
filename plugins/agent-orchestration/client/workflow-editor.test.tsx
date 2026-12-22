@@ -12,6 +12,8 @@ import { expect, test, vi } from "vitest";
 import { ArtifactViewer, SharedArtifacts } from "./shared-artifacts.js";
 import { WorkflowLibrary } from "./workflow-library.js";
 import {
+  optimizationSourceApprovalError,
+  retryVersionPublication,
   answerInput,
   approve,
   cancel,
@@ -38,7 +40,7 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
   const Modal = Object.assign(({ children }: { children: React.ReactNode }) => children, {
     Content: web.View,
   });
-  return { ...web, Modal, Markdown: web.Text };
+  return { ...web, Modal, Markdown: web.Text, Icon: () => null };
 });
 
 const definition = { version: 1 as const, nodes: [] };
@@ -226,6 +228,77 @@ function panelFixture(locale: string) {
   );
   return { props, panel, mount, publish, invoke, dispose, observers, openAgent };
 }
+
+test("the graph locates deep activity and the tab title clears after a rerun", async () => {
+  const { props, panel, mount, publish, dispose } = panelFixture("en");
+  const graph = parseWorkflowSource(
+    workflowSource({
+      version: 1,
+      nodes: [
+        {
+          kind: "loop",
+          id: "loop",
+          label: "Review loop",
+          maxIterations: 2,
+          until: { file: "review.json", equals: true },
+          body: [
+            {
+              kind: "user-input",
+              id: "review",
+              label: "Review draft",
+              question: "Continue?",
+              output: "review.json",
+            },
+          ],
+          onLimit: [],
+        },
+      ],
+    }),
+  )!;
+  const review = {
+    nodeId: "review",
+    key: "loop:0/review",
+    label: "Review draft",
+    kind: "user-input",
+  };
+  const run: Run = {
+    id: crypto.randomUUID(),
+    request: "Check nested activity",
+    mode: "workflow",
+    status: "running",
+    definition: graph,
+    execution: [{ ...review, status: "waiting" }],
+    members: [],
+    posts: [],
+  };
+  try {
+    await mount(panel);
+    publish(run);
+    expect(props.tab.setTitle).toHaveBeenLastCalledWith("◉ Workflow running");
+    expect(screen.queryByTestId("workflow-canvas")).toBeNull();
+    const locate = screen.getByRole("button", { name: "Locate Review draft in workflow graph" });
+    fireEvent.click(locate);
+    expect(screen.getByRole("button", { name: "Collapse all branches" })).toBeTruthy();
+    publish({
+      ...run,
+      status: "failed",
+      execution: [{ ...review, status: "failed", error: "Stopped" }],
+    });
+    expect(props.tab.setTitle).toHaveBeenLastCalledWith("⚠ Workflow failed");
+    expect(screen.getByTestId("workflow-canvas")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Collapse workflow graph" }));
+    expect(screen.queryByTestId("workflow-canvas")).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Locate Review draft in workflow graph" }).textContent,
+    ).toContain("Failed");
+    publish({ ...run, id: crypto.randomUUID(), execution: [] });
+    expect(props.tab.setTitle).toHaveBeenLastCalledWith("◉ Workflow running");
+    publish({ ...run, status: "done", execution: [{ ...review, status: "done" }] });
+    expect(props.tab.setTitle).toHaveBeenLastCalledWith(null);
+  } finally {
+    dispose();
+  }
+});
 
 test("the panel distinguishes a blocked delivery from successful completion and still offers rerun", async () => {
   const { panel, mount, publish, dispose } = panelFixture("en");
@@ -1500,43 +1573,46 @@ test("detaching a threshold drag preserves the compact canvas touch policy", () 
   expect(canvas.style.touchAction).toBe("");
 });
 
-test("touch drag survives implicit capture transfer from a card but stops on canvas capture loss", () => {
-  const canvas = document.createElement("div");
-  const card = canvas.appendChild(document.createElement("button"));
-  document.body.appendChild(canvas);
-  const drag = { start: () => true, move: vi.fn(), release: vi.fn(), cancel: vi.fn() };
-  Object.assign(canvas, { setPointerCapture: vi.fn(), hasPointerCapture: () => false });
-  const detach = attachPointerDrag(canvas, drag, 7);
-  const pointer = (target: HTMLElement, type: string, clientY: number) =>
-    fireEvent(
-      target,
-      Object.assign(new Event(type, { bubbles: true, cancelable: true }), {
-        isPrimary: true,
-        pointerType: "touch",
-        button: 0,
-        pointerId: 9,
-        clientX: 0,
-        clientY,
-      }),
-    );
-  try {
-    pointer(card, "pointerdown", 0);
-    pointer(card, "pointermove", 12);
-    pointer(card, "lostpointercapture", 12);
-    pointer(canvas, "pointerup", 30);
-    expect(drag.cancel).not.toHaveBeenCalled();
-    expect(drag.release).toHaveBeenCalledExactlyOnceWith(30, expect.any(Event));
-    pointer(card, "pointerdown", 0);
-    pointer(card, "pointermove", 12);
-    pointer(canvas, "lostpointercapture", 12);
-    pointer(canvas, "pointerup", 30);
-    expect(drag.cancel).toHaveBeenCalledTimes(1);
-    expect(drag.release).toHaveBeenCalledTimes(1);
-  } finally {
-    detach?.();
-    canvas.remove();
-  }
-});
+test.each(["touch", "mouse"])(
+  "%s drag survives implicit capture transfer from a card but stops on canvas capture loss",
+  (pointerType) => {
+    const canvas = document.createElement("div");
+    const card = canvas.appendChild(document.createElement("button"));
+    document.body.appendChild(canvas);
+    const drag = { start: () => true, move: vi.fn(), release: vi.fn(), cancel: vi.fn() };
+    Object.assign(canvas, { setPointerCapture: vi.fn(), hasPointerCapture: () => false });
+    const detach = attachPointerDrag(canvas, drag, 7);
+    const pointer = (target: HTMLElement, type: string, clientY: number) =>
+      fireEvent(
+        target,
+        Object.assign(new Event(type, { bubbles: true, cancelable: true }), {
+          isPrimary: true,
+          pointerType,
+          button: 0,
+          pointerId: 9,
+          clientX: 0,
+          clientY,
+        }),
+      );
+    try {
+      pointer(card, "pointerdown", 0);
+      pointer(card, "pointermove", 12);
+      pointer(card, "lostpointercapture", 12);
+      pointer(canvas, "pointerup", 30);
+      expect(drag.cancel).not.toHaveBeenCalled();
+      expect(drag.release).toHaveBeenCalledExactlyOnceWith(30, expect.any(Event));
+      pointer(card, "pointerdown", 0);
+      pointer(card, "pointermove", 12);
+      pointer(canvas, "lostpointercapture", 12);
+      pointer(canvas, "pointerup", 30);
+      expect(drag.cancel).toHaveBeenCalledTimes(1);
+      expect(drag.release).toHaveBeenCalledTimes(1);
+    } finally {
+      detach?.();
+      canvas.remove();
+    }
+  },
+);
 
 test("the loop editor preserves unlimited mode and can restore a finite limit", () => {
   const source = workflowSource({
@@ -1583,6 +1659,7 @@ test("the loop editor preserves unlimited mode and can restore a finite limit", 
         />
       </PluginTranslationProvider>,
     );
+    fireEvent.click(screen.getByRole("button", { name: "Expand workflow graph" }));
     const canvas = screen.getByTestId("workflow-canvas") as HTMLElement & {
       __reactLayoutHandler(event: {
         nativeEvent: { layout: { width: number; height: number } };
@@ -1591,7 +1668,26 @@ test("the loop editor preserves unlimited mode and can restore a finite limit", 
     act(() =>
       canvas.__reactLayoutHandler({ nativeEvent: { layout: { width: 900, height: 350 } } }),
     );
-    fireEvent.click(screen.getByRole("button", { name: "Check again" }));
+    const button = (name: string) => screen.getByRole("button", { name });
+    expect(screen.queryByRole("button", { name: "Confirm" })).toBeNull();
+    fireEvent.click(button("Expand Check again"));
+    expect(button("Confirm")).toBeTruthy();
+    fireEvent.click(button("Collapse all branches"));
+    expect(screen.queryByRole("button", { name: "Confirm" })).toBeNull();
+    fireEvent.click(button("Expand all branches"));
+    fireEvent.click(button("Confirm"));
+    fireEvent.click(button("Collapse Check again"));
+    fireEvent.click(button("Locate selected step"));
+    expect(button("Confirm")).toBeTruthy();
+    fireEvent.click(button("Collapse workflow graph"));
+    expect(screen.queryByTestId("workflow-canvas")).toBeNull();
+    fireEvent.click(button("Expand workflow graph"));
+    expect(button("Collapse all branches")).toBeTruthy();
+    const reopened = screen.getByTestId("workflow-canvas") as typeof canvas;
+    act(() =>
+      reopened.__reactLayoutHandler({ nativeEvent: { layout: { width: 900, height: 350 } } }),
+    );
+    fireEvent.click(button("Check again"));
     const toggle = () =>
       screen.getByRole("checkbox", { name: "Repeat until the condition passes" });
     expect(toggle().getAttribute("aria-checked")).toBe("true");
@@ -1665,6 +1761,7 @@ test("sequence movement preserves Agent and artifact dependencies", () => {
         />
       </PluginTranslationProvider>,
     );
+    fireEvent.click(screen.getByRole("button", { name: "Expand workflow graph" }));
     const canvas = screen.getByTestId("workflow-canvas") as HTMLElement & {
       __reactLayoutHandler(event: {
         nativeEvent: { layout: { width: number; height: number } };
@@ -2101,6 +2198,7 @@ test.each([false, true])(
           <WorkflowCanvas nodes={definition.nodes} colors={colors} allowFreePan />
         </PluginTranslationProvider>,
       );
+      fireEvent.click(screen.getByRole("button", { name: "Expand workflow graph" }));
       const canvas = screen.getByTestId("workflow-canvas") as HTMLElement & {
         __reactLayoutHandler(event: {
           nativeEvent: { layout: { width: number; height: number } };
@@ -2190,6 +2288,46 @@ test.each([
       },
     });
     expect(screen.getByRole("alert").textContent).toBe(message);
+  } finally {
+    dispose();
+  }
+});
+
+test("legacy Python publication recovery requires explicit confirmation", async () => {
+  const { panel, mount, publish, invoke, dispose } = panelFixture("en");
+  const run: Run = {
+    id: "legacy-review",
+    request: "Review Python",
+    status: "done",
+    mode: "workflow",
+    script: "pass",
+    digest: "digest",
+    members: [],
+    posts: [],
+    optimization: {
+      status: "done",
+      workflowKey: "a".repeat(64),
+      versionError: optimizationSourceApprovalError,
+    },
+  };
+  const button = (name: string) => screen.getByRole("button", { name });
+  try {
+    await mount(panel);
+    publish(run);
+    expect(screen.queryByRole("button", { name: "Retry saving version" })).toBeNull();
+    fireEvent.click(button("Save original with verified assets"));
+    fireEvent.click(button("Cancel"));
+    expect(invoke).not.toHaveBeenCalledWith(retryVersionPublication.name, expect.anything());
+    fireEvent.click(button("Save original with verified assets"));
+    await act(async () => {
+      fireEvent.click(button("Confirm saving original"));
+    });
+    expect(invoke).toHaveBeenCalledWith(retryVersionPublication.name, {
+      agentId: "agent",
+      runId: run.id,
+      destinationDirectory: undefined,
+      originalSourceOnly: true,
+    });
   } finally {
     dispose();
   }

@@ -24,7 +24,8 @@ import { pythonRuntime } from "./python-runtime.js";
 import { readVersionManifest } from "./workflow-version.js";
 import { readJson } from "./planning.js";
 
-const sourceLimit = 256_000;
+import { workflowSourceLimit } from "./workflow-source-limit.js";
+
 async function findPython(signal: AbortSignal) {
   const configured = process.env.PASEO_WORKFLOW_PYTHON || process.env.ANTIGRAVITY_PYTHON;
   const commands = configured
@@ -176,10 +177,10 @@ async function readPythonFile(file: string) {
   const handle = await open(file, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
   try {
     const fileInfo = await handle.stat();
-    if (!fileInfo.isFile() || fileInfo.size > sourceLimit)
+    if (!fileInfo.isFile() || fileInfo.size > workflowSourceLimit)
       throw new Error("Choose a Python file under 256 KB.");
     const script = await handle.readFile("utf8");
-    if (!script.trim() || Buffer.byteLength(script) > sourceLimit)
+    if (!script.trim() || Buffer.byteLength(script) > workflowSourceLimit)
       throw new Error("Invalid workflow script.");
     return script;
   } finally {

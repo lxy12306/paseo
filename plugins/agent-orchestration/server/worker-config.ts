@@ -12,7 +12,7 @@ export async function workerConfig(
   paseo: PaseoApi,
   parent: PaseoAgent,
   selection?: WorkerConfig,
-  unattended = false,
+  unattended: boolean | "optimizer" = false,
 ): Promise<PaseoAgentConfig> {
   const {
     type = "self",
@@ -70,6 +70,21 @@ export async function workerConfig(
     };
   }
   if (!unattended || readOnly || type === "research") return config;
+  // Optimizers can prepare drafts, but never need the implementation worker's full access.
+  if (unattended === "optimizer") {
+    if (provider !== "codex") return { ...config, modeId: undefined };
+    return {
+      ...config,
+      modeId: "auto",
+      options: {
+        ...config.options,
+        plan_mode: false,
+        sandbox_mode: "workspace-write",
+        sandbox_workspace_write: { writable_roots: [] },
+        approval_policy: "never",
+      },
+    };
+  }
   return unattendedConfig(paseo, provider, parent.cwd, config);
 }
 

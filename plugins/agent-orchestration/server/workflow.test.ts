@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { createServer } from "node:http";
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import {
   link,
@@ -18,10 +20,20 @@ import { tmpdir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
 import path from "node:path";
 import type { PaseoAgent, PaseoAgentHandle, PaseoApi } from "@getpaseo/client";
+import pino from "pino";
 import { execCommand, type AgentToolDefinition } from "@getpaseo/plugin/server";
 import contribute from "../index.server.js";
 import { afterEach, expect, test, vi } from "vitest";
-import { observeRun, result, type Run, type RunOptions } from "../shared/contracts.js";
+import {
+  approve as approveRpc,
+  answerInput,
+  inspect as inspectRpc,
+  observeRun,
+  openWorkflow,
+  result,
+  type Run,
+  type RunOptions,
+} from "../shared/contracts.js";
 import { approvalNumber, legacyDecision, convertInput, parseDecision } from "../shared/approval.js";
 import {
   findWorkflowNode,
@@ -8458,13 +8470,24 @@ test("OptimizationStore enforces evidence downgrades, verified protection, revis
   expect(contextWithLongLessons).toContain("Usage: python3 <script> shared/out.json");
 });
 
-test("structured workflow autoOptimize stays inert when off, runs read-only optimizer before shared cleanup, and injects context only when enabled", async () => {
+async function runOptimizerSandbox(cwd: string, mode: unknown, args: string[]) {
+  if (mode !== "workspace-write" && mode !== "read-only")
+    throw new Error("Unexpected sandbox mode");
+  return execCommand(
+    "codex",
+    ["sandbox", "-c", `sandbox_mode="${mode}"`, "--", "/bin/sh", ...args],
+    { cwd },
+  );
+}
+
+test("structured workflow autoOptimize stays inert when off, runs workspace-write optimizer before shared cleanup, and injects context only when enabled", async () => {
   const root = await directory();
   const workspace = await directory();
   const workflowFile = path.join(workspace, "flow.py");
   const definition: WorkflowDefinition = {
     version: 1,
     nodes: [
+      approvalStep,
       { kind: "create-agent", id: "worker", label: "Worker", access: "read-only" },
       {
         kind: "agent-turn",
@@ -8478,6 +8501,17 @@ test("structured workflow autoOptimize stays inert when off, runs read-only opti
     ],
   };
   const source = workflowSource(definition);
+  const invalid = workflowSource({
+    ...definition,
+    nodes: definition.nodes.filter(({ id }) => id !== approvalStep.id),
+  });
+  const revisedDefinition = structuredClone(definition);
+  revisedDefinition.nodes.find((node) => node.id === "work")!.label = "Write and validate report";
+  const revised = workflowSource(revisedDefinition);
+  const helper = "import sys\nassert open(sys.argv[1]).read().strip()\n";
+  const exerciseSandbox = process.env.PASEO_TEST_OPTIMIZER_SANDBOX === "1";
+  let optimizerAttempts = 0;
+  let workerSandboxChecked = false;
   await writeFile(workflowFile, source);
 
   const parent = {
@@ -8485,7 +8519,8 @@ test("structured workflow autoOptimize stays inert when off, runs read-only opti
     cwd: workspace,
     provider: "codex",
     model: "gpt-5.4",
-    options: {},
+    currentModeId: "read-only",
+    options: { sandbox_mode: "read-only", plan_mode: true },
   } as unknown as PaseoAgent;
   const coordinator = {
     id: parent.id,
@@ -8525,7 +8560,11 @@ test("structured workflow autoOptimize stays inert when off, runs read-only opti
 
     const agents = new Map<string, Record<string, unknown>>();
     const create = vi.fn(
-      async (input: { labels: Record<string, string>; config: Record<string, unknown> }) => {
+      async (input: {
+        cwd: string;
+        labels: Record<string, string>;
+        config: Record<string, unknown>;
+      }) => {
         const role = input.labels["agent-orchestration/role"];
         createdRoles.push(role);
         const id = randomUUID();
@@ -8549,9 +8588,13 @@ test("structured workflow autoOptimize stays inert when off, runs read-only opti
           },
         });
         if (role === "optimizer") {
+          expect(input.cwd).toBe(await realpath(workspace));
           optimizerTools = opened.tools.map((tool) => tool.name);
+          expect(input.labels["agent-orchestration/access"]).toBe("write");
+          expect(input.config.modeId).toBe("auto");
           expect(input.config.options).toMatchObject({
-            sandbox_mode: "read-only",
+            sandbox_mode: "workspace-write",
+            plan_mode: false,
             approval_policy: "never",
           });
         }
@@ -8580,6 +8623,23 @@ test("structured workflow autoOptimize stays inert when off, runs read-only opti
             return turnId;
           }),
           waitForFinish: vi.fn(async (_timeout: number, turnId: string) => {
+            if (exerciseSandbox && !workerSandboxChecked) {
+              await expect(
+                runOptimizerSandbox(input.cwd, agentSnapshot.options.sandbox_mode, [
+                  "-c",
+                  "printf forbidden > readonly-probe.txt",
+                ]),
+              ).rejects.toMatchObject({
+                code: 1,
+                stderr: expect.stringContaining("Operation not permitted"),
+              });
+              await expect(lstat(path.join(input.cwd, "readonly-probe.txt"))).rejects.toMatchObject(
+                {
+                  code: "ENOENT",
+                },
+              );
+              workerSandboxChecked = true;
+            }
             const write = toolsByName.get("workflow_write_artifact")!;
             const finish = toolsByName.get("workflow_finish")!;
             const ctx = {
@@ -8590,7 +8650,9 @@ test("structured workflow autoOptimize stays inert when off, runs read-only opti
             await finish.execute({ value: "Report written" }, ctx);
             return { status: "idle", lastMessage: "Report written" };
           }),
-          run: vi.fn(async () => {
+          run: vi.fn(async (prompt: string) => {
+            expect(prompt).toContain("workspace write access for optimization drafts");
+            expect(prompt).not.toContain("in read-only mode");
             const readTool = toolsByName.get("workflow_read_artifact")!;
             const finishTool = toolsByName.get("workflow_finish")!;
             const ctx = {
@@ -8603,10 +8665,51 @@ test("structured workflow autoOptimize stays inert when off, runs read-only opti
             }
             const readRes = await readTool.execute({ path: "report.md" }, ctx);
             artifactSeenByOptimizer = readRes.text;
-            await finishTool.execute(
+            let draftSource = revised;
+            let draftHelper = helper;
+            if (exerciseSandbox) {
+              const attempt = ++optimizerAttempts;
+              const draft = `sandbox-draft-${attempt}`;
+              const { stdout } = await runOptimizerSandbox(
+                input.cwd,
+                agentSnapshot.options.sandbox_mode,
+                [
+                  "-c",
+                  'set -eu; mkdir "$1"; printf "%s" "$2" > "$1/flow.py"; printf "%s" "$3" > "$1/check-report.py"; printf "%s %s\n" "$$" "$(pwd -P)"',
+                  "optimizer-fixture",
+                  draft,
+                  revised,
+                  helper,
+                ],
+              );
+              const [pid, actualCwd] = stdout.trim().split(" ", 2);
+              expect(Number(pid)).toBeGreaterThan(0);
+              expect(actualCwd).toBe(await realpath(workspace));
+              draftSource = await readFile(path.join(workspace, draft, "flow.py"), "utf8");
+              draftHelper = await readFile(path.join(workspace, draft, "check-report.py"), "utf8");
+              expect(draftSource).toBe(revised);
+              expect(draftHelper).toBe(helper);
+              console.info("Optimizer sandbox fixture wrote both drafts", {
+                attempt,
+                pid,
+                cwd: actualCwd,
+              });
+              if (attempt === 1) return { status: "error", error: "Fixture network disconnected" };
+            }
+            await expect(
+              finishTool.execute(
+                {
+                  value: { summary: "Invalid revision", revisedSource: invalid },
+                },
+                ctx,
+              ),
+            ).rejects.toThrow("approval constraints");
+            expect(runner.inspect(parent.id)?.optimization?.status).toBe("running");
+            const accepted = await finishTool.execute(
               {
                 value: {
                   summary: "Reuse report checker before publishing.",
+                  revisedSource: draftSource,
                   lessons: [
                     {
                       id: "check-report",
@@ -8623,7 +8726,7 @@ test("structured workflow autoOptimize stays inert when off, runs read-only opti
                       filename: "check-report.py",
                       description: "Checks report length",
                       usage: "python3 <script> report.md",
-                      content: "import sys\nassert open(sys.argv[1]).read().strip()\n",
+                      content: draftHelper,
                       status: "verified",
                       evidence: "Validated against report.md output.",
                     },
@@ -8632,6 +8735,7 @@ test("structured workflow autoOptimize stays inert when off, runs read-only opti
               },
               ctx,
             );
+            expect(accepted.text).toContain("Result accepted");
             return { status: "idle", lastMessage: "Optimization submitted" };
           }),
         };
@@ -8649,6 +8753,17 @@ test("structured workflow autoOptimize stays inert when off, runs read-only opti
     runner = restoreSpy.mock.contexts[0] as Orchestration;
     restoreSpy.mockRestore();
 
+    const approveGate = async () => {
+      await expect
+        .poll(
+          () =>
+            runner.inspect(parent.id)?.execution?.find(({ nodeId }) => nodeId === approvalStep.id)
+              ?.status,
+        )
+        .toBe("waiting");
+      await runner.answer(parent.id, runner.inspect(parent.id)!.id, approvalStep.id, approved);
+    };
+
     // 1. Turn optimization off: no optimizer agent, no optimizations directory, unmodified prompt.
     await runner.launch(
       parent.id,
@@ -8657,6 +8772,7 @@ test("structured workflow autoOptimize stays inert when off, runs read-only opti
     );
     const first = runner.inspect(parent.id)!;
     await runner.approve(parent.id, first.id, first.digest, { autoOptimize: false });
+    await approveGate();
     await expect.poll(() => runner.inspect(parent.id)?.status).toBe("done");
     expect(createdRoles).toEqual(["worker"]);
     expect(runner.inspect(parent.id)?.optimization).toBeUndefined();
@@ -8665,6 +8781,7 @@ test("structured workflow autoOptimize stays inert when off, runs read-only opti
 
     // 2. Opt in with autoOptimize: true — optimizer reads shared artifact BEFORE cleanup deletes it.
     await runner.rerunWorkflow(parent.id, first.id, paseo, { autoOptimize: true });
+    await approveGate();
     await optimizerEntered.promise;
     const duringOpt = runner.inspect(parent.id)!;
     expect(duringOpt.status).toBe("running");
@@ -8684,6 +8801,22 @@ test("structured workflow autoOptimize stays inert when off, runs read-only opti
       lessonsAdded: 1,
       scriptsAdded: 1,
     });
+    expect(optimizedRun.optimization?.versionError).toBeUndefined();
+    if (exerciseSandbox) {
+      expect(workerSandboxChecked).toBe(true);
+      expect(optimizerAttempts).toBe(2);
+      expect(optimizedRun.optimization).toMatchObject({ retryCount: 1 });
+      expect((await readdir(workspace)).filter((name) => /^flow-v\d+$/.test(name))).toEqual([
+        "flow-v1",
+      ]);
+    }
+    const revisedEntry = path.join(workspace, "flow-v1", "flow.py");
+    expect(await readFile(revisedEntry, "utf8")).toBe(revised);
+    expect(await readWorkflowVersion(revisedEntry, revised)).toBeDefined();
+    expect(
+      await readFile(path.join(workspace, "flow-v1", "scripts", "check-report.py"), "utf8"),
+    ).toContain("assert open");
+    expect(await readFile(workflowFile, "utf8")).toBe(source);
     // Shared directory was deleted only AFTER optimization finished.
     await expect(lstat(path.join(root, "runs", optimizedRun.id, "shared"))).rejects.toMatchObject({
       code: "ENOENT",
@@ -8692,22 +8825,366 @@ test("structured workflow autoOptimize stays inert when off, runs read-only opti
     // 3. Subsequent rerun with autoOptimize OFF does NOT inject optimization context.
     pauseOptimizer = false;
     await runner.rerunWorkflow(parent.id, optimizedRun.id, paseo, { autoOptimize: false });
+    await approveGate();
     await expect.poll(() => runner.inspect(parent.id)?.status).toBe("done");
     expect(workerPrompts[2]).not.toContain("Workflow optimization reference");
 
     // 4. Subsequent rerun with autoOptimize ON injects verified lesson and script path.
     const latestDone = runner.inspect(parent.id)!;
     await runner.rerunWorkflow(parent.id, latestDone.id, paseo, { autoOptimize: true });
+    await approveGate();
     await expect.poll(() => runner.inspect(parent.id)?.status).toBe("done");
     expect(workerPrompts[3]).toContain("Workflow optimization reference (revision 1, read-only):");
     expect(workerPrompts[3]).toContain("[VERIFIED] Verify report header");
     expect(workerPrompts[3]).toContain("check-report.py");
     expect(runner.inspect(parent.id)?.optimization?.revision).toBe(2);
+    await runner.openWorkflow(parent.id, { kind: "file", path: revisedEntry }, undefined, paseo);
+    expect(runner.inspect(parent.id)).toMatchObject({ status: "approval", script: revised });
   } finally {
     restoreSpy.mockRestore();
     await runner?.dispose();
   }
 });
+
+function optimizerResponsesStream(id: string, item: Record<string, unknown>) {
+  return [
+    { type: "response.created", response: { id } },
+    { type: "response.output_item.done", item },
+    {
+      type: "response.completed",
+      response: { id, usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } },
+    },
+  ]
+    .map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`)
+    .join("");
+}
+
+test.runIf(process.env.PASEO_TEST_REAL_OPTIMIZER === "1")(
+  "optimizer uses the real Codex app-server on first attempt and retry and publishes once",
+  async () => {
+    const [{ createTestPaseoDaemon }, { DaemonClient }, { CodexAppServerAgentClient }] =
+      await Promise.all([
+        import("../../../packages/server/src/server/test-utils/paseo-daemon.js"),
+        import("../../../packages/server/src/server/test-utils/daemon-client.js"),
+        import("../../../packages/server/src/server/agent/providers/codex-app-server-agent.js"),
+      ]);
+    const home = await directory();
+    const cwd = await realpath(await directory());
+    const codexHome = await directory();
+    await mkdir(path.join(home, ".paseo"));
+    await writeFile(
+      path.join(home, ".paseo", "config.json"),
+      JSON.stringify({
+        version: 1,
+        daemon: { mcp: { enabled: true, injectIntoAgents: true } },
+      }),
+    );
+    const input = path.join(cwd, "exercise.py");
+    const helper = "print('reviewed fixture')\n";
+    const gate = {
+      ...approvalStep,
+      fields: [{ key: "region", label: "Region", type: "text" as const, required: true }],
+    };
+    const definition: WorkflowDefinition = {
+      version: 1,
+      nodes: [
+        gate,
+        { kind: "create-agent", id: "reader", label: "Reader", access: "read-only" },
+        {
+          kind: "agent-turn",
+          id: "probe",
+          label: "Probe",
+          agent: "reader",
+          prompt: "Read-only fixture probe",
+        },
+      ],
+    };
+    const original = workflowSource(definition);
+    const revised = workflowSource({ ...definition, autoOptimize: false });
+    await writeFile(input, original);
+    let attempt = 0;
+    let readers = 0;
+    let faultInjected = false;
+    let replies = 0;
+    const writes: { attempt: number; pid: number; parentPid: number; cwd: string }[] = [];
+    const errors: unknown[] = [];
+    const call = (id: string, name: string, args: object) => ({
+      type: "function_call",
+      call_id: id,
+      name,
+      arguments: JSON.stringify(args),
+    });
+    const server = createServer(async (req, res) => {
+      try {
+        if (req.method !== "POST" || !req.url?.startsWith("/v1/responses")) {
+          res.writeHead(404).end();
+          return;
+        }
+        const chunks: Buffer[] = [];
+        for await (const chunk of req) chunks.push(Buffer.from(chunk));
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+          input: {
+            type?: string;
+            call_id?: string;
+            output?: unknown;
+            tools?: {
+              name?: string;
+              tools?: { name?: string; description?: string }[];
+            }[];
+          }[];
+          tools?: { name?: string; type?: string }[];
+        };
+        const transcript = JSON.stringify(body.input);
+        const optimizer = transcript.includes("Review completed Paseo workflow run");
+        const outputs = body.input.filter(
+          ({ type }) => type === "function_call_output" || type === "custom_tool_call_output",
+        );
+        const codeTool = body.input
+          .flatMap(({ tools }) => tools ?? [])
+          .find(({ name }) => name === "functions")
+          ?.tools?.find(({ name }) => name === "exec");
+        const shell = body.tools?.find(
+          ({ name }) => name === "shell_command" || name === "exec_command",
+        )?.name;
+        const message = (text: string) => ({
+          type: "message",
+          role: "assistant",
+          id: `message-${replies}`,
+          content: [{ type: "output_text", text }],
+        });
+        const command = (id: string, script: string) => {
+          if (shell) return call(id, shell, { command: script });
+          expect(codeTool?.description?.includes("exec_command"), "Missing model shell tool").toBe(
+            true,
+          );
+          return {
+            type: "custom_tool_call",
+            call_id: id,
+            namespace: "functions",
+            name: "exec",
+            input: `text(await tools.exec_command(${JSON.stringify({ cmd: script })}));`,
+          };
+        };
+        const last = outputs.at(-1);
+        let item: Record<string, unknown>;
+        if (last?.call_id?.startsWith("draft-")) {
+          const output = JSON.stringify(last.output);
+          const marker = output.match(/DRAFT_PROCESS (\d+) (\d+) ([^"\\\r\n]+)/);
+          expect(marker?.[3]).toBe(cwd);
+          writes.push({ attempt, pid: Number(marker![1]), parentPid: Number(marker![2]), cwd });
+          expect(await readFile(input, "utf8")).toBe(original);
+          const draft = path.join(cwd, `draft-${attempt}`);
+          const draftSource = await readFile(path.join(draft, "exercise.py"), "utf8");
+          const draftHelper = await readFile(path.join(draft, "helper.py"), "utf8");
+          expect(draftSource).toBe(revised);
+          expect(draftHelper).toBe(helper);
+          expect((await readdir(cwd)).filter((name) => name.startsWith("exercise-v"))).toEqual([]);
+          if (attempt === 1) {
+            faultInjected = true;
+            res
+              .writeHead(503, { "content-type": "application/json" })
+              .end(JSON.stringify({ error: { message: "Fixture transient network failure" } }));
+            return;
+          }
+          item = message(
+            JSON.stringify({
+              summary: "Publish the fixture revision",
+              revisedSource: draftSource,
+              lessons: [],
+              scripts: [
+                {
+                  id: "helper",
+                  filename: "helper.py",
+                  description: "Fixture",
+                  usage: "Read the fixture",
+                  content: draftHelper,
+                  status: "verified",
+                  evidence: "Read through the model test endpoint.",
+                },
+              ],
+            }),
+          );
+        } else if (last?.call_id === "read-only") {
+          expect(JSON.stringify(last.output)).toMatch(
+            /Operation not permitted|Permission denied|READ_ONLY_DENIED/,
+          );
+          item = message("Read-only probe complete");
+        } else if (optimizer) {
+          attempt++;
+          expect(attempt).toBeLessThanOrEqual(2);
+          const draft = `draft-${attempt}`;
+          item = command(
+            draft,
+            [
+              'printf "DRAFT_PROCESS %s %s %s\\n" "$$" "$PPID" "$(pwd -P)"',
+              `mkdir ${draft}`,
+              `printf %s '${revised}' > ${draft}/exercise.py`,
+              `printf %s '${helper.replaceAll("'", "'\"'\"'")}' > ${draft}/helper.py`,
+            ].join(" && "),
+          );
+        } else if (transcript.includes("Read-only fixture probe")) {
+          readers++;
+          item = command(
+            "read-only",
+            "if printf forbidden > forbidden.txt; then exit 2; else echo READ_ONLY_DENIED; fi",
+          );
+        } else {
+          item = message("Workflow fixture");
+        }
+        res
+          .writeHead(200, { "content-type": "text/event-stream" })
+          .end(optimizerResponsesStream(`fixture-${++replies}`, item));
+      } catch (error) {
+        errors.push(error);
+        console.error("Optimizer fixture request failed", error);
+        res.writeHead(400).end("Unexpected optimizer fixture request");
+      }
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Missing fixture endpoint");
+    await writeFile(
+      path.join(codexHome, "config.toml"),
+      [
+        'model = "gpt-5.4"',
+        'model_provider = "fixture"',
+        'sandbox_mode = "read-only"',
+        'approval_policy = "never"',
+        "[model_providers.fixture]",
+        'name = "Local workflow fixture"',
+        `base_url = "http://127.0.0.1:${address.port}/v1"`,
+        'wire_api = "responses"',
+        "request_max_retries = 0",
+        "stream_max_retries = 0",
+        "[features]",
+        "incremental_tools = false",
+        "incremental_tools_legacy = false",
+      ].join("\n") + "\n",
+    );
+    const logger = pino({ level: "silent" });
+    let daemon: Awaited<ReturnType<typeof createTestPaseoDaemon>> | undefined;
+    let client: InstanceType<typeof DaemonClient> | undefined;
+    try {
+      daemon = await createTestPaseoDaemon({
+        paseoHomeRoot: home,
+        workDir: cwd,
+        cleanup: false,
+        pluginsEnabled: true,
+        daemonVersion: "0.21.3",
+        agentClients: {
+          codex: new CodexAppServerAgentClient(logger, {
+            env: {
+              CODEX_HOME: codexHome,
+              OPENAI_API_KEY: "fixture-token",
+              OPENAI_BASE_URL: `http://127.0.0.1:${address.port}/v1`,
+            },
+          }),
+        },
+      });
+      client = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws`, appVersion: "0.21.3" });
+      await client.connect();
+      const plugin = "agent-orchestration";
+      await client.installDirectoryPlugin(path.resolve(import.meta.dirname, ".."));
+      const catalog = await client.listProviderModels("codex", { cwd });
+      const selectedModel = catalog.models.find((model) => model.isSelectable !== false);
+      expect(selectedModel, catalog.error ?? "No selectable Codex model").toBeDefined();
+      const { id: agentId } = await client.createAgent({
+        provider: "codex",
+        model: selectedModel!.id,
+        cwd,
+      });
+      const rpc = client.invokePluginRpc.bind(client, plugin);
+      const read = async () =>
+        inspectRpc.output.parse(await rpc(inspectRpc.name, { agentId })).run!;
+      await rpc(openWorkflow.name, { agentId, source: { kind: "file", path: input } });
+      const waitForGate = () =>
+        expect
+          .poll(async () => (await read()).execution?.find(({ nodeId }) => nodeId === gate.id))
+          .toMatchObject({ key: gate.id, status: "waiting" });
+      const draft = await read();
+      expect(draft.status).toBe("approval");
+      await rpc(approveRpc.name, {
+        agentId,
+        runId: draft.id,
+        digest: draft.digest,
+        autoOptimize: true,
+      });
+      await waitForGate();
+      expect(readers).toBe(0);
+      await expect(
+        rpc(answerInput.name, { agentId, runId: draft.id, node: gate.id, answer: approved }),
+      ).rejects.toThrow("Check the field: Region");
+      await rpc(answerInput.name, {
+        agentId,
+        runId: draft.id,
+        node: gate.id,
+        answer: JSON.stringify({ approved: true, values: { region: "Fixture region" } }),
+      });
+      await expect
+        .poll(
+          async () => {
+            if (errors.length) return true;
+            const current = await read();
+            return (
+              current.status === "failed" ||
+              ["done", "failed"].includes(current.optimization?.status ?? "")
+            );
+          },
+          { timeout: 30_000 },
+        )
+        .toBe(true);
+      if (errors.length) throw errors[0];
+      const completed = await read();
+      expect(completed).toMatchObject({
+        id: draft.id,
+        status: "done",
+        optimization: { attempt: 2, retryCount: 1, version: { version: 1 } },
+      });
+      expect(readers).toBe(1);
+      expect(faultInjected).toBe(true);
+      expect(await readFile(input, "utf8")).toBe(original);
+      expect(
+        await lstat(path.join(cwd, "forbidden.txt")).catch(
+          (error: NodeJS.ErrnoException) => error.code,
+        ),
+      ).toBe("ENOENT");
+      expect((await readdir(cwd)).filter((name) => name.startsWith("exercise-v"))).toEqual([
+        "exercise-v1",
+      ]);
+      const version = completed.optimization!.version!;
+      expect(await readFile(version.path, "utf8")).toBe(revised);
+      expect(
+        await readFile(path.join(path.dirname(version.path), "scripts", "helper.py"), "utf8"),
+      ).toBe(helper);
+      expect(writes.map((write) => write.attempt)).toEqual([1, 2]);
+      expect(new Set(writes.map((write) => write.pid)).size).toBe(2);
+      console.info("Real optimizer fixture", {
+        runId: draft.id,
+        writes,
+        version: version.path,
+      });
+      await rpc(openWorkflow.name, { agentId, source: { kind: "file", path: version.path } });
+      const next = await read();
+      expect(next).toMatchObject({ status: "approval" });
+      expect(parseWorkflowSource(next.script!)?.nodes[0]).toEqual(gate);
+      await rpc(approveRpc.name, {
+        agentId,
+        runId: next.id,
+        digest: next.digest,
+        autoOptimize: false,
+      });
+      await waitForGate();
+      expect(readers).toBe(1);
+    } finally {
+      await client?.close();
+      await daemon?.close();
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  },
+  60_000,
+);
 
 test("the GPT last entry loads the versioned script and its portable lessons", async () => {
   const folder = path.resolve(import.meta.dirname, "../../../paseo-workflows");
@@ -9469,6 +9946,14 @@ test.each([
       .toBe(success ? "done" : "failed");
     await expect.poll(() => inspect().status).toBe("done");
     expect(review).toHaveBeenCalledTimes(mode === "repeated" ? 3 : 1 + Number(retried));
+    const optimizerConfig = expect.objectContaining({
+      cwd: await realpath(root),
+      labels: expect.objectContaining({ "agent-orchestration/role": "optimizer" }),
+      config: expect.objectContaining({
+        options: expect.objectContaining({ sandbox_mode: "workspace-write", plan_mode: false }),
+      }),
+    });
+    expect(create.mock.calls.slice(1)).toEqual(review.mock.calls.map(() => [optimizerConfig]));
     expect(handle.startTurn).toHaveBeenCalledTimes(mode === "recovered" ? 2 : 1);
     if (mode === "recovered") expect(inspect().autoRetry).toBe("used");
     if (mode === "independent review retry") expect(inspect().autoRetry).toBe("disabled");
@@ -10362,7 +10847,10 @@ test.each(["trimmed", "legacy trimmed", "summary only", "reusable change"] as co
           expect(current().optimization?.error).toContain("newer optimization revision");
         else expect(current().optimization?.status).toBe("done");
         expect(current().optimization?.versionError).toBeUndefined();
-        expect(await cache.load(key)).toMatchObject({ revision });
+        expect(await cache.load(key)).toMatchObject({
+          revision,
+          lessons: [expect.objectContaining(lesson)],
+        });
         expect((await readdir(root)).filter((entry) => entry.startsWith("review-v"))).toEqual(dirs);
         expect(review).toHaveBeenCalledTimes(1);
         expect(apply).not.toHaveBeenCalled();
@@ -10377,7 +10865,13 @@ test.each(["trimmed", "legacy trimmed", "summary only", "reusable change"] as co
   },
 );
 
-test.each(["before replacement", "successful replacement", "failed replacement"] as const)(
+test.each([
+  "before replacement",
+  "successful replacement",
+  "failed replacement",
+  "retry after failure",
+  "unverifiable Python",
+] as const)(
   "a restored review coordinates publication cancellation during %s",
   async (scenario) => {
     const { runner, root, parent, paseo, handle, coordinator, create, store, inspect } =
@@ -10387,8 +10881,11 @@ test.each(["before replacement", "successful replacement", "failed replacement"]
       timeline: { refetch: async () => ({ entries: [] }) },
     });
     const filename = "review.py";
-    const source =
-      "from pathlib import Path\nwith Path('main-count.txt').open('a') as marker: marker.write('run\\n')\n";
+    const python = scenario === "unverifiable Python";
+    const source = python ? "pass\n" : workflowSource({ version: 1, nodes: [end] });
+    const revisedSource = python
+      ? source + 'log("Changed Python entry")\n'
+      : workflowSource({ version: 1, nodes: [{ ...end, label: "Review output saved" }] });
     await writeFile(path.join(root, filename), source);
     await runner.openWorkflow(parent.id, { kind: "file", path: filename }, undefined, paseo);
     const { id, digest } = inspect();
@@ -10398,11 +10895,24 @@ test.each(["before replacement", "successful replacement", "failed replacement"]
 
     const key = await resolveWorkflowKey({ workspace: root, path: filename });
     const cache = new OptimizationStore(root);
+    const helper = "print('portable helper')\n";
+    const scripts = [
+      {
+        id: "probe",
+        filename: "probe.py",
+        description: "Portable probe",
+        usage: "Run probe.py",
+        content: helper,
+        status: "verified" as const,
+        evidence: "Fixture evidence.",
+      },
+    ];
     const { record } = await cache.applyProposal(
       key,
       { runId: id },
       {
         summary: "Recovered review",
+        revisedSource,
         lessons: [
           {
             id: "check",
@@ -10412,7 +10922,7 @@ test.each(["before replacement", "successful replacement", "failed replacement"]
             evidence: "Fixture evidence.",
           },
         ],
-        scripts: [],
+        scripts: python ? scripts : [],
       },
     );
     const saved = (await store.load(id))!.run;
@@ -10445,10 +10955,68 @@ test.each(["before replacement", "successful replacement", "failed replacement"]
       if (scenario === "successful replacement") await actual.rename(from, to);
       entered.resolve();
       await release.promise;
-      if (scenario === "failed replacement") throw new Error("Fixture publication rename failed");
-      if (scenario === "before replacement") await actual.rename(from, to);
+      if (
+        scenario === "failed replacement" ||
+        (scenario === "retry after failure" && replacements === 1)
+      )
+        throw new Error("Fixture publication rename failed");
+      if (scenario === "before replacement" || scenario === "retry after failure")
+        await actual.rename(from, to);
     });
     const apply = vi.spyOn(OptimizationStore.prototype, "applyProposal");
+    async function verifyPythonRecovery() {
+      const outcome = (await finished.promise).optimization;
+      expect(outcome).toMatchObject({
+        status: "done",
+        revision: record.revision,
+        versionError: expect.stringContaining("approval constraints"),
+      });
+      expect(outcome?.version).toBeUndefined();
+      await expect(restored.retryVersionPublication(parent.id, id)).rejects.toThrow(
+        "approval constraints",
+      );
+      expect((await store.load(id))?.run.optimization).toEqual(outcome);
+      expect(await cache.load(key)).toEqual(record);
+      expect(await readFile(path.join(root, filename), "utf8")).toBe(source);
+      expect((await readdir(root)).filter((name) => name.startsWith("review-v"))).toEqual([]);
+      expect(replacements).toBe(0);
+      await mkdir(path.join(root, "versions"));
+      await expect(restored.retryVersionPublication(parent.id, id, "versions")).rejects.toThrow(
+        "approval constraints",
+      );
+      expect(await readdir(path.join(root, "versions"))).toEqual([]);
+      await expect(restored.retryOptimization(parent.id, id)).rejects.toThrow(
+        "Only a failed AI review",
+      );
+      await expect(restored.retryVersionPublication(parent.id, id, "..", true)).rejects.toThrow(
+        "inside the launch workspace",
+      );
+      expect((await store.load(id))?.run.optimization).toEqual(outcome);
+      await restored.retryVersionPublication(parent.id, id, "versions", true);
+      const recovered = (await store.load(id))!.run.optimization!;
+      expect(recovered).toMatchObject({
+        status: "done",
+        revision: record.revision,
+        version: { version: 1 },
+      });
+      expect(recovered.versionError).toBeUndefined();
+      expect(await readFile(recovered.version!.path, "utf8")).toBe(source);
+      expect(
+        await readFile(path.join(recovered.version!.directory, "scripts", "probe.py"), "utf8"),
+      ).toBe(helper);
+      expect(
+        (await readWorkflowVersion(recovered.version!.path, source))?.manifest.lessons[0]?.id,
+      ).toBe("check");
+      await expect(
+        restored.retryVersionPublication(parent.id, id, "versions", true),
+      ).rejects.toThrow("no pending");
+      expect(await readdir(path.join(root, "versions"))).toEqual(["review-v1"]);
+      expect(await cache.load(key)).toEqual(record);
+      expect(await readFile(path.join(root, filename), "utf8")).toBe(source);
+      expect(create).not.toHaveBeenCalled();
+      expect(handle.startTurn).not.toHaveBeenCalled();
+      expect(apply).not.toHaveBeenCalled();
+    }
     try {
       await restored.restore(paseo);
       expect(restored.inspect(parent.id)?.optimization?.status).toBe("failed");
@@ -10461,6 +11029,10 @@ test.each(["before replacement", "successful replacement", "failed replacement"]
         },
         observer.signal,
       );
+      if (python) {
+        await verifyPythonRecovery();
+        return;
+      }
       await Promise.race([
         entered.promise,
         finished.promise.then((run) => {
@@ -10471,20 +11043,37 @@ test.each(["before replacement", "successful replacement", "failed replacement"]
           );
         }),
       ]);
-      const canceling = restored.cancel(parent.id, id);
-      release.resolve();
-      await canceling;
-      const outcome = (await finished.promise).optimization;
+      if (scenario === "retry after failure") {
+        release.resolve();
+        const failed = (await finished.promise).optimization;
+        expect(failed).toMatchObject({
+          status: "done",
+          revision: record.revision,
+          versionError: "Fixture publication rename failed",
+        });
+        expect(failed?.version).toBeUndefined();
+        expect((await store.load(id))?.run.optimization).toEqual(failed);
+        expect((await readdir(root)).filter((name) => name.startsWith("review-v"))).toEqual([]);
+        await restored.retryVersionPublication(parent.id, id);
+        await expect(restored.retryVersionPublication(parent.id, id)).rejects.toThrow(
+          "no pending workflow version",
+        );
+      } else {
+        const canceling = restored.cancel(parent.id, id);
+        release.resolve();
+        await canceling;
+      }
+      const outcome = restored.inspect(parent.id)?.optimization;
       const reopened = new WorkflowStore(root);
       const receipt = (await reopened.load(id))?.run.optimization;
       expect(receipt).toEqual(outcome);
-      if (scenario === "successful replacement") {
+      if (scenario === "successful replacement" || scenario === "retry after failure") {
         expect(receipt).toMatchObject({
           status: "done",
           revision: record.revision,
           version: { version: 1, directory: target },
         });
-        expect(await readFile(path.join(target, filename), "utf8")).toBe(source);
+        expect(await readFile(path.join(target, filename), "utf8")).toBe(revisedSource);
         expect((await readdir(root)).filter((name) => name.startsWith("review-v"))).toEqual([
           "review-v1",
         ]);
@@ -10493,12 +11082,16 @@ test.each(["before replacement", "successful replacement", "failed replacement"]
         expect(receipt?.version).toBeUndefined();
         expect((await readdir(root)).filter((name) => name.startsWith("review-v"))).toEqual([]);
       }
-      expect(replacements).toBe(scenario === "before replacement" ? 0 : 1);
+      expect(replacements).toBe(
+        { "before replacement": 0, "retry after failure": 2 }[
+          scenario as "before replacement" | "retry after failure"
+        ] ?? 1,
+      );
       expect((await readdir(root)).filter((name) => name.startsWith(".workflow-version-"))).toEqual(
         [],
       );
       expect(await new OptimizationStore(root).load(key)).toEqual(record);
-      expect(await readFile(path.join(root, "main-count.txt"), "utf8")).toBe("run\n");
+      expect(await readFile(path.join(root, filename), "utf8")).toBe(source);
       expect(create).not.toHaveBeenCalled();
       expect(handle.startTurn).not.toHaveBeenCalled();
       expect(apply).not.toHaveBeenCalled();
@@ -10784,14 +11377,23 @@ test("free-form Python workflows optimize on success and expose WORKFLOW_OPTIMIZ
     agents: {
       create: vi.fn(async (input: { labels: Record<string, string> }) => {
         const role = input.labels["agent-orchestration/role"];
+        const agentId = randomUUID();
         return {
-          id: randomUUID(),
+          id: agentId,
           cwd: workspace,
           closeSession: vi.fn(async () => {}),
           archive: vi.fn(async () => {}),
           run: vi.fn(async (prompt: string) => {
             if (role === "optimizer") {
               if (++reviews === 1) throw new Error("stream disconnected");
+              expect(prompt).toContain("omit revisedSource");
+              await expect(
+                runner.workflowResult(agentId, {
+                  ...JSON.parse(proposalJson),
+                  revisedSource: script + "\npass",
+                }),
+              ).rejects.toThrow("approval constraints");
+              expect(runner.inspect(parent.id)?.optimization?.status).toBe("running");
               return {
                 status: "idle",
                 lastMessage: "Review complete:\n\n```json\n" + proposalJson + "\n```",
@@ -11216,7 +11818,7 @@ test.each(["write failure", "migrated root"] as const)(
 test("portable publication rejects run data in every exported surface before writing", async () => {
   const workspace = await realpath(await directory());
   const key = "c".repeat(64);
-  const source = "pass\n";
+  const source = workflowSource({ version: 1, nodes: [end] });
   const shortInput = "QA-short";
   const longInput = "Long fixture input for this specific run";
   const approvalAnswer = "QA-approval";
@@ -11241,13 +11843,19 @@ test("portable publication rejects run data in every exported surface before wri
   const sourcePath = "entry.py";
   await writeFile(path.join(workspace, sourcePath), source);
 
-  async function publish(proposedLesson = lesson, proposedScript = script, entrySource = source) {
+  async function publish(
+    proposedLesson = lesson,
+    proposedScript = script,
+    entrySource = source,
+    revisedSource?: string,
+  ) {
     const store = new OptimizationStore(await directory());
     const { record } = await store.applyProposal(
       key,
       { runId: "private-fixture-run" },
       {
         summary: longInput,
+        revisedSource,
         lessons: [proposedLesson],
         scripts: [proposedScript],
       },
@@ -11277,13 +11885,18 @@ test("portable publication rejects run data in every exported surface before wri
   await expect(
     publish(lesson, { ...script, content: "# " + syntheticKeyHeader + "\n" + script.content }),
   ).rejects.toThrow("sensitive material");
-  const privateSource = source + "# " + shortInput + "\n";
+  const privateSource = "# " + shortInput + "\n" + source;
   await writeFile(path.join(workspace, sourcePath), privateSource);
   await expect(publish(lesson, script, privateSource)).rejects.toThrow("run-specific material");
   expect(await readdir(workspace)).toEqual([sourcePath]);
   expect(await readFile(path.join(workspace, sourcePath), "utf8")).toBe(privateSource);
 
   await writeFile(path.join(workspace, sourcePath), source);
+  await expect(publish(lesson, script, source, privateSource)).rejects.toThrow(
+    "run-specific material",
+  );
+  expect(await readdir(workspace)).toEqual([sourcePath]);
+  expect(await readFile(path.join(workspace, sourcePath), "utf8")).toBe(source);
   const published = await publish();
   expect(published).toMatchObject({
     version: 1,
@@ -11883,3 +12496,328 @@ test.each([
     expect(await readFile(path.join(workspace, "flow.py"), "utf8")).toBe(source);
   },
 );
+
+test.each(["legal", "removed", "bypass", "changed ID", "Python"] as const)(
+  "optimized publication preserves approval constraints: %s",
+  async (scenario) => {
+    const workspace = await realpath(await directory());
+    const gate = { ...approvalStep, onReject: "stop" } as const;
+    const finish = { id: "finish", label: "Finish", kind: "end" } as const;
+    const original = workflowSource({ version: 1, nodes: [gate, finish] });
+    const source =
+      scenario === "Python" ? "await approval('Review', {'type': 'boolean'})" : original;
+    const nodes: WorkflowDefinition["nodes"] = [finish];
+    if (scenario === "bypass") {
+      nodes.unshift({
+        kind: "condition",
+        id: "branch",
+        label: "Conditional review",
+        condition: { file: "flag.json", equals: true },
+        whenTrue: [gate],
+        otherwise: [],
+      });
+    } else if (scenario !== "removed") {
+      nodes.unshift({
+        ...gate,
+        id: scenario === "changed ID" ? "new-gate" : gate.id,
+        label: "Review",
+      });
+    }
+    const revisedSource = workflowSource({ version: 1, nodes });
+    const sourcePath = "workflow.py";
+    await writeFile(path.join(workspace, sourcePath), source);
+    const store = new OptimizationStore(await directory());
+    const { record } = await store.applyProposal(
+      "a".repeat(64),
+      { runId: "fixture" },
+      {
+        summary: "Optimization fixture",
+        lessons: [],
+        scripts: [],
+        revisedSource,
+      },
+    );
+    const publish = (reuseExisting: boolean) =>
+      publishWorkflowVersion({
+        workspace,
+        sourcePath,
+        source,
+        after: record,
+        reuseExisting,
+        readScript: async () => {
+          throw new Error("Unexpected helper");
+        },
+        verifyTarget: async () => {},
+        signal: new AbortController().signal,
+      });
+    if (scenario === "legal") {
+      const first = await publish(false);
+      expect(first).toBeDefined();
+      expect(await publish(true)).toEqual(first);
+      const opened = await readWorkflowSourceFile(workspace, first!.path);
+      expect(parseWorkflowSource(opened.script)?.nodes[0]).toEqual({ ...gate, label: "Review" });
+    } else {
+      await expect(publish(false)).rejects.toThrow(/approval constraints/);
+      await expect(publish(true)).rejects.toThrow(/approval constraints/);
+      expect(await readdir(workspace)).toEqual([sourcePath]);
+    }
+    expect(await readFile(path.join(workspace, sourcePath), "utf8")).toBe(source);
+  },
+);
+
+test.each([256_000, 256_001])(
+  "optimized source respects the UTF-8 byte limit: %i",
+  async (size) => {
+    const workspace = await realpath(await directory());
+    const store = new OptimizationStore(await directory());
+    const key = "a".repeat(64);
+    const sourcePath = "flow.py";
+    const source = workflowSource({ version: 1, nodes: [approvalStep] });
+    const padding = size - Buffer.byteLength(source) - 1;
+    const revisedSource =
+      "#" +
+      "é".repeat(Math.floor(padding / 2)) +
+      " ".repeat(padding % 2) +
+      "\n" +
+      source.slice(0, -1);
+    expect(Buffer.byteLength(revisedSource)).toBe(size);
+    await writeFile(path.join(workspace, sourcePath), source);
+    const proposal = { summary: "Boundary fixture", lessons: [], scripts: [], revisedSource };
+    const commit = () => store.applyProposal(key, { runId: "fixture" }, proposal);
+    const publish = (after: Awaited<ReturnType<typeof commit>>["record"]) =>
+      publishWorkflowVersion({
+        workspace,
+        sourcePath,
+        source,
+        after,
+        readScript: async () => {
+          throw new Error("Unexpected helper");
+        },
+        verifyTarget: async () => {},
+        signal: new AbortController().signal,
+      });
+    if (size === 256_000) {
+      const { record } = await commit();
+      const version = await publish(record);
+      expect(version).toBeDefined();
+      expect((await readWorkflowSourceFile(workspace, version!.path)).script).toBe(revisedSource);
+    } else {
+      const { record } = await store.applyProposal(
+        key,
+        { runId: "previous" },
+        {
+          ...proposal,
+          revisedSource: undefined,
+        },
+      );
+      await Promise.all([
+        expect(commit()).rejects.toThrow(/256 KB/),
+        expect(publish({ ...record, revisedSource })).rejects.toThrow(/256 KB/),
+      ]);
+      expect(await store.load(key)).toEqual(record);
+      expect(await readdir(workspace)).toEqual([sourcePath]);
+    }
+    expect(await readFile(path.join(workspace, sourcePath), "utf8")).toBe(source);
+  },
+);
+
+test.each(["legal", "changed ID", "promoted", "kept reader binding", "rebound to writer"] as const)(
+  "optimized publication preserves existing IDs and read-only access without approvals: %s",
+  async (scenario) => {
+    const workspace = await realpath(await directory());
+    const worker = {
+      kind: "create-agent",
+      id: "reader",
+      label: "Reader",
+      access: "read-only",
+    } as const;
+    const writer = { ...worker, id: "writer", label: "Writer", access: "write" } as const;
+    const turn = {
+      kind: "agent-turn",
+      id: "read",
+      label: "Read",
+      agent: worker.id,
+      prompt: "Read the report",
+    } as const;
+    const source = workflowSource({ version: 1, nodes: [worker, writer, turn] });
+    const revisedWorkerId = scenario === "changed ID" ? "replacement" : worker.id;
+    const revisedSource = workflowSource({
+      version: 1,
+      nodes: [
+        {
+          ...worker,
+          id: revisedWorkerId,
+          label: "Read the report",
+          access: scenario === "promoted" ? "write" : worker.access,
+        },
+        writer,
+        { ...turn, agent: scenario === "rebound to writer" ? writer.id : revisedWorkerId },
+      ],
+    });
+    const sourcePath = "flow.py";
+    await writeFile(path.join(workspace, sourcePath), source);
+    const store = new OptimizationStore(await directory());
+    const { record } = await store.applyProposal(
+      "a".repeat(64),
+      { runId: "fixture" },
+      {
+        summary: "Review fixture",
+        revisedSource,
+        lessons: [],
+        scripts: [],
+      },
+    );
+    const publication = publishWorkflowVersion({
+      workspace,
+      sourcePath,
+      source,
+      after: record,
+      readScript: async () => {
+        throw new Error("Unexpected helper");
+      },
+      verifyTarget: async () => {},
+      signal: new AbortController().signal,
+    });
+    if (scenario === "legal" || scenario === "kept reader binding") {
+      const published = await publication;
+      expect(published).toBeDefined();
+      expect(await readFile(published!.path, "utf8")).toBe(revisedSource);
+    } else {
+      await expect(publication).rejects.toThrow(
+        scenario === "changed ID" ? "existing node IDs" : "read-only Agent access",
+      );
+      expect(await readdir(workspace)).toEqual([sourcePath]);
+    }
+    expect(await readFile(path.join(workspace, sourcePath), "utf8")).toBe(source);
+  },
+);
+
+async function exerciseResubmittedPublication(source: string, revisedSource?: string) {
+  const { runner, root, parent, paseo, create, inspect, handle, coordinator } =
+    await retryFixture();
+  Object.assign(coordinator, {
+    send: async () => {},
+    timeline: { refetch: async () => ({ entries: [] }) },
+  });
+  const filename = "source.py";
+  const publishedDirectory = path.join(root, "source-v1");
+  await writeFile(path.join(root, filename), source);
+  const lesson = {
+    id: "check",
+    title: "Check input",
+    guidance: "Read before writing.",
+    status: "verified" as const,
+    evidence: "Fixture observation.",
+  };
+  const script = {
+    id: "probe",
+    filename: "probe.py",
+    description: "Portable check",
+    usage: "Run probe.py",
+    content: "print('verified')\n",
+    status: "verified" as const,
+    evidence: "Fixture observation.",
+  };
+  const proposal = { summary: "Reviewed", revisedSource, lessons: [lesson], scripts: [script] };
+  const summaryOnly = { summary: "Summary update" };
+  const conflict = { ...proposal, scripts: [{ ...script, content: "print('different')\n" }] };
+  const replies = [proposal, proposal, proposal, summaryOnly, proposal, conflict];
+  const optimize = vi.fn(async () => ({
+    status: "idle" as const,
+    lastMessage: JSON.stringify(replies.shift()),
+  }));
+  create.mockImplementation(async () => ({
+    ...handle,
+    id: randomUUID(),
+    cwd: root,
+    closeSession: handle.closeSession,
+    archive: async () => {},
+    run: optimize,
+  }));
+  const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+  let attempts = 0;
+  const replace = vi.mocked(rename).mockImplementation(async (from, to) => {
+    if (String(to) === publishedDirectory && ++attempts === 1)
+      throw new Error("Fixture publication failed");
+    return actual.rename(from, to);
+  });
+  const complete = () => expect.poll(() => inspect().optimization?.status).toBe("done");
+  const rerun = async () => {
+    await runner.rerunWorkflow(parent.id, inspect().id, paseo, { autoOptimize: true });
+    await complete();
+    return inspect();
+  };
+  const versions = async () => (await readdir(root)).filter((name) => /^source-v\d+$/.test(name));
+  const publishedSource = revisedSource ?? source;
+  try {
+    await runner.openWorkflow(parent.id, { kind: "file", path: filename }, undefined, paseo);
+    const first = inspect();
+    await runner.approve(parent.id, first.id, first.digest, { autoOptimize: true });
+    await complete();
+    expect(inspect().optimization).toMatchObject({ versionError: "Fixture publication failed" });
+    await expect(lstat(publishedDirectory)).rejects.toMatchObject({ code: "ENOENT" });
+
+    await runner.rerunWorkflow(parent.id, first.id, paseo, { autoOptimize: true });
+    await complete();
+    const second = inspect();
+    expect(second.optimization).toMatchObject({ version: { directory: publishedDirectory } });
+    const entry = second.optimization!.version!.path;
+    expect((await readWorkflowSourceFile(root, entry)).script).toBe(publishedSource);
+    const published = await readWorkflowVersion(entry, publishedSource);
+    expect(published?.manifest.lessons).toEqual([
+      expect.objectContaining({ id: lesson.id, guidance: lesson.guidance }),
+    ]);
+    const helper = path.join(publishedDirectory, "scripts", script.filename);
+    expect(await readFile(helper, "utf8")).toBe(script.content);
+    await expect(runner.retryVersionPublication(parent.id, second.id)).rejects.toThrow(
+      "no pending",
+    );
+    expect(optimize).toHaveBeenCalledTimes(2);
+
+    await runner.rerunWorkflow(parent.id, second.id, paseo, { autoOptimize: true });
+    await complete();
+    expect(inspect().optimization?.version).toEqual(second.optimization?.version);
+    expect(inspect().optimization?.versionError).toBeUndefined();
+    expect((await readdir(root)).filter((name) => /^source-v\d+$/.test(name))).toEqual([
+      "source-v1",
+    ]);
+    expect(attempts).toBe(2);
+    expect(optimize).toHaveBeenCalledTimes(3);
+    const summary = await rerun();
+    expect(summary.optimization).toMatchObject({ status: "done", summary: summaryOnly.summary });
+    expect(summary.optimization?.version).toBeUndefined();
+    expect(summary.optimization?.versionError).toBeUndefined();
+    const cache = new OptimizationStore(root);
+    expect((await cache.load(summary.optimization!.workflowKey))?.lessons).toEqual([
+      expect.objectContaining(lesson),
+    ]);
+    expect(await versions()).toEqual(["source-v1"]);
+    const repeated = await rerun();
+    expect(repeated.optimization?.versionError).toBeUndefined();
+    expect(repeated.optimization?.version).toEqual(second.optimization?.version);
+    expect(await versions()).toEqual(["source-v1"]);
+
+    const different = await rerun();
+    expect(different.optimization?.version).toBeUndefined();
+    expect(different.optimization?.versionError).toContain("already exists");
+    expect(await versions()).toEqual(["source-v1"]);
+    expect(await readFile(helper, "utf8")).toBe(script.content);
+    expect(await readWorkflowVersion(entry, publishedSource)).toEqual(published);
+    expect(optimize).toHaveBeenCalledTimes(6);
+    expect(await readFile(path.join(root, filename), "utf8")).toBe(source);
+  } finally {
+    replace.mockRestore();
+    await runner.dispose();
+  }
+}
+
+test("an identical source revision publishes after a prior run's write failure", async () => {
+  await exerciseResubmittedPublication(
+    workflowSource({ version: 1, nodes: [end] }),
+    workflowSource({ version: 1, nodes: [{ ...end, label: "Reviewed" }] }),
+  );
+});
+
+test("explicitly resubmitted verified assets publish after a prior run's write failure without a source revision", async () => {
+  await exerciseResubmittedPublication("pass\n");
+});

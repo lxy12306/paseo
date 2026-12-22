@@ -50,6 +50,8 @@ import {
   writeContext,
 } from "../../../../plugins/bunny/shared/contracts";
 import {
+  answerInput,
+  approve,
   deleteSharedDirectory,
   inspect,
   launch,
@@ -553,7 +555,7 @@ function useChineseWorkflowLabels() {
 async function withOrchestrationPanel(
   page: Page,
   check: (
-    fixture: Pick<SeededWorkspace, "repoPath" | "client"> & { agentId: string },
+    fixture: Pick<SeededWorkspace, "repoPath" | "client" | "workspaceId"> & { agentId: string },
   ) => Promise<void>,
 ) {
   const workspace = await seedWorkspace({ repoPrefix: "orchestration-panel-" });
@@ -576,7 +578,7 @@ async function withOrchestrationPanel(
     await approveClientPluginsInUi(page, [plugin]);
     await page.goto(buildAgentRoute(workspaceId, agent.id));
     await expectCommandAvailable(page, "Open orchestration");
-    await check({ repoPath, client, agentId: agent.id });
+    await check({ repoPath, client, workspaceId, agentId: agent.id });
   } finally {
     await client.removePlugin(plugin).catch(() => undefined);
     await client.patchDaemonConfig({ pluginsEnabled: prior.config.pluginsEnabled ?? false });
@@ -584,42 +586,101 @@ async function withOrchestrationPanel(
   }
 }
 
-async function swipeFittedCanvas(page: Page) {
+async function swipeFittedCanvas(page: Page, testInfo: TestInfo, entry: string) {
   const canvas = page.getByTestId("workflow-canvas");
-  const scroller = await canvas.evaluateHandle((element) => {
-    for (let parent = element.parentElement; parent; parent = parent.parentElement) {
-      if (
-        getComputedStyle(parent).overflowY === "auto" &&
-        parent.scrollHeight > parent.clientHeight
-      )
-        return parent;
+  for (const input of ["wheel", "touch"]) {
+    const monitor = await canvas.evaluateHandle((element) => {
+      element.scrollIntoView({ block: "center", behavior: "instant" });
+      const ancestors: HTMLElement[] = [];
+      for (let parent = element.parentElement; parent; parent = parent.parentElement)
+        ancestors.push(parent);
+      const panel = ancestors.find(
+        (parent) =>
+          getComputedStyle(parent).overflowY === "auto" &&
+          parent.scrollHeight > parent.clientHeight,
+      );
+      if (!panel) throw new Error("The workflow panel has no scrollable ancestor");
+      const card = element.querySelector('[id^="workflow-card:"]');
+      if (!card) throw new Error("The fitted canvas has no reference card");
+      const background = Array.from(document.querySelectorAll("*")).filter(
+        (candidate) =>
+          !element.contains(candidate) &&
+          !ancestors.some((parent) => parent === candidate) &&
+          (candidate.scrollHeight > candidate.clientHeight ||
+            candidate.scrollWidth > candidate.clientWidth) &&
+          /^(auto|scroll)$/.test(getComputedStyle(candidate).overflow),
+      );
+      const read = () => {
+        const view = element.getBoundingClientRect();
+        const rect = card.getBoundingClientRect();
+        return {
+          top: panel.scrollTop,
+          left: panel.scrollLeft,
+          card: [rect.x - view.x, rect.y - view.y],
+          background: [...ancestors.filter((parent) => parent !== panel), ...background].map(
+            (parent) => [parent.scrollLeft, parent.scrollTop],
+          ),
+          window: [window.scrollX, window.scrollY],
+        };
+      };
+      const box = element.getBoundingClientRect();
+      const x = box.left + 24;
+      const y = box.bottom - 32;
+      const target = document.elementFromPoint(x, y);
+      if (!element.contains(target) || target?.closest('[id^="workflow-card:"]'))
+        throw new Error("Gesture missed the workflow canvas background");
+      const initial = read();
+      const frames = [initial];
+      let frame = requestAnimationFrame(function sample() {
+        frames.push(read());
+        frame = requestAnimationFrame(sample);
+      });
+      return { x, y, initial, read, frames, stop: () => cancelAnimationFrame(frame) };
+    });
+    try {
+      const start = await monitor.evaluate(({ x, y, initial }) => ({ x, y, initial }));
+      if (input === "wheel") {
+        await page.mouse.move(start.x, start.y);
+        await page.mouse.wheel(0, 144);
+      } else {
+        await dragWithTouch(page, start.x, start.y, start.x, start.y - 144);
+      }
+      await expect
+        .poll(() => monitor.evaluate(({ read }) => read().top))
+        .toBeGreaterThan(start.initial.top + 40);
+      const frames = await monitor.evaluate(async ({ frames: samples, stop }) => {
+        let stable = 0;
+        let previous = samples.at(-1)?.top;
+        while (stable < 12) {
+          await new Promise(requestAnimationFrame);
+          const top = samples.at(-1)?.top;
+          stable = top === previous ? stable + 1 : 0;
+          previous = top;
+        }
+        stop();
+        return samples;
+      });
+      await testInfo.attach(`${entry}-compact-${input}`, {
+        body: JSON.stringify({ start, frames }),
+        contentType: "application/json",
+      });
+      for (const { top, card, ...positions } of frames) {
+        // Subtracting two DOMRects introduces floating-point noise as the page scrolls.
+        expect(
+          Math.hypot(card[0]! - start.initial.card[0]!, card[1]! - start.initial.card[1]!),
+        ).toBeLessThan(0.01);
+        expect(positions).toEqual({
+          left: start.initial.left,
+          background: start.initial.background,
+          window: start.initial.window,
+        });
+        expect(top).toBeGreaterThanOrEqual(start.initial.top);
+      }
+      await capture(page, testInfo, `${entry}-compact-${input}`);
+    } finally {
+      await monitor.evaluate(({ stop }) => stop());
+      await monitor.dispose();
     }
-    throw new Error("The workflow panel has no scrollable ancestor");
-  });
-  try {
-    const scrollTop = () => scroller.evaluate((element) => element.scrollTop);
-    const positionOnCanvas = () =>
-      canvas.evaluate((element, panel) => {
-        element.scrollIntoView({ block: "center", behavior: "instant" });
-        const box = element.getBoundingClientRect();
-        const x = box.left + 24;
-        const y = box.bottom - 32;
-        const target = document.elementFromPoint(x, y);
-        if (!element.contains(target) || target?.closest('[id^="workflow-card:"]'))
-          throw new Error("Gesture missed the workflow canvas background");
-        return { x, y, start: panel.scrollTop };
-      }, scroller);
-    // A touch fling can keep scrolling after touchEnd and mask a swallowed wheel event.
-    const wheel = await positionOnCanvas();
-    await page.mouse.move(wheel.x, wheel.y);
-    await page.mouse.wheel(0, 144);
-    await expect.poll(scrollTop).toBeGreaterThan(wheel.start + 40);
-
-    const touch = await positionOnCanvas();
-    await dragWithTouch(page, touch.x, touch.y, touch.x, touch.y - 144);
-    await expect.poll(scrollTop).toBeGreaterThan(touch.start + 40);
-  } finally {
-    await scroller.dispose();
   }
 }
 
@@ -655,20 +716,49 @@ async function verifyWideCanvasGestures(page: Page) {
   const startNode = page.getByRole("button", { name: "Create shared directory" });
   const fit = page.getByRole("button", { name: "Fit", exact: true });
   await fit.click();
+  const snapshot = () =>
+    canvas.evaluate((element) => {
+      const card = element.querySelector('[id^="workflow-card:"]');
+      if (!card) throw new Error("The canvas has no reference card");
+      const outer = [[window.scrollX, window.scrollY]];
+      for (let parent = element.parentElement; parent; parent = parent.parentElement)
+        outer.push([parent.scrollLeft, parent.scrollTop]);
+      return { cardY: card.getBoundingClientRect().y - element.getBoundingClientRect().y, outer };
+    });
   const startNodeY = async () => (await startNode.boundingBox())!.y;
   const startY = await startNodeY();
   const box = (await canvas.boundingBox())!;
   const x = box.x + 24;
   const y = box.y + 260;
+  await canvas.evaluate(
+    (element, point) => {
+      const hit = document.elementFromPoint(point.x, point.y);
+      if (
+        !element.contains(hit) ||
+        hit?.closest('[id^="workflow-card:"], [id^="workflow-branch:"]')
+      )
+        throw new Error("Gesture missed the wide canvas background");
+    },
+    { x, y },
+  );
+  const initial = await snapshot();
   await page.mouse.move(x, y);
   await page.mouse.down();
   await page.mouse.move(x, y - 140, { steps: 8 });
+  const pressed = await snapshot();
+  expect(pressed.cardY).toBeLessThan(initial.cardY);
+  expect(pressed.outer).toEqual(initial.outer);
   await page.mouse.up();
-  expect((await startNode.boundingBox())!.y).toBeLessThan(startY);
+  expect((await snapshot()).outer).toEqual(initial.outer);
   await fit.click();
   await expect.poll(startNodeY).toBe(startY);
-  await dragWithTouch(page, x, y, x, y - 140);
+  await dragWithTouch(page, x, y, x, y - 140, async () => {
+    const during = await snapshot();
+    expect(during.cardY).toBeLessThan(initial.cardY);
+    expect(during.outer).toEqual(initial.outer);
+  });
   await expect.poll(startNodeY).toBeLessThan(startY);
+  expect((await snapshot()).outer).toEqual(initial.outer);
   await fit.click();
   await expect.poll(startNodeY).toBe(startY);
   // Chromium reports a pressed trackpad drag as a primary mouse pointer.
@@ -782,7 +872,7 @@ async function verifyWideCanvasGestures(page: Page) {
   }
   await fit.click();
   const firstNode = page.getByRole("button", { name: "Confirm code" });
-  const secondNode = page.getByRole("button", { name: "Check answer" });
+  const secondNode = page.getByRole("button", { name: "Check answer", exact: true });
   await firstNode.click();
   const selectedName = page.getByLabel("Name", { exact: true });
   await expect(selectedName).toHaveValue("Confirm code");
@@ -790,11 +880,11 @@ async function verifyWideCanvasGestures(page: Page) {
   const secondBox = (await secondNode.boundingBox())!;
   const cardX = firstBox.x + firstBox.width / 2;
   await dragWithTouch(page, cardX, firstBox.y + 20, cardX, secondBox.y + 20, async () => {
-    await expect(canvas.locator('[id="workflow-card:prompt"]')).toHaveCSS("opacity", "0.55");
+    await expect(canvas.locator('[id="workflow-card:prompt"]')).toHaveCSS("pointer-events", "none");
     await page.keyboard.press("Escape");
   });
   await expect(selectedName).toHaveValue("Confirm code");
-  await expect(canvas.locator('[id="workflow-card:prompt"]')).toHaveCSS("opacity", "1");
+  await expect(canvas.locator('[id="workflow-card:prompt"]')).toHaveCSS("translate", "none");
   expect((await firstNode.boundingBox())!.y).toBe(firstBox.y);
   expect((await secondNode.boundingBox())!.y).toBe(secondBox.y);
 }
@@ -2170,7 +2260,7 @@ test.describe("plugin workspace panels and Command Center", () => {
   test("runs a reviewed Python script in the orchestration panel and follows a swarm board on compact screens", async ({
     page,
   }, testInfo) => {
-    await withOrchestrationPanel(page, async ({ repoPath, agentId }) => {
+    await withOrchestrationPanel(page, async ({ repoPath, client, agentId }) => {
       const script = 'phase("Check")\nprint("Workflow check passed")';
       await writeFile(path.join(repoPath, "review.py"), script);
       await submitMessage(page, "/run-workflow review.py");
@@ -2181,11 +2271,24 @@ test.describe("plugin workspace panels and Command Center", () => {
       await page.getByLabel("Workflow script path").fill("saved.py");
       await page.getByRole("button", { name: "Save a copy" }).click();
       await expect(page.getByText("Saved saved.py")).toBeVisible();
+      // This scenario switches to a Swarm after executing the reviewed script.
+      // The mock coordinator cannot supply a post-run AI optimization proposal.
+      const optimize = page.getByRole("checkbox", {
+        name: "Automatically optimize workflow after run",
+      });
+      await expect(optimize).toHaveAttribute("aria-checked", "true");
+      await optimize.click();
+      await expect(optimize).toHaveAttribute("aria-checked", "false");
       await page.getByRole("button", { name: "Approve and run" }).click();
       await page.getByRole("button", { name: "Check", exact: true }).click();
       await expect(page.getByText("Workflow check passed", { exact: true })).toBeVisible();
       await capture(page, testInfo, "workflow-wide");
       await expect(page.getByText("Completed", { exact: true }).first()).toBeVisible();
+      const readCurrentRun = async () =>
+        inspect.output.parse(
+          await client.invokePluginRpc("agent-orchestration", inspect.name, { agentId }),
+        ).run;
+      await expect.poll(readCurrentRun).toMatchObject({ status: "done" });
       await page
         .getByTestId(`workspace-tab-agent_${agentId}`)
         .filter({ visible: true })
@@ -2276,6 +2379,105 @@ test.describe("plugin workspace panels and Command Center", () => {
     });
   });
 
+  test("shows live workflow status in its workspace and background orchestration tab", async ({
+    page,
+  }) => {
+    await withOrchestrationPanel(page, async ({ workspaceId, client, agentId }) => {
+      const other = await seedWorkspace({ repoPrefix: "workflow-status-unrelated-" });
+      try {
+        const plugin = "agent-orchestration";
+        const server = getServerId();
+        const workspaceRow = (id: string) =>
+          page.getByTestId(`sidebar-workspace-row-${server}:${id}`).first();
+        const row = workspaceRow(workspaceId);
+        const otherRow = workspaceRow(other.workspaceId);
+        await expect(otherRow).toBeVisible();
+        const tab = page.getByTestId(/^workspace-tab-plugin_agent_.*_orchestration_/);
+        const agentTab = page
+          .getByTestId(`workspace-tab-agent_${agentId}`)
+          .filter({ visible: true })
+          .first();
+        const read = async () =>
+          inspect.output.parse(await client.invokePluginRpc(plugin, inspect.name, { agentId }))
+            .run!;
+        async function gateStatus() {
+          for (const step of (await read()).execution ?? []) {
+            if (step.nodeId === "gate") return step.status;
+          }
+        }
+        const start = async (fail: boolean) => {
+          await client.invokePluginRpc(plugin, launch.name, {
+            agentId,
+            mode: "workflow",
+            request: "Indicator fixture",
+            script: workflowSource({
+              version: 1,
+              nodes: [
+                {
+                  kind: "user-input",
+                  id: "gate",
+                  label: "Hold workflow",
+                  question: "Continue?",
+                  output: "answer.txt",
+                },
+                ...(fail
+                  ? [
+                      {
+                        kind: "condition" as const,
+                        id: "check",
+                        label: "Check missing evidence",
+                        condition: { file: "missing.json", equals: true },
+                        whenTrue: [],
+                        otherwise: [],
+                      },
+                    ]
+                  : []),
+              ],
+            }),
+          });
+          const { id, digest } = await read();
+          await client.invokePluginRpc(plugin, approve.name, {
+            agentId,
+            runId: id,
+            digest,
+            autoOptimize: false,
+            autoRetry: false,
+          });
+          await expect.poll(gateStatus).toBe("waiting");
+        };
+        const release = async () => {
+          const { id } = await read();
+          await client.invokePluginRpc(plugin, answerInput.name, {
+            agentId,
+            runId: id,
+            node: "gate",
+            answer: "continue",
+          });
+        };
+
+        await expect(tab).toHaveCount(0);
+        await start(true);
+        await expect(row.getByText("Workflow running", { exact: true })).toBeVisible();
+        await expect(otherRow.getByText("Workflow running", { exact: true })).toHaveCount(0);
+        await runCommand(page, "Open orchestration");
+        await expect(tab).toContainText("Workflow running");
+        await agentTab.click();
+        await release();
+        await expect(tab).toContainText("Workflow failed");
+        await expect(row.getByText("Workflow failed", { exact: true })).toBeVisible();
+        await expect(otherRow.getByText("Workflow failed", { exact: true })).toHaveCount(0);
+        await start(false);
+        await expect(tab).toContainText("Workflow running");
+        await expect(row.getByText("Workflow failed", { exact: true })).toHaveCount(0);
+        await release();
+        await expect(tab).toContainText("Orchestration");
+        await expect(row.getByText(/^Workflow (running|failed)$/)).toHaveCount(0);
+      } finally {
+        await other.cleanup();
+      }
+    });
+  });
+
   test("shows a failed workflow and reruns a reviewed correction", async ({ page }) => {
     await withOrchestrationPanel(page, async ({ repoPath, client, agentId }) => {
       const file = path.join(repoPath, "measure.py");
@@ -2346,6 +2548,8 @@ test.describe("plugin workspace panels and Command Center", () => {
       await expect(page.getByRole("button", { name: "Recent workflows" })).toBeVisible();
       await page.getByRole("button", { name: "Workflow files" }).click();
       await page.getByRole("button", { name: "input.py" }).click();
+      await page.getByRole("button", { name: "Expand workflow graph" }).click();
+      await page.getByRole("button", { name: "Expand all branches" }).click();
       await expect(page.getByRole("button", { name: "Create shared directory" })).toBeVisible();
       await page.getByRole("button", { name: "Ask for code" }).click();
       await page.getByLabel("Name", { exact: true }).fill("Confirm code");
@@ -2356,7 +2560,7 @@ test.describe("plugin workspace panels and Command Center", () => {
       await capture(page, testInfo, "workflow-canvas");
       await page.setViewportSize({ width: COMPACT_VIEWPORT.width, height: 620 });
       await page.getByRole("button", { name: "Fit", exact: true }).click();
-      await swipeFittedCanvas(page);
+      await swipeFittedCanvas(page, testInfo, "from-wide");
       await page.setViewportSize(WIDE_VIEWPORT);
       await page.getByRole("button", { name: "Approve and run" }).click();
       await page.setViewportSize(COMPACT_VIEWPORT);
@@ -2398,6 +2602,7 @@ test.describe("plugin workspace panels and Command Center", () => {
   test("opens parallel, conditional and loop branches in English and Chinese tabs", async ({
     page,
   }) => {
+    test.setTimeout(60_000);
     await withOrchestrationPanel(page, async ({ repoPath }) => {
       const condition = { file: "answer.txt", equals: "ready" };
       await writeFile(
@@ -2460,12 +2665,25 @@ test.describe("plugin workspace panels and Command Center", () => {
       await runCommand(page, "Open workflow");
       await page.getByRole("button", { name: "Workflow files" }).click();
       await page.getByRole("button", { name: "branches.py", exact: true }).click();
+      await page.getByRole("button", { name: "Expand workflow graph" }).click();
+      await page.getByRole("button", { name: "Expand all branches" }).click();
       await expectBranchLabels(page, ["Branch 1", "Otherwise", "Repeat"]);
+      await page.getByRole("button", { name: "Collapse Branch 1", exact: true }).click();
+      const canvas = page.getByTestId("workflow-canvas");
+      await expect(canvas.getByRole("button", { name: "Decision", exact: true })).toHaveCount(0);
+      await expect(canvas.getByRole("button", { name: "Repeat check", exact: true })).toBeVisible();
+      await page.getByRole("button", { name: "Expand Branch 1", exact: true }).click();
+      await expect(canvas.getByRole("button", { name: "Decision", exact: true })).toBeVisible();
+      await expect(page.getByRole("button", { name: "Apply changes" })).toBeDisabled();
       const chinese = await page.context().newPage();
       try {
+        await chinese.setViewportSize(WIDE_VIEWPORT);
         await chinese.addInitScript(useChineseWorkflowLabels);
         await chinese.goto(page.url());
         await runCommand(chinese, "打开编排面板");
+        await chinese.setViewportSize(COMPACT_VIEWPORT);
+        await chinese.getByRole("button", { name: "展开工作流图" }).click();
+        await chinese.getByRole("button", { name: "展开全部分支" }).click();
         await expectBranchLabels(chinese, ["分支 1", "否则", "重复"]);
       } finally {
         await chinese.close();
@@ -2491,6 +2709,7 @@ test.describe("plugin workspace panels and Command Center", () => {
       await page.getByLabel("Choices, one per line").fill("East\nWest\n");
       await button("Apply changes").click();
       await button("Approve and run").click();
+      await page.getByRole("button", { name: "Expand workflow graph" }).click();
       await page
         .getByTestId("workflow-canvas")
         .getByRole("button", { name: /Approve rollout, Waiting/ })
@@ -2520,6 +2739,7 @@ test.describe("plugin workspace panels and Command Center", () => {
         path.join(repoPath, "release.py"),
         workflowSource({
           version: 1,
+          autoOptimize: false,
           nodes: [
             {
               kind: "parallel",
@@ -2730,6 +2950,7 @@ test.describe("plugin workspace panels and Command Center", () => {
         path.join(repoPath, "legacy.py"),
         workflowSource({
           version: 1,
+          autoOptimize: false,
           nodes: [
             {
               kind: "user-input",
@@ -2794,14 +3015,16 @@ test.describe("plugin workspace panels and Command Center", () => {
     });
   });
 
-  test("scrolls the compact panel through a fitted workflow canvas", async ({ page }) => {
+  test("scrolls the compact panel through a fitted workflow canvas", async ({ page }, testInfo) => {
     test.setTimeout(45_000);
     await withOrchestrationPanel(page, async ({ repoPath }) => {
       await writeFile(path.join(repoPath, "fit.py"), workflowSource({ version: 1, nodes: [] }));
-      await submitMessage(page, "/run-workflow fit.py");
       await page.setViewportSize({ width: COMPACT_VIEWPORT.width, height: 620 });
+      await submitMessage(page, "/run-workflow fit.py");
+      await page.getByRole("button", { name: "Expand workflow graph" }).click();
+
       await page.getByRole("button", { name: "Fit", exact: true }).click();
-      await swipeFittedCanvas(page);
+      await swipeFittedCanvas(page, testInfo, "direct");
     });
   });
 
@@ -3037,6 +3260,7 @@ test.describe("plugin workspace panels and Command Center", () => {
       const plugin = "agent-orchestration";
       const source = workflowSource({
         version: 1,
+        autoOptimize: false,
         nodes: [
           {
             kind: "user-input",
@@ -3298,6 +3522,7 @@ test.describe("plugin workspace panels and Command Center", () => {
       await writeFile(path.join(repoPath, "review.py"), original);
       await writeFile(path.join(repoPath, "replacement.py"), replacement);
       await submitMessage(page, "/run-workflow review.py");
+      await page.getByRole("button", { name: "Expand workflow graph" }).click();
       await page.getByRole("button", { name: "Ask user", exact: true }).click();
       const name = page.getByLabel("Name", { exact: true });
       await name.fill("Local draft");
@@ -3339,6 +3564,7 @@ test.describe("plugin workspace panels and Command Center", () => {
       expect(current?.script).toBe(replacement);
       await page.getByRole("button", { name: "Open workflow", exact: true }).click();
       await page.getByRole("button", { name: "review.py", exact: true }).click();
+      await page.getByRole("button", { name: "Expand workflow graph" }).click();
       await expect(page.getByRole("button", { name: "Local draft", exact: true })).toBeVisible();
     });
   });
@@ -3361,6 +3587,7 @@ test.describe("plugin workspace panels and Command Center", () => {
         });
       await writeFile(path.join(repoPath, "condition.py"), source("old value"));
       await submitMessage(page, "/run-workflow condition.py");
+      await page.getByRole("button", { name: "Expand workflow graph" }).click();
       await page.getByRole("button", { name: "Check verdict", exact: true }).click();
       const condition = page.getByLabel("Equals (JSON)");
       await expect(condition).toHaveValue('"old value"');
@@ -3433,6 +3660,8 @@ test.describe("plugin workspace panels and Command Center", () => {
       await expect(page.getByTestId("workflow-step-check").getByRole("alert")).toContainText(
         "missing.json",
       );
+      await page.getByRole("button", { name: "Expand workflow graph" }).click();
+      await page.getByRole("button", { name: "Expand all branches" }).click();
       await expect(
         page.getByTestId("workflow-canvas").getByLabel("Wait for a reply, Interrupted"),
       ).toBeVisible();

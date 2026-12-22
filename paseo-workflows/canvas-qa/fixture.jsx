@@ -34,6 +34,7 @@ const execution = [
 ];
 function save(next) {
   window.saved.push(parseWorkflowSource(next).nodes.map((node) => node.id));
+  window.savedSources.push(next);
 }
 function Preview() {
   const { width } = useWindowDimensions();
