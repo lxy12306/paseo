@@ -186,6 +186,8 @@ export const workflowMessages = defineTranslations({
       convertBlocked:
         "Other steps rely on this answer. Update their file references before converting.",
       iterations: "Iteration limit",
+      unlimitedIterations: "Repeat until the condition passes",
+      limitBranchHint: "Move the actions out of the limit branch before removing the limit.",
       conditionFile: "Condition artifact",
       jsonKey: "JSON key",
       approvalHint:
@@ -461,6 +463,8 @@ export const workflowMessages = defineTranslations({
       convertHint: "转换后将写入 JSON 审批结果，并更新匹配的条件或循环。",
       convertBlocked: "其他步骤依赖此答复。请先更新这些步骤的文件引用。",
       iterations: "最大循环次数",
+      unlimitedIterations: "不限次数，直到条件满足",
+      limitBranchHint: "取消次数上限前，请先移出达到上限时执行的节点。",
       conditionFile: "条件文件",
       jsonKey: "JSON 键",
       approvalHint:

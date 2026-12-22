@@ -105,7 +105,7 @@ export type WorkflowNode =
       kind: "loop";
       id: string;
       label: string;
-      maxIterations: number;
+      maxIterations: number | "unlimited";
       until: Condition;
       body: WorkflowNode[];
       onLimit: WorkflowNode[];
@@ -131,7 +131,7 @@ const nodeSchema: z.ZodType<WorkflowNode> = z.lazy(() =>
     fields
       .extend({
         kind: z.literal("loop"),
-        maxIterations: z.number().int().min(1).max(100),
+        maxIterations: z.union([z.number().int().min(1).max(100), z.literal("unlimited")]),
         until: condition,
         body: z.array(nodeSchema).min(1),
         onLimit: z.array(nodeSchema),
@@ -147,7 +147,7 @@ export function childLists(node: WorkflowNode): WorkflowNode[][] {
     case "condition":
       return [node.whenTrue, node.otherwise];
     case "loop":
-      return [node.body, node.onLimit];
+      return node.maxIterations === "unlimited" ? [node.body] : [node.body, node.onLimit];
     default:
       return [];
   }
@@ -280,6 +280,23 @@ export const workflowDefinition = z
         context.addIssue({ code: "custom", message: "Duplicate or reserved node ID: " + node.id });
       }
       visited.add(node.id);
+      if (node.kind === "loop" && node.maxIterations === "unlimited") {
+        if (
+          node.onLimit.length ||
+          !node.body.some(
+            (step) =>
+              step.kind === "approval" ||
+              step.kind === "user-input" ||
+              step.kind === "agent-turn" ||
+              (step.kind === "loop" && step.maxIterations === "unlimited"),
+          )
+        )
+          context.addIssue({
+            code: "custom",
+            message:
+              "An unlimited loop needs an unconditional Agent turn, input or unlimited loop and an empty limit branch.",
+          });
+      }
       const conflict = reviewConflict(node);
       if (conflict) context.addIssue({ code: "custom", message: conflict });
       if (node.kind === "create-agent") {

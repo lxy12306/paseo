@@ -1538,6 +1538,78 @@ test("touch drag survives implicit capture transfer from a card but stops on can
   }
 });
 
+test("the loop editor preserves unlimited mode and can restore a finite limit", () => {
+  const source = workflowSource({
+    version: 1,
+    nodes: [
+      {
+        id: "repeat",
+        kind: "loop",
+        label: "Check again",
+        maxIterations: "unlimited",
+        until: { file: "choice.json", key: "approved", equals: true },
+        body: [
+          {
+            kind: "approval",
+            id: "confirm",
+            label: "Confirm",
+            question: "Ready?",
+            output: "choice.json",
+          },
+        ],
+        onLimit: [],
+      },
+    ],
+  });
+  const runtime = new PluginTranslationRuntime({
+    getLocale: () => "en",
+    subscribe: () => () => {},
+  });
+  try {
+    render(
+      <PluginTranslationProvider runtime={runtime}>
+        <WorkflowEditor
+          agentId="agent"
+          runId="run"
+          definition={parseWorkflowSource(source)!}
+          initialSource={source}
+          digest="reviewed"
+          theme={colors}
+          disabled={false}
+          save={vi.fn()}
+          askAi={vi.fn()}
+          dirty={vi.fn()}
+          onOpeningChange={vi.fn()}
+        />
+      </PluginTranslationProvider>,
+    );
+    const canvas = screen.getByTestId("workflow-canvas") as HTMLElement & {
+      __reactLayoutHandler(event: {
+        nativeEvent: { layout: { width: number; height: number } };
+      }): void;
+    };
+    act(() =>
+      canvas.__reactLayoutHandler({ nativeEvent: { layout: { width: 900, height: 350 } } }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Check again" }));
+    const toggle = () =>
+      screen.getByRole("checkbox", { name: "Repeat until the condition passes" });
+    expect(toggle().getAttribute("aria-checked")).toBe("true");
+    expect(screen.queryByLabelText("Iteration limit")).toBeNull();
+    fireEvent.click(toggle());
+    expect(input("Iteration limit").value).toBe("2");
+    fireEvent.click(toggle());
+    fireEvent.click(screen.getByRole("button", { name: "Python" }));
+    expect(parseWorkflowSource(input("Python source").value)?.nodes[0]).toMatchObject({
+      maxIterations: "unlimited",
+      onLimit: [],
+    });
+  } finally {
+    cleanup();
+    runtime.dispose();
+  }
+});
+
 test("sequence movement preserves Agent and artifact dependencies", () => {
   const source = workflowSource({
     version: 1,

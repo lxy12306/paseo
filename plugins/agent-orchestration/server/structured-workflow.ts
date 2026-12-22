@@ -674,7 +674,8 @@ export class StructuredWorkflow {
     node: Extract<WorkflowNode, { kind: "loop" }>,
     scope: string,
   ) {
-    for (let iteration = entry.iteration ?? 1; iteration <= node.maxIterations; iteration++) {
+    const limit = node.maxIterations === "unlimited" ? Infinity : node.maxIterations;
+    for (let iteration = entry.iteration ?? 1; iteration <= limit; iteration++) {
       if (entry.iteration !== iteration) {
         entry.iteration = iteration;
         entry.decision = undefined;
@@ -686,6 +687,11 @@ export class StructuredWorkflow {
         await this.checkpoint();
       }
       if (entry.decision) return;
+      // Leave the negative decision checkpointed through backoff so recovery never replays a turn.
+      if (limit === Infinity)
+        await delay(Math.min(60_000, 500 * 2 ** (iteration - 1)), undefined, {
+          signal: this.ctx.signal,
+        });
     }
     await this.sequence(node.onLimit, scope);
   }

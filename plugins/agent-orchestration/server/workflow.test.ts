@@ -34,7 +34,7 @@ import {
 } from "../shared/workflow-definition.js";
 import type { Execution } from "./execution.js";
 import { Orchestration } from "./runner.js";
-import { publishWorkflowVersion } from "./workflow-version.js";
+import { publishWorkflowVersion, readWorkflowVersion } from "./workflow-version.js";
 import { resolveWorkflowTarget } from "./workflow-target.js";
 import {
   OptimizationStore,
@@ -44,7 +44,7 @@ import {
 } from "./optimization-store.js";
 import { StructuredWorkflow } from "./structured-workflow.js";
 import { WorkflowStore } from "./workflow-store.js";
-import { scriptDigest } from "./workflow.js";
+import { scriptDigest, workflowFiles, readWorkflowSourceFile } from "./workflow.js";
 import { workerConfig } from "./worker-config.js";
 
 vi.mock("node:fs/promises", { spy: true });
@@ -8709,9 +8709,162 @@ test("structured workflow autoOptimize stays inert when off, runs read-only opti
   }
 });
 
+test("the GPT last entry loads the versioned script and its portable lessons", async () => {
+  const folder = path.resolve(import.meta.dirname, "../../../paseo-workflows");
+  const alias = "paseo-code-change-gpt-last";
+  const listing = await workflowFiles(folder, "");
+  expect(listing.entries).toContainEqual({ kind: "folder", name: alias, path: alias });
+  expect(listing.entries.some((item) => item.name === "paseo-code-change-gpt.py")).toBe(false);
+  const { path: entry, script } = await readWorkflowSourceFile(
+    folder,
+    alias + "/paseo-code-change-gpt.py",
+  );
+  expect(entry).toMatch(/^paseo-code-change-gpt-v[1-9]\d*\/paseo-code-change-gpt\.py$/);
+  const loaded = await readWorkflowVersion(path.join(folder, entry), script);
+  expect(loaded?.manifest.lessons.map((item) => item.id)).toEqual(
+    expect.arrayContaining([
+      "preflight-write-scope",
+      "baseline-and-round-scope",
+      "inventory-missing-coverage",
+    ]),
+  );
+  expect(loaded?.manifest.lessons.length).toBeGreaterThanOrEqual(17);
+  expect(parseWorkflowSource(script)?.autoOptimize).toBe(true);
+});
+
+test("workflow version links stay inside the chosen directory and pin an opened draft", async () => {
+  const { runner, root, parent, paseo, inspect } = await retryFixture();
+  const other = await directory();
+  try {
+    for (const v of [1, 2]) {
+      await mkdir(path.join(root, "flow-v" + v));
+      await writeFile(
+        path.join(root, "flow-v" + v, "flow.py"),
+        workflowSource({ version: 1, nodes: [{ ...approvalStep, label: "Review " + v }] }),
+      );
+    }
+    await symlink(other, path.join(root, "external-last"));
+    await symlink("absent-v1", path.join(root, "absent-last"));
+    await symlink("flow-v1", path.join(root, "flow-last"));
+    const listing = await workflowFiles(root, "");
+    expect(listing.entries.filter((e) => e.name.endsWith("-last")).map((e) => e.path)).toEqual([
+      "flow-last",
+    ]);
+    await expect(workflowFiles(root, "external-last")).rejects.toThrow(/inside/);
+    await runner.launch(parent.id, { mode: "workflow", request: "flow-last/flow.py" }, paseo);
+    await rm(path.join(root, "flow-last"));
+    await symlink("flow-v2", path.join(root, "flow-last"));
+    expect(inspect().path).toBe("flow-v1/flow.py");
+    expect(inspect().script).toContain("Review 1");
+    expect((await readWorkflowSourceFile(root, "flow-last/flow.py")).path).toBe("flow-v2/flow.py");
+  } finally {
+    await runner.dispose();
+  }
+});
+
+test.each(["approve", "reject", "ordinary block"] as const)(
+  "GPT scope changes wait before the cycle exits and resume only after approval (%s)",
+  async (mode) => {
+    const template = await gptWorkflowNodes();
+    const cycle = findWorkflowNode(template, "cycle");
+    if (cycle?.kind !== "loop") throw new Error("Missing cycle");
+    const gate = cycle.body.at(-1);
+    if (gate?.kind !== "condition" || gate.id !== "scope_check")
+      throw new Error("Missing scope check before loop exit");
+    const [approval, record] = gate.whenTrue;
+    if (approval?.kind !== "approval" || record?.kind !== "agent-turn")
+      throw new Error("Missing scope approval or handoff");
+    expect(approval.inputs).toEqual(
+      expect.arrayContaining([
+        "request.json",
+        "scope.md",
+        "gate.json",
+        "next.md",
+        "changes.json",
+        "round.json",
+      ]),
+    );
+    expect(record.inputs).toContain(approval.output);
+    expect(record.outputs).toEqual(expect.arrayContaining(["scope.md", "gate.json"]));
+    expect(findWorkflowNode(template, "implement")).toMatchObject({
+      inputs: expect.arrayContaining(["scope.md"]),
+    });
+    const { runner, nodes, handle, launch, inspect, store, parent } = await retryFixture();
+    const work = nodes.pop()!;
+    if (work.kind !== "agent-turn") throw new Error("Missing test worker");
+    // Drive the real approval, loop exit and next iteration with deterministic worker reports.
+    work.outputs = [
+      ...new Set([
+        ...(approval.inputs ?? []),
+        ...(record.inputs ?? []).filter((name) => name !== approval.output),
+      ]),
+    ];
+    nodes.push({
+      ...cycle,
+      maxIterations: 3,
+      body: [work, { ...gate, whenTrue: [approval, { ...record, agent: "worker" }] }],
+      onLimit: [],
+    });
+    let turns = 0;
+    handle.waitForFinish.mockImplementation(async (_timeout, turnId) => {
+      turns++;
+      const handoff = turns === 2;
+      const scopeRequested = turns === 1 && mode !== "ordinary block";
+      for (const file of (handoff ? record.outputs : work.outputs) ?? []) {
+        const content =
+          file === "gate.json"
+            ? JSON.stringify({ done: !handoff, passed: turns === 3, scopeRequested })
+            : file + " turn " + turns;
+        await runner.writeArtifact(handle.id, file, content, { turnId });
+      }
+      return { status: "idle", lastMessage: "Checked" };
+    });
+    try {
+      const id = await launch();
+      if (mode === "ordinary block") {
+        await expect.poll(() => inspect().execution?.at(-1)?.status).toBe("waiting");
+        expect(inspect().execution!.at(-1)!.nodeId).toBe("resume_cycle");
+        expect(inspect().status).toBe("running");
+        expect(turns).toBe(1);
+        return;
+      }
+      await expect.poll(() => inspect().execution?.at(-1)?.status).toBe("waiting");
+      const key = inspect().execution!.at(-1)!.key;
+      expect(key).toBe("cycle:1/" + approval.id);
+      expect(turns).toBe(1);
+      if (mode === "reject") {
+        await runner.answer(parent.id, id, key, JSON.stringify({ approved: false, values: {} }));
+        await expect.poll(() => inspect().status).toBe("canceled");
+        expect(turns).toBe(1);
+        expect(await store.read(id, "changes.json")).toBe("changes.json turn 1");
+        return;
+      }
+      const revisions: Record<string, string> = {};
+      for (const name of approval.inputs ?? [])
+        revisions[name] = (await store.readVersioned(id, name)).revision;
+      await writeFile(path.join(inspect().sharedDirectory!, "next.md"), "changed scope");
+      await expect(runner.answer(parent.id, id, key, approved, revisions)).rejects.toThrow(
+        "next.md changed",
+      );
+      expect(turns).toBe(1);
+      revisions["next.md"] = (await store.readVersioned(id, "next.md")).revision;
+      await runner.answer(parent.id, id, key, approved, revisions);
+      await expect.poll(() => inspect().status).toBe("done");
+      expect(turns).toBe(3);
+      expect(inspect().execution?.map((s) => s.key)).toContain("cycle:2/work");
+      expect(inspect().execution?.filter((s) => s.nodeId === approval.id)).toHaveLength(1);
+    } finally {
+      await runner.dispose();
+    }
+  },
+);
+
 async function gptWorkflowNodes() {
   const source = await readFile(
-    new URL("../../../paseo-workflows/paseo-code-change-gpt.py", import.meta.url),
+    new URL(
+      "../../../paseo-workflows/paseo-code-change-gpt-last/paseo-code-change-gpt.py",
+      import.meta.url,
+    ),
     "utf8",
   );
   return parseWorkflowSource(source)!.nodes;
@@ -8761,10 +8914,22 @@ test("GPT preflight leaves write checks to the engineer, including for a read-on
     prompt: expect.stringContaining("实际写权限"),
     inputs: expect.arrayContaining(["request.json"]),
   });
-  for (const id of ["preflight_stop", "blocked", "checks_mismatch", "regression_blocked"]) {
+  expect(gate.otherwise[0]).toMatchObject({ kind: "approval", id: "resume_preflight" });
+  for (const id of ["preflight", "cycle", "regression_cycle", "finish"]) {
     expect(findWorkflowNode(template, id)).toMatchObject({
-      outcome: "blocked",
-      outputs: ["delivery.md"],
+      kind: "loop",
+      maxIterations: "unlimited",
+      onLimit: [],
+    });
+  }
+  expect(JSON.stringify(template)).not.toContain('"outcome":"blocked"');
+  expect(template.at(-1)).toMatchObject({
+    id: "finish",
+    until: { file: "delivery.json", key: "completed", equals: true },
+  });
+  for (const id of ["commit_local", "push_fork", "local"]) {
+    expect(findWorkflowNode(template, id)).toMatchObject({
+      outputs: expect.arrayContaining(["delivery.md", "delivery.json"]),
     });
   }
 });
@@ -8988,7 +9153,7 @@ test("GPT delivery rechecks the approved coverage before selecting a publisher",
   if (delivery?.kind !== "condition") throw new Error("Missing delivery check");
   expect(delivery.condition).toEqual(review.condition);
   expect(delivery.whenTrue[0]?.id).toBe("publish_choice");
-  expect(delivery.otherwise[0]).toMatchObject({ id: "coverage_blocked", outcome: "blocked" });
+  expect(delivery.otherwise[0]).toMatchObject({ id: "coverage_blocked", kind: "approval" });
   const report = { passed: true, coverage: completeCoverage, coverageEvidence };
   await expectWorkflowGate(before, { ...report, coverageEvidence: undefined }, false);
   await expectWorkflowGate(
@@ -9063,32 +9228,148 @@ test.each([
   "GPT workflow requires final regression after CR and before delivery (%s)",
   async (_case, verdict, passed) => {
     const template = await gptWorkflowNodes();
-    const cr = findWorkflowNode(template, "cr_approved");
-    const delivery = findWorkflowNode(template, "ready_to_ship");
-    if (cr?.kind !== "condition" || delivery?.kind !== "condition")
-      throw new Error("Missing review or delivery gate");
-    expect(cr.condition).toEqual({ file: "gate.json", key: "passed", equals: true });
-    expect(cr.otherwise).toEqual([]);
-    const [regression, gate] = cr.whenTrue;
-    expect(regression).toMatchObject({
+    const cycle = findWorkflowNode(template, "cycle");
+    const finish = findWorkflowNode(template, "finish");
+    const regression = findWorkflowNode(template, "regression_cycle");
+    const gate = findWorkflowNode(template, "regression_passed");
+    const delivery = findWorkflowNode(template, "regression_before_accept");
+    if (
+      cycle?.kind !== "loop" ||
+      finish?.kind !== "loop" ||
+      regression?.kind !== "loop" ||
+      gate?.kind !== "condition" ||
+      delivery?.kind !== "condition"
+    )
+      throw new Error("Missing regression loop");
+    expect(cycle.until).toEqual({ file: "gate.json", key: "passed", equals: true });
+    expect(template.indexOf(finish)).toBe(template.indexOf(cycle) + 1);
+    expect(finish.body[0]).toBe(regression);
+    expect(regression.body[0]).toMatchObject({
       id: "final_regression",
       agent: "engineer",
       outputs: ["regression.json"],
     });
-    if (gate?.kind !== "condition") throw new Error("Missing final regression gate");
-    expect(gate.otherwise[0]).toMatchObject({
-      id: "regression_repair",
-      outputs: ["next.md", "gate.json"],
+    expect(regression.until).toEqual(gate.condition);
+    expect(delivery.condition).toEqual(gate.condition);
+    expect(findWorkflowNode(regression.body, "reviews")).toBeUndefined();
+    expect(findWorkflowNode(regression.body, "regression_repair")).toMatchObject({
+      agent: "engineer",
+      outputs: expect.arrayContaining(["changes.json"]),
     });
-    expect(delivery.whenTrue[0]).toMatchObject({
-      id: "regression_before_accept",
-      condition: gate.condition,
-      whenTrue: [{ id: "verify_before_accept" }],
-      otherwise: [{ id: "regression_blocked" }],
+    expect(findWorkflowNode(regression.body, "regression_approval")).toMatchObject({
+      kind: "approval",
+      inputs: expect.arrayContaining(["regression.json", "scope.md"]),
     });
     await expectWorkflowGate(gate, { verdict }, passed);
   },
 );
+
+test.each(["failure", "blocked", "missing"] as const)(
+  "final regression resumes in place after %s without reopening CR",
+  async (mode) => {
+    const template = await gptWorkflowNodes();
+    const loop = findWorkflowNode(template, "regression_cycle");
+    if (loop?.kind !== "loop") throw new Error("Missing regression cycle");
+    const { runner, nodes, handle, launch, inspect, parent, store } = await retryFixture();
+    const work = nodes.pop()!;
+    if (work.kind !== "agent-turn") throw new Error("Missing worker");
+    // Keep the production decisions and approval. Replace only model turns with recorded results.
+    function fixture(branch: WorkflowDefinition["nodes"]): WorkflowDefinition["nodes"] {
+      return branch.map((node) => {
+        if (node.kind === "condition")
+          return { ...node, whenTrue: fixture(node.whenTrue), otherwise: fixture(node.otherwise) };
+        if (node.kind === "agent-turn")
+          return {
+            ...node,
+            agent: "worker",
+            inputs: [],
+            outputs: node.id === "final_regression" ? ["regression.json"] : [],
+          };
+        if (node.kind === "approval") return { ...node, inputs: ["regression.json"] };
+        throw new Error("Unexpected step " + node.id);
+      });
+    }
+    nodes.push({ ...loop, body: fixture(loop.body) });
+    const calls: string[] = [];
+    handle.waitForFinish.mockImplementation(async (_timeout, turnId) => {
+      const id = inspect().execution!.at(-1)!.nodeId;
+      calls.push(id);
+      if (id === "final_regression") {
+        const passed = calls.length > 1;
+        const failureStatus = mode === "blocked" ? "blocked" : "failed";
+        const verdict = {
+          passed: passed || mode !== "failure",
+          complete: passed,
+          sameVersion: true,
+          isolation: true,
+        };
+        await runner.writeArtifact(
+          handle.id,
+          "regression.json",
+          JSON.stringify({
+            status: passed ? "passed" : failureStatus,
+            verdict,
+          }),
+          { turnId },
+        );
+      }
+      return { status: "idle", lastMessage: "done" };
+    });
+    try {
+      const id = await launch();
+      if (mode === "blocked") {
+        await expect.poll(() => inspect().execution?.at(-1)?.status).toBe("waiting");
+        expect(inspect().status).toBe("running");
+        expect(calls).toEqual(["final_regression"]);
+        const revision = (await store.readVersioned(id, "regression.json")).revision;
+        await runner.answer(parent.id, id, inspect().execution!.at(-1)!.key, approved, {
+          "regression.json": revision,
+        });
+      }
+      await expect.poll(() => inspect().status, { timeout: 5000 }).toBe("done");
+      expect(calls).toEqual(
+        mode === "blocked"
+          ? ["final_regression", "record_regression_scope", "final_regression"]
+          : ["final_regression", "regression_repair", "verify_repair", "final_regression"],
+      );
+    } finally {
+      await runner.dispose();
+    }
+  },
+);
+
+test("unlimited loops restore beyond the former cap and require a step that can wait", async () => {
+  const loop = {
+    kind: "loop" as const,
+    id: "cycle",
+    label: "Continue",
+    maxIterations: "unlimited" as const,
+    onLimit: [],
+    until: { file: approvalStep.output, key: "approved", equals: true },
+    body: [approvalStep],
+  };
+  expect(() => workflowDefinition.parse({ version: 1, nodes: [{ ...loop, body: [] }] })).toThrow();
+  const { runner, inspect, submit } = await reviewFixture(
+    [loop],
+    [
+      {
+        key: "cycle",
+        nodeId: "cycle",
+        kind: "loop",
+        label: loop.label,
+        status: "running",
+        iteration: 101,
+      },
+    ],
+  );
+  try {
+    await expect.poll(() => inspect().execution?.at(-1)?.key).toBe("cycle:101/ask");
+    await submit("cycle:101/ask");
+    await expect.poll(() => inspect().status).toBe("done");
+  } finally {
+    await runner.dispose();
+  }
+});
 
 test.each(["simulation", "not_applicable", "failed", "missing"])(
   "GPT workflow automatically routes device evidence to review or repair (%s)",

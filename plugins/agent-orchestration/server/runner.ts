@@ -16,7 +16,6 @@ import { execCommand } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import {
   PythonWorkflow,
-  readScript,
   readWorkflowSourceFile,
   saveScript,
   scriptDigest,
@@ -1753,11 +1752,12 @@ ${JSON.stringify(evidence, null, 2)}`,
         if (input.script !== undefined)
           await this.propose(agentId, input.script, undefined, !input.forceReview);
         else if (saved) {
-          state.run.path = saved[1] ?? saved[2] ?? saved[3];
-          await this.propose(
-            agentId,
-            await readScript(state.run.target?.directory ?? state.parent.cwd, state.run.path!),
+          const loaded = await readWorkflowSourceFile(
+            state.run.target?.directory ?? state.parent.cwd,
+            (saved[1] ?? saved[2] ?? saved[3])!,
           );
+          state.run.path = loaded.path;
+          await this.propose(agentId, loaded.script);
         } else if (!fromAgent) {
           await sendUserRequest(
             "[Paseo workflow " +
@@ -3572,7 +3572,7 @@ export const workflowInstructions = [
   "Use approval for human decisions. Add question, inputs (relative review files), output (a distinct JSON path), and optional fields [{key,label,type,required?,options?}]. Types are text, number, boolean or choice (provide at least two distinct string options). Fields default to required. Never ask the user to format JSON or read files manually.",
   "An approval writes {approved:boolean,values:{...},comment?:string}. Rejection stops the run unless onReject is 'continue'. To handle a rejection in the workflow set onReject to 'continue' and branch on the output key approved. Use user-input with question, optional inputs and output for a plain text response. parallel adds branches (an array of ordered node arrays).",
   "condition adds condition={file,key?,equals}, whenTrue and otherwise (ordered node arrays).",
-  "loop adds maxIterations, until={file,key?,equals}, body and onLimit (ordered node arrays).",
+  'loop adds maxIterations (1 to 100 or "unlimited"), until={file,key?,equals}, body and onLimit (ordered node arrays). Unlimited loops need an unconditional Agent turn or input, and an empty onLimit.',
   "An optional end node can appear only once, last at the top level. Omit cleanupSharedDirectory unless the user explicitly requests permanent deletion of all shared files including review materials and outputs after success. Set it to true to opt in. Run records and project files remain.",
   "Tell Agents to use the workflow artifact tools for declared handoffs and work in their Workspace for code changes.",
   "To edit existing work, first call workflow_get_draft and include the returned base object. Preserve node IDs and unaffected settings.",

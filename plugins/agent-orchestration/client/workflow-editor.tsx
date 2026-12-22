@@ -301,6 +301,43 @@ function AgentSettings({
   );
 }
 
+function LoopLimit({
+  node,
+  change,
+  disabled,
+  styles,
+}: {
+  node: Extract<WorkflowNode, { kind: "loop" }>;
+  change(node: WorkflowNode): void;
+  disabled: boolean;
+  styles: Styles;
+}) {
+  const { t } = useWorkflowTranslation();
+  return (
+    <>
+      <Pressable
+        accessibilityRole="checkbox"
+        accessibilityLabel={t("unlimitedIterations")}
+        aria-checked={node.maxIterations === "unlimited"}
+        disabled={disabled || node.onLimit.length > 0}
+        style={[styles.button, node.maxIterations === "unlimited" && styles.selected]}
+        onPress={() =>
+          change({
+            ...node,
+            maxIterations: node.maxIterations === "unlimited" ? 2 : "unlimited",
+          })
+        }
+      >
+        <Text style={styles.text}>
+          {node.maxIterations === "unlimited" ? "☑ " : "☐ "}
+          {t("unlimitedIterations")}
+        </Text>
+      </Pressable>
+      {node.onLimit.length > 0 && <Text style={styles.muted}>{t("limitBranchHint")}</Text>}
+    </>
+  );
+}
+
 function NodeSettings({
   node,
   nodes,
@@ -431,10 +468,15 @@ function NodeSettings({
           )}
         </>
       )}
-      {node.kind === "loop" &&
-        field(t("iterations"), String(node.maxIterations), (value) =>
-          change({ ...node, maxIterations: Number(value) || 0 }),
-        )}
+      {node.kind === "loop" && (
+        <>
+          <LoopLimit node={node} change={change} disabled={disabled} styles={styles} />
+          {node.maxIterations !== "unlimited" &&
+            field(t("iterations"), String(node.maxIterations), (value) =>
+              change({ ...node, maxIterations: Number(value) || 0 }),
+            )}
+        </>
+      )}
       {condition && (
         <>
           {field(t("conditionFile"), condition.file, (file) =>

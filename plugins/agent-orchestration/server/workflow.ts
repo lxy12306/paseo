@@ -1,6 +1,16 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { link, mkdir, open, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
+import {
+  link,
+  mkdir,
+  open,
+  readdir,
+  readlink,
+  realpath,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import path from "node:path";
 import { homedir } from "node:os";
 import { createInterface } from "node:readline";
@@ -96,7 +106,21 @@ export async function workflowFiles(cwd: string, directory: string, sourceDirect
     path.basename(folder) === "scripts"
       ? (await readVersionManifest(path.dirname(folder)))?.scripts.map(({ filename }) => filename)
       : undefined;
-  const entries = (await readdir(folder, { withFileTypes: true })).flatMap<{
+  const children = await readdir(folder, { withFileTypes: true });
+  const aliases = new Set<string>();
+  // Show only relative version links to a real sibling directory, never arbitrary symlinks.
+  for (const child of children) {
+    if (!child.isSymbolicLink() || !child.name.endsWith("-last")) continue;
+    const target = await readlink(path.join(folder, child.name)).catch(() => undefined);
+    const prefix = child.name.slice(0, -4) + "v";
+    if (
+      target?.startsWith(prefix) &&
+      /^[1-9]\d*$/.test(target.slice(prefix.length)) &&
+      children.some((entry) => entry.isDirectory() && entry.name === target)
+    )
+      aliases.add(child.name);
+  }
+  const entries = children.flatMap<{
     kind: "folder" | "file";
     workflowRole?: "entry" | "helper";
     name: string;
@@ -104,7 +128,8 @@ export async function workflowFiles(cwd: string, directory: string, sourceDirect
   }>((entry) => {
     if (entry.name.startsWith(".workflow-version-")) return [];
     const file = { name: entry.name, path: relative(path.join(folder, entry.name)) };
-    if (entry.isDirectory()) return [{ kind: "folder" as const, ...file }];
+    if (entry.isDirectory() || aliases.has(entry.name))
+      return [{ kind: "folder" as const, ...file }];
     if (entry.isFile() && helpers?.includes(entry.name))
       return [{ kind: "file", workflowRole: "helper", ...file }];
     if (entry.isFile() && entry.name === version?.entry)
@@ -138,13 +163,13 @@ export async function readWorkflowSourceFile(
   const location = sourceDirectory === undefined ? "this workspace" : "the selected folder";
   const file = await projectFile(root, requested, false, location);
   return {
-    path: sourceDirectory === undefined ? requested : file,
+    // Pin the file and optimization context to the same version even if -last moves later.
+    path:
+      sourceDirectory !== undefined || path.isAbsolute(requested)
+        ? file
+        : path.relative(root, file).split(path.sep).join("/"),
     script: await readPythonFile(file),
   };
-}
-
-export async function readScript(cwd: string, name: string) {
-  return readPythonFile(await projectFile(cwd, name, false));
 }
 
 async function readPythonFile(file: string) {

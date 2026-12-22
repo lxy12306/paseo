@@ -635,10 +635,10 @@ test("reviews exact Python source, reuses a reviewer across stages, and reruns t
     await expect(h.call("orchestration.approve", { runId, digest: "outdated" })).rejects.toThrow();
     await h.call("orchestration.save", { runId, digest, path: "review.py" });
     await h.call(approve.name, { runId, digest });
-    await expect.poll(() => h.current()?.status).toBe("done");
-    expect(h.current()?.members).toHaveLength(1);
-    expect(h.current()?.phases).toEqual(["Review", "Recheck"]);
-    expect(h.current()?.logs).toContainEqual(expect.objectContaining({ text: "passed" }));
+    const finished = await h.waitForRun(runId, (run) => run.status === "done");
+    expect(finished.members).toHaveLength(1);
+    expect(finished.phases).toEqual(["Review", "Recheck"]);
+    expect(finished.logs).toContainEqual(expect.objectContaining({ text: "passed" }));
     await h.call("orchestration.launch", { mode: "workflow", request: "Run review.py" });
     await expect.poll(() => h.current()).toMatchObject({ digest, script, status: "approval" });
   } finally {
@@ -673,12 +673,14 @@ async function setupOrchestration(options: Parameters<typeof createTestAgentClie
     const parent = await workspace.agents.create({ config: { provider: "codex/gpt-5.4" } });
     const agentId = parent.id;
     let current: Run | null = null;
+    const updates = new EventEmitter();
     const subscription = client.observePluginRpc(orchestrationPlugin, observeRun.name, { agentId });
     subscription.subscribe({
       snapshot: () => {},
       update: (message) => {
         if (message.type === "plugin.rpc.event") {
           current = observeRun.event.parse(message.payload.event).run;
+          updates.emit("run");
         }
       },
     });
@@ -690,6 +692,20 @@ async function setupOrchestration(options: Parameters<typeof createTestAgentClie
       workspace,
       client,
       current: () => current,
+      // Python startup and worker creation are asynchronous. Match this run's event,
+      // including a snapshot that arrived before the approval RPC returned.
+      async waitForRun(runId: string, matches: (run: Run) => boolean) {
+        const signal = AbortSignal.timeout(15_000);
+        for (;;) {
+          const run = current;
+          if (run?.id === runId) {
+            if (matches(run)) return run;
+            if (["failed", "canceled", "done"].includes(run.status))
+              throw new Error(run.error ?? "Unexpected workflow status: " + run.status);
+          }
+          await once(updates, "run", { signal });
+        }
+      },
       async tool(caller: string, name: string, args: Record<string, unknown>) {
         let mcp = tools.get(caller);
         if (!mcp) {
@@ -937,12 +953,12 @@ test("a workflow accepts a submitted result when the worker ends without a text 
     await expect.poll(() => h.current()?.status).toBe("approval");
     const { id: runId, digest } = h.current()!;
     await h.call(approve.name, { runId, digest });
-    await expect.poll(() => h.current()?.members[0]?.status).toBe("running");
-    const worker = h.current()!.members[0]!.agentId!;
+    const started = await h.waitForRun(runId, (run) => run.members[0]?.status === "running");
+    const worker = started.members[0]!.agentId!;
     expect((await h.tool(worker, "workflow_finish", { value: 0 })).isError).not.toBe(true);
     release.resolve();
-    await expect.poll(() => h.current()?.status).toBe("done");
-    expect(h.current()?.logs).toContainEqual(expect.objectContaining({ text: "0" }));
+    const finished = await h.waitForRun(runId, (run) => run.status === "done");
+    expect(finished.logs).toContainEqual(expect.objectContaining({ text: "0" }));
   } finally {
     release.resolve();
     await h.close();
@@ -1505,14 +1521,14 @@ test("remembered workspace approval follows the reviewed bytes even if the file 
 test("two simultaneous approvals run Python exactly once and a stale cancel cannot stop the next run", async () => {
   const h = await setupOrchestration();
   try {
-    const script = 'with open("executions.txt", "a") as f:\n    f.write("once\\n")';
+    const script = 'with open("executions.txt", "ab") as f:\n    f.write(b"once\\n")';
     await h.call("orchestration.launch", { mode: "workflow", request: "Count executions", script });
     const first = inspect.output.parse(await h.call(inspect.name, {})).run!;
     const allow = () =>
       h.call(approve.name, { runId: first.id, digest: first.digest, remember: "conversation" });
     const decisions = await Promise.allSettled([allow(), allow()]);
     expect(decisions.map((d) => d.status).sort()).toEqual(["fulfilled", "rejected"]);
-    await expect.poll(() => h.current()?.status).toBe("done");
+    await h.waitForRun(first.id, (run) => run.status === "done");
     expect(await readFile(path.join(h.daemon.workDir, "executions.txt"), "utf8")).toBe("once\n");
 
     await h.call("orchestration.launch", {
@@ -1524,9 +1540,8 @@ test("two simultaneous approvals run Python exactly once and a stale cancel cann
     expect(next.id).not.toBe(first.id);
     await expect(h.call(cancel.name, { runId: first.id })).rejects.toThrow();
     await h.call(approve.name, { runId: next.id, digest: next.digest });
-    await expect
-      .poll(() => h.current())
-      .toMatchObject({ status: "done", logs: [{ text: "next" }] });
+    const finished = await h.waitForRun(next.id, (run) => run.status === "done");
+    expect(finished.logs).toMatchObject([{ text: "next" }]);
   } finally {
     await h.close();
   }

@@ -1,0 +1,106 @@
+{
+  "format": 1,
+  "version": 1,
+  "entry": "paseo-code-change-gpt.py",
+  "sourceDigest": "98a83488901674bf8a158b9bdfbc04ec1fd1553de229e12b91254914e94b23a9",
+  "lessons": [
+    {
+      "id": "baseline-and-round-scope",
+      "title": "分开核对工作树、累计改动和本轮改动",
+      "guidance": "预检记录工作区绑定、Git 根、分支、HEAD、暂存、未暂存、未跟踪清单和关键文件摘要。实施、验证和交付前复核现场，给 git diff --name-status -z 的输出单独计算 SHA-256。清单摘要只反映路径和状态，文件内容仍需逐项核对。分别维护累计和本轮实施清单。遇到来源不明且影响任务的删除，暂停写入并保留现场，不自行还原。",
+      "nodes": [
+        "baseline",
+        "implement",
+        "verify",
+        "review_evidence",
+        "blocked",
+        "local",
+        "commit_local",
+        "push_fork"
+      ]
+    },
+    {
+      "id": "cache-consumer-coverage",
+      "title": "用实际读取验证缓存迁移，隔离去重分支",
+      "guidance": "修改缓存布局时，让真实消费端在新建和迁移缓存上重跑并读取所选修订的脚本内容。验证发布内容时使用独立缓存，另用同一缓存重复操作验证去重，防止提前返回跳过目标断言。",
+      "nodes": ["implement", "verify", "review_compat", "review_evidence"]
+    },
+    {
+      "id": "canvas-input-evidence",
+      "title": "分输入方式验证画布拖放与滚动交接",
+      "guidance": "画布改动可用现有 paseo-workflows/canvas-qa/simulate.mjs 配合隔离 Metro。分别模拟触摸取消和指针取消，核对合法落点仅保存一次、非法落点和取消不改序、运行态只读。另查边界外滚、缩放恢复与窄屏滚动。保留拖前、插入和释放截图，并标明模拟范围。",
+      "nodes": [
+        "implement",
+        "verify",
+        "device_repair",
+        "review_compat",
+        "review_evidence",
+        "report"
+      ]
+    },
+    {
+      "id": "capture-runner-exit",
+      "title": "区分进程中断、用例失败和未执行",
+      "guidance": "在处理日志前记录测试进程退出码、执行阶段、用例筛选条件和诊断文件位置。退出码缺失时标记待核实。进程中断时保留首个错误上下文与截图，后续未启动的检查另记为未执行，退出码留空。工作树失稳且报告不完整时，暂缓归因，待环境恢复后隔离复现。",
+      "nodes": ["implement", "verify", "review_evidence", "adjudicate", "report"]
+    },
+    {
+      "id": "distinguish-workspace-base",
+      "title": "分别记录 Git 跟踪分支和 Paseo 比较基线",
+      "guidance": "从 Git 读取当前分支的 upstream，另从工作区元数据核对 baseBranch。若工作区查询受限，将 baseBranch 留空并注明原因，保留已核实的检出绑定、分支和 HEAD。不要用 upstream 推断工作区比较基线。",
+      "nodes": ["baseline", "preflight_stop"]
+    },
+    {
+      "id": "inventory-missing-coverage",
+      "title": "工作树受阻时从基线清点缺测用例",
+      "guidance": "工作树文件缺失时，可用 git show <基线提交>:<仓库相对路径> 只读查看已提交的测试规格和运行时要求。按任务范围列出适用用例，与同版报告中的通过项求差，另列新增场景。注明清单来源，避免将静态清点计为测试执行。",
+      "nodes": ["verify", "coverage_check", "coverage_repair", "report"]
+    },
+    {
+      "id": "preflight-write-scope",
+      "title": "分别核对实施和隔离验收所需的写权限",
+      "guidance": "只读预检核对工作树绑定与基线，不能用自己的沙箱推断实施权限。由实施 Agent 核实目标路径和检出外独占临时目录的实际写权限。若遭拒，在交接材料中记录缺失权限、未执行阶段和恢复前要复核的基线。共享产物发布成功不能证明项目目录可写。",
+      "nodes": ["baseline", "implement", "verify", "preflight_stop"]
+    },
+    {
+      "id": "publication-cancel-boundary",
+      "title": "分别验证恢复发布在原子替换前后的取消",
+      "guidance": "从已有提交回执恢复，独立控制目录替换的发起、实际生效和返回。分别测试发起前取消、替换成功但尚未返回时取消、替换失败。核对磁盘版本数、持久回执和上游调用次数，确认补发不会重放已完成的工作。",
+      "nodes": ["plan", "implement", "verify", "review_logic", "adjudicate"]
+    },
+    {
+      "id": "recheck-local-prerequisites",
+      "title": "单独复核 Git 忽略的材料和运行时",
+      "guidance": "将任务依赖的本地参考文件和工具路径单列。交接时重新检查文件可读性和摘要，核查指定运行时是否存在、当前环境能否执行及版本是否满足仓库要求。分别报告初检结果和当前可用性，避免沿用已失效的环境结论。",
+      "nodes": ["baseline", "implement", "verify", "blocked"]
+    },
+    {
+      "id": "retry-entry-matrix",
+      "title": "分开验证首次默认、旧请求与历史重跑",
+      "guidance": "拆分重试设置时，分别覆盖首次未设、显式关闭、旧请求省略新字段和重跑继承。对各运行入口分别验证。用隔离故障夹具核对独立计次、退避取消、永久错误停止和并行首因，再对照双语界面。",
+      "nodes": ["plan", "implement", "verify", "review_compat"]
+    },
+    {
+      "id": "reuse-matching-checks",
+      "title": "分开记录外部提供的基线结果与本轮实跑",
+      "guidance": "预检将外部提供的改动前结果放入 priorReported，只把本轮实际执行的检查列入 executed。交接时保留来源和适用版本。按轮次、HEAD 和内容版本关联实施、验证、设备、裁决及回归记录，复用前核对命令、退出码、报告位置及通过场景。空实施清单只标识该清单。中断、待执行或仅覆盖改动前版本的结果不能计入改动后通过项。",
+      "nodes": [
+        "baseline",
+        "preflight_stop",
+        "implement",
+        "verify",
+        "review_evidence",
+        "adjudicate",
+        "final_regression",
+        "report"
+      ]
+    },
+    {
+      "id": "stage-before-commit",
+      "title": "在暂存完成与切换修订之间注入故障",
+      "guidance": "对分阶段写入，在临时文件写完、当前修订切换前暂停。分别触发取消、材料编辑或替换、目标或快照失效，并模拟写入失败。检查旧修订及其脚本仍可读，且未触发后续发布。",
+      "nodes": ["plan", "implement", "verify", "review_logic", "review_evidence"]
+    }
+  ],
+  "scripts": []
+}

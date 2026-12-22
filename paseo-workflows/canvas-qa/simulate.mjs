@@ -11,7 +11,10 @@ const output = path.join(root, ".dev", "canvas-qa");
 await mkdir(output, { recursive: true });
 const dir = await mkdtemp(path.join(output, "run-"));
 console.log(dir);
-const script = await readFile("paseo-workflows/paseo-code-change-gpt.py", "utf8");
+const script = await readFile(
+  "paseo-workflows/paseo-code-change-gpt-last/paseo-code-change-gpt.py",
+  "utf8",
+);
 // Use the checkout's editor and gesture handlers without connecting to a live host.
 const bundle = await build({
   entryPoints: [path.join(import.meta.dirname, "fixture.jsx")],
@@ -104,8 +107,8 @@ async function simulate(touch) {
   const order = () =>
     canvas
       .locator('[id^="workflow-card:"]')
-      .evaluateAll((els) => els.slice(0, 5).map((el) => el.id.split(":")[1]));
-  const startOrder = ["shared-directory", "request", "scout", "baseline", "ready"];
+      .evaluateAll((els) => els.slice(0, 6).map((el) => el.id.split(":")[1]));
+  const startOrder = ["shared-directory", "request", "scout", "preflight", "baseline", "ready"];
   const unchanged = async () => {
     assert.deepEqual(await order(), startOrder);
     assert.equal(await apply.isDisabled(), true);
@@ -184,17 +187,36 @@ async function simulate(touch) {
     await grabbed();
     await shot("insertion");
     await release();
-    assert.deepEqual(await order(), ["shared-directory", "scout", "request", "baseline", "ready"]);
+    assert.deepEqual(await order(), [
+      "shared-directory",
+      "scout",
+      "request",
+      "preflight",
+      "baseline",
+      "ready",
+    ]);
     assert.equal(await apply.isEnabled(), true);
     await shot("released");
     await click(apply);
     assert.deepEqual(await page.evaluate(() => window.saved), [
-      ["scout", "request", "baseline", "ready"],
+      [
+        "scout",
+        "request",
+        "preflight",
+        "lead",
+        "plan",
+        "engineer",
+        "logic",
+        "compat",
+        "evidence",
+        "cycle",
+        "finish",
+      ],
     ]);
     record("reorder");
     await click(button("重置"));
     await source.waitFor();
-    await drag(await box(card("baseline")));
+    await drag(await box(card("preflight")));
     await grabbed();
     await release();
     await unchanged();
