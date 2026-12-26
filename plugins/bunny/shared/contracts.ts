@@ -26,6 +26,41 @@ export const segment = z.object({
   note: z.string(),
   startedAt: z.string(),
 });
+export const briefRefresh = z.object({
+  state: z.enum(["queued", "running", "saved", "failed"]),
+  requested: z.number().int(),
+  started: z.number().int(),
+  coordinatorAgentId: z.string(),
+  assignmentId: z.string(),
+  triggeredAt: z.string(),
+  updatedAt: z.string().nullable(),
+  error: z.string().nullable(),
+});
+export const fixedWorkflowPath = z
+  .string()
+  .trim()
+  .min(1)
+  .max(4096)
+  .refine(
+    (value) =>
+      !value.includes("\\") &&
+      !value.includes(":") &&
+      value.endsWith(".py") &&
+      value.split("/").every((part) => part && part !== "." && part !== ".."),
+    "请选择事项工作区内的相对 .py 路径。",
+  );
+const workflowBinding = z.object({
+  path: fixedWorkflowPath,
+  directory: z.string(),
+  identity: z.string(),
+});
+export const workflowReceipt = z.object({
+  requestId: z.uuid(),
+  runId: z.uuid().optional(),
+  status: z.enum(["planning", "approval", "running", "done", "failed", "canceled"]),
+  summary: z.string().nullable().optional(),
+  error: z.string().nullable().optional(),
+});
 export const space = z.object({
   id: z.string(),
   name: z.string(),
@@ -33,6 +68,8 @@ export const space = z.object({
   projects: z.array(z.string()),
   context: z.string(),
   revision: z.number().int(),
+  briefRefresh: briefRefresh.optional(),
+  workflow: workflowBinding.optional(),
   status: spaceStatus,
   workerProvider: z.string().nullable(),
   workerModel: z.string().nullable(),
@@ -47,6 +84,14 @@ export const assignment = z.object({
   brief: z.string(),
   role,
   status: assignmentStatus,
+  workflow: workflowBinding
+    .extend({
+      requestId: z.uuid(),
+      clientRequestId: z.string(),
+      runId: z.uuid().optional(),
+      stage: workflowReceipt.shape.status.optional(),
+    })
+    .optional(),
   agentId: z.string().nullable(),
   turnId: z.string().nullable().optional(),
   coordinatorAgentId: z.string(),
@@ -268,6 +313,9 @@ export const fleetWorkspace = bunnyView.extend({
   id: z.string(),
   name: z.string(),
   directory: z.string().nullable(),
+  source: z.literal("bunny").optional(),
+  creationSource: z.enum(["bunny", "other", "unknown"]).optional(),
+  activityAt: z.string().optional(),
 });
 export const fleetView = z.object({
   workspaces: z.array(fleetWorkspace),
@@ -420,6 +468,16 @@ export const writeContext = defineRpc({
     z.object({ status: z.literal("conflict"), revision: z.number().int(), context: z.string() }),
   ]),
 });
+export const bindWorkflow = defineRpc({
+  name: "bunny.space.workflow.bind",
+  input: z.object({
+    workspaceId,
+    spaceId,
+    agentId: z.string().min(1),
+    path: fixedWorkflowPath.nullable(),
+  }),
+  output: space,
+});
 export const createAssignment = defineRpc({
   name: "bunny.assignment.create",
   input: z.object({
@@ -429,6 +487,9 @@ export const createAssignment = defineRpc({
     title: z.string().trim().min(1).max(120),
     brief: z.string().trim().min(1).max(8000),
     role: role.optional(),
+    mode: z.enum(["agent", "workflow"]).optional(),
+    requestId: z.string().trim().min(1).max(128).optional(),
+    expectedWorkflowPath: fixedWorkflowPath.optional(),
   }),
   output: assignment,
 });
@@ -453,6 +514,20 @@ export const cleanupAssignments = defineRpc({
     removedDeliverableIds: z.array(z.string()),
     removedCount: z.number().int().nonnegative(),
   }),
+});
+export const retryBriefRefresh = defineRpc({
+  name: "bunny.space.brief.retry",
+  input: z.object({ workspaceId, spaceId }),
+  output: z.object({}),
+});
+export const deleteAssignment = defineRpc({
+  name: "bunny.assignment.delete",
+  input: z.object({
+    workspaceId,
+    agentId: z.string().min(1),
+    assignmentId: z.string().min(1),
+  }),
+  output: z.object({ removed: z.boolean() }),
 });
 export const retryAssignment = defineRpc({
   name: "bunny.assignment.retry",

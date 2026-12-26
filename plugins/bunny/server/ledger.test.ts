@@ -22,6 +22,58 @@ afterEach(async () => {
 });
 
 describe("Bunny ledger", () => {
+  it("deletes only the target ledger records and keeps them deleted after reload", async () => {
+    const { ledger, file } = await createLedgerWithFile();
+    const space = await ledger.createSpace("ws", { name: "Docs", goal: "Publish" });
+    const create = (title: string) =>
+      ledger.createAssignment("ws", {
+        spaceId: space.id,
+        title,
+        brief: "Update",
+        role: "worker",
+        coordinatorAgentId: "chief",
+      });
+    const task = await create("Remove");
+    const other = await create("Keep");
+    await ledger.attachAgent(task.id, { id: "child", provider: "codex", model: null });
+    await expect(ledger.deleteAssignment("ws", task.id)).rejects.toThrow("仍在运行");
+    await ledger.setLongTask("ws", space.id, task.id);
+    await ledger.summarize(task.id, { callerId: "chief", summary: "Published", paths: ["doc.md"] });
+    const decision = await ledger.createDecision("ws", {
+      spaceId: space.id,
+      assignmentId: task.id,
+      kind: "confirmation",
+      title: "Review",
+      subject: "Review",
+    });
+    await expect(ledger.deleteAssignment("ws", task.id)).rejects.toThrow("待决策");
+    await ledger.closeDecision("ws", decision.id, "cancelled", { actor: "chief" });
+    const physicalFile = path.join(path.dirname(file), "doc.md");
+    await writeFile(physicalFile, "keep the original");
+    expect(await ledger.deleteAssignment("other", task.id)).toEqual({ removed: false });
+    const temporary = `${file}.${process.pid}.tmp`;
+    await mkdir(temporary);
+    await expect(ledger.deleteAssignment("ws", task.id)).rejects.toMatchObject({ code: "EISDIR" });
+    expect((await ledger.readView("ws")).assignments.map(({ id }) => id)).toEqual([
+      task.id,
+      other.id,
+    ]);
+    await rm(temporary, { recursive: true });
+    expect(await ledger.deleteAssignment("ws", task.id)).toEqual({ removed: true });
+    const reloaded = new Ledger(file);
+    await reloaded.finish(task.id, "canceled", "late");
+    await reloaded.resume(task.id);
+    expect(await reloaded.deleteAssignment("ws", task.id)).toEqual({ removed: false });
+    const view = await reloaded.readView("ws");
+    expect(view.assignments).toEqual([other]);
+    expect(view.deliverables).toEqual([]);
+    expect(view.spaces[0]?.longTaskId).toBeNull();
+    expect(view.decisions.map(({ id, status }) => ({ id, status }))).toEqual([
+      { id: decision.id, status: "cancelled" },
+    ]);
+    expect(await readFile(physicalFile, "utf8")).toBe("keep the original");
+  });
+
   it("waits for a real report, allows a follow-up, and ignores events after success", async () => {
     const ledger = await createLedger();
     const space = await ledger.createSpace("ws", { name: "Docs", goal: "Publish" });
@@ -512,6 +564,17 @@ describe("Bunny ledger", () => {
     });
     expect(await history.locateAssignment("absent")).toBeUndefined();
 
+    for (const [id, date] of [
+      ["zero-number", "1970-01-01T00:00:00.000Z"],
+      ["epoch", "1970-01-01T00:00:00.000Z"],
+      ["epoch-offset", "1970-01-01T01:00:00+01:00"],
+      ["zero-string", ""],
+    ] as const) {
+      expect(await history.locateAssignment(id)).toMatchObject({
+        assignment: { createdAt: date, updatedAt: date },
+      });
+    }
+
     const cutoff = "2026-01-01T00:00:00.000Z";
     const temporary = `${file}.${process.pid}.tmp`;
     await mkdir(temporary);
@@ -521,6 +584,9 @@ describe("Bunny ledger", () => {
     await rm(temporary, { recursive: true });
 
     const removedIds = [
+      "zero-number",
+      "epoch",
+      "epoch-offset",
       "legacy-expired",
       "offset-expired",
       "rfc-year-1900",

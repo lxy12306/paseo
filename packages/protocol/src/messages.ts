@@ -5081,6 +5081,7 @@ export const WorkspaceDescriptorPayloadSchema = z
     // COMPAT(workspaceLabels): added in v0.5.0, remove optional after 2027-08-14.
     labels: z.array(z.string()).optional(),
     metadata: EntityMetadataSchema.optional(),
+    creationSource: z.enum(["bunny", "other"]).optional(),
     // Retained for wire parsing of older daemon descriptors.
     internal: z.boolean().optional(),
     background: z.boolean().optional(),

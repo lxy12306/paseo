@@ -43,7 +43,9 @@ interface Bucket {
   audit: AuditEvent[];
   reviewBatches: ReviewBatch[];
   spaceRequests?: Record<string, string>;
+  workflowRequests?: Record<string, string>;
   decisionRequests?: Record<string, string>;
+  pendingBriefs?: Record<string, { started: number; revision: number; context: string }>;
 }
 
 interface AssignmentSource {
@@ -193,21 +195,23 @@ function slashAssignmentTimestamp(date: string): number | undefined {
 }
 
 function assignmentTimestamp(value: unknown, mode: "read" | "cleanup"): number {
+  if (value === 0) return 0;
   if (typeof value !== "string") return NaN;
   const date = value.trim();
   if (/^[+-]?0+$/.test(date)) return NaN;
   // NaN means a supported format with invalid fields, so never try to reinterpret it.
-  const timestamp =
+  return (
     isoAssignmentTimestamp(date) ??
     rfcAssignmentTimestamp(date) ??
     slashAssignmentTimestamp(date) ??
-    (mode === "read" ? Date.parse(date) : NaN);
-  return timestamp === 0 ? NaN : timestamp;
+    (mode === "read" ? Date.parse(date) : NaN)
+  );
 }
 
-function normalizeAssignmentDate(value: string): string {
+function normalizeAssignmentDate(value: unknown): string {
   const timestamp = assignmentTimestamp(value, "read");
   if (!Number.isFinite(timestamp)) return "";
+  if (typeof value !== "string") return new Date(timestamp).toISOString();
   const date = value.trim();
   const iso = isoAssignmentDate.exec(date)?.groups;
   // Share the ledger's resolved instant with clients in other time zones.
@@ -690,12 +694,57 @@ function changedSince(current: Assignment, expected: Assignment) {
   );
 }
 
+function queueBriefRefresh(bucket: Bucket, task: Assignment, stamp: string) {
+  const current = bucket.spaces.find((item) => item.id === task.spaceId);
+  if (!current) return;
+  const prior = current.briefRefresh;
+  current.briefRefresh = {
+    state: prior?.state === "running" ? "running" : "queued",
+    requested: (prior?.requested ?? 0) + 1,
+    started: prior?.started ?? 0,
+    coordinatorAgentId: task.coordinatorAgentId,
+    assignmentId: task.id,
+    triggeredAt: stamp,
+    updatedAt: prior?.updatedAt ?? null,
+    error: null,
+  };
+}
+
 function now() {
   return new Date().toISOString();
 }
 
 function id(prefix: string) {
   return `${prefix}_${randomUUID()}`;
+}
+
+interface FixedWorkflowReceipt {
+  requestId: string;
+  runId?: string;
+  status: NonNullable<NonNullable<Assignment["workflow"]>["stage"]>;
+  retryAttempt?: number;
+  summary?: string | null;
+  error?: string | null;
+}
+
+function acceptsWorkflowReceipt(
+  current: Assignment,
+  workflow: NonNullable<Assignment["workflow"]>,
+  receipt: FixedWorkflowReceipt,
+  retryAttempt: number,
+) {
+  if (workflow.requestId !== receipt.requestId || retryAttempt < current.attempt) return false;
+  if (workflow.runId && workflow.runId !== receipt.runId) return false;
+  if (
+    receipt.runId
+      ? receipt.runId !== workflow.requestId
+      : receipt.status !== "failed" || retryAttempt > 0
+  )
+    return false;
+  return (
+    isOpen(current) ||
+    (current.status === "failed" && Boolean(workflow.runId) && retryAttempt > current.attempt)
+  );
 }
 
 export class Ledger {
@@ -1252,6 +1301,35 @@ export class Ledger {
     });
   }
 
+  async deleteAssignment(workspaceId: string, assignmentId: string) {
+    return this.enqueue(async () => {
+      const root = await this.load();
+      const bucket = root.workspaces[workspaceId];
+      const task = bucket?.assignments.find((item) => item.id === assignmentId);
+      if (!bucket || !task) return { removed: false };
+      if (task.status === "running" || task.status === "queued") {
+        throw new Error("任务仍在运行，请在会话结束后再删除记录。");
+      }
+      if (
+        bucket.decisions.some(
+          (item) => item.assignmentId === assignmentId && item.status === "pending",
+        )
+      ) {
+        throw new Error("请先处理这条任务的待决策事项。");
+      }
+      const next = structuredClone(bucket);
+      next.assignments = next.assignments.filter((item) => item.id !== assignmentId);
+      next.deliverables = next.deliverables.filter((item) => item.assignmentId !== assignmentId);
+      const current = next.spaces.find((item) => item.id === task.spaceId);
+      if (current?.longTaskId === assignmentId) {
+        current.longTaskId = null;
+        current.updatedAt = now();
+      }
+      await this.commit(root, workspaceId, next);
+      return { removed: true };
+    });
+  }
+
   async prepareRetry(workspaceId: string, assignmentId: string) {
     return this.mutate(workspaceId, (bucket) => {
       const current = bucket.assignments.find((item) => item.id === assignmentId);
@@ -1278,6 +1356,83 @@ export class Ledger {
       current.revision += 1;
       current.updatedAt = now();
       return space.parse(current);
+    });
+  }
+
+  async briefRefreshes() {
+    const root = await this.load();
+    return Object.entries(root.workspaces).flatMap(([workspaceId, bucket]) =>
+      bucket.spaces.flatMap((current) =>
+        current.briefRefresh?.state === "queued" || current.briefRefresh?.state === "running"
+          ? [{ workspaceId, spaceId: current.id, refresh: current.briefRefresh }]
+          : [],
+      ),
+    );
+  }
+
+  async claimBriefRefresh(workspaceId: string, spaceId: string, coordinatorAgentId: string) {
+    return this.mutate(workspaceId, (bucket) => {
+      const current = requireSpace(bucket, spaceId);
+      const job = current.briefRefresh;
+      if (job?.state !== "queued" || job.coordinatorAgentId !== coordinatorAgentId) return;
+      const pending = bucket.pendingBriefs?.[spaceId];
+      job.state = "running";
+      job.started = pending?.started ?? job.requested;
+      const tasks = bucket.assignments.filter(
+        (task) =>
+          task.spaceId === spaceId && ["succeeded", "canceled", "failed"].includes(task.status),
+      );
+      return { space: space.parse(current), job: { ...job }, tasks, pending };
+    });
+  }
+
+  async failBriefSave(
+    workspaceId: string,
+    spaceId: string,
+    started: number,
+    error: string,
+    pending?: { revision: number; context: string },
+  ) {
+    return this.mutate(workspaceId, (bucket) => {
+      const job = requireSpace(bucket, spaceId).briefRefresh;
+      if (job?.state !== "running" || job.started !== started) return;
+      job.state = "failed";
+      job.error = error;
+      if (pending) (bucket.pendingBriefs ??= {})[spaceId] = { ...pending, started };
+    });
+  }
+
+  async settleBriefRefresh(
+    workspaceId: string,
+    spaceId: string,
+    started: number,
+    outcome: { revision: number; context: string } | { error: string },
+  ) {
+    return this.mutate(workspaceId, (bucket) => {
+      const current = requireSpace(bucket, spaceId);
+      const job = current.briefRefresh;
+      if (job?.state !== "running" || job.started !== started) return;
+      if (bucket.pendingBriefs) delete bucket.pendingBriefs[spaceId];
+      if ("error" in outcome || current.revision !== outcome.revision) {
+        job.state = "failed";
+        job.error = "error" in outcome ? outcome.error : "简报已被编辑，请基于最新版本重试。";
+        return;
+      }
+      current.context = outcome.context;
+      current.revision += 1;
+      current.updatedAt = now();
+      job.updatedAt = current.updatedAt;
+      job.state = job.requested > started ? "queued" : "saved";
+    });
+  }
+
+  async retryBriefRefresh(workspaceId: string, spaceId: string) {
+    return this.mutate(workspaceId, (bucket) => {
+      const job = requireSpace(bucket, spaceId).briefRefresh;
+      if (job?.state !== "failed") return;
+      job.state = "queued";
+      job.error = null;
+      return job.coordinatorAgentId;
     });
   }
 
@@ -1315,6 +1470,16 @@ export class Ledger {
     });
   }
 
+  async bindWorkflow(workspaceId: string, spaceId: string, binding: Space["workflow"]) {
+    return this.mutate(workspaceId, (bucket) => {
+      const current = requireSpace(bucket, spaceId);
+      if (binding) current.workflow = binding;
+      else delete current.workflow;
+      current.updatedAt = now();
+      return space.parse(current);
+    });
+  }
+
   async createAssignment(
     workspaceId: string,
     input: {
@@ -1323,10 +1488,36 @@ export class Ledger {
       brief: string;
       role: Role;
       coordinatorAgentId: string;
+      workflow?: Assignment["workflow"];
     },
   ) {
     return this.mutate(workspaceId, (bucket) => {
-      requireSpace(bucket, input.spaceId);
+      const current = requireSpace(bucket, input.spaceId);
+      const workflow = input.workflow;
+      const requestKey =
+        workflow &&
+        JSON.stringify([input.spaceId, input.coordinatorAgentId, workflow.clientRequestId]);
+      if (workflow && requestKey) {
+        const previousId = bucket.workflowRequests?.[requestKey];
+        const prior = bucket.assignments.find((task) => task.id === previousId);
+        if (previousId && !prior) throw new Error("该工作流任务记录已删除。");
+        if (prior) {
+          if (
+            prior.title !== input.title ||
+            prior.brief !== input.brief ||
+            prior.workflow?.path !== workflow.path
+          )
+            throw new Error("任务请求与此前提交不同。");
+          return assignment.parse(assignmentForRead(prior));
+        }
+        const saved = current.workflow;
+        if (
+          saved?.path !== workflow.path ||
+          saved.directory !== workflow.directory ||
+          saved.identity !== workflow.identity
+        )
+          throw new Error("工作流绑定已变，请重新选择。");
+      }
       const stamp = now();
       const created = assignment.parse({
         id: id("as"),
@@ -1335,6 +1526,7 @@ export class Ledger {
         brief: input.brief,
         role: input.role,
         status: "queued",
+        ...(workflow ? { workflow } : {}),
         agentId: null,
         coordinatorAgentId: input.coordinatorAgentId,
         provider: null,
@@ -1346,8 +1538,70 @@ export class Ledger {
         updatedAt: stamp,
       });
       bucket.assignments.push(created);
+      if (requestKey) {
+        bucket.workflowRequests ??= {};
+        bucket.workflowRequests[requestKey] = created.id;
+      }
       return created;
     });
+  }
+
+  async noteWorkflowUnavailable(assignmentId: string, message: string) {
+    return this.mutateFound(
+      assignmentId,
+      (current) => {
+        if (
+          !current.workflow ||
+          current.workflow.stage ||
+          current.status !== "queued" ||
+          current.error === message
+        )
+          return;
+        current.error = message;
+        return assignment.parse(assignmentForRead(current));
+      },
+      true,
+    );
+  }
+
+  async updateWorkflow(assignmentId: string, receipt: FixedWorkflowReceipt) {
+    return this.mutateFound(
+      assignmentId,
+      (current, bucket) => {
+        const workflow = current.workflow;
+        const retryAttempt = receipt.retryAttempt ?? 0;
+        if (!workflow || !acceptsWorkflowReceipt(current, workflow, receipt, retryAttempt)) return;
+        const statuses = {
+          planning: "queued",
+          approval: "queued",
+          running: "running",
+          done: "succeeded",
+          failed: "failed",
+          canceled: "canceled",
+        } as const;
+        const status = statuses[receipt.status];
+        const summary = receipt.summary ?? null;
+        const error = receipt.error ?? null;
+        if (
+          current.attempt === retryAttempt &&
+          workflow.stage === receipt.status &&
+          workflow.runId === receipt.runId &&
+          current.error === error &&
+          current.summary === summary
+        )
+          return;
+        current.attempt = retryAttempt;
+        workflow.runId = receipt.runId;
+        workflow.stage = receipt.status;
+        current.status = status;
+        current.summary = summary;
+        current.error = error;
+        current.updatedAt = now();
+        if (!isOpen(current)) queueBriefRefresh(bucket, current, current.updatedAt);
+        return assignment.parse(assignmentForRead(current));
+      },
+      true,
+    );
   }
 
   async attachAgent(
@@ -1359,7 +1613,7 @@ export class Ledger {
       current.agentId = agent.id;
       current.provider = agent.provider;
       current.model = agent.model;
-      current.status = "running";
+      current.status = current.workflow ? "queued" : "running";
       current.error = null;
       current.updatedAt = now();
       return assignment.parse(assignmentForRead(current));
@@ -1371,6 +1625,7 @@ export class Ledger {
     input: { summary: string; paths: string[]; callerId: string; success?: boolean },
   ) {
     return this.mutateFound(assignmentId, (current, bucket) => {
+      if (current.workflow) throw new Error("该任务的结果来自编排运行。");
       if (input.callerId !== current.coordinatorAgentId && input.callerId !== current.agentId) {
         throw new Error("Only the chief or the assigned agent can close this task.");
       }
@@ -1378,6 +1633,7 @@ export class Ledger {
       if (!isOpen(current) && (current.status !== status || current.summary !== input.summary)) {
         throw new Error("This assignment is already closed.");
       }
+      if (isOpen(current)) queueBriefRefresh(bucket, current, now());
       current.summary = input.summary;
       current.status = status;
       current.error = null;
@@ -1435,7 +1691,7 @@ export class Ledger {
   ) {
     return this.mutateFound(
       assignmentId,
-      (current) => {
+      (current, bucket) => {
         if (!isOpen(current)) return;
         if (!matchesSource(current, source)) return;
         // Recovery may discover a newer offline turn. Only adopt it if the
@@ -1447,18 +1703,23 @@ export class Ledger {
         current.status = status;
         current.error = error;
         current.updatedAt = now();
+        if (status !== "needs_summary") queueBriefRefresh(bucket, current, current.updatedAt);
         return assignment.parse(assignmentForRead(current));
       },
       true,
     );
   }
 
-  async openAssignments() {
+  async openAssignments({ includeFailedWorkflows = false } = {}) {
     const root = await this.load();
     const open: Assignment[] = [];
     for (const bucket of Object.values(root.workspaces)) {
       for (const item of bucket.assignments) {
-        if (isOpen(item)) open.push({ ...item });
+        if (
+          isOpen(item) ||
+          (includeFailedWorkflows && item.status === "failed" && item.workflow?.runId)
+        )
+          open.push({ ...item });
       }
     }
     return open;

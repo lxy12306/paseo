@@ -1,4 +1,4 @@
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
@@ -19,10 +19,13 @@ import {
   type Role,
   applyBunnyEvent,
   cleanupAssignments,
+  fleetWorkspace,
 } from "../shared/contracts.js";
 
 const roots: string[] = [];
+const services: BunnyService[] = [];
 afterEach(async () => {
+  await Promise.all(services.splice(0).map((service) => service.dispose()));
   vi.unstubAllEnvs();
   await Promise.all(roots.splice(0).map((dir) => rm(dir, { recursive: true })));
 });
@@ -32,9 +35,13 @@ async function setup() {
   roots.push(root);
   const ledger = new Ledger(path.join(root, "ledger.json"));
   const service = new BunnyService(ledger);
+  services.push(service);
   const append = vi.fn();
   const refresh = vi.fn();
   const waitForFinish = vi.fn();
+  const startTurn = vi
+    .fn<(prompt: string) => Promise<string>>()
+    .mockRejectedValue(new Error("No brief turn configured"));
   const refetch = vi.fn(async () => ({ entries: [] as { turnId: string }[] }));
   const release = vi.fn(async () => {});
   let emit: (message: unknown) => void = () => {};
@@ -76,6 +83,7 @@ async function setup() {
         timeline: { append, refetch },
         refresh,
         waitForFinish,
+        startTurn,
       }),
     },
     workspaces: { list, ref: workspaceRef, create: createWorkspace },
@@ -103,6 +111,7 @@ async function setup() {
     ledger,
     refetch,
     waitForFinish,
+    startTurn,
     subscription,
     release,
     workspaceRef,
@@ -113,6 +122,621 @@ async function setup() {
     reconnect: (entries: unknown[]) => reconnect({ entries, pageInfo: { nextCursor: null } }),
   };
 }
+
+it("binds the matter workspace and reconciles only the matching fixed workflow receipt", async () => {
+  const { root, service, paseo, space, ledger, workspaceRef, refresh, agentCreate, send } =
+    await setup();
+  const matter = path.join(root, "matter");
+  const chiefDirectory = path.join(root, "chief");
+  await Promise.all([mkdir(matter), mkdir(chiefDirectory)]);
+  await writeFile(path.join(matter, "flow.py"), "print('matter')");
+  await writeFile(path.join(chiefDirectory, "flow.py"), "print('chief')");
+  workspaceRef.mockImplementation((id) => ({
+    refresh: async () => ({
+      id,
+      name: id,
+      workspaceDirectory: id === "a" ? matter : chiefDirectory,
+    }),
+    agents: { create: agentCreate },
+  }));
+  const chief = {
+    id: "chief",
+    status: "idle",
+    workspaceId: "b",
+    provider: "codex",
+    model: "model-a",
+    cwd: chiefDirectory,
+    availableModes: [],
+    pendingPermissions: [],
+    labels: {},
+    metadata: {},
+  };
+  refresh.mockResolvedValue({ agent: chief });
+  await expect(
+    service.bindWorkflow(paseo, {
+      agentId: "chief",
+      workspaceId: "b",
+      spaceId: space.id,
+      path: "flow.py",
+    }),
+  ).rejects.toThrow("不一致");
+  await expect(
+    service.bindWorkflow(paseo, {
+      agentId: "chief",
+      workspaceId: "a",
+      spaceId: space.id,
+      path: "../chief/flow.py",
+    }),
+  ).rejects.toThrow("相对");
+  await service.bindWorkflow(paseo, {
+    agentId: "chief",
+    workspaceId: "a",
+    spaceId: space.id,
+    path: "flow.py",
+  });
+  const newLedger = new Ledger(path.join(root, "ledger.json"));
+  expect((await newLedger.readView("a")).spaces[0]?.workflow?.path).toBe("flow.py");
+  const input = {
+    workspaceId: "a",
+    coordinatorAgentId: "chief",
+    spaceId: space.id,
+    title: "Fixed",
+    brief: "Run the stored source",
+    mode: "workflow" as const,
+    requestId: "same-request",
+    expectedWorkflowPath: "flow.py",
+  };
+  const [first, second] = await Promise.all([
+    service.createAssignment(paseo, input),
+    service.createAssignment(paseo, input),
+  ]);
+  expect(second.id).toBe(first.id);
+  expect(agentCreate).toHaveBeenCalledTimes(1);
+  const requestId = first.workflow!.requestId;
+  expect(agentCreate).toHaveBeenCalledWith(
+    expect.objectContaining({
+      metadata: {
+        "bunny.workflowRequest": expect.objectContaining({
+          workspaceId: "a",
+          path: "flow.py",
+          runId: requestId,
+        }),
+      },
+    }),
+  );
+  expect(send).not.toHaveBeenCalled();
+  const receipt = (status: string, runId: string, retryAttempt?: number) => ({
+    agent: {
+      ...chief,
+      workspaceId: "a",
+      metadata: {
+        "bunny.workflowReceipt": { requestId, runId, status, retryAttempt, summary: "real result" },
+      },
+    },
+  });
+  refresh.mockResolvedValue(receipt("done", "1f12f440-0ba0-4ef0-9b1a-1ae6fb195d46"));
+  await service.settle(paseo);
+  expect((await ledger.locateAssignment(first.id))?.assignment.status).toBe("queued");
+  refresh.mockResolvedValue(receipt("approval", requestId));
+  await service.settle(paseo);
+  expect((await ledger.locateAssignment(first.id))?.assignment.workflow?.stage).toBe("approval");
+  refresh.mockResolvedValue(receipt("failed", requestId));
+  await service.settle(paseo);
+  expect(
+    (await new Ledger(path.join(root, "ledger.json")).locateAssignment(first.id))?.assignment,
+  ).toMatchObject({
+    workflow: { runId: requestId, stage: "failed" },
+    status: "failed",
+  });
+  const failedGeneration = (await ledger.readView("a")).spaces[0]?.briefRefresh?.requested ?? 0;
+  refresh.mockResolvedValue(receipt("done", requestId));
+  await service.settle(paseo);
+  expect((await ledger.locateAssignment(first.id))?.assignment.status).toBe("failed");
+  refresh.mockResolvedValue(receipt("done", requestId, 1));
+  await service.settle(paseo);
+  expect(
+    (await new Ledger(path.join(root, "ledger.json")).locateAssignment(first.id))?.assignment,
+  ).toMatchObject({
+    workflow: { runId: requestId, stage: "done" },
+    status: "succeeded",
+    summary: "real result",
+  });
+  const terminal = await ledger.locateAssignment(first.id);
+  const briefGeneration = (await ledger.readView("a")).spaces[0]?.briefRefresh?.requested;
+  expect(briefGeneration).toBeGreaterThan(failedGeneration);
+  for (const lateStatus of ["failed", "running", "done"]) {
+    const repeated = receipt(lateStatus, requestId, lateStatus === "done" ? 1 : 0);
+    expect(
+      await ledger.updateWorkflow(first.id, {
+        ...repeated.agent.metadata["bunny.workflowReceipt"],
+        status: lateStatus as "failed" | "running" | "done",
+      }),
+    ).toBeUndefined();
+  }
+  const late = receipt("running", requestId);
+  refresh.mockResolvedValue(late);
+  await service.settle(paseo);
+  expect(
+    await ledger.updateWorkflow(first.id, {
+      ...late.agent.metadata["bunny.workflowReceipt"],
+      status: "running",
+    }),
+  ).toBeUndefined();
+  expect(await new Ledger(path.join(root, "ledger.json")).locateAssignment(first.id)).toEqual(
+    terminal,
+  );
+  expect((await ledger.readView("a")).spaces[0]?.briefRefresh?.requested).toBe(briefGeneration);
+  refresh.mockResolvedValue({ agent: chief });
+  await service.createAssignment(paseo, { ...input, title: "Ordinary", mode: "agent" });
+  expect(send).toHaveBeenCalledTimes(1);
+  await service.deleteAssignment(paseo, {
+    workspaceId: "a",
+    agentId: "chief",
+    assignmentId: first.id,
+  });
+  await expect(service.createAssignment(paseo, input)).rejects.toThrow("记录已删除");
+  expect(agentCreate).toHaveBeenCalledTimes(2);
+});
+
+it("rewrites the current brief through the chief and retries a conflict without redispatching", async () => {
+  const {
+    service,
+    paseo,
+    ledger,
+    space,
+    dispatch,
+    refresh,
+    startTurn,
+    waitForFinish,
+    agentCreate,
+    send,
+  } = await setup();
+  const task = await dispatch();
+  expect((await ledger.readView("a")).spaces[0]?.briefRefresh).toBeUndefined();
+  await ledger.writeContext("a", space.id, 1, "Original brief");
+  refresh.mockResolvedValue({
+    agent: { id: "chief", workspaceId: "a", status: "idle", pendingPermissions: [] },
+  });
+  startTurn.mockResolvedValueOnce("brief-first").mockResolvedValueOnce("brief-retry");
+  let resolveFirst!: (result: { status: string; lastMessage: string }) => void;
+  waitForFinish.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        resolveFirst = resolve;
+      }),
+  );
+  await service.summarize(paseo, "child", { assignmentId: task.id, summary: "Published" });
+  await vi.waitFor(() => expect(waitForFinish).toHaveBeenCalledWith(undefined, "brief-first"));
+  expect(startTurn).toHaveBeenCalledWith(
+    expect.stringContaining('"currentBrief":"Original brief"'),
+  );
+  expect((await ledger.readView("a")).spaces[0]?.briefRefresh?.state).toBe("running");
+  await service.summarize(paseo, "child", { assignmentId: task.id, summary: "Published" });
+  await ledger.writeContext("a", space.id, 2, "Human edit");
+  resolveFirst({ status: "idle", lastMessage: "Stale replacement" });
+  await vi.waitFor(async () =>
+    expect((await ledger.readView("a")).spaces[0]).toMatchObject({
+      context: "Human edit",
+      revision: 3,
+      briefRefresh: { state: "failed", requested: 1 },
+    }),
+  );
+  waitForFinish.mockResolvedValueOnce({ status: "idle", lastMessage: "Complete replacement" });
+  await service.retryBriefRefresh(paseo, "a", space.id);
+  await vi.waitFor(async () =>
+    expect((await ledger.readView("a")).spaces[0]).toMatchObject({
+      context: "Complete replacement",
+      revision: 4,
+      briefRefresh: { state: "saved", error: null },
+    }),
+  );
+  expect(startTurn).toHaveBeenCalledTimes(2);
+  expect(startTurn).toHaveBeenLastCalledWith(
+    expect.stringContaining('"currentBrief":"Human edit"'),
+  );
+  expect(agentCreate).not.toHaveBeenCalled();
+  refresh.mockResolvedValue({
+    agent: {
+      id: "chief",
+      workspaceId: "a",
+      status: "idle",
+      provider: "codex",
+      model: "model-a",
+      cwd: "/a",
+      availableModes: [],
+      pendingPermissions: [],
+      labels: {},
+      metadata: {},
+    },
+  });
+  await service.createAssignment(paseo, {
+    workspaceId: "a",
+    coordinatorAgentId: "chief",
+    spaceId: space.id,
+    title: "Next",
+    brief: "Read brief",
+  });
+  expect(agentCreate).toHaveBeenCalledTimes(1);
+  expect(send).toHaveBeenCalledWith(expect.stringContaining("Brief:\nComplete replacement"));
+});
+
+it("rewrites from the saved brief when another task ends during a rewrite", async () => {
+  const {
+    service,
+    paseo,
+    ledger,
+    space,
+    dispatch,
+    refresh,
+    startTurn,
+    waitForFinish,
+    agentCreate,
+  } = await setup();
+  const first = await dispatch();
+  const second = await dispatch();
+  await ledger.writeContext("a", space.id, 1, "Original brief");
+  refresh.mockResolvedValue({
+    agent: { id: "chief", workspaceId: "a", status: "idle", pendingPermissions: [] },
+  });
+  startTurn.mockResolvedValueOnce("first-rewrite").mockResolvedValueOnce("second-rewrite");
+  let finishFirst!: (result: { status: string; lastMessage: string }) => void;
+  waitForFinish
+    .mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishFirst = resolve;
+        }),
+    )
+    .mockResolvedValueOnce({ status: "idle", lastMessage: "Combined brief" });
+
+  await service.finish(paseo, first.id, "failed", "First result");
+  await vi.waitFor(() => expect(waitForFinish).toHaveBeenCalledWith(undefined, "first-rewrite"));
+  await service.finish(paseo, second.id, "canceled", "Second result");
+  expect(startTurn).toHaveBeenCalledTimes(1);
+  expect((await ledger.readView("a")).spaces[0]?.briefRefresh).toMatchObject({
+    state: "running",
+    requested: 2,
+    started: 1,
+  });
+  finishFirst({ status: "idle", lastMessage: "First rewrite" });
+
+  await vi.waitFor(async () =>
+    expect((await ledger.readView("a")).spaces[0]).toMatchObject({
+      context: "Combined brief",
+      revision: 4,
+      briefRefresh: { state: "saved", requested: 2, started: 2 },
+    }),
+  );
+  expect(startTurn).toHaveBeenCalledTimes(2);
+  expect(startTurn).toHaveBeenLastCalledWith(
+    expect.stringContaining('"currentBrief":"First rewrite"'),
+  );
+  expect(startTurn).toHaveBeenLastCalledWith(expect.stringContaining('"error":"Second result"'));
+  expect(agentCreate).not.toHaveBeenCalled();
+});
+
+it.each([false, true])(
+  "retries a failed brief save without calling the chief again (failed status write: %s)",
+  async (failStatusWrite) => {
+    const { service, paseo, ledger, space, dispatch, refresh, startTurn, waitForFinish } =
+      await setup();
+    const task = await dispatch();
+    await ledger.writeContext("a", space.id, 1, "Original brief");
+    refresh.mockResolvedValue({
+      agent: { id: "chief", workspaceId: "a", status: "idle", pendingPermissions: [] },
+    });
+    startTurn.mockResolvedValue("rewrite");
+    waitForFinish.mockResolvedValue({ status: "idle", lastMessage: "Completed rewrite" });
+    vi.spyOn(ledger, "settleBriefRefresh").mockRejectedValueOnce(
+      new Error("Injected write failure"),
+    );
+
+    if (failStatusWrite)
+      vi.spyOn(ledger, "failBriefSave").mockRejectedValueOnce(
+        new Error("Injected status write failure"),
+      );
+
+    await service.finish(paseo, task.id, "failed", "Worker failed");
+    await vi.waitFor(async () =>
+      expect((await ledger.readView("a")).spaces[0]).toMatchObject({
+        context: "Original brief",
+        briefRefresh: { state: "failed", error: expect.stringContaining("Injected write failure") },
+      }),
+    );
+    await service.retryBriefRefresh(paseo, "a", space.id);
+    await vi.waitFor(async () =>
+      expect((await ledger.readView("a")).spaces[0]).toMatchObject({
+        context: "Completed rewrite",
+        briefRefresh: { state: "saved", error: null },
+      }),
+    );
+    expect(startTurn).toHaveBeenCalledTimes(1);
+  },
+);
+
+it("recovers a completed brief after two write failures before retry without redispatch", async () => {
+  const { root, service, paseo, ledger, space, dispatch, refresh, startTurn, waitForFinish } =
+    await setup();
+  const task = await dispatch();
+  await ledger.writeContext("a", space.id, 1, "Original brief");
+  refresh.mockResolvedValue({
+    agent: { id: "chief", workspaceId: "a", status: "idle", pendingPermissions: [] },
+  });
+  startTurn.mockResolvedValueOnce("preserved-rewrite");
+  waitForFinish.mockResolvedValueOnce({ status: "idle", lastMessage: "Preserved rewrite" });
+  vi.spyOn(ledger, "settleBriefRefresh").mockRejectedValueOnce(new Error("Injected write failure"));
+  const failedStatusWrite = vi
+    .spyOn(ledger, "failBriefSave")
+    .mockRejectedValueOnce(new Error("Injected status write failure"));
+
+  await service.finish(paseo, task.id, "failed", "Worker failed");
+  await vi.waitFor(() => expect(failedStatusWrite).toHaveBeenCalledTimes(1));
+  await service.dispose();
+
+  const recoveredLedger = new Ledger(path.join(root, "ledger.json"));
+  const recovered = new BunnyService(recoveredLedger);
+  services.push(recovered);
+  await recovered.recoverBriefRefreshes(paseo);
+  expect(
+    (await recoveredLedger.readView("a")).spaces.find((item) => item.id === space.id),
+  ).toMatchObject({
+    context: "Original brief",
+    revision: 2,
+    briefRefresh: { state: "failed", error: expect.stringContaining("Injected write failure") },
+  });
+  await recovered.retryBriefRefresh(paseo, "a", space.id);
+  await vi.waitFor(async () =>
+    expect(
+      (await recoveredLedger.readView("a")).spaces.find((item) => item.id === space.id),
+    ).toMatchObject({
+      context: "Preserved rewrite",
+      revision: 3,
+      briefRefresh: { state: "saved", error: null },
+    }),
+  );
+  expect(startTurn).toHaveBeenCalledTimes(1);
+  expect(startTurn).toHaveBeenCalledWith(
+    expect.stringContaining('"currentBrief":"Original brief"'),
+  );
+
+  const conflictSpace = await recovered.createSpace(paseo, "a", {
+    name: "Conflict docs",
+    goal: "Keep the latest human edit",
+  });
+  const conflictTask = await recoveredLedger.attachAgent(
+    (
+      await recoveredLedger.createAssignment("a", {
+        spaceId: conflictSpace.id,
+        title: "Conflict task",
+        brief: "Conflict brief",
+        role: "worker",
+        coordinatorAgentId: "chief",
+      })
+    ).id,
+    { id: "child-conflict", provider: "codex", model: "example" },
+  );
+  await recoveredLedger.writeContext("a", conflictSpace.id, 1, "Original conflict brief");
+  startTurn.mockResolvedValueOnce("conflicting-rewrite");
+  waitForFinish.mockResolvedValueOnce({ status: "idle", lastMessage: "Conflicting rewrite" });
+  vi.spyOn(recoveredLedger, "settleBriefRefresh").mockRejectedValueOnce(
+    new Error("Injected conflict write failure"),
+  );
+  const conflictStatusWrite = vi
+    .spyOn(recoveredLedger, "failBriefSave")
+    .mockRejectedValueOnce(new Error("Injected conflict status failure"));
+  await recovered.finish(paseo, conflictTask.id, "failed", "Worker failed");
+  await vi.waitFor(() => expect(conflictStatusWrite).toHaveBeenCalledTimes(1));
+  await recovered.dispose();
+
+  const conflictedLedger = new Ledger(path.join(root, "ledger.json"));
+  const conflicted = new BunnyService(conflictedLedger);
+  services.push(conflicted);
+  await conflictedLedger.writeContext("a", conflictSpace.id, 2, "Human edit");
+  await conflicted.recoverBriefRefreshes(paseo);
+  await conflicted.retryBriefRefresh(paseo, "a", conflictSpace.id);
+  await vi.waitFor(async () =>
+    expect(
+      (await conflictedLedger.readView("a")).spaces.find((item) => item.id === conflictSpace.id),
+    ).toMatchObject({
+      context: "Human edit",
+      revision: 3,
+      briefRefresh: { state: "failed", error: expect.stringContaining("简报已被编辑") },
+    }),
+  );
+  expect(startTurn).toHaveBeenCalledTimes(2);
+  startTurn.mockResolvedValueOnce("latest-rewrite");
+  waitForFinish.mockResolvedValueOnce({ status: "idle", lastMessage: "Latest rewrite" });
+  await conflicted.retryBriefRefresh(paseo, "a", conflictSpace.id);
+  await vi.waitFor(async () =>
+    expect(
+      (await conflictedLedger.readView("a")).spaces.find((item) => item.id === conflictSpace.id),
+    ).toMatchObject({
+      context: "Latest rewrite",
+      revision: 4,
+      briefRefresh: { state: "saved", error: null },
+    }),
+  );
+  expect(startTurn).toHaveBeenCalledTimes(3);
+  expect(startTurn).toHaveBeenLastCalledWith(
+    expect.stringContaining('"currentBrief":"Human edit"'),
+  );
+});
+
+it("waits for an in-flight brief recovery write during dispose without redispatch", async () => {
+  const { root, service, paseo, ledger, space, dispatch, refresh, startTurn, waitForFinish } =
+    await setup();
+  const task = await dispatch();
+  await ledger.writeContext("a", space.id, 1, "Original brief");
+  refresh.mockResolvedValue({
+    agent: { id: "chief", workspaceId: "a", status: "idle", pendingPermissions: [] },
+  });
+  startTurn.mockResolvedValueOnce("in-flight-rewrite");
+  waitForFinish.mockResolvedValueOnce({ status: "idle", lastMessage: "In-flight rewrite" });
+  vi.spyOn(ledger, "settleBriefRefresh").mockRejectedValueOnce(new Error("Injected write failure"));
+  let releaseInFlight!: (error: Error) => void;
+  const inFlight = new Promise<never>((_, reject) => {
+    releaseInFlight = reject;
+  });
+  let inFlightStarted = false;
+  const failedStatusWrite = vi
+    .spyOn(ledger, "failBriefSave")
+    .mockRejectedValueOnce(new Error("Injected status write failure"))
+    .mockImplementationOnce(() => {
+      inFlightStarted = true;
+      return inFlight;
+    });
+
+  await service.finish(paseo, task.id, "failed", "Worker failed");
+  await vi.waitFor(() => expect(failedStatusWrite).toHaveBeenCalledTimes(1));
+  await vi.waitFor(() => expect(inFlightStarted).toBe(true), { timeout: 2_000 });
+  let disposeDone = false;
+  const disposing = service.dispose().then(() => {
+    disposeDone = true;
+    return disposeDone;
+  });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(disposeDone).toBe(false);
+  releaseInFlight(new Error("Injected in-flight recovery failure"));
+  await disposing;
+
+  const state = service as unknown as {
+    briefSaveRetries: Set<unknown>;
+    briefSaveRecoveries: Map<unknown, unknown>;
+  };
+  expect(state.briefSaveRetries.size).toBe(0);
+  expect(state.briefSaveRecoveries.size).toBe(0);
+  const writesAfterDispose = failedStatusWrite.mock.calls.length;
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  expect(failedStatusWrite.mock.calls.length).toBe(writesAfterDispose);
+  const stoppedLedger = new Ledger(path.join(root, "ledger.json"));
+  expect(
+    (await stoppedLedger.readView("a")).spaces.find((item) => item.id === space.id),
+  ).toMatchObject({
+    context: "Original brief",
+    revision: 2,
+    briefRefresh: { state: "failed", error: expect.stringContaining("Injected write failure") },
+  });
+
+  const recoveredLedger = new Ledger(path.join(root, "ledger.json"));
+  const recovered = new BunnyService(recoveredLedger);
+  services.push(recovered);
+  await recovered.recoverBriefRefreshes(paseo);
+  await recovered.retryBriefRefresh(paseo, "a", space.id);
+  await vi.waitFor(async () =>
+    expect(
+      (await recoveredLedger.readView("a")).spaces.find((item) => item.id === space.id),
+    ).toMatchObject({
+      context: "In-flight rewrite",
+      revision: 3,
+      briefRefresh: { state: "saved", error: null },
+    }),
+  );
+  expect(startTurn).toHaveBeenCalledTimes(1);
+});
+
+it("keeps the current brief and leaves the chief's active turn alone", async () => {
+  const { service, paseo, ledger, space, dispatch, refresh, startTurn } = await setup();
+  const task = await dispatch();
+  await ledger.writeContext("a", space.id, 1, "Keep this brief");
+  refresh.mockResolvedValue({ agent: { id: "chief", status: "running", pendingPermissions: [] } });
+  await service.finish(paseo, task.id, "failed", "Worker failed");
+  await vi.waitFor(async () =>
+    expect((await ledger.readView("a")).spaces[0]).toMatchObject({
+      context: "Keep this brief",
+      revision: 2,
+      briefRefresh: { state: "failed", error: expect.stringContaining("主管正在忙") },
+    }),
+  );
+  expect(startTurn).not.toHaveBeenCalled();
+});
+
+it("reports workspace creation evidence and activity from directory and worktree records", async () => {
+  const { service, paseo, list, root } = await setup();
+  vi.stubEnv("PASEO_HOME", path.join(root, "home"));
+  const dir = path.join(root, "home-bunny-workspaces", "workspace-" + "a".repeat(24));
+  const time = "2026-06-03T20:00:00Z";
+  const snapshots = {
+    subscription: (await list()).subscription,
+    pageInfo: { nextCursor: null },
+    entries: [
+      {
+        id: "old",
+        name: "Same",
+        workspaceDirectory: dir,
+        workspaceKind: "local_checkout",
+        createdAt: "2026-06-01T20:00:00Z",
+        updatedAt: "2026-06-02T20:00:00Z",
+        lastUserMessageAt: time,
+      },
+      { id: "worktree", name: "Same", workspaceDirectory: dir, workspaceKind: "worktree" },
+      {
+        id: "created",
+        name: "Same",
+        workspaceDirectory: "/some/worktree",
+        workspaceKind: "worktree",
+        creationSource: "bunny",
+        metadata: { "bunny.createdWorkspace": false },
+        activityAt: time,
+      },
+      {
+        id: "bunny-directory",
+        name: "Same",
+        workspaceDirectory: "/explicit/Bunny",
+        workspaceKind: "directory",
+        creationSource: "bunny",
+        metadata: { "bunny.createdWorkspace": false },
+      },
+      {
+        id: "host-directory",
+        name: "Same",
+        workspaceDirectory: "/explicit/host",
+        workspaceKind: "directory",
+        creationSource: "other",
+        metadata: { "bunny.createdWorkspace": true },
+      },
+      {
+        id: "same-name",
+        name: "Same",
+        workspaceDirectory: path.join(root, path.basename(dir)),
+        workspaceKind: "directory",
+      },
+    ] as Awaited<ReturnType<typeof list>>["entries"],
+  };
+  list.mockResolvedValue(snapshots);
+  const workspaces = (await service.fleet(paseo)).workspaces;
+  expect(workspaces.find((item) => item.id === "old")).toMatchObject({
+    creationSource: "unknown",
+    activityAt: time,
+  });
+  expect(workspaces.find((item) => item.id === "worktree")?.creationSource).toBe("unknown");
+  expect(workspaces.find((item) => item.id === "same-name")?.creationSource).toBe("unknown");
+  expect(workspaces.find((item) => item.id === "host-directory")).toMatchObject({
+    creationSource: "other",
+  });
+  expect(workspaces.find((item) => item.id === "bunny-directory")).toMatchObject({
+    creationSource: "bunny",
+    source: "bunny",
+  });
+  expect(workspaces.find((item) => item.id === "created")).toMatchObject({
+    creationSource: "bunny",
+    source: "bunny",
+    activityAt: time,
+    spaces: [],
+  });
+  const oldWorkspace = snapshots.entries.find((item) => item.id === "old")!;
+  Object.assign(oldWorkspace, { metadata: { "bunny.createdWorkspace": true } });
+  const updated = (await service.fleet(paseo)).workspaces;
+  expect(updated.find((item) => item.id === "old")?.creationSource).toBe("unknown");
+  const oldSchema = fleetWorkspace.omit({ creationSource: true });
+  const oldBunny = oldSchema.parse({
+    ...workspaces.find((item) => item.id === "created"),
+    source: "bunny",
+  });
+  expect(fleetWorkspace.parse(oldBunny)).toMatchObject({ source: "bunny" });
+  expect(fleetWorkspace.parse(oldBunny).creationSource).toBeUndefined();
+  const oldUnmarked = oldSchema.parse(workspaces.find((item) => item.id === "old"));
+  expect(fleetWorkspace.parse(oldUnmarked).creationSource).toBeUndefined();
+});
 
 it("updates a single timeline result and never downgrades an explicit report", async () => {
   const { service, paseo, dispatch, append } = await setup();
@@ -349,7 +973,7 @@ it("rechecks an interrupted launch at its deadline with no reconnect", async () 
     );
   } finally {
     vi.useRealTimers();
-    service.dispose();
+    await service.dispose();
   }
 });
 
@@ -406,7 +1030,7 @@ it("defers chief activation until idle, never reloads a live turn or a second ti
     metadata["bunny.assignment"] = "child-task";
     await expect(service.enable(api, "child", true)).rejects.toThrow(/子代理/);
   } finally {
-    service.dispose();
+    await service.dispose();
     vi.useRealTimers();
   }
 });
@@ -546,6 +1170,7 @@ it("creates a new workspace first, then places the space there without moving th
     source: { kind: "directory", path: path.join(base, folders[0]) },
     title: "New project",
     idempotencyKey: "bunny:workspace:chief:draft-1",
+    metadata: { "bunny.createdWorkspace": true },
   });
   expect(workspace).toEqual({ workspaceId: "created", name: "New project", directory: "/created" });
   expect((await service.view(workspace.workspaceId)).spaces).toHaveLength(0);
@@ -600,6 +1225,7 @@ it("uses an explicit existing directory and refuses to substitute the chief's wo
     title: "Docs",
     source: { kind: "directory", path: "/missing" },
     idempotencyKey: "bunny:workspace:chief:draft-2",
+    metadata: { "bunny.createdWorkspace": true },
   });
   expect((await service.view("a")).spaces).toHaveLength(1);
 });
@@ -770,7 +1396,7 @@ it("streams the ledger while an agent refresh is blocked and shares work between
     controller.abort();
     finish();
     await Promise.all(streams);
-    service.dispose();
+    await service.dispose();
   }
 });
 
@@ -880,7 +1506,7 @@ it("loads chief tools when the only background item is a passive heartbeat", asy
     await service.enable(api, "chief", true);
     expect(closeSession).toHaveBeenCalledWith(null);
   } finally {
-    service.dispose();
+    await service.dispose();
   }
 });
 it("creates a worktree workspace from an existing workspace directory with the stable key", async () => {
@@ -913,6 +1539,7 @@ it("creates a worktree workspace from an existing workspace directory with the s
       worktreeSlug: "bunny-wt",
     },
     idempotencyKey: "bunny:workspace:chief:wt-1",
+    metadata: { "bunny.createdWorkspace": true },
   });
   expect(first).toEqual({ workspaceId: "created", name: "New project", directory: "/created" });
   expect(await readdir(root)).not.toContain("home-bunny-workspaces");

@@ -420,6 +420,8 @@ test("combined worktree and agent creation owns setup on the workspace and repla
     expect(first.error).toBeNull();
     expect(replay.error).toBeNull();
     expect(replay.workspace?.id).toBe(first.workspace?.id);
+    expect(first.workspace?.creationSource).toBe("other");
+    expect(replay.workspace?.creationSource).toBe(first.workspace?.creationSource);
     expect(replay.agent?.id).toBe(first.agent?.id);
     if (!first.workspace || !first.agent) throw new Error("Expected combined creation resources");
     const observation = client.observeWorkspaceSetup(first.workspace.id);

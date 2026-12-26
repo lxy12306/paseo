@@ -1,3 +1,4 @@
+import type { WorkspaceDescriptorPayload } from "@getpaseo/protocol/messages";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
 import { promises as fs } from "node:fs";
 
@@ -115,6 +116,7 @@ const PersistedWorkspaceRecordSchema = z.object({
   labels: z.array(z.string()).optional(),
   // Plugin-owned data. Paseo stores it and never reads a key.
   metadata: z.record(z.string(), z.custom<JsonValue>()).default({}),
+  creationSource: z.enum(["bunny", "other"]).optional(),
   untrustedSource: UntrustedWorkspaceSourceSchema.optional(),
   // Public discovery visibility. Contents retain their ordinary lifecycle.
   background: z.boolean().optional().default(false),
@@ -722,7 +724,10 @@ export class FileBackedWorkspaceRegistry
     workspaceId: string,
     updater: (record: PersistedWorkspaceRecord) => PersistedWorkspaceRecord,
   ): Promise<PersistedWorkspaceRecord | null> {
-    const workspace = await super.update(workspaceId, updater);
+    const workspace = await super.update(workspaceId, (existing) => ({
+      ...updater(existing),
+      creationSource: existing.creationSource,
+    }));
     if (!workspace) return null;
     if (workspace.archivedAt) {
       this.clearAllDeferredHolds(workspaceId);
@@ -742,14 +747,14 @@ export class FileBackedWorkspaceRegistry
       const token = context.deferToken ?? Symbol("workspace-defer");
       this.acquireDeferredPublication(record.workspaceId, token);
       try {
-        await super.upsert(record);
+        await this.persistWorkspaceUpsert(record);
       } catch (error) {
         this.releaseDeferredPublication(record.workspaceId, token);
         throw error;
       }
       return;
     }
-    await super.upsert(record);
+    const saved = await this.persistWorkspaceUpsert(record);
     if (record.archivedAt) {
       this.clearAllDeferredHolds(record.workspaceId);
     }
@@ -760,12 +765,20 @@ export class FileBackedWorkspaceRegistry
       await this.notifyMutation({
         kind: "upsert",
         workspaceId: record.workspaceId,
-        workspace: record,
+        workspace: saved,
         ...(context?.expectsInitialAgent ? { expectsInitialAgent: true } : {}),
       });
     } finally {
       this.resolveDeferredWaitersIfSettled(record.workspaceId);
     }
+  }
+
+  private async persistWorkspaceUpsert(record: PersistedWorkspaceRecord) {
+    const [saved] = await this.mutateMany((records) => {
+      const existing = records.get(record.workspaceId);
+      return [existing ? { ...record, creationSource: existing.creationSource } : record];
+    });
+    return saved!;
   }
 
   async publishUpsert(
@@ -1007,6 +1020,7 @@ export function createPersistedWorkspaceRecord(input: {
   pinnedAt?: string | null;
   labels?: string[];
   metadata?: Record<string, JsonValue>;
+  creationSource?: WorkspaceDescriptorPayload["creationSource"];
   untrustedSource?: UntrustedWorkspaceSource;
   background?: boolean;
 }): PersistedWorkspaceRecord {

@@ -55,6 +55,7 @@ interface CreateDirectoryWorkspaceContext {
   expectsInitialAgent?: boolean;
   workspaceId?: string;
   metadata?: Record<string, JsonValue>;
+  creationSource?: PersistedWorkspaceRecord["creationSource"];
   background?: boolean;
   callerWorkspaceId?: string;
   inheritWorktreeProject?: boolean;
@@ -64,6 +65,7 @@ export interface CreateManagedDirectoryWorkspaceInput {
   workspaceId?: string;
   title?: string | null;
   metadata?: Record<string, JsonValue>;
+  creationSource?: PersistedWorkspaceRecord["creationSource"];
   expectsInitialAgent?: boolean;
   background?: boolean;
   callerWorkspaceId?: string;
@@ -84,6 +86,7 @@ export interface CreateWorktreeWorkspaceInput {
   worktreeManagerPluginId?: string | null;
   title: string | null;
   metadata?: Record<string, JsonValue>;
+  creationSource?: PersistedWorkspaceRecord["creationSource"];
   expectsInitialAgent?: boolean;
   untrustedSource?: UntrustedWorkspaceSource;
   background?: boolean;
@@ -95,7 +98,10 @@ export interface WorkspaceProvisioningService {
     input: ImportWorkspaceInput,
     operation: (workspace: PersistedWorkspaceRecord) => Promise<T>,
   ): Promise<ImportWorkspaceResult<T>>;
-  findOrCreateWorkspaceForDirectory(cwd: string): Promise<PersistedWorkspaceRecord>;
+  findOrCreateWorkspaceForDirectory(
+    cwd: string,
+    creationSource?: PersistedWorkspaceRecord["creationSource"],
+  ): Promise<PersistedWorkspaceRecord>;
   resolveOrCreateWorkspaceIdForCreateAgent(input: ResolveOrCreateWorkspaceIdInput): Promise<string>;
   createWorkspaceForDirectory(
     cwd: string,
@@ -360,6 +366,7 @@ export function createWorkspaceProvisioningService(deps: {
       worktreeManagerPluginId: defaults.worktreeManagerPluginId,
       title: title?.trim() || null,
       metadata: context?.metadata,
+      creationSource: context?.creationSource,
       ...(defaults.inheritedUntrustedSource
         ? { untrustedSource: defaults.inheritedUntrustedSource }
         : {}),
@@ -413,8 +420,9 @@ export function createWorkspaceProvisioningService(deps: {
       await workspaceRegistry.upsert(workspace, {
         expectsInitialAgent: context?.expectsInitialAgent,
       });
-      emitWorkspaceCreated(workspace);
-      return workspace;
+      const persisted = (await workspaceRegistry.get(workspace.workspaceId)) ?? workspace;
+      emitWorkspaceCreated(persisted);
+      return persisted;
     };
     return !isManagedProjectless &&
       deps.withCheckoutLock &&
@@ -450,6 +458,7 @@ export function createWorkspaceProvisioningService(deps: {
         isPaseoOwnedDirectory: true,
         mainRepoRoot: null,
         metadata: input?.metadata,
+        creationSource: input?.creationSource,
         createdAt: timestamp,
         updatedAt: timestamp,
         ...(await resolveCreationMetadata({
@@ -461,8 +470,9 @@ export function createWorkspaceProvisioningService(deps: {
       await workspaceRegistry.upsert(workspace, {
         expectsInitialAgent: input?.expectsInitialAgent,
       });
-      emitWorkspaceCreated(workspace);
-      return workspace;
+      const persisted = (await workspaceRegistry.get(workspace.workspaceId)) ?? workspace;
+      emitWorkspaceCreated(persisted);
+      return persisted;
     } catch (error) {
       if (!alreadyExists) {
         await rm(cwd, { recursive: true, force: true }).catch(() => undefined);
@@ -499,6 +509,7 @@ export function createWorkspaceProvisioningService(deps: {
       worktreeManagerPluginId: input.worktreeManagerPluginId ?? null,
       title: input.title,
       metadata: input.metadata,
+      creationSource: input.creationSource,
       createdAt: timestamp,
       updatedAt: timestamp,
       ...(input.untrustedSource ? { untrustedSource: input.untrustedSource } : {}),
@@ -507,8 +518,9 @@ export function createWorkspaceProvisioningService(deps: {
     await workspaceRegistry.upsert(workspace, {
       expectsInitialAgent: input.expectsInitialAgent,
     });
-    emitWorkspaceCreated(workspace);
-    return workspace;
+    const persisted = (await workspaceRegistry.get(workspace.workspaceId)) ?? workspace;
+    emitWorkspaceCreated(persisted);
+    return persisted;
   }
 
   function emitWorkspaceCreated(workspace: PersistedWorkspaceRecord): void {
@@ -596,10 +608,14 @@ export function createWorkspaceProvisioningService(deps: {
     return project && !project.archivedAt ? archived : null;
   }
 
-  async function findOrCreateWorkspaceForDirectory(cwd: string): Promise<PersistedWorkspaceRecord> {
+  async function findOrCreateWorkspaceForDirectory(
+    cwd: string,
+    creationSource?: PersistedWorkspaceRecord["creationSource"],
+  ): Promise<PersistedWorkspaceRecord> {
     const normalizedCwd = resolve(cwd);
     const existing = await findWorkspaceForDirectory(normalizedCwd);
-    if (!existing) return createWorkspaceForDirectory(normalizedCwd);
+    if (!existing)
+      return createWorkspaceForDirectory(normalizedCwd, undefined, undefined, { creationSource });
     // Opening a directory explicitly recovers an archived workspace at that path.
     return existing.archivedAt
       ? ensureWorkspaceRecordUnarchived(existing)

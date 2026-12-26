@@ -44,7 +44,11 @@ import { artifactPath, workflowDefinition, workflowSource } from "./shared/workf
 
 export default function contribute(server: PluginServerContext) {
   const orchestration = new Orchestration(server.dataDirectory);
-  server.onReady?.((paseo) => orchestration.restore(paseo));
+  server.onReady?.((paseo) => orchestration.restoreBunnyRequests(paseo));
+  server.addHook("agent.create.after", async ({ agent }, { paseo }) => {
+    if (agent.metadata["bunny.workflowRequest"])
+      await orchestration.acceptBunnyRequest(agent.id, paseo);
+  });
 
   const readBoard = defineAgentTool({
     name: "swarm_read_board",

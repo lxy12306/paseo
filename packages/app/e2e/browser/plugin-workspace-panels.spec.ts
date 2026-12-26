@@ -1,3 +1,5 @@
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { assertOutsideGitCheckout } from "../support/helpers/isolated-path";
 import { approveClientPluginsInUi } from "../support/helpers/plugin-execution-approval";
 import { pluginRequirements } from "../support/helpers/plugin-fixture";
@@ -10,12 +12,13 @@ import {
   rename,
   rm,
   rmdir,
+  stat,
   symlink,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import type { CDPSession, TestInfo } from "@playwright/test";
+import type { CDPSession, TestInfo, WebSocketRoute } from "@playwright/test";
 import { expect, test, type Page } from "../support/fixtures";
 import { gotoAppShell } from "../support/helpers/app";
 import { openCommandCenter } from "../support/helpers/command-center";
@@ -25,7 +28,14 @@ import { addConnectedHostAndReload } from "../support/helpers/hosts";
 import { startIsolatedHostDaemon } from "../support/helpers/isolated-host-daemon";
 import { buildAgentRoute } from "../support/helpers/mock-agent";
 import { connectNewWorkspaceDaemonClient } from "../support/helpers/new-workspace";
-import { seedWorkspace, type SeededWorkspace } from "../support/helpers/seed-client";
+import {
+  connectSeedClient,
+  seedWorkspace,
+  type SeededWorkspace,
+} from "../support/helpers/seed-client";
+import { daemonWsRoutePattern } from "../support/helpers/daemon-port";
+import { createWsFrameAssembler, sendWsFrames } from "../support/helpers/ws-frames";
+import type { BunnyEvent, FleetWorkspace } from "../../../../plugins/bunny/shared/contracts";
 import { getServerId } from "../support/helpers/server-id";
 import { expectMobileAgentSidebarHidden } from "../support/helpers/sidebar";
 import {
@@ -35,6 +45,7 @@ import {
 
 import { workflowSource } from "../../../../plugins/agent-orchestration/shared/workflow-definition";
 import {
+  bindWorkflow,
   cancelDecision,
   cleanupAssignments,
   createAssignment,
@@ -47,11 +58,13 @@ import {
   respondDecision,
   reviewBatchRpc,
   setLongTask,
+  space as bunnySpace,
   writeContext,
 } from "../../../../plugins/bunny/shared/contracts";
 import {
   answerInput,
   approve,
+  cancel as cancelWorkflow,
   deleteSharedDirectory,
   inspect,
   launch,
@@ -380,12 +393,16 @@ function readBunnySelection(page: Page) {
 
 function bunnyScroller(content: ReturnType<Page["getByRole"]>) {
   return content.evaluateHandle((element) => {
+    let locked: HTMLElement | null = null;
     for (let parent = element.parentElement; parent; parent = parent.parentElement) {
+      if (parent.scrollHeight <= parent.clientHeight) continue;
       const overflow = getComputedStyle(parent).overflowY;
-      if (["auto", "scroll"].includes(overflow) && parent.scrollHeight > parent.clientHeight) {
-        return parent;
+      if (["auto", "scroll"].includes(overflow)) return parent;
+      if (!locked && overflow === "hidden" && parent.style.overflowY === "hidden") {
+        locked = parent;
       }
     }
+    if (locked) return locked;
     throw new Error("Expected the Bunny content to scroll");
   });
 }
@@ -396,6 +413,64 @@ function setScrollOffset(element: HTMLElement, top: number) {
 
 function scrollOffset(element: HTMLElement) {
   return element.scrollTop;
+}
+
+function isNestedBunnyScroller(element: HTMLElement, outer: HTMLElement) {
+  return element !== outer && outer.contains(element);
+}
+
+function hasNonZeroAncestorScroll(pairs: [number, number][]) {
+  for (const [left, top] of pairs) {
+    if (left !== 0 || top !== 0) return true;
+  }
+  return false;
+}
+
+function nextPlaywrightFrame(page: Page) {
+  return page.evaluate(
+    () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())),
+  );
+}
+
+async function seedBunnyMidnightGroups(workspaceId: string, spaceId: string, earlierTitle: string) {
+  const home = process.env.E2E_PASEO_HOME;
+  if (!home) throw new Error("Missing the isolated Bunny worker home");
+  assertOutsideGitCheckout(home);
+  const filename = path.join(home, "plugin-settings", "bunny", "data", "ledger.json");
+  const ledger = JSON.parse(await readFile(filename, "utf8"));
+  const bucket = ledger.workspaces[workspaceId];
+  const matter = bucket.spaces.find((item: { id: string }) => item.id === spaceId);
+  if (!matter || bucket.assignments.length !== 2)
+    throw new Error("Missing Bunny midnight fixtures");
+  const midnight = Date.parse(new Date().toISOString().slice(0, 10));
+  const earlier = new Date(midnight - 60_000).toISOString();
+  const later = new Date(midnight + 60_000).toISOString();
+  matter.createdAt = later;
+  bucket.spaces.push({
+    ...matter,
+    id: "sp_previous_day",
+    name: "Previous day matter",
+    createdAt: earlier,
+  });
+  for (const item of bucket.assignments) {
+    item.createdAt = item.title === earlierTitle ? earlier : later;
+  }
+  const staged = filename + ".midnight";
+  await writeFile(staged, JSON.stringify(ledger), { flag: "wx" });
+  await rename(staged, filename);
+  return { earlier: earlier.slice(0, 10), later: later.slice(0, 10) };
+}
+
+async function readBunnyAssignment(workspaceId: string, assignmentId: string) {
+  const home = process.env.E2E_PASEO_HOME;
+  if (!home) throw new Error("Missing the isolated Bunny worker home");
+  assertOutsideGitCheckout(home);
+  const filename = path.join(home, "plugin-settings", "bunny", "data", "ledger.json");
+  const snapshot = JSON.parse(await readFile(filename, "utf8"));
+  return createAssignment.output
+    .array()
+    .parse(snapshot.workspaces[workspaceId].assignments)
+    .find((item) => item.id === assignmentId);
 }
 
 function selectBunnyTaskText(body: ReturnType<Page["getByText"]>) {
@@ -451,29 +526,41 @@ function bunnyScrollPoint(
   );
 }
 
-function readBunnyOffsets(scroller: BunnyScroller, outer: BunnyScroller | null) {
-  return scroller.evaluate((target, list) => {
-    const ancestors: [number, number][] = [];
-    for (let node = target.parentElement; node; node = node.parentElement) {
-      ancestors.push([node.scrollLeft, node.scrollTop]);
-    }
-    return {
-      top: target.scrollTop,
-      left: target.scrollLeft,
-      ancestors,
-      list: list ? [list.scrollLeft, list.scrollTop] : null,
-      page: [window.scrollX, window.scrollY],
-    };
-  }, outer);
+function readBunnyOffsets(
+  scroller: BunnyScroller,
+  outer: BunnyScroller | null,
+  dispatchForm: BunnyScroller | null = null,
+) {
+  return scroller.evaluate(
+    (target, { list, form }) => {
+      const ancestors: [number, number][] = [];
+      for (let node = target.parentElement; node; node = node.parentElement) {
+        ancestors.push([node.scrollLeft, node.scrollTop]);
+      }
+      return {
+        top: target.scrollTop,
+        left: target.scrollLeft,
+        ancestors,
+        list: list ? [list.scrollLeft, list.scrollTop] : null,
+        ...(form && { form: [form.scrollLeft, form.scrollTop] }),
+        page: [window.scrollX, window.scrollY],
+      };
+    },
+    { list: outer, form: dispatchForm },
+  );
 }
 
-async function settledBunnyOffsets(scroller: BunnyScroller, outer: BunnyScroller | null) {
-  let latest = await readBunnyOffsets(scroller, outer);
+async function settledBunnyOffsets(
+  scroller: BunnyScroller,
+  outer: BunnyScroller | null,
+  form: BunnyScroller | null = null,
+) {
+  let latest = await readBunnyOffsets(scroller, outer, form);
   let unchangedSince = Date.now();
   await expect
     .poll(
       async () => {
-        const offsets = await readBunnyOffsets(scroller, outer);
+        const offsets = await readBunnyOffsets(scroller, outer, form);
         if (JSON.stringify(offsets) !== JSON.stringify(latest)) {
           latest = offsets;
           unchangedSince = Date.now();
@@ -491,6 +578,7 @@ async function scrollBunnyContent({
   session,
   scroller,
   outer = null,
+  form = null,
   content,
   input,
   direction,
@@ -499,13 +587,14 @@ async function scrollBunnyContent({
   session: CDPSession;
   scroller: BunnyScroller;
   outer?: BunnyScroller | null;
+  form?: BunnyScroller | null;
   content: ReturnType<Page["getByText"]>;
   input: "touchscreen" | "trackpad";
   direction: 1 | -1;
 }) {
   const touchscreen = input === "touchscreen";
   await session.send("Emulation.setTouchEmulationEnabled", { enabled: touchscreen });
-  const before = await settledBunnyOffsets(scroller, outer);
+  const before = await settledBunnyOffsets(scroller, outer, form);
   const point = await bunnyScrollPoint(content, scroller, direction);
   if (touchscreen) {
     const height = page.viewportSize()!.height;
@@ -522,13 +611,14 @@ async function scrollBunnyContent({
     await page.mouse.wheel(0, direction * 120);
   }
   const readMovement = async () =>
-    direction * ((await readBunnyOffsets(scroller, outer)).top - before.top);
+    direction * ((await readBunnyOffsets(scroller, outer, form)).top - before.top);
   await expect.poll(readMovement).toBeGreaterThan(0);
-  const during = await readBunnyOffsets(scroller, outer);
+  const during = await readBunnyOffsets(scroller, outer, form);
   if (touchscreen) {
+    await nextPlaywrightFrame(page);
     await session.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
   }
-  const after = await settledBunnyOffsets(scroller, outer);
+  const after = await settledBunnyOffsets(scroller, outer, form);
   expect(direction * (after.top - before.top)).toBeGreaterThan(0);
   for (const sample of [during, after]) {
     expect({ ...sample, top: before.top }).toEqual(before);
@@ -711,7 +801,7 @@ async function dragWithTouch(
   }
 }
 
-async function verifyWideCanvasGestures(page: Page) {
+async function verifyWideCanvasGestures(page: Page, testInfo: TestInfo) {
   const canvas = page.getByTestId("workflow-canvas");
   const startNode = page.getByRole("button", { name: "Create shared directory" });
   const fit = page.getByRole("button", { name: "Fit", exact: true });
@@ -801,6 +891,78 @@ async function verifyWideCanvasGestures(page: Page) {
     }
     throw new Error("The wide workflow panel has no scrollable ancestor");
   });
+  const scrollerIndex = await canvas.evaluate((element) => {
+    let index = 0;
+    for (let parent = element.parentElement; parent; parent = parent.parentElement, index += 1) {
+      if (
+        getComputedStyle(parent).overflowY === "auto" &&
+        parent.scrollHeight > parent.clientHeight
+      )
+        return index;
+    }
+    return -1;
+  });
+  expect(scrollerIndex).toBeGreaterThanOrEqual(0);
+  interface WheelSnapshot {
+    relative: { x: number; y: number };
+    page: [number, number];
+    ancestors: { left: number; top: number }[];
+    hit: {
+      inside: boolean;
+      blank: boolean;
+      tag: string | null;
+      testId: string | null;
+      ariaLabel: string | null;
+      point: { x: number; y: number };
+    };
+    viewport: { width: number; height: number };
+  }
+  const wheelSnapshot = (point: { x: number; y: number }): Promise<WheelSnapshot> =>
+    canvas.evaluate((element, coords) => {
+      const card = element.querySelector('[id^="workflow-card:"]');
+      if (!card) throw new Error("The canvas has no reference card");
+      const canvasBounds = element.getBoundingClientRect();
+      const cardBounds = card.getBoundingClientRect();
+      const hit = document.elementFromPoint(coords.x, coords.y);
+      const hitElement = hit instanceof HTMLElement ? hit : null;
+      const testIdHost = hitElement?.closest("[data-testid]") as HTMLElement | null;
+      const ancestors: { left: number; top: number }[] = [];
+      for (let parent = element.parentElement; parent; parent = parent.parentElement) {
+        ancestors.push({ left: parent.scrollLeft, top: parent.scrollTop });
+      }
+      return {
+        relative: {
+          x: cardBounds.x - canvasBounds.x,
+          y: cardBounds.y - canvasBounds.y,
+        },
+        page: [window.scrollX, window.scrollY],
+        ancestors,
+        hit: {
+          inside: Boolean(hit && element.contains(hit)),
+          blank: Boolean(
+            hit &&
+            element.contains(hit) &&
+            !hit.closest('[id^="workflow-card:"], [id^="workflow-branch:"]'),
+          ),
+          tag: hit?.tagName ?? null,
+          testId: testIdHost?.getAttribute("data-testid") ?? null,
+          ariaLabel: hitElement?.getAttribute("aria-label") ?? null,
+          point: coords,
+        },
+        viewport: { width: window.innerWidth, height: window.innerHeight },
+      };
+    }, point);
+  const expectWheelOuterStable = (before: WheelSnapshot, after: WheelSnapshot) => {
+    expect(after.page).toEqual(before.page);
+    expect(after.ancestors.length).toBe(before.ancestors.length);
+    for (let index = 0; index < before.ancestors.length; index += 1) {
+      if (index === scrollerIndex) continue;
+      expect(after.ancestors[index]).toEqual(before.ancestors[index]);
+    }
+    expect(after.ancestors[scrollerIndex]).toEqual(before.ancestors[scrollerIndex]);
+    expect(after.viewport).toEqual(before.viewport);
+  };
+  const wheelEvidence: Record<string, unknown>[] = [];
   try {
     for (const horizontalDelta of [0, 25]) {
       await scroller.evaluate((element) => {
@@ -808,20 +970,73 @@ async function verifyWideCanvasGestures(page: Page) {
       });
       await fit.click();
       const surface = (await canvas.boundingBox())!;
-      await page.mouse.move(surface.x + 30, surface.y + 210);
+      const wheelPoint = { x: surface.x + 30, y: surface.y + 210 };
+      await page.mouse.move(wheelPoint.x, wheelPoint.y);
       const before = await startNodeY();
       const outer = await scroller.evaluate((element) => element.scrollTop);
+      const initialWheel = await wheelSnapshot(wheelPoint);
+      expect(initialWheel.hit.inside).toBe(true);
+      expect(initialWheel.hit.blank).toBe(true);
+      expect(typeof initialWheel.relative.x).toBe("number");
+      expect(typeof initialWheel.relative.y).toBe("number");
       await page.mouse.wheel(horizontalDelta, 120);
       await expect.poll(startNodeY).toBeLessThan(before);
+      await expect
+        .poll(async () => (await wheelSnapshot(wheelPoint)).relative.y)
+        .toBeLessThan(initialWheel.relative.y);
+      if (horizontalDelta > 0) {
+        await expect
+          .poll(async () => (await wheelSnapshot(wheelPoint)).relative.x)
+          .toBeLessThan(initialWheel.relative.x);
+      }
+      const panned = await wheelSnapshot(wheelPoint);
+      expect(panned.relative.y).toBeLessThan(initialWheel.relative.y);
+      if (horizontalDelta > 0) expect(panned.relative.x).toBeLessThan(initialWheel.relative.x);
+      expectWheelOuterStable(initialWheel, panned);
       expect(await scroller.evaluate((element) => element.scrollTop)).toBe(outer);
       await page.mouse.wheel(horizontalDelta ? 2000 : 0, 2000);
       await expect.poll(startNodeY).toBeLessThan(before - 120);
       expect(await scroller.evaluate((element) => element.scrollTop)).toBe(outer);
+      const atEdge = await wheelSnapshot(wheelPoint);
+      expect(atEdge.relative.y).toBeLessThan(panned.relative.y);
+      if (horizontalDelta > 0) expect(atEdge.relative.x).toBeLessThan(panned.relative.x);
+      expectWheelOuterStable(initialWheel, atEdge);
       await page.mouse.wheel(horizontalDelta, 200);
       await expect
         .poll(() => scroller.evaluate((element) => element.scrollTop))
         .toBeGreaterThan(outer);
+      const afterEdge = await wheelSnapshot(wheelPoint);
+      expect(afterEdge.relative).toEqual(atEdge.relative);
+      expect(afterEdge.hit.inside).toBe(true);
+      expect(afterEdge.hit.blank).toBe(true);
+      expect(afterEdge.page).toEqual(initialWheel.page);
+      expect(afterEdge.viewport).toEqual(initialWheel.viewport);
+      expect(afterEdge.ancestors.length).toBe(initialWheel.ancestors.length);
+      for (let index = 0; index < initialWheel.ancestors.length; index += 1) {
+        if (index === scrollerIndex) continue;
+        expect(afterEdge.ancestors[index]).toEqual(initialWheel.ancestors[index]);
+      }
+      const scrolledAncestor = afterEdge.ancestors[scrollerIndex];
+      expect(scrolledAncestor.top).toBeGreaterThan(initialWheel.ancestors[scrollerIndex].top);
+      wheelEvidence.push({
+        horizontalDelta,
+        verticalDelta: 120,
+        edgeHorizontalDelta: horizontalDelta ? 2000 : 0,
+        edgeVerticalDelta: 2000,
+        continuedHorizontalDelta: horizontalDelta,
+        continuedVerticalDelta: 200,
+        hit: initialWheel.hit,
+        scrollerIndex,
+        initial: initialWheel,
+        panned,
+        atEdge,
+        afterEdge,
+      });
     }
+    await testInfo.attach("workflow-canvas-wide-wheel", {
+      body: JSON.stringify(wheelEvidence),
+      contentType: "application/json",
+    });
   } finally {
     await scroller.dispose();
   }
@@ -930,6 +1145,7 @@ async function cleanBunnyWorkspace(
   client: SeededWorkspace["client"],
   title: string,
   kind: "directory" | "worktree",
+  beforeArchive?: (directory: string) => Promise<void>,
 ) {
   const created = await findBunnyWorkspace(client, title);
   if (!created) return;
@@ -950,10 +1166,19 @@ async function cleanBunnyWorkspace(
     expect(path.isAbsolute(relative.join(path.sep))).toBe(false);
     expect((await lstat(path.join(directory, ".git"))).isFile()).toBe(true);
   }
-  await client.archiveWorkspace(created.id);
+  await beforeArchive?.(directory);
+  const result = await client.archiveWorkspace(created.id);
+  expect(result.error).toBeNull();
   if (kind === "directory") {
     await rmdir(directory);
     await rmdir(base).catch(() => undefined);
+  }
+}
+
+async function clearBunnyWorkflowFixtures(expected: string, checkout: string) {
+  expect(await realpath(checkout)).toBe(expected);
+  for (const file of ["fixture.py", "executed.txt", "finish-workflow", "neighbor.py"]) {
+    await rm(path.join(expected, file), { force: true });
   }
 }
 
@@ -971,9 +1196,155 @@ async function checkBunnyWorker(
   await client.cancelAgent(worker.id);
 }
 
+interface DeleteHost {
+  paseoHome: string;
+  port: number;
+  getPid(): number | undefined;
+  close(): Promise<void>;
+}
+
+async function recordDeleteCleanup(
+  testInfo: TestInfo,
+  host: DeleteHost,
+  workspace: SeededWorkspace,
+  neighbor: SeededWorkspace | undefined,
+  expectedPluginsEnabled: boolean,
+) {
+  const restoredConfig = JSON.parse(
+    await readFile(path.join(host.paseoHome, "config.json"), "utf8"),
+  );
+  const auditClient = await connectSeedClient({ port: host.port, projectOwnership: "host" });
+  try {
+    const active = await auditClient.fetchWorkspaces();
+    const archived = await auditClient.listArchivedWorkspaces({
+      limit: 100,
+      includeBackground: true,
+    });
+    const projects = await auditClient.listProjects();
+    const checkoutPaths = [
+      ...new Set(
+        [
+          workspace.repoPath,
+          workspace.workspaceDirectory,
+          neighbor?.repoPath,
+          neighbor?.workspaceDirectory,
+        ].filter((value): value is string => Boolean(value)),
+      ),
+    ];
+    const checkoutExists: Record<string, boolean> = {};
+    for (const checkout of checkoutPaths) {
+      checkoutExists[checkout] = await lstat(checkout)
+        .then(() => true)
+        .catch(() => false);
+    }
+    const cleanupEvidence = {
+      home: host.paseoHome,
+      port: host.port,
+      target: {
+        workspaceId: workspace.workspaceId,
+        projectId: workspace.projectId,
+        repoPath: workspace.repoPath,
+        workspaceDirectory: workspace.workspaceDirectory,
+      },
+      neighbor: neighbor
+        ? {
+            workspaceId: neighbor.workspaceId,
+            projectId: neighbor.projectId,
+            repoPath: neighbor.repoPath,
+            workspaceDirectory: neighbor.workspaceDirectory,
+          }
+        : null,
+      restoredConfig,
+      expectedPluginsEnabled,
+      bunnyPluginSettingsPresent: await lstat(path.join(host.paseoHome, "plugin-settings", "bunny"))
+        .then(() => true)
+        .catch(() => false),
+      activeWorkspaces: active.entries.map(({ id, projectId }) => ({ id, projectId })),
+      archivedWorkspaces: archived.workspaces,
+      projects: projects.projects.map(({ projectId }) => projectId),
+      checkouts: checkoutExists,
+    };
+    await testInfo.attach("bunny-delete-cleanup", {
+      body: JSON.stringify(cleanupEvidence),
+      contentType: "application/json",
+    });
+  } finally {
+    await auditClient.close();
+  }
+}
+
+async function closeDeleteHostAndRecordRelease(
+  testInfo: TestInfo,
+  host: DeleteHost,
+  restartedHost: { home: string; port: number; oldPid: number; pid: number } | null,
+) {
+  const secondary = restartedHost ?? {
+    home: host.paseoHome,
+    port: host.port,
+    oldPid: host.getPid() ?? 0,
+    pid: host.getPid() ?? 0,
+  };
+  const primaryPort = Number(process.env.E2E_DAEMON_PORT);
+  const primaryHome = process.env.E2E_PASEO_HOME;
+  const isAlive = (pid: number) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const listeners = (port: number) => {
+    try {
+      return execFileSync("lsof", ["-nP", `-iTCP:${port}`, "-sTCP:LISTEN", "-Fp"], {
+        encoding: "utf8",
+      })
+        .split("\n")
+        .filter((line) => line.startsWith("p"))
+        .map((line) => Number(line.slice(1)));
+    } catch {
+      return [];
+    }
+  };
+  const primaryListenersBefore = Number.isInteger(primaryPort) ? listeners(primaryPort) : [];
+  await host.close();
+  const homeExistsAfterClose = await lstat(secondary.home)
+    .then(() => true)
+    .catch(() => false);
+  await testInfo.attach("bunny-delete-released", {
+    body: JSON.stringify({
+      secondary: {
+        home: secondary.home,
+        port: secondary.port,
+        oldPid: secondary.oldPid,
+        restartedPid: secondary.pid,
+        oldPidAlive: isAlive(secondary.oldPid),
+        restartedPidAlive: isAlive(secondary.pid),
+        portListenersAfterClose: listeners(secondary.port),
+        homeExistsAfterClose,
+      },
+      primary: {
+        home: primaryHome,
+        port: primaryPort,
+        listenersBeforeSecondaryClose: primaryListenersBefore,
+        listenersAfterSecondaryClose: Number.isInteger(primaryPort) ? listeners(primaryPort) : [],
+        note: "primary worker daemon is fixture-owned until test teardown; external post-run receipt verifies final port/process release",
+      },
+    }),
+    contentType: "application/json",
+  });
+}
+
 async function withBunnyPanel(
   page: Page,
   run: (
+    input: Pick<SeededWorkspace, "client" | "workspaceId" | "workspaceDirectory"> & {
+      agentId: string;
+      spaceId: string;
+    },
+  ) => Promise<void>,
+  open?: (
+    page: Page,
     input: Pick<SeededWorkspace, "client" | "workspaceId" | "workspaceDirectory"> & {
       agentId: string;
       spaceId: string;
@@ -1006,14 +1377,16 @@ async function withBunnyPanel(
     await gotoAppShell(page);
     await approveClientPluginsInUi(page, ["bunny"]);
     await page.goto(buildAgentRoute(workspaceId, agent.id));
-    await runCommand(page, "Open Bunny");
-    await run({
+    const input = {
       client,
       workspaceId,
       workspaceDirectory: workspace.workspaceDirectory,
       agentId: agent.id,
       spaceId: space.id,
-    });
+    };
+    if (open) await open(page, input);
+    else await runCommand(page, "Open Bunny");
+    await run(input);
     // Disconnect the panel before uninstalling the plugin it subscribes to.
     await page.goto("about:blank");
   } finally {
@@ -1029,34 +1402,2941 @@ const shanghaiDaemonTest = test.extend({
   },
 });
 
+const historicalWorkspaceTest = test.extend({
+  e2eDaemonEnvironment: async ({ e2eDaemonEnvironment }, provide, workerInfo) => {
+    const root = process.env.E2E_PASEO_HOME;
+    if (!root) throw new Error("An isolated worker home is required for historical workspace data");
+    assertOutsideGitCheckout(root);
+    const home = path.join(root, `worker-${workerInfo.workerIndex}`);
+    const cwd = path.join(home + "-bunny-workspaces", "workspace-" + "1".repeat(24));
+    const projects = path.join(home, "projects");
+    assertOutsideGitCheckout(cwd);
+    const stamp = "2025-01-01T00:00:00.000Z";
+    await mkdir(home);
+    await mkdir(projects);
+    await mkdir(cwd, { recursive: true });
+    const projectId = "prj_0000000000000001";
+    await writeFile(
+      path.join(projects, "projects.json"),
+      JSON.stringify([
+        {
+          projectId,
+          rootPath: cwd,
+          kind: "non_git",
+          displayName: "Historical project",
+          createdAt: stamp,
+          updatedAt: stamp,
+          archivedAt: null,
+        },
+      ]),
+      { flag: "wx" },
+    );
+    await writeFile(
+      path.join(projects, "workspaces.v2.json"),
+      JSON.stringify([
+        {
+          workspaceId: "wks_0000000000000001",
+          projectId,
+          cwd,
+          kind: "directory",
+          displayName: "Historical workspace",
+          createdAt: stamp,
+          updatedAt: stamp,
+          archivedAt: null,
+        },
+      ]),
+      { flag: "wx" },
+    );
+    await provide(e2eDaemonEnvironment);
+  },
+});
+
+interface GuardMark {
+  type: string;
+  time: number;
+  view: string;
+  top: number;
+  overflowY: string;
+  label?: string;
+}
+
+function startGuardMarks(scroller: BunnyScroller) {
+  return scroller.evaluate((target) => {
+    const store = window as unknown as {
+      __bunnyGuardMarks?: GuardMark[];
+      __bunnyGuardNotify?: () => void;
+      __stopBunnyGuardMarks?: () => GuardMark[];
+    };
+    const marks: GuardMark[] = [];
+    const activeView = () => {
+      if (target.querySelector('[aria-label="查看任务详情 Date input task"]')) return "tasks";
+      if (target.querySelector('[aria-label="Bunny Docs"]')) return "spaces";
+      return "other";
+    };
+    const mark = (type: string, label?: string, topOverride?: number) => {
+      const entry: GuardMark = {
+        type,
+        time: performance.now(),
+        view: activeView(),
+        top: topOverride ?? target.scrollTop,
+        overflowY: getComputedStyle(target).overflowY,
+      };
+      if (label !== undefined) entry.label = label;
+      marks.push(entry);
+      store.__bunnyGuardNotify?.();
+    };
+    let lastView = activeView();
+    mark("start");
+    const observer = new MutationObserver(() => {
+      const next = activeView();
+      if (next !== lastView) {
+        lastView = next;
+        mark("view");
+      }
+    });
+    observer.observe(target, { childList: true, subtree: true, attributes: true });
+    let lastTop = target.scrollTop;
+    const onScroll = () => {
+      if (target.scrollTop !== lastTop) {
+        lastTop = target.scrollTop;
+        mark("scroll");
+      }
+    };
+    target.addEventListener("scroll", onScroll, { passive: true });
+    const onEvent = (event: Event) => {
+      const node = event.target as HTMLElement | null;
+      const hitButton = node?.closest?.('[role="button"]') as HTMLElement | null;
+      const label = (hitButton?.getAttribute("aria-label") ?? hitButton?.textContent ?? "").trim();
+      mark(event.type, label);
+    };
+    const eventTypes = ["touchstart", "mousedown", "click"];
+    for (const type of eventTypes) document.addEventListener(type, onEvent, true);
+    const scrollTopDescriptor =
+      Object.getOwnPropertyDescriptor(Element.prototype, "scrollTop") ??
+      Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollTop");
+    const hadOwnScrollTop = Object.prototype.hasOwnProperty.call(target, "scrollTop");
+    const ownScrollTop = hadOwnScrollTop
+      ? Object.getOwnPropertyDescriptor(target, "scrollTop")
+      : undefined;
+    if (scrollTopDescriptor?.get && scrollTopDescriptor.set) {
+      Object.defineProperty(target, "scrollTop", {
+        configurable: true,
+        get() {
+          return scrollTopDescriptor.get?.call(target);
+        },
+        set(value: number) {
+          mark("scrolltop-set", undefined, value);
+          scrollTopDescriptor.set?.call(target, value);
+        },
+      });
+    }
+    const hadOwnScroll = Object.prototype.hasOwnProperty.call(target, "scroll");
+    const ownScroll = (target as unknown as { scroll?: unknown }).scroll;
+    const originalScroll = target.scroll.bind(target);
+    (target as unknown as { scroll: typeof target.scroll }).scroll = ((
+      ...args: Parameters<HTMLElement["scroll"]>
+    ) => {
+      const first = args[0];
+      const top =
+        typeof first === "object" && first !== null && "top" in first
+          ? Number((first as ScrollToOptions).top ?? 0)
+          : undefined;
+      mark("scroll-call", undefined, top);
+      return originalScroll(...args);
+    }) as typeof target.scroll;
+    store.__bunnyGuardMarks = marks;
+    store.__stopBunnyGuardMarks = () => {
+      observer.disconnect();
+      target.removeEventListener("scroll", onScroll);
+      for (const type of eventTypes) document.removeEventListener(type, onEvent, true);
+      mark("stop");
+      if (hadOwnScrollTop && ownScrollTop) {
+        Object.defineProperty(target, "scrollTop", ownScrollTop);
+      } else {
+        delete (target as unknown as { scrollTop?: number }).scrollTop;
+      }
+      if (hadOwnScroll) {
+        (target as unknown as { scroll?: unknown }).scroll = ownScroll;
+      } else {
+        delete (target as unknown as { scroll?: unknown }).scroll;
+      }
+      return marks;
+    };
+  });
+}
+
+function stopGuardMarks(scroller: BunnyScroller) {
+  return scroller.evaluate(() => {
+    const store = window as unknown as {
+      __bunnyGuardMarks?: GuardMark[];
+      __stopBunnyGuardMarks?: () => GuardMark[];
+    };
+    const result = store.__stopBunnyGuardMarks?.() ?? [];
+    delete store.__bunnyGuardMarks;
+    delete store.__stopBunnyGuardMarks;
+    return result;
+  }) as Promise<GuardMark[]>;
+}
+
+function readGuardWrite(target: HTMLElement, expected: { otherTab: string; otherValue: number }) {
+  const store = window as unknown as { __bunnyGuardMarks?: GuardMark[] };
+  const expectedView = expected.otherTab === "事项" ? "spaces" : "tasks";
+  for (const mark of store.__bunnyGuardMarks ?? []) {
+    if (mark.view !== expectedView) continue;
+    if (Math.abs(mark.top - expected.otherValue) > 0.5) continue;
+    if (mark.type === "scroll" || mark.type === "scroll-call" || mark.type === "scrolltop-set") {
+      return true;
+    }
+  }
+  return false;
+}
+
+function summarizeGuardWindow(marks: GuardMark[], otherTab: string, otherValue: number) {
+  const otherView = otherTab === "事项" ? "spaces" : "tasks";
+  const clicks = marks.filter((mark) => mark.type === "click" && mark.label !== undefined);
+  const firstClick = clicks.find((mark) => mark.label === otherTab);
+  const secondClick = firstClick
+    ? clicks.find((mark) => mark.label !== otherTab && mark.time >= firstClick.time)
+    : undefined;
+  const inWindow = (mark: GuardMark) =>
+    Boolean(
+      firstClick && secondClick && mark.time >= firstClick.time && mark.time <= secondClick.time,
+    );
+  const viewBetween = marks.some(
+    (mark) => mark.type === "view" && mark.view === otherView && inWindow(mark),
+  );
+  const isWrite = (mark: GuardMark) =>
+    mark.view === otherView &&
+    Math.abs(mark.top - otherValue) <= 0.5 &&
+    (mark.type === "scroll" || mark.type === "scroll-call" || mark.type === "scrolltop-set") &&
+    firstClick &&
+    mark.time >= firstClick.time;
+  const firstWrite = marks.find(isWrite);
+  const firstScrollCall = marks.find((mark) => isWrite(mark) && mark.type === "scroll-call");
+  const firstScrollTopSet = marks.find((mark) => isWrite(mark) && mark.type === "scrolltop-set");
+  const firstWriteBeforeSwitch = Boolean(
+    firstWrite && secondClick && firstWrite.time <= secondClick.time,
+  );
+  const guardHiddenAtSwitch = secondClick?.overflowY === "hidden";
+  return {
+    hitGuardWindow: Boolean(
+      firstClick && secondClick && viewBetween && firstWriteBeforeSwitch && guardHiddenAtSwitch,
+    ),
+    timeline: {
+      firstClick: firstClick?.time,
+      secondClick: secondClick?.time,
+      firstWrite: firstWrite?.time,
+      firstWriteType: firstWrite?.type,
+      firstScrollCall: firstScrollCall?.time,
+      firstScrollTopSet: firstScrollTopSet?.time,
+      viewBetween,
+      firstWriteBeforeSwitch,
+      guardHiddenAtSwitch,
+      overflowAtSwitch: secondClick?.overflowY,
+    },
+  };
+}
+
+function bunnyInputButton(page: Page, name: string) {
+  return page.getByRole("button", { name, exact: true });
+}
+
+async function activateBunnyInput(
+  session: CDPSession,
+  input: "touchscreen" | "trackpad",
+  control: ReturnType<Page["getByRole"]>,
+) {
+  await session.send("Emulation.setTouchEmulationEnabled", { enabled: input === "touchscreen" });
+  if (input === "touchscreen") {
+    await control.scrollIntoViewIfNeeded();
+    expect(
+      await control.evaluate((element) => {
+        const bounds = element.getBoundingClientRect();
+        return element.contains(
+          document.elementFromPoint(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2),
+        );
+      }),
+    ).toBe(true);
+    await tapBunnyControl(session, control);
+  } else {
+    await control.click();
+  }
+}
+
+async function confirmBunnyInputHost(page: Page, testInfo: TestInfo) {
+  const home = process.env.E2E_PASEO_HOME;
+  const root = process.env.CASE_ROOT;
+  const port = Number(process.env.E2E_DAEMON_PORT);
+  if (!home || !root || !Number.isInteger(port) || port <= 1024 || port === 6767) {
+    throw new Error("Expected an isolated Bunny input host");
+  }
+  assertOutsideGitCheckout(home);
+  expect(await realpath(home)).toBe(home);
+  expect(path.dirname(home)).toBe(path.join(root, "home"));
+  const config = JSON.parse(
+    await readFile(path.join(home, "config.json"), "utf8").catch((error) => {
+      if (error.code !== "ENOENT") throw error;
+      return "{}";
+    }),
+  );
+  expect(config.plugins?.bunny).toBeUndefined();
+  expect(config.plugins?.["agent-orchestration"]).toBeUndefined();
+  const { execFileSync: readListeners } = await import("node:child_process");
+  const listeners = readListeners("lsof", ["-nP", "-iTCP:" + port, "-sTCP:LISTEN", "-Fp"], {
+    encoding: "utf8",
+  });
+  const pids = [...new Set(listeners.match(/^p[0-9]+$/gm))];
+  expect(pids).toHaveLength(1);
+  const pid = Number(pids[0].slice(1));
+  const endpoint = "127.0.0.1:" + port;
+  const credential = await readFile(path.join(home, "local-credential"), "utf8");
+  const status = await fetch("http://" + endpoint + "/api/status", {
+    headers: { authorization: "Bearer " + credential.trim() },
+  });
+  expect(status.ok).toBe(true);
+  expect(await status.json()).toMatchObject({ serverId: process.env.E2E_SERVER_ID });
+  const targets = new Set<string>();
+  page.on("websocket", (socket) => {
+    const url = new URL(socket.url());
+    if (url.pathname === "/ws") targets.add(url.host);
+  });
+  return async () => {
+    await testInfo.attach("bunny-input-isolation", {
+      body: JSON.stringify({ home, pid, port, targets: [...targets] }),
+      contentType: "application/json",
+    });
+    expect([...targets].map((target) => target.replace(/^localhost:/, "127.0.0.1:"))).toEqual([
+      endpoint,
+    ]);
+  };
+}
+
+const bunnyInputViewports = [COMPACT_VIEWPORT, WIDE_VIEWPORT];
+const bunnyInputs = ["touchscreen", "trackpad"] as const;
+
+test("Bunny input delta date groups", async ({ page }, testInfo) => {
+  test.setTimeout(300_000);
+  const earlier = "2025-01-10";
+  const later = "2025-01-11";
+  let fixtureWorkspace: string | undefined;
+  let fixtureSpaceLimit: number | null = null;
+  let fixtureTaskLimit: number | null = null;
+  let fixtureWorkspaceEvents = 0;
+  function seed(workspace: FleetWorkspace): FleetWorkspace {
+    const matter = workspace.spaces.find((item) => item.name === "Bunny Docs");
+    const task = workspace.assignments.find((item) => item.title === "Date input task");
+    if (workspace.id !== fixtureWorkspace || !matter || !task) return workspace;
+    const spaces = [later, earlier].flatMap((day) =>
+      Array.from({ length: 8 }, (_, index) => ({
+        ...matter,
+        createdAt: day + "T12:00:00.000Z",
+        id: day === later && index === 0 ? matter.id : "matter-" + day + "-" + index,
+        name: day === later && index === 0 ? matter.name : "Matter " + day + " " + index,
+        context:
+          day === later && index === 0
+            ? "Selected seeded matter " + matter.id
+            : "Seeded matter " + day + " " + index,
+        longTaskId: day === later ? task.id : "assignment-" + earlier + "-0",
+      })),
+    );
+    const assignments = [later, earlier].flatMap((day) =>
+      Array.from({ length: 8 }, (_, index) => ({
+        ...task,
+        createdAt: day + "T12:00:00.000Z",
+        id: day === later && index === 0 ? task.id : "assignment-" + day + "-" + index,
+        title: day === later && index === 0 ? task.title : "Assignment " + day + " " + index,
+      })),
+    );
+    return {
+      ...workspace,
+      spaces: fixtureSpaceLimit === null ? spaces : spaces.slice(0, fixtureSpaceLimit),
+      assignments: fixtureTaskLimit === null ? assignments : assignments.slice(0, fixtureTaskLimit),
+    };
+  }
+  function routeSocket(socket: WebSocketRoute) {
+    const server = socket.connectToServer();
+    const assemble = createWsFrameAssembler();
+    function receive(raw: string | Buffer) {
+      const frame = assemble(raw);
+      if (!frame) return;
+      const envelope = frame.text ? JSON.parse(frame.text) : undefined;
+      const message = envelope?.message ?? envelope;
+      const event: BunnyEvent | undefined =
+        message?.type === "plugin.rpc.event" ? message.payload.event : undefined;
+      if (event?.type === "snapshot") {
+        fixtureWorkspaceEvents += 1;
+        message.payload.event = { ...event, workspaces: event.workspaces.map(seed) };
+      } else if (event?.type === "workspace") {
+        fixtureWorkspaceEvents += 1;
+        message.payload.event = { ...event, workspace: seed(event.workspace) };
+      } else {
+        sendWsFrames(socket, frame.frames);
+        return;
+      }
+      socket.send(JSON.stringify(envelope));
+    }
+    server.onMessage(receive);
+  }
+  await page.routeWebSocket(daemonWsRoutePattern(), routeSocket);
+  const confirmClient = await confirmBunnyInputHost(page, testInfo);
+  await withBunnyPanel(page, async ({ client, workspaceId, spaceId, agentId }) => {
+    await confirmClient();
+    fixtureWorkspace = workspaceId;
+    const task = createAssignment.output.parse(
+      await client.invokePluginRpc("bunny", createAssignment.name, {
+        workspaceId,
+        spaceId,
+        agentId,
+        title: "Date input task",
+        brief: "Emit a synthetic turn failure",
+      }),
+    );
+    const selectedMarker = "Selected seeded matter " + spaceId;
+    const session = await page.context().newCDPSession(page);
+    try {
+      await session.send("Emulation.setTimezoneOverride", { timezoneId: "UTC" });
+      const button = (name: string) => bunnyInputButton(page, name);
+      const dateHeader = (date: string, expanded: boolean) =>
+        button((expanded ? "▾ " : "▸ ") + date + " · 8");
+      const topBar = page.getByRole("textbox", { name: "搜索工作区" });
+      const panel = page.getByTestId("plugin-panel-safe-area");
+      async function readSelected(tab: string) {
+        const heading = panel.getByRole("heading", { name: "Bunny Docs", exact: true });
+        await expect(heading).toBeVisible();
+        const observed = ((await heading.textContent()) ?? "").trim();
+        expect(observed).toBe("Bunny Docs");
+        await expect(panel.getByRole("heading", { name: "事项概览", exact: true })).toHaveCount(0);
+        if (tab === "事项") {
+          await expect(panel.getByText(selectedMarker, { exact: true })).toBeVisible();
+        } else {
+          const clear = panel.getByRole("button", { name: "全部事项", exact: true });
+          await expect(clear).toContainText("Bunny Docs");
+          await expect(page.getByText(/派到「Bunny Docs」/)).toHaveCount(1);
+        }
+        return observed;
+      }
+      async function readSelectionEvidence(tab: string) {
+        const heading = panel.getByRole("heading", { name: "Bunny Docs", exact: true });
+        const observedName = ((await heading.textContent()) ?? "").trim();
+        const clear = panel.getByRole("button", { name: "全部事项", exact: true });
+        const clearLabel = (await clear.count())
+          ? ((await clear.textContent()) ?? "").trim()
+          : null;
+        const contextVisible =
+          tab === "事项"
+            ? await panel.getByText(selectedMarker, { exact: true }).isVisible()
+            : false;
+        return { seededId: spaceId, observedName, clearLabel, contextVisible };
+      }
+      const entryFor = (tab: string) =>
+        tab === "事项" ? button("Bunny Docs") : button("查看任务详情 Date input task");
+      async function expandDates() {
+        for (const date of [later, earlier]) {
+          if (await dateHeader(date, false).isVisible()) await dateHeader(date, false).click();
+        }
+        await expect(dateHeader(later, true)).toBeVisible();
+        await expect(dateHeader(earlier, true)).toBeVisible();
+      }
+      const viewKey = (tab: string) => (tab === "事项" ? "spaces" : "tasks");
+      async function startScrollSampler(scroller: Awaited<ReturnType<typeof bunnyScroller>>) {
+        await scroller.evaluate((target) => {
+          const view = target.ownerDocument.defaultView;
+          if (!view) throw new Error("Missing window for scroll sampling");
+          const read = () => {
+            const rect = target.getBoundingClientRect();
+            const style = view.getComputedStyle(target);
+            const ancestors: [number, number][] = [];
+            for (let node = target.parentElement; node; node = node.parentElement) {
+              ancestors.push([node.scrollLeft, node.scrollTop]);
+            }
+            let active = "other";
+            if (target.querySelector('[aria-label="Bunny Docs"]')) active = "spaces";
+            else if (target.querySelector('[aria-label="查看任务详情 Date input task"]'))
+              active = "tasks";
+            return {
+              time: view.performance.now(),
+              top: target.scrollTop,
+              left: target.scrollLeft,
+              active,
+              ancestors,
+              page: [view.scrollX, view.scrollY] as [number, number],
+              rect: [rect.x, rect.y] as [number, number],
+              visible:
+                rect.width > 0 &&
+                rect.height > 0 &&
+                style.visibility !== "hidden" &&
+                style.display !== "none",
+              overflowY: style.overflowY,
+              scrollHeight: target.scrollHeight,
+              clientHeight: target.clientHeight,
+              maxScroll: Math.max(0, target.scrollHeight - target.clientHeight),
+            };
+          };
+          const samples: ReturnType<typeof read>[] = [];
+          let running = true;
+          const tick = () => {
+            if (!running) return;
+            samples.push(read());
+            view.requestAnimationFrame(tick);
+          };
+          tick();
+          const store = view as unknown as {
+            __bunnyScrollSamples?: typeof samples;
+            __stopBunnyScrollSampler?: () => void;
+          };
+          store.__bunnyScrollSamples = samples;
+          store.__stopBunnyScrollSampler = () => {
+            if (!running) return;
+            running = false;
+            samples.push(read());
+          };
+        });
+      }
+      async function stopScrollSampler() {
+        return page.evaluate(() => {
+          const store = window as unknown as {
+            __bunnyScrollSamples?: unknown[];
+            __stopBunnyScrollSampler?: () => void;
+          };
+          store.__stopBunnyScrollSampler?.();
+          const samples = store.__bunnyScrollSamples ?? [];
+          delete store.__bunnyScrollSamples;
+          delete store.__stopBunnyScrollSampler;
+          return samples;
+        });
+      }
+      async function exerciseDateInput(
+        viewport: number,
+        tab: string,
+        input: "touchscreen" | "trackpad",
+        phase = "",
+      ) {
+        const otherTab = tab === "事项" ? "任务" : "事项";
+        const otherInitial = 60;
+        const targetInitial = 150;
+        await button(tab).click();
+        expect(await readSelected(tab)).toBe("Bunny Docs");
+        const initialList = await bunnyScroller(dateHeader(later, true));
+        await settledBunnyOffsets(initialList, null);
+        await initialList.dispose();
+        for (const date of [later, earlier]) {
+          if (await dateHeader(date, false).isVisible()) {
+            await activateBunnyInput(session, input, dateHeader(date, false));
+          }
+          await expect(dateHeader(date, true)).toBeVisible();
+        }
+        const stableEntry = entryFor(tab);
+        await expect(stableEntry).toHaveCount(1);
+        const toggles: Record<string, unknown>[] = [];
+        for (const [target, neighbor] of [
+          [earlier, later],
+          [later, earlier],
+        ] as const) {
+          const before = await readSelected(tab);
+          await activateBunnyInput(session, input, dateHeader(target, true));
+          await expect(dateHeader(target, false)).toBeVisible();
+          await expect(dateHeader(neighbor, true)).toBeVisible();
+          const collapsed = await readSelected(tab);
+          expect(collapsed).toBe(before);
+          await activateBunnyInput(session, input, dateHeader(target, false));
+          await expect(dateHeader(target, true)).toBeVisible();
+          await expect(dateHeader(neighbor, true)).toBeVisible();
+          expect(await readSelected(tab)).toBe("Bunny Docs");
+          toggles.push({ target, neighbor, before, collapsed, restored: "Bunny Docs" });
+        }
+        await expect(dateHeader(later, true)).toBeVisible();
+        await expect(dateHeader(earlier, true)).toBeVisible();
+        await button(otherTab).click();
+        await expect(dateHeader(later, true)).toBeVisible();
+        await expect(dateHeader(earlier, true)).toBeVisible();
+        let list = await bunnyScroller(dateHeader(later, true));
+        await settledBunnyOffsets(list, null);
+        const otherMaxScroll = await list.evaluate(
+          (element) => element.scrollHeight - element.clientHeight,
+        );
+        expect(otherMaxScroll).toBeGreaterThan(otherInitial);
+        await list.evaluate(setScrollOffset, otherInitial);
+        await settledBunnyOffsets(list, null);
+        expect(await list.evaluate(scrollOffset)).toBe(otherInitial);
+        await button(tab).click();
+        await expect(dateHeader(later, true)).toBeVisible();
+        await expect(dateHeader(earlier, true)).toBeVisible();
+        await settledBunnyOffsets(list, null);
+        const targetMaxScroll = await list.evaluate(
+          (element) => element.scrollHeight - element.clientHeight,
+        );
+        expect(targetMaxScroll).toBeGreaterThan(targetInitial);
+        await list.evaluate(setScrollOffset, targetInitial);
+        await settledBunnyOffsets(list, null);
+        expect(await list.evaluate(scrollOffset)).toBe(targetInitial);
+        const top = await topBar.boundingBox();
+        const selectedBefore = await readSelected(tab);
+        await button(otherTab).click();
+        expect((await settledBunnyOffsets(list, null)).top).toBe(otherInitial);
+        await button(tab).click();
+        expect((await settledBunnyOffsets(list, null)).top).toBe(targetInitial);
+        const forward = await scrollBunnyContent({
+          page,
+          session,
+          scroller: list,
+          content: stableEntry,
+          input,
+          direction: 1,
+        });
+        expect(await topBar.boundingBox()).toEqual(top);
+        expect(await readSelected(tab)).toBe(selectedBefore);
+        const afterForward = await settledBunnyOffsets(list, null);
+        expect(afterForward.top).toBe(forward.after.top);
+        expect(afterForward.top).toBeGreaterThan(targetInitial);
+        await button(otherTab).click();
+        const otherAfterForward = await settledBunnyOffsets(list, null);
+        expect(otherAfterForward.top).toBe(otherInitial);
+        await button(tab).click();
+        expect((await settledBunnyOffsets(list, null)).top).toBe(afterForward.top);
+        await list.evaluate(setScrollOffset, targetInitial);
+        await settledBunnyOffsets(list, null);
+        const backward = await scrollBunnyContent({
+          page,
+          session,
+          scroller: list,
+          content: stableEntry,
+          input,
+          direction: -1,
+        });
+        expect(await topBar.boundingBox()).toEqual(top);
+        expect(await readSelected(tab)).toBe(selectedBefore);
+        const afterBackward = await settledBunnyOffsets(list, null);
+        expect(afterBackward.top).toBe(backward.after.top);
+        expect(afterBackward.top).toBeLessThan(afterForward.top);
+        await button(otherTab).click();
+        const otherAfterBackward = await settledBunnyOffsets(list, null);
+        expect(otherAfterBackward.top).toBe(otherInitial);
+        await button(tab).click();
+        expect((await settledBunnyOffsets(list, null)).top).toBe(afterBackward.top);
+        await testInfo.attach(
+          "date-input-" + tab + "-" + viewport + "-" + input + (phase ? "-" + phase : ""),
+          {
+            body: JSON.stringify({
+              workspaceId,
+              spaceId,
+              selectedId: spaceId,
+              observedSelection: await readSelectionEvidence(tab),
+              taskId: task.id,
+              toggles,
+              selectedBefore,
+              targetInitial,
+              otherInitial,
+              targetMaxScroll,
+              otherMaxScroll,
+              forward,
+              backward,
+              afterForward,
+              afterBackward,
+              otherAfterForward,
+              otherAfterBackward,
+            }),
+            contentType: "application/json",
+          },
+        );
+        await list.evaluate(setScrollOffset, 0);
+        await list.dispose();
+      }
+      async function showTaskDetails() {
+        await page.getByRole("button", { name: "任务", exact: true }).click();
+        const taskEntry = page.getByRole("button", {
+          name: "查看任务详情 Date input task",
+          exact: true,
+        });
+        if (!(await taskEntry.isVisible())) {
+          const collapsedHeader = page.getByRole("button", {
+            name: "▸ " + later + " · 8",
+            exact: true,
+          });
+          if (await collapsedHeader.isVisible()) await collapsedHeader.click();
+        }
+        await expect(taskEntry).toBeVisible();
+        await expect(page.getByText(/派到「Bunny Docs」/)).toHaveCount(1);
+        await taskEntry.click();
+        await expect(page.getByText(task.brief, { exact: true }).last()).toBeVisible();
+        await button("关闭任务详情").click();
+      }
+      for (const tab of ["事项", "任务"]) {
+        await button(tab).click();
+        for (const date of [later, earlier]) {
+          if (await dateHeader(date, false).isVisible()) await dateHeader(date, false).click();
+        }
+        await expect(dateHeader(later, true)).toBeVisible();
+        await expect(dateHeader(earlier, true)).toBeVisible();
+      }
+      await button("事项").click();
+      await button("Bunny Docs").click();
+      expect(await readSelected("事项")).toBe("Bunny Docs");
+      for (const viewport of bunnyInputViewports) {
+        await page.setViewportSize(viewport);
+        for (const tab of ["事项", "任务"]) {
+          for (const input of bunnyInputs) {
+            await exerciseDateInput(viewport.width, tab, input);
+          }
+          if (tab === "任务") await showTaskDetails();
+          await capture(page, testInfo, "date-input-" + tab + "-" + viewport.width);
+        }
+      }
+      const resizeEvidence: Record<string, unknown>[] = [];
+      for (const tab of ["事项", "任务"]) {
+        const otherTab = tab === "事项" ? "任务" : "事项";
+        await page.mouse.move(380, 10);
+        await page.setViewportSize(WIDE_VIEWPORT);
+        await page.mouse.move(1000, 10);
+        await expect(page.getByTestId("hover-card-workspace-host")).toHaveCount(0);
+        await button(otherTab).click();
+        await expandDates();
+        let list = await bunnyScroller(dateHeader(later, true));
+        await settledBunnyOffsets(list, null);
+        await list.evaluate(setScrollOffset, 60);
+        await settledBunnyOffsets(list, null);
+        await button(tab).click();
+        await expandDates();
+        list = await bunnyScroller(dateHeader(later, true));
+        await settledBunnyOffsets(list, null);
+        const wideMax = await list.evaluate(
+          (element) => element.scrollHeight - element.clientHeight,
+        );
+        expect(wideMax).toBeGreaterThan(300);
+        await list.evaluate(setScrollOffset, 300);
+        const wide = await settledBunnyOffsets(list, null);
+        expect(wide.top).toBe(300);
+        const selectedBeforeResize = await readSelected(tab);
+        await page.setViewportSize(COMPACT_VIEWPORT);
+        const narrowMax = await list.evaluate(
+          (element) => element.scrollHeight - element.clientHeight,
+        );
+        const narrowed = await settledBunnyOffsets(list, null);
+        expect(narrowed.top).toBeGreaterThan(0);
+        expect(narrowed.top).toBeLessThanOrEqual(narrowMax);
+        expect(narrowed.top).toBe(Math.min(wide.top, narrowMax));
+        expect(await readSelected(tab)).toBe(selectedBeforeResize);
+        await button(otherTab).click();
+        const otherNarrow = await settledBunnyOffsets(list, null);
+        expect(otherNarrow.top).toBe(60);
+        await button(tab).click();
+        const targetReturn = await settledBunnyOffsets(list, null);
+        expect(targetReturn.top).toBe(narrowed.top);
+        resizeEvidence.push({
+          tab,
+          wide,
+          narrowed,
+          narrowMax,
+          otherNarrow: otherNarrow.top,
+          targetReturn: targetReturn.top,
+          selection: await readSelectionEvidence(tab),
+        });
+        for (const input of bunnyInputs) {
+          await exerciseDateInput(390, tab, input, "after-resize");
+        }
+      }
+      await testInfo.attach("date-input-resize-1280-390", {
+        body: JSON.stringify(resizeEvidence),
+        contentType: "application/json",
+      });
+      const inertiaEvidence: Record<string, unknown>[] = [];
+      const takeoverEvidence: Record<string, unknown>[] = [];
+      await page.setViewportSize(COMPACT_VIEWPORT);
+      for (const tab of ["事项", "任务"]) {
+        const otherTab = tab === "事项" ? "任务" : "事项";
+        const targetView = viewKey(tab);
+        const otherView = viewKey(otherTab);
+        await button(otherTab).click();
+        await expandDates();
+        let list = await bunnyScroller(dateHeader(later, true));
+        await settledBunnyOffsets(list, null);
+        await list.evaluate(setScrollOffset, 60);
+        await settledBunnyOffsets(list, null);
+        await button(tab).click();
+        await expandDates();
+        list = await bunnyScroller(dateHeader(later, true));
+        await settledBunnyOffsets(list, null);
+        await list.evaluate(setScrollOffset, 150);
+        const before = await settledBunnyOffsets(list, null);
+        const selectedBeforeInertia = await readSelected(tab);
+        const top = await topBar.boundingBox();
+        const content = entryFor(tab);
+        await expect(content).toHaveCount(1);
+        await session.send("Emulation.setTouchEmulationEnabled", { enabled: true });
+        const point = await bunnyScrollPoint(content, list, 1);
+        const distance = Math.min(95, point.y - 2);
+        await session.send("Input.dispatchTouchEvent", {
+          type: "touchStart",
+          touchPoints: [point],
+        });
+        for (const fraction of [0.35, 0.7, 1]) {
+          await session.send("Input.dispatchTouchEvent", {
+            type: "touchMove",
+            touchPoints: [{ x: point.x, y: point.y - distance * fraction }],
+          });
+        }
+        await startScrollSampler(list);
+        await session.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+        const released = await readBunnyOffsets(list, null);
+        expect(released.top).toBeGreaterThan(before.top);
+        const switchContainer = await list.evaluate((target) => {
+          const rect = target.getBoundingClientRect();
+          const style = getComputedStyle(target);
+          return {
+            top: target.scrollTop,
+            left: target.scrollLeft,
+            visible:
+              rect.width > 0 &&
+              rect.height > 0 &&
+              style.visibility !== "hidden" &&
+              style.display !== "none",
+            overflowY: style.overflowY,
+            scrollHeight: target.scrollHeight,
+            clientHeight: target.clientHeight,
+            maxScroll: Math.max(0, target.scrollHeight - target.clientHeight),
+          };
+        });
+        await button(otherTab).click();
+        const otherImmediate = await readBunnyOffsets(list, null);
+        const otherStable = await settledBunnyOffsets(list, null);
+        expect(await readSelected(otherTab)).toBe(selectedBeforeInertia);
+        const otherSelection = await readSelectionEvidence(otherTab);
+        await button(tab).click();
+        const targetImmediate = await readBunnyOffsets(list, null);
+        const targetStable = await settledBunnyOffsets(list, null);
+        const samples = (await stopScrollSampler()) as {
+          time: number;
+          top: number;
+          left: number;
+          active: string;
+          ancestors: [number, number][];
+          page: [number, number];
+          rect: [number, number];
+          visible: boolean;
+          overflowY: string;
+          scrollHeight: number;
+          clientHeight: number;
+          maxScroll: number;
+        }[];
+        expect(otherStable.top).toBe(60);
+        expect(targetStable.top).toBeGreaterThan(before.top);
+        expect(targetStable.top).toBeLessThanOrEqual(
+          await list.evaluate((element) => element.scrollHeight - element.clientHeight),
+        );
+        expect(await topBar.boundingBox()).toEqual(top);
+        expect(await readSelected(tab)).toBe(selectedBeforeInertia);
+        expect(
+          samples.filter(
+            (sample) =>
+              sample.page[0] !== 0 ||
+              sample.page[1] !== 0 ||
+              hasNonZeroAncestorScroll(sample.ancestors),
+          ),
+        ).toEqual([]);
+        const otherSamples = samples.filter((sample) => sample.active === otherView);
+        const firstOtherRecovery = otherSamples.findIndex(
+          (sample) => Math.abs(sample.top - 60) <= 0.5,
+        );
+        expect(firstOtherRecovery).toBeGreaterThanOrEqual(0);
+        expect(
+          otherSamples
+            .slice(firstOtherRecovery)
+            .every((sample) => Math.abs(sample.top - 60) <= 0.5),
+        ).toBe(true);
+        const lastOtherIndex = samples.map((sample) => sample.active).lastIndexOf(otherView);
+        const backSamples = samples
+          .slice(lastOtherIndex + 1)
+          .filter((sample) => sample.active === targetView);
+        expect(backSamples.length).toBeGreaterThan(0);
+        const firstBackRecovery = backSamples.findIndex(
+          (sample) => Math.abs(sample.top - targetStable.top) <= 0.5,
+        );
+        expect(firstBackRecovery).toBeGreaterThanOrEqual(0);
+        expect(
+          backSamples
+            .slice(firstBackRecovery)
+            .every((sample) => Math.abs(sample.top - targetStable.top) <= 0.5),
+        ).toBe(true);
+        inertiaEvidence.push({
+          tab,
+          otherTab,
+          before,
+          released,
+          switchContainer,
+          otherImmediate,
+          otherStable,
+          otherSelection,
+          targetImmediate,
+          targetStable,
+          frames: samples,
+          selection: await readSelectionEvidence(tab),
+        });
+        await list.evaluate(setScrollOffset, 0);
+        await settledBunnyOffsets(list, null);
+
+        // New touch / trackpad input takes over during the recovery guard.
+        await button(otherTab).click();
+        await expandDates();
+        await settledBunnyOffsets(list, null);
+        await list.evaluate(setScrollOffset, 60);
+        await settledBunnyOffsets(list, null);
+        await button(tab).click();
+        await expandDates();
+        await settledBunnyOffsets(list, null);
+        await list.evaluate(setScrollOffset, 150);
+        const takeoverBefore = await settledBunnyOffsets(list, null);
+        const takeoverSource = entryFor(tab);
+        await session.send("Emulation.setTouchEmulationEnabled", { enabled: true });
+        const takeoverGesture = await bunnyScrollPoint(takeoverSource, list, 1);
+        const takeoverDistance = Math.min(95, takeoverGesture.y - 2);
+        await session.send("Input.dispatchTouchEvent", {
+          type: "touchStart",
+          touchPoints: [takeoverGesture],
+        });
+        for (const fraction of [0.35, 0.7, 1]) {
+          await session.send("Input.dispatchTouchEvent", {
+            type: "touchMove",
+            touchPoints: [
+              { x: takeoverGesture.x, y: takeoverGesture.y - takeoverDistance * fraction },
+            ],
+          });
+        }
+        await session.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+        const takeoverReleased = await readBunnyOffsets(list, null);
+        expect(takeoverReleased.top).toBeGreaterThan(takeoverBefore.top);
+        const guardContainer = await list.evaluate((target) => {
+          const rect = target.getBoundingClientRect();
+          const style = getComputedStyle(target);
+          return {
+            top: target.scrollTop,
+            left: target.scrollLeft,
+            visible:
+              rect.width > 0 &&
+              rect.height > 0 &&
+              style.visibility !== "hidden" &&
+              style.display !== "none",
+            overflowY: style.overflowY,
+            scrollHeight: target.scrollHeight,
+            clientHeight: target.clientHeight,
+            maxScroll: Math.max(0, target.scrollHeight - target.clientHeight),
+          };
+        });
+        await button(otherTab).click();
+        const guardImmediate = await readBunnyOffsets(list, null);
+        const takeoverInput = tab === "事项" ? "trackpad" : "touchscreen";
+        const takeoverContent = entryFor(otherTab);
+        const takeoverPoint = await bunnyScrollPoint(takeoverContent, list, 1);
+        if (takeoverInput === "trackpad") {
+          await page.mouse.move(takeoverPoint.x, takeoverPoint.y);
+          await page.mouse.wheel(0, 120);
+        } else {
+          await session.send("Emulation.setTouchEmulationEnabled", { enabled: true });
+          const takeoverTapDistance = Math.min(95, takeoverPoint.y - 2);
+          await session.send("Input.dispatchTouchEvent", {
+            type: "touchStart",
+            touchPoints: [takeoverPoint],
+          });
+          for (const fraction of [0.35, 0.7, 1]) {
+            await session.send("Input.dispatchTouchEvent", {
+              type: "touchMove",
+              touchPoints: [
+                { x: takeoverPoint.x, y: takeoverPoint.y - takeoverTapDistance * fraction },
+              ],
+            });
+          }
+          await session.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+        }
+        await expect
+          .poll(async () => (await readBunnyOffsets(list, null)).top)
+          .toBeGreaterThan(guardImmediate.top);
+        const takeoverStable = await settledBunnyOffsets(list, null);
+        expect(takeoverStable.top).toBeGreaterThan(60);
+        expect(await topBar.boundingBox()).toEqual(top);
+        expect(await readSelected(otherTab)).toBe(selectedBeforeInertia);
+        const takeoverOtherSelection = await readSelectionEvidence(otherTab);
+        await button(tab).click();
+        const targetAfterTakeover = await settledBunnyOffsets(list, null);
+        expect(targetAfterTakeover.top).toBeGreaterThan(takeoverBefore.top);
+        expect(await readSelected(tab)).toBe(selectedBeforeInertia);
+        takeoverEvidence.push({
+          tab,
+          otherTab,
+          input: takeoverInput,
+          guardContainer,
+          guardImmediate,
+          point: takeoverPoint,
+          takeoverStable,
+          targetAfterTakeover,
+          otherSelection: takeoverOtherSelection,
+          selection: await readSelectionEvidence(tab),
+        });
+        await list.evaluate(setScrollOffset, 0);
+        await settledBunnyOffsets(list, null);
+        await list.dispose();
+      }
+      await testInfo.attach("date-input-inertia-switch", {
+        body: JSON.stringify(inertiaEvidence),
+        contentType: "application/json",
+      });
+      await testInfo.attach("date-input-inertia-takeover", {
+        body: JSON.stringify(takeoverEvidence),
+        contentType: "application/json",
+      });
+      const hiddenEvidence: Record<string, unknown>[] = [];
+      const syncFixture = async (title: string) => {
+        const before = fixtureWorkspaceEvents;
+        await client.setWorkspaceTitle(workspaceId, title);
+        await expect.poll(() => fixtureWorkspaceEvents).toBeGreaterThan(before);
+        await nextPlaywrightFrame(page);
+        await nextPlaywrightFrame(page);
+      };
+      await page.setViewportSize(COMPACT_VIEWPORT);
+      await button("事项").click();
+      await expandDates();
+      const spacesList = await bunnyScroller(button("Bunny Docs"));
+      await settledBunnyOffsets(spacesList, null);
+      await button("任务").click();
+      await expandDates();
+      const tasksList = await bunnyScroller(entryFor("任务"));
+      await settledBunnyOffsets(tasksList, null);
+      const taskMaxBefore = await tasksList.evaluate((element) =>
+        Math.max(0, element.scrollHeight - element.clientHeight),
+      );
+      expect(taskMaxBefore).toBeGreaterThan(200);
+      const taskDeep = Math.min(1200, taskMaxBefore - 20);
+      await tasksList.evaluate(setScrollOffset, taskDeep);
+      await settledBunnyOffsets(tasksList, null);
+      expect(await tasksList.evaluate(scrollOffset)).toBe(taskDeep);
+      await button("事项").click();
+      await expandDates();
+      await settledBunnyOffsets(spacesList, null);
+      await spacesList.evaluate(setScrollOffset, 60);
+      await settledBunnyOffsets(spacesList, null);
+      expect(await spacesList.evaluate(scrollOffset)).toBe(60);
+      fixtureTaskLimit = 2;
+      await syncFixture("Bunny shortened tasks");
+      await button("任务").click();
+      const taskMaxAfter = await tasksList.evaluate((element) =>
+        Math.max(0, element.scrollHeight - element.clientHeight),
+      );
+      const taskRestored = await settledBunnyOffsets(tasksList, null);
+      expect(taskRestored.top).toBeLessThanOrEqual(taskMaxAfter);
+      expect(taskRestored.top).toBe(Math.min(taskDeep, taskMaxAfter));
+      await button("事项").click();
+      expect((await settledBunnyOffsets(spacesList, null)).top).toBe(60);
+      await button("任务").click();
+      expect((await settledBunnyOffsets(tasksList, null)).top).toBe(taskRestored.top);
+      hiddenEvidence.push({
+        phase: "tasks-shortened",
+        taskDeep,
+        taskMaxBefore,
+        taskMaxAfter,
+        taskRestored: taskRestored.top,
+        other: 60,
+      });
+
+      await tasksList.evaluate(setScrollOffset, 0);
+      await settledBunnyOffsets(tasksList, null);
+      await button("事项").click();
+      await expandDates();
+      await settledBunnyOffsets(spacesList, null);
+      const spaceMaxBefore = await spacesList.evaluate((element) =>
+        Math.max(0, element.scrollHeight - element.clientHeight),
+      );
+      expect(spaceMaxBefore).toBeGreaterThan(200);
+      const spaceDeep = Math.min(600, spaceMaxBefore - 20);
+      await spacesList.evaluate(setScrollOffset, spaceDeep);
+      await settledBunnyOffsets(spacesList, null);
+      expect(await spacesList.evaluate(scrollOffset)).toBe(spaceDeep);
+      await button("任务").click();
+      expect((await settledBunnyOffsets(tasksList, null)).top).toBe(0);
+      fixtureSpaceLimit = 1;
+      await syncFixture("Bunny shortened spaces");
+      await button("事项").click();
+      const spaceMaxAfter = await spacesList.evaluate((element) =>
+        Math.max(0, element.scrollHeight - element.clientHeight),
+      );
+      const spaceRestored = await settledBunnyOffsets(spacesList, null);
+      expect(spaceRestored.top).toBeLessThanOrEqual(spaceMaxAfter);
+      expect(spaceRestored.top).toBe(Math.min(spaceDeep, spaceMaxAfter));
+      await button("任务").click();
+      expect((await settledBunnyOffsets(tasksList, null)).top).toBe(0);
+      await button("事项").click();
+      expect((await settledBunnyOffsets(spacesList, null)).top).toBe(spaceRestored.top);
+      hiddenEvidence.push({
+        phase: "spaces-shortened",
+        spaceDeep,
+        spaceMaxBefore,
+        spaceMaxAfter,
+        spaceRestored: spaceRestored.top,
+        other: 0,
+      });
+
+      fixtureSpaceLimit = null;
+      fixtureTaskLimit = null;
+      await syncFixture("Bunny restored lists");
+      await button("任务").click();
+      await expandDates();
+      await settledBunnyOffsets(tasksList, null);
+      const fullTaskMax = await tasksList.evaluate((element) =>
+        Math.max(0, element.scrollHeight - element.clientHeight),
+      );
+      expect(fullTaskMax).toBeGreaterThan(300);
+      await tasksList.evaluate(setScrollOffset, 300);
+      await settledBunnyOffsets(tasksList, null);
+      expect(await tasksList.evaluate(scrollOffset)).toBe(300);
+      await button("事项").click();
+      await expandDates();
+      await settledBunnyOffsets(spacesList, null);
+      await spacesList.evaluate(setScrollOffset, 60);
+      await settledBunnyOffsets(spacesList, null);
+      fixtureTaskLimit = 0;
+      fixtureSpaceLimit = 0;
+      await syncFixture("Bunny empty lists");
+      await button("任务").click();
+      const emptyTaskMax = await tasksList.evaluate((element) =>
+        Math.max(0, element.scrollHeight - element.clientHeight),
+      );
+      const emptyTask = await settledBunnyOffsets(tasksList, null);
+      expect(emptyTaskMax).toBe(0);
+      expect(emptyTask.top).toBe(0);
+      await button("事项").click();
+      const emptySpaceMax = await spacesList.evaluate((element) =>
+        Math.max(0, element.scrollHeight - element.clientHeight),
+      );
+      const emptySpace = await settledBunnyOffsets(spacesList, null);
+      expect(emptySpaceMax).toBe(0);
+      expect(emptySpace.top).toBe(0);
+      await button("任务").click();
+      expect((await settledBunnyOffsets(tasksList, null)).top).toBe(0);
+      await button("事项").click();
+      expect((await settledBunnyOffsets(spacesList, null)).top).toBe(0);
+      hiddenEvidence.push({
+        phase: "empty-max-zero",
+        fullTaskMax,
+        emptyTaskMax,
+        emptyTask: emptyTask.top,
+        emptySpaceMax,
+        emptySpace: emptySpace.top,
+      });
+      await testInfo.attach("date-input-hidden-shortened", {
+        body: JSON.stringify(hiddenEvidence),
+        contentType: "application/json",
+      });
+
+      // Rapid A -> B -> A switch before B's pending scroll restoration can write.
+      async function verifyRapidSwitchMemory() {
+        fixtureSpaceLimit = null;
+        fixtureTaskLimit = null;
+        await syncFixture("Bunny restored for rapid switch");
+        const rapidValues: Record<string, number> = { 事项: 180, 任务: 360 };
+        const rapidEvidence: {
+          input: string;
+          tab: string;
+          otherTab: string;
+          values: Record<string, number>;
+          inputs: { view: string; time: number }[];
+          inputEnd: number;
+          frames: unknown[];
+          afterRapid: Awaited<ReturnType<typeof readBunnyOffsets>>;
+          afterRapidTop: Awaited<ReturnType<typeof topBar.boundingBox>>;
+          afterRapidSelection: Awaited<ReturnType<typeof readSelectionEvidence>>;
+          reopened: Awaited<ReturnType<typeof readBunnyOffsets>>;
+          reopenedSelection: Awaited<ReturnType<typeof readSelectionEvidence>>;
+          returned: Awaited<ReturnType<typeof readBunnyOffsets>>;
+          returnedSelection: Awaited<ReturnType<typeof readSelectionEvidence>>;
+          top: Awaited<ReturnType<typeof topBar.boundingBox>>;
+          selection: Awaited<ReturnType<typeof readSelectionEvidence>>;
+          domMarks: { type: string; time: number; view: string; top: number; label?: string }[];
+          hitWindow: boolean;
+        }[] = [];
+        const scrollerFor = (tab: string) => (tab === "事项" ? spacesList : tasksList);
+        const tabPoint = async (name: string) => {
+          const bounds = await button(name).boundingBox();
+          if (!bounds) throw new Error("Missing visible Bunny tab " + name);
+          return { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 };
+        };
+        for (const input of bunnyInputs) {
+          for (const tab of ["事项", "任务"]) {
+            const otherTab = tab === "事项" ? "任务" : "事项";
+            const targetScroller = scrollerFor(tab);
+            const otherScroller = scrollerFor(otherTab);
+            const tabValue = rapidValues[tab];
+            const otherValue = rapidValues[otherTab];
+            await button(otherTab).click();
+            await expandDates();
+            await settledBunnyOffsets(otherScroller, null);
+            expect(
+              await otherScroller.evaluate(
+                (element) => element.scrollHeight - element.clientHeight,
+              ),
+            ).toBeGreaterThan(otherValue);
+            await otherScroller.evaluate(setScrollOffset, otherValue);
+            await settledBunnyOffsets(otherScroller, null);
+            expect(await otherScroller.evaluate(scrollOffset)).toBe(otherValue);
+            await button(tab).click();
+            await expandDates();
+            await settledBunnyOffsets(targetScroller, null);
+            expect(
+              await targetScroller.evaluate(
+                (element) => element.scrollHeight - element.clientHeight,
+              ),
+            ).toBeGreaterThan(tabValue);
+            await targetScroller.evaluate(setScrollOffset, tabValue);
+            await settledBunnyOffsets(targetScroller, null);
+            expect(await targetScroller.evaluate(scrollOffset)).toBe(tabValue);
+            const rapidTop = await topBar.boundingBox();
+            const rapidSelection = await readSelectionEvidence(tab);
+            const boxTab = await tabPoint(tab);
+            const boxOther = await tabPoint(otherTab);
+            await session.send("Emulation.setTouchEmulationEnabled", {
+              enabled: input === "touchscreen",
+            });
+            if (input === "trackpad") await page.mouse.move(boxOther.x, boxOther.y);
+            await spacesList.evaluate((target) => {
+              const store = window as unknown as {
+                __bunnyRapidMarks?: {
+                  type: string;
+                  time: number;
+                  view: string;
+                  top: number;
+                  label?: string;
+                }[];
+                __stopBunnyRapidMarks?: () => typeof store.__bunnyRapidMarks;
+              };
+              const marks: NonNullable<typeof store.__bunnyRapidMarks> = [];
+              const activeView = () => {
+                if (target.querySelector('[aria-label="查看任务详情 Date input task"]')) {
+                  return "tasks";
+                }
+                if (target.querySelector('[aria-label="Bunny Docs"]')) return "spaces";
+                return "other";
+              };
+              const mark = (type: string, label?: string) => {
+                const entry = {
+                  type,
+                  time: performance.now(),
+                  view: activeView(),
+                  top: target.scrollTop,
+                } as { type: string; time: number; view: string; top: number; label?: string };
+                if (label !== undefined) entry.label = label;
+                marks.push(entry);
+              };
+              let lastView = activeView();
+              let lastTop = target.scrollTop;
+              mark("start");
+              const observer = new MutationObserver(() => {
+                const next = activeView();
+                if (next !== lastView) {
+                  lastView = next;
+                  mark("view");
+                }
+              });
+              observer.observe(target, { childList: true, subtree: true, attributes: true });
+              const onScroll = () => {
+                if (target.scrollTop !== lastTop) {
+                  lastTop = target.scrollTop;
+                  mark("scroll");
+                }
+              };
+              target.addEventListener("scroll", onScroll, { passive: true });
+              const onEvent = (event: Event) => {
+                const node = event.target as HTMLElement | null;
+                const hitButton = node?.closest?.('[role="button"]') as HTMLElement | null;
+                const label = (
+                  hitButton?.getAttribute("aria-label") ??
+                  hitButton?.textContent ??
+                  ""
+                ).trim();
+                mark(event.type, label);
+              };
+              const eventTypes = ["touchstart", "mousedown", "click"];
+              for (const type of eventTypes) document.addEventListener(type, onEvent, true);
+              store.__bunnyRapidMarks = marks;
+              store.__stopBunnyRapidMarks = () => {
+                observer.disconnect();
+                target.removeEventListener("scroll", onScroll);
+                for (const type of eventTypes) document.removeEventListener(type, onEvent, true);
+                mark("stop");
+                return marks;
+              };
+            });
+            await startScrollSampler(spacesList);
+            const inputs: { view: string; time: number }[] = [];
+            const pendingInput: Promise<unknown>[] = [];
+            inputs.push({ view: otherTab, time: Date.now() });
+            if (input === "touchscreen") {
+              pendingInput.push(
+                session.send("Input.dispatchTouchEvent", {
+                  type: "touchStart",
+                  touchPoints: [boxOther],
+                }),
+                session.send("Input.dispatchTouchEvent", {
+                  type: "touchEnd",
+                  touchPoints: [],
+                }),
+              );
+            } else {
+              pendingInput.push(
+                session.send("Input.dispatchMouseEvent", {
+                  type: "mousePressed",
+                  x: boxOther.x,
+                  y: boxOther.y,
+                  button: "left",
+                  buttons: 1,
+                  clickCount: 1,
+                }),
+                session.send("Input.dispatchMouseEvent", {
+                  type: "mouseReleased",
+                  x: boxOther.x,
+                  y: boxOther.y,
+                  button: "left",
+                  buttons: 0,
+                  clickCount: 1,
+                }),
+              );
+            }
+            inputs.push({ view: tab, time: Date.now() });
+            if (input === "touchscreen") {
+              pendingInput.push(
+                session.send("Input.dispatchTouchEvent", {
+                  type: "touchStart",
+                  touchPoints: [boxTab],
+                }),
+                session.send("Input.dispatchTouchEvent", {
+                  type: "touchEnd",
+                  touchPoints: [],
+                }),
+              );
+            } else {
+              pendingInput.push(
+                session.send("Input.dispatchMouseEvent", {
+                  type: "mouseMoved",
+                  x: boxTab.x,
+                  y: boxTab.y,
+                  button: "none",
+                  buttons: 0,
+                }),
+                session.send("Input.dispatchMouseEvent", {
+                  type: "mousePressed",
+                  x: boxTab.x,
+                  y: boxTab.y,
+                  button: "left",
+                  buttons: 1,
+                  clickCount: 1,
+                }),
+                session.send("Input.dispatchMouseEvent", {
+                  type: "mouseReleased",
+                  x: boxTab.x,
+                  y: boxTab.y,
+                  button: "left",
+                  buttons: 0,
+                  clickCount: 1,
+                }),
+              );
+            }
+            await Promise.all(pendingInput);
+            const inputEnd = Date.now();
+            const afterRapid = await settledBunnyOffsets(spacesList, null);
+            const afterRapidTop = await topBar.boundingBox();
+            const afterRapidSelection = await readSelectionEvidence(tab);
+            const frames = (await stopScrollSampler()) as unknown[];
+            const domMarks = (await spacesList.evaluate(() => {
+              const store = window as unknown as {
+                __bunnyRapidMarks?: unknown[];
+                __stopBunnyRapidMarks?: () => unknown[];
+              };
+              const marks = store.__stopBunnyRapidMarks?.() ?? [];
+              delete store.__bunnyRapidMarks;
+              delete store.__stopBunnyRapidMarks;
+              return marks;
+            })) as { type: string; time: number; view: string; top: number; label?: string }[];
+            const otherView = otherTab === "事项" ? "spaces" : "tasks";
+            const clicks = domMarks.filter(
+              (mark) => mark.type === "click" && (mark.label === otherTab || mark.label === tab),
+            ) as { type: string; time: number; view: string; top: number; label?: string }[];
+            const firstClick = clicks.find((mark) => mark.label === otherTab);
+            const secondClick = firstClick
+              ? clicks.find((mark) => mark.label === tab && mark.time >= firstClick.time)
+              : undefined;
+            const viewBetween = Boolean(
+              firstClick &&
+              secondClick &&
+              domMarks.some(
+                (mark) =>
+                  mark.type === "view" &&
+                  mark.view === otherView &&
+                  mark.time >= firstClick.time &&
+                  mark.time <= secondClick.time,
+              ),
+            );
+            const restoredBefore = Boolean(
+              firstClick &&
+              secondClick &&
+              domMarks.some(
+                (mark) =>
+                  mark.type === "scroll" &&
+                  mark.view === otherView &&
+                  Math.abs(mark.top - otherValue) <= 0.5 &&
+                  mark.time <= secondClick.time,
+              ),
+            );
+            const hitWindow = Boolean(firstClick && secondClick && viewBetween && !restoredBefore);
+            await button(otherTab).click();
+            const reopened = await settledBunnyOffsets(spacesList, null);
+            const reopenedSelection = await readSelectionEvidence(otherTab);
+            await button(tab).click();
+            const returned = await settledBunnyOffsets(spacesList, null);
+            const returnedSelection = await readSelectionEvidence(tab);
+            rapidEvidence.push({
+              input,
+              tab,
+              otherTab,
+              values: { [tab]: tabValue, [otherTab]: otherValue },
+              inputs,
+              inputEnd,
+              frames,
+              afterRapid,
+              afterRapidTop,
+              afterRapidSelection,
+              reopened,
+              reopenedSelection,
+              returned,
+              returnedSelection,
+              top: rapidTop,
+              selection: rapidSelection,
+              domMarks: domMarks as {
+                type: string;
+                time: number;
+                view: string;
+                top: number;
+                label?: string;
+              }[],
+              hitWindow,
+            });
+          }
+        }
+        await testInfo.attach("date-input-rapid-memory", {
+          body: JSON.stringify(rapidEvidence),
+          contentType: "application/json",
+        });
+        for (const entry of rapidEvidence) {
+          expect(entry.afterRapid.top).toBe(entry.values[entry.tab]);
+          expect(entry.reopened.top).toBe(entry.values[entry.otherTab]);
+          expect(entry.returned.top).toBe(entry.values[entry.tab]);
+          expect(entry.afterRapidTop).toEqual(entry.top);
+          expect(entry.afterRapidSelection).toEqual(entry.selection);
+          expect(entry.reopenedSelection).toMatchObject({
+            seededId: entry.selection.seededId,
+            observedName: entry.selection.observedName,
+            contextVisible: entry.otherTab === "事项",
+          });
+          expect(entry.returnedSelection).toEqual(entry.selection);
+          expect(entry.hitWindow).toBe(true);
+        }
+      }
+      async function verifyRecentScrollGuardWindow() {
+        fixtureSpaceLimit = null;
+        fixtureTaskLimit = null;
+        await syncFixture("Bunny restored for guard window");
+        const values: Record<string, number> = { 事项: 220, 任务: 400 };
+        const scrollerFor = (tab: string) => (tab === "事项" ? spacesList : tasksList);
+        const tabPoint = async (name: string) => {
+          const bounds = await button(name).boundingBox();
+          if (!bounds) throw new Error("Missing visible Bunny tab " + name);
+          return { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 };
+        };
+        const evidence: {
+          input: string;
+          tab: string;
+          otherTab: string;
+          recentValue: number;
+          otherValue: number;
+          afterRapid: Awaited<ReturnType<typeof readBunnyOffsets>>;
+          afterRapidTop: Awaited<ReturnType<typeof topBar.boundingBox>>;
+          afterRapidSelection: Awaited<ReturnType<typeof readSelectionEvidence>>;
+          reopened: Awaited<ReturnType<typeof readBunnyOffsets>>;
+          reopenedSelection: Awaited<ReturnType<typeof readSelectionEvidence>>;
+          returned: Awaited<ReturnType<typeof readBunnyOffsets>>;
+          returnedSelection: Awaited<ReturnType<typeof readSelectionEvidence>>;
+          top: Awaited<ReturnType<typeof topBar.boundingBox>>;
+          selection: Awaited<ReturnType<typeof readSelectionEvidence>>;
+          marks: GuardMark[];
+          frames: unknown[];
+          hitGuardWindow: boolean;
+          writeObserved: boolean;
+          timeline: Record<string, unknown>;
+        }[] = [];
+        for (const input of bunnyInputs) {
+          for (const tab of ["事项", "任务"]) {
+            const otherTab = tab === "事项" ? "任务" : "事项";
+            const targetScroller = scrollerFor(tab);
+            const otherScroller = scrollerFor(otherTab);
+            const tabValue = values[tab];
+            const otherValue = values[otherTab];
+            await button(otherTab).click();
+            await expandDates();
+            await settledBunnyOffsets(otherScroller, null);
+            expect(
+              await otherScroller.evaluate(
+                (element) => element.scrollHeight - element.clientHeight,
+              ),
+            ).toBeGreaterThan(otherValue);
+            await otherScroller.evaluate(setScrollOffset, otherValue);
+            await settledBunnyOffsets(otherScroller, null);
+            expect(await otherScroller.evaluate(scrollOffset)).toBe(otherValue);
+            await button(tab).click();
+            await expandDates();
+            await settledBunnyOffsets(targetScroller, null);
+            expect(
+              await targetScroller.evaluate(
+                (element) => element.scrollHeight - element.clientHeight,
+              ),
+            ).toBeGreaterThan(tabValue + 12);
+            await targetScroller.evaluate(setScrollOffset, tabValue);
+            await settledBunnyOffsets(targetScroller, null);
+            const recentValue = tabValue + 12;
+            await targetScroller.evaluate(setScrollOffset, recentValue);
+            await nextPlaywrightFrame(page);
+            expect(await targetScroller.evaluate(scrollOffset)).toBe(recentValue);
+            const rapidTop = await topBar.boundingBox();
+            const rapidSelection = await readSelectionEvidence(tab);
+            const boxTab = await tabPoint(tab);
+            const boxOther = await tabPoint(otherTab);
+            await session.send("Emulation.setTouchEmulationEnabled", {
+              enabled: input === "touchscreen",
+            });
+            if (input === "trackpad") await page.mouse.move(boxOther.x, boxOther.y);
+            await startGuardMarks(spacesList);
+            await startScrollSampler(spacesList);
+            if (input === "touchscreen") {
+              await session.send("Input.dispatchTouchEvent", {
+                type: "touchStart",
+                touchPoints: [boxOther],
+              });
+              await session.send("Input.dispatchTouchEvent", {
+                type: "touchEnd",
+                touchPoints: [],
+              });
+              await session.send("Input.dispatchTouchEvent", {
+                type: "touchStart",
+                touchPoints: [boxTab],
+              });
+            } else {
+              await session.send("Input.dispatchMouseEvent", {
+                type: "mousePressed",
+                x: boxOther.x,
+                y: boxOther.y,
+                button: "left",
+                buttons: 1,
+                clickCount: 1,
+              });
+              await session.send("Input.dispatchMouseEvent", {
+                type: "mouseReleased",
+                x: boxOther.x,
+                y: boxOther.y,
+                button: "left",
+                buttons: 0,
+                clickCount: 1,
+              });
+              await session.send("Input.dispatchMouseEvent", {
+                type: "mouseMoved",
+                x: boxTab.x,
+                y: boxTab.y,
+                button: "none",
+                buttons: 0,
+              });
+              await session.send("Input.dispatchMouseEvent", {
+                type: "mousePressed",
+                x: boxTab.x,
+                y: boxTab.y,
+                button: "left",
+                buttons: 1,
+                clickCount: 1,
+              });
+            }
+            let writeObserved = true;
+            let writePollError: unknown;
+            try {
+              await expect
+                .poll(async () => spacesList.evaluate(readGuardWrite, { otherTab, otherValue }), {
+                  timeout: 2000,
+                  intervals: [5],
+                })
+                .toBe(true);
+            } catch (error) {
+              writeObserved = false;
+              writePollError = error;
+            }
+            if (input === "touchscreen") {
+              await session.send("Input.dispatchTouchEvent", {
+                type: "touchEnd",
+                touchPoints: [],
+              });
+            } else {
+              await session.send("Input.dispatchMouseEvent", {
+                type: "mouseReleased",
+                x: boxTab.x,
+                y: boxTab.y,
+                button: "left",
+                buttons: 0,
+                clickCount: 1,
+              });
+            }
+            if (!writeObserved) throw writePollError;
+            const afterRapid = await settledBunnyOffsets(spacesList, null);
+            const afterRapidTop = await topBar.boundingBox();
+            const afterRapidSelection = await readSelectionEvidence(tab);
+            const frames = (await stopScrollSampler()) as unknown[];
+            const marks = await stopGuardMarks(spacesList);
+            const summary = summarizeGuardWindow(marks, otherTab, otherValue);
+            await button(otherTab).click();
+            const reopened = await settledBunnyOffsets(spacesList, null);
+            const reopenedSelection = await readSelectionEvidence(otherTab);
+            await button(tab).click();
+            const returned = await settledBunnyOffsets(spacesList, null);
+            const returnedSelection = await readSelectionEvidence(tab);
+            evidence.push({
+              input,
+              tab,
+              otherTab,
+              recentValue,
+              otherValue,
+              afterRapid,
+              afterRapidTop,
+              afterRapidSelection,
+              reopened,
+              reopenedSelection,
+              returned,
+              returnedSelection,
+              top: rapidTop,
+              selection: rapidSelection,
+              marks,
+              frames,
+              hitGuardWindow: summary.hitGuardWindow,
+              writeObserved,
+              timeline: summary.timeline,
+            });
+          }
+        }
+        await testInfo.attach("date-input-guard-window", {
+          body: JSON.stringify(evidence),
+          contentType: "application/json",
+        });
+        for (const entry of evidence) {
+          expect(entry.writeObserved).toBe(true);
+          expect(entry.hitGuardWindow).toBe(true);
+          expect(entry.afterRapid.top).toBe(entry.recentValue);
+          expect(entry.reopened.top).toBe(entry.otherValue);
+          expect(entry.returned.top).toBe(entry.recentValue);
+          expect(entry.afterRapidTop).toEqual(entry.top);
+          expect(entry.afterRapidSelection).toEqual(entry.selection);
+          expect(entry.reopenedSelection).toMatchObject({
+            seededId: entry.selection.seededId,
+            observedName: entry.selection.observedName,
+            contextVisible: entry.otherTab === "事项",
+          });
+          expect(entry.returnedSelection).toEqual(entry.selection);
+        }
+      }
+      await verifyRapidSwitchMemory();
+      await verifyRecentScrollGuardWindow();
+      await spacesList.dispose();
+      await tasksList.dispose();
+    } finally {
+      await session.detach();
+    }
+  });
+});
+
+test("Bunny preserves manual navigation between explicit view requests", async ({
+  page,
+}, testInfo) => {
+  test.setTimeout(240_000);
+  const fixtureDate = new Date().toISOString();
+  let fixtureWorkspace: string | undefined;
+  function seed(workspace: FleetWorkspace): FleetWorkspace {
+    const matter = workspace.spaces.find((item) => item.name === "Bunny Docs");
+    if (workspace.id !== fixtureWorkspace || !matter) return workspace;
+    return {
+      ...workspace,
+      spaces: Array.from({ length: 8 }, (_, index) => ({
+        ...matter,
+        id: index === 0 ? matter.id : "matter-preserve-" + index,
+        name: index === 0 ? matter.name : "Preserve space " + index,
+        context:
+          index === 0 ? "Selected seeded matter " + matter.id : "Preserve space brief " + index,
+        createdAt: fixtureDate,
+        updatedAt: fixtureDate,
+        longTaskId: null,
+      })),
+      assignments: Array.from({ length: 10 }, (_, index) => ({
+        id: "preserve-task-" + index,
+        spaceId: matter.id,
+        title: "Preserve task " + index,
+        brief: "Preserve task brief " + index,
+        role: "worker" as const,
+        status: "failed" as const,
+        agentId: null,
+        coordinatorAgentId: "chief",
+        provider: null,
+        model: null,
+        summary: null,
+        error: "Preserved fixture failure " + index,
+        attempt: 0,
+        createdAt: fixtureDate,
+        updatedAt: fixtureDate,
+      })),
+    };
+  }
+  function routeSocket(socket: WebSocketRoute) {
+    const server = socket.connectToServer();
+    const assemble = createWsFrameAssembler();
+    function receive(raw: string | Buffer) {
+      const frame = assemble(raw);
+      if (!frame) return;
+      const envelope = frame.text ? JSON.parse(frame.text) : undefined;
+      const message = envelope?.message ?? envelope;
+      const event: BunnyEvent | undefined =
+        message?.type === "plugin.rpc.event" ? message.payload.event : undefined;
+      if (event?.type === "snapshot") {
+        message.payload.event = { ...event, workspaces: event.workspaces.map(seed) };
+      } else if (event?.type === "workspace") {
+        message.payload.event = { ...event, workspace: seed(event.workspace) };
+      } else {
+        sendWsFrames(socket, frame.frames);
+        return;
+      }
+      socket.send(JSON.stringify(envelope));
+    }
+    server.onMessage(receive);
+  }
+  await page.routeWebSocket(daemonWsRoutePattern(), routeSocket);
+  const confirmClient = await confirmBunnyInputHost(page, testInfo);
+  await withBunnyPanel(
+    page,
+    async ({ spaceId, agentId }) => {
+      await confirmClient();
+      const panel = page.getByTestId("plugin-panel-safe-area");
+      const button = (name: string) => bunnyInputButton(page, name);
+      const selectedMarker = "Selected seeded matter " + spaceId;
+      await expect(button("新建事项")).toBeVisible();
+      await button("Bunny Docs").click();
+      await expect(panel.getByRole("heading", { name: "Bunny Docs", exact: true })).toBeVisible();
+      await expect(panel.getByText(selectedMarker, { exact: true })).toBeVisible();
+      const session = await page.context().newCDPSession(page);
+      const agentTab = page
+        .getByTestId(`workspace-tab-agent_${agentId}`)
+        .filter({ visible: true })
+        .first();
+      const bunnyTab = page
+        .getByTestId(/^workspace-tab-plugin_agent_.*_bunny_/)
+        .filter({ visible: true })
+        .first();
+      async function runSlashCommand(command: string) {
+        // Touch emulation makes the web composer treat Enter as newline; restore desktop input first.
+        await session.send("Emulation.setTouchEmulationEnabled", { enabled: false });
+        await agentTab.click({ position: { x: 12, y: 13 } });
+        await expect(agentTab).toHaveAttribute("aria-selected", "true");
+        await submitMessage(page, command + " ");
+        await expect(bunnyTab).toHaveAttribute("aria-selected", "true");
+      }
+      const readSelected = async (tab: string) => {
+        const heading = panel.getByRole("heading", { name: "Bunny Docs", exact: true });
+        await expect(heading).toBeVisible();
+        const observed = ((await heading.textContent()) ?? "").trim();
+        expect(observed).toBe("Bunny Docs");
+        if (tab === "事项") {
+          await expect(panel.getByText(selectedMarker, { exact: true })).toBeVisible();
+        } else if (tab === "任务") {
+          const clear = panel.getByRole("button", { name: "全部事项", exact: true });
+          await expect(clear).toContainText("Bunny Docs");
+        }
+        return observed;
+      };
+      const expectSpaces = async () => {
+        await expect(button("新建事项")).toBeVisible();
+        await expect(panel.getByText(/派到「Bunny Docs」/)).toHaveCount(0);
+      };
+      const expectTasks = async () => {
+        await expect(panel.getByText(/派到「Bunny Docs」/)).toHaveCount(1);
+        await expect(button("新建事项")).toHaveCount(0);
+      };
+      const expectLibrary = async () => {
+        await expect(panel.getByText("还没有交付物。", { exact: true })).toBeVisible();
+        await expect(panel.getByText(/派到「Bunny Docs」/)).toHaveCount(0);
+      };
+      async function expandDates() {
+        for (let attempt = 0; attempt < 4; attempt++) {
+          const collapsed = panel.getByRole("button", { name: /^▸ / });
+          if (!(await collapsed.count())) break;
+          await collapsed.first().click();
+        }
+      }
+      try {
+        expect(await readSelected("事项")).toBe("Bunny Docs");
+        await activateBunnyInput(session, "touchscreen", button("任务"));
+        await expectTasks();
+        await readSelected("任务");
+        await button("打开派发表单").click();
+        await expect(panel.getByRole("textbox", { name: "标题", exact: true })).toBeVisible();
+        await expectTasks();
+        await runSlashCommand("/library");
+        await expectLibrary();
+        await expect(panel.getByRole("textbox", { name: "标题", exact: true })).toHaveCount(0);
+        await activateBunnyInput(session, "trackpad", button("事项"));
+        await expectSpaces();
+        expect(await readSelected("事项")).toBe("Bunny Docs");
+        await activateBunnyInput(session, "touchscreen", button("任务"));
+        await expectTasks();
+        await runSlashCommand("/space");
+        await expectSpaces();
+        await activateBunnyInput(session, "touchscreen", button("交付物"));
+        await expectLibrary();
+        await runSlashCommand("/new-bunny");
+        await expectSpaces();
+        await activateBunnyInput(session, "trackpad", button("任务"));
+        await expectTasks();
+        const topBar = page.getByRole("textbox", { name: "搜索工作区" });
+        const gestureEvidence: Record<string, unknown>[] = [];
+        for (const viewport of [WIDE_VIEWPORT, COMPACT_VIEWPORT]) {
+          await page.mouse.move(380, 10);
+          await page.setViewportSize(viewport);
+          await page.mouse.move(viewport.width > 600 ? 1000 : 200, 10);
+          for (const input of bunnyInputs) {
+            await activateBunnyInput(session, input, button("事项"));
+            await expandDates();
+            let list = await bunnyScroller(button("Bunny Docs"));
+            await settledBunnyOffsets(list, null);
+            const spacesMax = await list.evaluate(
+              (element) => element.scrollHeight - element.clientHeight,
+            );
+            expect(spacesMax).toBeGreaterThan(120);
+            await list.evaluate(setScrollOffset, 120);
+            await settledBunnyOffsets(list, null);
+            await activateBunnyInput(session, input, button("任务"));
+            await expandDates();
+            list = await bunnyScroller(button("查看任务详情 Preserve task 0"));
+            await settledBunnyOffsets(list, null);
+            const tasksMax = await list.evaluate(
+              (element) => element.scrollHeight - element.clientHeight,
+            );
+            expect(tasksMax).toBeGreaterThan(60);
+            await list.evaluate(setScrollOffset, 60);
+            await settledBunnyOffsets(list, null);
+            await activateBunnyInput(session, input, button("事项"));
+            list = await bunnyScroller(button("Bunny Docs"));
+            expect((await settledBunnyOffsets(list, null)).top).toBe(120);
+            const top = await topBar.boundingBox();
+            const spaces = await scrollBunnyContent({
+              page,
+              session,
+              scroller: list,
+              content: button("Bunny Docs"),
+              input,
+              direction: 1,
+            });
+            expect(await topBar.boundingBox()).toEqual(top);
+            expect(await readSelected("事项")).toBe("Bunny Docs");
+            await activateBunnyInput(session, input, button("任务"));
+            list = await bunnyScroller(button("查看任务详情 Preserve task 0"));
+            expect((await settledBunnyOffsets(list, null)).top).toBe(60);
+            const tasks = await scrollBunnyContent({
+              page,
+              session,
+              scroller: list,
+              content: button("查看任务详情 Preserve task 0"),
+              input,
+              direction: 1,
+            });
+            expect(await topBar.boundingBox()).toEqual(top);
+            expect(await readSelected("任务")).toBe("Bunny Docs");
+            await activateBunnyInput(session, input, button("事项"));
+            list = await bunnyScroller(button("Bunny Docs"));
+            const spacesAfter = await settledBunnyOffsets(list, null);
+            expect(spacesAfter.top).toBe(spaces.after.top);
+            gestureEvidence.push({
+              viewport: viewport.width,
+              input,
+              spacesMax,
+              tasksMax,
+              spaces,
+              tasks,
+              spacesAfter,
+              observedSelection: await readSelected("事项"),
+              seededId: spaceId,
+            });
+            await list.evaluate(setScrollOffset, 0);
+            await list.dispose();
+          }
+        }
+        await testInfo.attach("bunny-explicit-view-gestures", {
+          body: JSON.stringify(gestureEvidence),
+          contentType: "application/json",
+        });
+        await page.mouse.move(380, 10);
+        await page.setViewportSize(WIDE_VIEWPORT);
+        await page.mouse.move(1000, 10);
+        await expect(page.getByTestId("hover-card-workspace-host")).toHaveCount(0);
+        await activateBunnyInput(session, "trackpad", button("任务"));
+        await expectTasks();
+        // /bunny enables the chief (which may close the idle session); run it last.
+        await runSlashCommand("/bunny");
+        await expectSpaces();
+        expect(await readSelected("事项")).toBe("Bunny Docs");
+        await capture(page, testInfo, "bunny-explicit-view-preserved");
+      } finally {
+        await session.detach();
+      }
+    },
+    async (targetPage, input) => {
+      fixtureWorkspace = input.workspaceId;
+      await submitMessage(targetPage, "/space ");
+    },
+  );
+});
+
+async function readDeleteOverlayState(
+  page: Page,
+  scroller: Awaited<ReturnType<typeof bunnyScroller>>,
+  header: ReturnType<Page["getByRole"]>,
+  target: ReturnType<Page["getByRole"]>,
+  dialog: ReturnType<Page["getByText"]>,
+  cancel: ReturnType<Page["getByRole"]>,
+  label: string,
+) {
+  const roots = await scroller.evaluate((element) => {
+    const ancestors: {
+      tag: string;
+      id: string | null;
+      testId: string | null;
+      left: number;
+      top: number;
+      scrollWidth: number;
+      clientWidth: number;
+      overflowX: string;
+      overflowY: string;
+    }[] = [];
+    for (let node = element.parentElement; node; node = node.parentElement) {
+      const style = getComputedStyle(node);
+      ancestors.push({
+        tag: node.tagName,
+        id: node.id || null,
+        testId: node.getAttribute("data-testid"),
+        left: node.scrollLeft,
+        top: node.scrollTop,
+        scrollWidth: node.scrollWidth,
+        clientWidth: node.clientWidth,
+        overflowX: style.overflowX,
+        overflowY: style.overflowY,
+      });
+    }
+    const root = document.scrollingElement;
+    return {
+      window: [window.scrollX, window.scrollY],
+      scrollingElement: root
+        ? {
+            tag: root.tagName,
+            left: root.scrollLeft,
+            top: root.scrollTop,
+            scrollWidth: root.scrollWidth,
+            clientWidth: root.clientWidth,
+          }
+        : null,
+      ancestors,
+    };
+  });
+  const active = await page.evaluate(() => {
+    const element = document.activeElement as HTMLElement | null;
+    const button = element?.closest?.('[role="button"]') as HTMLElement | null;
+    let activeLabel: string | null = null;
+    if (button)
+      activeLabel = button.getAttribute("aria-label") ?? button.textContent?.trim() ?? null;
+    return {
+      tag: element?.tagName ?? null,
+      role: element?.getAttribute("role") ?? null,
+      label: activeLabel,
+      text: element?.textContent?.trim().slice(0, 80) ?? null,
+    };
+  });
+  const headerBox = (await header.isVisible().catch(() => false))
+    ? await header.boundingBox().catch(() => null)
+    : null;
+  const targetBox = (await target.isVisible().catch(() => false))
+    ? await target.boundingBox().catch(() => null)
+    : null;
+  const cancelBox = (await cancel.isVisible().catch(() => false))
+    ? await cancel.boundingBox().catch(() => null)
+    : null;
+  const dialogVisible = await dialog.isVisible().catch(() => false);
+  return { label, time: Date.now(), dialogVisible, active, roots, headerBox, targetBox, cancelBox };
+}
+
+async function activateDeleteOverlayControl(
+  session: CDPSession,
+  page: Page,
+  scroller: Awaited<ReturnType<typeof bunnyScroller>>,
+  input: (typeof bunnyInputs)[number],
+  control: ReturnType<Page["getByRole"]>,
+  onPrepared?: (hit: {
+    point: { x: number; y: number };
+    matched: boolean;
+    targetLabel: string | null;
+    hitLabel: string | null;
+    hitTag: string | null;
+    bounds: { x: number; y: number; width: number; height: number };
+  }) => Promise<void>,
+) {
+  await session.send("Emulation.setTouchEmulationEnabled", { enabled: input === "touchscreen" });
+  await control.scrollIntoViewIfNeeded();
+  await settledBunnyOffsets(scroller, null);
+  const hit = await control.evaluate((element) => {
+    const bounds = element.getBoundingClientRect();
+    const point = { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 };
+    const actual = document.elementFromPoint(point.x, point.y);
+    const hitButton = actual?.closest('[role="button"]') as HTMLElement | null;
+    return {
+      point,
+      matched: element.contains(actual),
+      targetLabel: element.getAttribute("aria-label") ?? element.textContent?.trim() ?? null,
+      hitLabel: hitButton?.getAttribute("aria-label") ?? hitButton?.textContent?.trim() ?? null,
+      hitTag: actual?.tagName ?? null,
+      bounds: { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height },
+    };
+  });
+  if (onPrepared) await onPrepared(hit);
+  expect(hit.matched).toBe(true);
+  if (input === "touchscreen") {
+    await session.send("Input.dispatchTouchEvent", {
+      type: "touchStart",
+      touchPoints: [hit.point],
+    });
+    await session.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  } else {
+    await page.mouse.click(hit.point.x, hit.point.y);
+  }
+  return {
+    ...hit,
+    dispatchedPoint: hit.point,
+    dispatchMethod: input === "touchscreen" ? "cdp-touch" : "mouse-click",
+  };
+}
+test("Bunny input delta delete overlay", async ({ page }, testInfo) => {
+  test.setTimeout(300_000);
+  const gate = await installDaemonWebSocketGate(page);
+  const confirmClient = await confirmBunnyInputHost(page, testInfo);
+  await withBunnyPanel(page, async ({ client, workspaceId, spaceId, agentId }) => {
+    await confirmClient();
+    const button = (name: string) => bunnyInputButton(page, name);
+    const titles = Array.from({ length: 6 }, (_, index) => "Overlay task " + index);
+    const tasks: ReturnType<typeof createAssignment.output.parse>[] = [];
+    for (const title of titles) {
+      tasks.push(
+        createAssignment.output.parse(
+          await client.invokePluginRpc("bunny", createAssignment.name, {
+            workspaceId,
+            spaceId,
+            agentId,
+            title,
+            brief: "Emit a synthetic turn failure",
+          }),
+        ),
+      );
+    }
+    await button("Bunny Docs").click();
+    await button("任务").click();
+    await expect(page.getByText(/实现 · 失败/)).toHaveCount(titles.length);
+    const session = await page.context().newCDPSession(page);
+    async function sendGesture(
+      input: (typeof bunnyInputs)[number],
+      gesture: "tap" | "scroll",
+      point: { x: number; y: number },
+    ) {
+      await session.send("Emulation.setTouchEmulationEnabled", {
+        enabled: input === "touchscreen",
+      });
+      if (input === "touchscreen") {
+        await session.send("Input.dispatchTouchEvent", {
+          type: "touchStart",
+          touchPoints: [point],
+        });
+        if (gesture === "scroll") {
+          for (const distance of [20, 45, 65]) {
+            await session.send("Input.dispatchTouchEvent", {
+              type: "touchMove",
+              touchPoints: [{ x: point.x, y: Math.max(1, point.y - distance) }],
+            });
+          }
+        }
+        await session.send("Input.dispatchTouchEvent", {
+          type: "touchEnd",
+          touchPoints: [],
+        });
+      } else if (gesture === "tap") {
+        await page.mouse.click(point.x, point.y);
+      } else {
+        await page.mouse.move(point.x, point.y);
+        await page.mouse.wheel(0, 120);
+      }
+    }
+    const header = page.getByRole("button", { name: /^▾ .* · 6$/ });
+    const collapsedHeader = page.getByRole("button", { name: /^▸ .* · 6$/ });
+    const targetTitle = titles[titles.length - 1];
+    const target = button("删除任务 " + targetTitle);
+    const dialog = page.getByText("删除任务「" + targetTitle + "」？", { exact: true });
+    const cancel = button("取消");
+    const selection = page.getByRole("button", { name: "全部事项", exact: true });
+    const expectedOrder = titles.map((title) => "查看任务详情 " + title);
+    const taskOrder = () =>
+      page.getByRole("button", { name: /^查看任务详情 Overlay task / }).evaluateAll((elements) => {
+        const labels: string[] = [];
+        for (const element of elements) labels.push(element.getAttribute("aria-label") ?? "");
+        return labels;
+      });
+    const list = await bunnyScroller(header);
+    await settledBunnyOffsets(list, null);
+    const events: Record<string, unknown>[] = [];
+    const record = async (label: string, extra: Record<string, unknown> = {}) => {
+      events.push({
+        ...(await readDeleteOverlayState(page, list, header, target, dialog, cancel, label)),
+        ...extra,
+      });
+    };
+    async function attachOverlayFailure(
+      width: number,
+      input: string,
+      gesture: string,
+      branchStart: number,
+      firstError: unknown,
+    ) {
+      const prefix = "delete-overlay-failure-" + width + "-" + input + "-" + gesture;
+      const payload = {
+        width,
+        input,
+        gesture,
+        firstError:
+          firstError instanceof Error
+            ? (firstError.stack ?? firstError.message)
+            : String(firstError),
+        events: events.slice(branchStart),
+      };
+      try {
+        await testInfo.attach(prefix, {
+          body: JSON.stringify(payload),
+          contentType: "application/json",
+        });
+      } catch (attachError) {
+        console.error("delete-overlay failure evidence attach failed", attachError);
+      }
+      try {
+        const screenshot = await page.screenshot({ timeout: 5000 });
+        await testInfo.attach(prefix + "-screenshot", {
+          body: screenshot,
+          contentType: "image/png",
+        });
+      } catch (screenshotError) {
+        console.error("delete-overlay failure screenshot failed", screenshotError);
+      }
+    }
+    await record("initial");
+    function headerPoint() {
+      return header.evaluate((element) => {
+        const rect = element.getBoundingClientRect();
+        return { x: rect.right - 6, y: rect.y + rect.height / 2 };
+      });
+    }
+    async function runOverlayGesture(
+      width: number,
+      input: (typeof bunnyInputs)[number],
+      gesture: "tap" | "scroll",
+    ) {
+      const branchStart = events.length;
+      const activateLocal = async (
+        control: ReturnType<Page["getByRole"]>,
+        label: string,
+        controlName: string,
+      ) => {
+        const hit = await activateDeleteOverlayControl(
+          session,
+          page,
+          list,
+          input,
+          control,
+          async (prepared) => {
+            await record("prepared-" + label, {
+              width,
+              gesture,
+              control: controlName,
+              hit: prepared,
+            });
+          },
+        );
+        await record("dispatched-" + label, {
+          width,
+          gesture,
+          control: controlName,
+          hit,
+        });
+        return hit;
+      };
+      try {
+        if (await collapsedHeader.isVisible()) {
+          await record("before-expand", { width, gesture });
+          await activateLocal(collapsedHeader, "expand", "collapse-header");
+          await expect(header).toBeVisible();
+        }
+        await expect(header).toBeVisible();
+        await target.scrollIntoViewIfNeeded();
+        await expect(header).toBeInViewport();
+        await expect(target).toBeVisible();
+        await record("before-open", { width, gesture });
+        const openHit = await activateLocal(target, "open", "delete-target");
+        await record("after-open-dispatch", { width, gesture, hit: openHit });
+        await expect(dialog).toBeVisible();
+        await record("after-open", { width, gesture, hit: openHit });
+        const point = await headerPoint();
+        const stateOpen = await settledBunnyOffsets(list, null);
+        function hitsHeader(element: HTMLElement, location: typeof point) {
+          return element.contains(document.elementFromPoint(location.x, location.y));
+        }
+        expect(await header.evaluate(hitsHeader, point)).toBe(false);
+        await record("before-first-cancel", { width, gesture });
+        const firstCancelHit = await activateLocal(cancel, "first-cancel", "cancel");
+        await record("after-first-cancel-dispatch", { width, gesture, hit: firstCancelHit });
+        await expect(dialog).toHaveCount(0);
+        await record("after-first-cancel", { width, gesture, hit: firstCancelHit });
+        expect(await header.evaluate(hitsHeader, point)).toBe(true);
+        const settledFirstCancel = await settledBunnyOffsets(list, null);
+        await record("settled-first-cancel", { width, gesture, state: settledFirstCancel });
+        expect(settledFirstCancel).toEqual(stateOpen);
+        const baseline = await list.evaluate(scrollOffset);
+        const orderBefore = await taskOrder();
+        expect([...orderBefore].sort()).toEqual([...expectedOrder].sort());
+        const selectionBefore = await selection.textContent();
+        async function assertIdentity() {
+          expect(await header.evaluate(hitsHeader, point)).toBe(true);
+          expect(await taskOrder()).toEqual(orderBefore);
+          expect(await selection.textContent()).toBe(selectionBefore);
+          await expect(page.getByText(/派到「Bunny Docs」/)).toHaveCount(1);
+        }
+        if (gesture === "scroll") {
+          await sendGesture(input, "scroll", point);
+          await expect.poll(() => list.evaluate(scrollOffset)).toBeGreaterThan(baseline);
+          await settledBunnyOffsets(list, null);
+          await list.evaluate(setScrollOffset, baseline);
+          await settledBunnyOffsets(list, null);
+          expect(await list.evaluate(scrollOffset)).toBe(baseline);
+        } else {
+          expect(await header.evaluate(hitsHeader, point)).toBe(true);
+        }
+        await settledBunnyOffsets(list, null);
+        expect(await headerPoint()).toEqual(point);
+        await assertIdentity();
+        await record("before-reopen", { width, gesture });
+        const reopenHit = await activateLocal(target, "reopen", "delete-target");
+        await expect(dialog).toBeVisible();
+        await record("after-reopen", { width, gesture, hit: reopenHit });
+        expect(await headerPoint()).toEqual(point);
+        expect(await header.evaluate(hitsHeader, point)).toBe(false);
+        const stateBefore = await settledBunnyOffsets(list, null);
+        await record("settled-reopen", { width, gesture, state: stateBefore });
+        expect(stateBefore).toEqual(stateOpen);
+        await capture(page, testInfo, "delete-overlay-open-" + width + "-" + input + "-" + gesture);
+        await record("before-blocked-gesture", { width, gesture });
+        await sendGesture(input, gesture, point);
+        const dismissedByBackdrop = !(await dialog.isVisible());
+        if (!dismissedByBackdrop) await expect(dialog).toBeVisible();
+        expect(await settledBunnyOffsets(list, null)).toEqual(stateBefore);
+        await record("after-blocked-gesture", { width, gesture, dismissedByBackdrop });
+        await expect(header).toHaveCount(1);
+        expect(await taskOrder()).toEqual(orderBefore);
+        expect(await selection.textContent()).toBe(selectionBefore);
+        await capture(
+          page,
+          testInfo,
+          "delete-overlay-blocked-" + width + "-" + input + "-" + gesture,
+        );
+        if (dismissedByBackdrop) {
+          await record("before-backdrop-reopen", { width, gesture });
+          const backdropHit = await activateLocal(target, "backdrop-reopen", "delete-target");
+          await expect(dialog).toBeVisible();
+          await record("after-backdrop-reopen", { width, gesture, hit: backdropHit });
+        }
+        await record("before-final-cancel", { width, gesture });
+        const finalCancelHit = await activateLocal(cancel, "final-cancel", "cancel");
+        await record("after-final-cancel-dispatch", { width, gesture, hit: finalCancelHit });
+        await expect(dialog).toHaveCount(0);
+        await record("after-final-cancel", { width, gesture, hit: finalCancelHit });
+        const settledFinalCancel = await settledBunnyOffsets(list, null);
+        await record("settled-final-cancel", { width, gesture, state: settledFinalCancel });
+        expect(settledFinalCancel).toEqual(stateBefore);
+        await assertIdentity();
+        let recovery: unknown;
+        if (gesture === "scroll") {
+          await sendGesture(input, "scroll", point);
+          await expect.poll(() => list.evaluate(scrollOffset)).toBeGreaterThan(baseline);
+          recovery = await settledBunnyOffsets(list, null);
+          await list.evaluate(setScrollOffset, baseline);
+          await settledBunnyOffsets(list, null);
+        } else {
+          await sendGesture(input, "tap", point);
+          await expect(collapsedHeader).toBeVisible();
+          await record("before-recovery-expand", { width, gesture });
+          const recoveryExpandHit = await activateLocal(
+            collapsedHeader,
+            "recovery-expand",
+            "collapse-header",
+          );
+          await expect(header).toBeVisible();
+          await record("after-recovery-expand", { width, gesture, hit: recoveryExpandHit });
+          await list.evaluate(setScrollOffset, stateBefore.top);
+          recovery = await settledBunnyOffsets(list, null);
+        }
+        expect(await headerPoint()).toEqual(point);
+        await assertIdentity();
+        expect(
+          gate
+            .getClientRequests("plugin.rpc.invoke.request")
+            .filter(
+              (request) => "method" in request && request.method === "bunny.assignment.delete",
+            ),
+        ).toHaveLength(0);
+        await testInfo.attach("delete-overlay-" + width + "-" + input + "-" + gesture, {
+          body: JSON.stringify({
+            point,
+            stateOpen,
+            stateBefore,
+            orderBefore,
+            selectionBefore,
+            recovery,
+            dismissedByBackdrop,
+            events: events.slice(branchStart),
+            ids: tasks.map((task) => task.id),
+          }),
+          contentType: "application/json",
+        });
+      } catch (error) {
+        await attachOverlayFailure(width, input, gesture, branchStart, error);
+        throw error;
+      }
+    }
+    try {
+      for (const viewport of bunnyInputViewports) {
+        await page.setViewportSize(viewport);
+        for (const input of bunnyInputs) {
+          for (const gesture of ["tap", "scroll"] as const) {
+            await runOverlayGesture(viewport.width, input, gesture);
+          }
+        }
+        await capture(page, testInfo, "delete-overlay-released-" + viewport.width);
+      }
+    } finally {
+      await list.dispose();
+      await session.detach();
+    }
+  });
+});
+
+test("Bunny input delta brief retry", async ({ page }, testInfo) => {
+  test.setTimeout(240_000);
+  const gate = await installDaemonWebSocketGate(page);
+  const confirmClient = await confirmBunnyInputHost(page, testInfo);
+  await withBunnyPanel(page, async ({ client, workspaceId, spaceId, agentId }) => {
+    await confirmClient();
+    const neighbor = await seedWorkspace({ repoPrefix: "bunny-retry-neighbor-" });
+    const button = (name: string) => bunnyInputButton(page, name);
+    const matter = async (target: string, name: string) =>
+      createSpace.output.parse(
+        await client.invokePluginRpc("bunny", createSpace.name, {
+          workspaceId: target,
+          name,
+          goal: "Keep independent briefs",
+        }),
+      );
+    const session = await page.context().newCDPSession(page);
+    try {
+      const local = await matter(workspaceId, "Local brief control");
+      const other = await matter(neighbor.workspaceId, "Other workspace brief control");
+      await client.invokePluginRpc("bunny", writeContext.name, {
+        workspaceId,
+        spaceId,
+        revision: 1,
+        context: "Emit a synthetic turn failure.",
+      });
+      const task = createAssignment.output.parse(
+        await client.invokePluginRpc("bunny", createAssignment.name, {
+          workspaceId,
+          spaceId,
+          agentId,
+          title: "Trigger retry",
+          brief: "Check the guide",
+        }),
+      );
+      await button("Bunny Docs").click();
+      const retry = button("重试更新简报");
+      const home = process.env.E2E_PASEO_HOME!;
+      assertOutsideGitCheckout(home);
+      const ledgerPath = path.join(home, "plugin-settings", "bunny", "data", "ledger.json");
+      const ledger = () => readFile(ledgerPath, "utf8").then((raw) => JSON.parse(raw).workspaces);
+      const ledgerSignature = async () => {
+        const info = await stat(ledgerPath);
+        return `${info.ino}:${info.mtimeMs}:${info.size}`;
+      };
+      interface LedgerSpaceShape {
+        id: string;
+        context?: string;
+        revision?: number;
+        briefRefresh?: { state?: string };
+      }
+      function spaceById(spaces: unknown, id: string): LedgerSpaceShape | undefined {
+        if (!Array.isArray(spaces)) return undefined;
+        for (const space of spaces as LedgerSpaceShape[]) if (space.id === id) return space;
+        return undefined;
+      }
+      await expect(retry).toBeVisible({ timeout: 30_000 });
+      const initial = await ledger();
+      const locals = initial[workspaceId].assignments;
+      const targetBefore = spaceById(initial[workspaceId].spaces, spaceId)!;
+      const localCount = initial[workspaceId].spaces.length;
+      const neighborCount = initial[neighbor.workspaceId].spaces.length;
+      const requests = () =>
+        gate
+          .getClientRequests("plugin.rpc.invoke.request")
+          .filter((request) => "method" in request && request.method === "bunny.space.brief.retry");
+      let count = 0;
+      for (const viewport of bunnyInputViewports) {
+        await page.setViewportSize(viewport);
+        for (const input of bunnyInputs) {
+          await gate.holdNextClientRequest("plugin.rpc.invoke.request");
+          await activateBunnyInput(session, input, retry);
+          await gate.waitForHeldClientRequest();
+          const beforeRelease = await ledgerSignature();
+          try {
+            await expect.poll(() => requests().length).toBe(++count);
+            expect(requests().at(-1)).toMatchObject({ input: { workspaceId, spaceId } });
+          } finally {
+            gate.releaseHeldClientRequest();
+          }
+          await expect
+            .poll(
+              async () => {
+                const current = await ledger();
+                const job = spaceById(current[workspaceId].spaces, spaceId)?.briefRefresh;
+                return {
+                  state: job?.state ?? null,
+                  changed: (await ledgerSignature()) !== beforeRelease,
+                };
+              },
+              { timeout: 30_000, intervals: [10] },
+            )
+            .toEqual({ state: "failed", changed: true });
+          await expect(retry).toBeVisible();
+          await expect(retry).toBeEnabled();
+          expect(requests()).toHaveLength(count);
+          expect(requests().at(-1)).toMatchObject({ input: { workspaceId, spaceId } });
+          const after = await ledger();
+          expect(Object.keys(after).sort()).toEqual(Object.keys(initial).sort());
+          expect(spaceById(after[workspaceId].spaces, local.id)).toEqual(local);
+          expect(spaceById(after[neighbor.workspaceId].spaces, other.id)).toEqual(other);
+          expect(after[neighbor.workspaceId]).toEqual(initial[neighbor.workspaceId]);
+          expect(after[workspaceId].assignments).toEqual(locals);
+          expect(after[workspaceId].assignments.length).toBe(locals.length);
+          expect(after[workspaceId].spaces.length).toBe(localCount);
+          expect(after[neighbor.workspaceId].spaces.length).toBe(neighborCount);
+          expect(after[workspaceId].assignments.map((item: { id: string }) => item.id)).toContain(
+            task.id,
+          );
+          const targetAfter = spaceById(after[workspaceId].spaces, spaceId)!;
+          expect({
+            context: targetAfter.context,
+            revision: targetAfter.revision,
+            state: targetAfter.briefRefresh?.state,
+          }).toEqual({
+            context: targetBefore.context,
+            revision: targetBefore.revision,
+            state: "failed",
+          });
+          await testInfo.attach("brief-retry-state-" + viewport.width + "-" + input, {
+            body: JSON.stringify({
+              workspaceId,
+              spaceId,
+              neighbor: neighbor.workspaceId,
+              taskId: task.id,
+              requestCount: requests().length,
+              target: { context: targetAfter.context, revision: targetAfter.revision },
+              assignments: after[workspaceId].assignments.length,
+              neighborUnchanged: true,
+            }),
+            contentType: "application/json",
+          });
+          await capture(page, testInfo, "brief-retry-" + viewport.width + "-" + input);
+        }
+      }
+    } finally {
+      await session.detach();
+      await neighbor.cleanup();
+    }
+  });
+});
+
+test("Bunny input delta workflow mode", async ({ page }, testInfo) => {
+  test.setTimeout(240_000);
+  const gate = await installDaemonWebSocketGate(page);
+  const confirmClient = await confirmBunnyInputHost(page, testInfo);
+  await withBunnyPanel(page, async ({ client, workspaceId, agentId }) => {
+    await confirmClient();
+    const button = (name: string) => bunnyInputButton(page, name);
+    const plugin = "agent-orchestration";
+    const session = await page.context().newCDPSession(page);
+    const trees: {
+      id: string;
+      name: string;
+      directory: string;
+      spaceId: string;
+      matterName: string;
+      script: string;
+    }[] = [];
+    let installed = false;
+    try {
+      const source = await client.installDirectoryPlugin(
+        path.resolve(__dirname, "../../../../plugins", plugin),
+      );
+      installed = true;
+      expect(source).toMatchObject({ id: plugin, status: "running" });
+      await approveClientPluginsInUi(page, [plugin]);
+      for (const index of [0, 1]) {
+        const name = "Input worktree " + index;
+        const tree = createBunnyWorkspace.output.parse(
+          await client.invokePluginRpc("bunny", createBunnyWorkspace.name, {
+            title: name,
+            agentId,
+            requestId: "input-worktree-" + index,
+            worktree: { workspaceId, action: "branch-off", branchName: "input-tree-" + index },
+          }),
+        );
+        if (!tree.directory) throw new Error("Expected isolated fixture checkout");
+        const record = {
+          id: tree.workspaceId,
+          name,
+          directory: tree.directory,
+          spaceId: "",
+          matterName: "Mode fixture matter " + index,
+          script: "input-" + index + ".py",
+        };
+        trees.push(record);
+        const matter = createSpace.output.parse(
+          await client.invokePluginRpc("bunny", createSpace.name, {
+            workspaceId: record.id,
+            name: record.matterName,
+            goal: "Retain the isolated draft",
+          }),
+        );
+        record.spaceId = matter.id;
+        await writeFile(
+          path.join(record.directory, record.script),
+          'print("Bunny mode fixture")\n',
+          { flag: "wx" },
+        );
+        await client.invokePluginRpc("bunny", bindWorkflow.name, {
+          workspaceId: record.id,
+          spaceId: matter.id,
+          agentId,
+          path: record.script,
+        });
+      }
+      async function openMatter(tree: (typeof trees)[number]) {
+        await page.mouse.move(page.viewportSize()!.width - 2, 2);
+        await button("事项").click();
+        await button(tree.matterName).click();
+        await button("任务").click();
+        const taskLabel = page.getByText(
+          new RegExp("派到「" + tree.matterName + "」· " + tree.name),
+        );
+        await expect(taskLabel).toBeVisible();
+        const settledScroller = await bunnyScroller(taskLabel);
+        await settledBunnyOffsets(settledScroller, null);
+        await settledScroller.dispose();
+      }
+      const [first, second] = trees;
+      const title = page.getByRole("textbox", { name: "标题", exact: true });
+      await openMatter(first);
+      await title.fill("First isolated draft");
+      await openMatter(second);
+      await title.fill("Second isolated draft");
+      for (const viewport of bunnyInputViewports) {
+        await page.setViewportSize(viewport);
+        for (const input of bunnyInputs) {
+          await openMatter(first);
+          await activateBunnyInput(session, input, button("固定工作流"));
+          await expect(page.getByText(first.script, { exact: true })).toBeVisible();
+          await openMatter(second);
+          await expect(title).toHaveValue("Second isolated draft");
+          await expect(button("实现")).toBeVisible();
+          await openMatter(first);
+          await expect(title).toHaveValue("First isolated draft");
+          await expect(page.getByText(first.script, { exact: true })).toBeVisible();
+          await capture(page, testInfo, "workflow-mode-" + viewport.width + "-" + input);
+          await activateBunnyInput(session, input, button("普通 Agent"));
+          await expect(button("实现")).toBeVisible();
+          await openMatter(second);
+        }
+      }
+      expect(bunnyAssignmentRequests(gate)).toHaveLength(0);
+      await testInfo.attach("workflow-mode-identities", {
+        body: JSON.stringify(trees),
+        contentType: "application/json",
+      });
+    } finally {
+      try {
+        for (const tree of trees.toReversed()) {
+          expect(await findBunnyWorkspace(client, tree.name)).toMatchObject({
+            id: tree.id,
+            workspaceDirectory: tree.directory,
+          });
+          await cleanBunnyWorkspace(client, tree.name, "worktree", async (directory) => {
+            expect(await realpath(tree.directory)).toBe(directory);
+            await rm(path.join(directory, tree.script), { force: true });
+          });
+          await expect(lstat(tree.directory)).rejects.toMatchObject({ code: "ENOENT" });
+        }
+      } finally {
+        if (installed) await client.removePlugin(plugin);
+      }
+      if (!page.isClosed()) await session.detach();
+    }
+  });
+});
+
+test("Bunny input delta workspace selection", async ({ page }, testInfo) => {
+  test.setTimeout(300_000);
+  let neighborId: string | undefined;
+  let fixtureWorkspaceId: string | undefined;
+  const synthetics: Array<{
+    id: string;
+    name: string;
+    creationSource?: "bunny" | "other";
+    activityAt?: string;
+  }> = [
+    {
+      id: "wks_sort_beta",
+      name: "Beta newest",
+      creationSource: "other",
+      activityAt: "2026-12-26T00:00:00.000Z",
+    },
+    {
+      id: "wks_sort_gamma",
+      name: "Gamma same",
+      creationSource: "other",
+      activityAt: "2026-12-26T00:00:00.000Z",
+    },
+    {
+      id: "wks_sort_delta",
+      name: "Delta older",
+      creationSource: "other",
+      activityAt: "2026-12-25T00:00:00.000Z",
+    },
+    {
+      id: "wks_sort_epoch",
+      name: "Zulu epoch",
+      creationSource: "other",
+      activityAt: "1970-01-01T00:00:00.000Z",
+    },
+    {
+      id: "wks_sort_invalid",
+      name: "Alpha invalid",
+      creationSource: "other",
+      activityAt: "not-a-date",
+    },
+    {
+      id: "wks_sort_missing",
+      name: "Alpha missing",
+      creationSource: "other",
+    },
+    {
+      id: "wks_extra_bunny",
+      name: "Bunny extra candidate",
+      creationSource: "bunny",
+      activityAt: "2026-12-24T00:00:00.000Z",
+    },
+    {
+      id: "wks_extra_other",
+      name: "Other extra candidate",
+      creationSource: "other",
+      activityAt: "2026-12-23T00:00:00.000Z",
+    },
+    {
+      id: "wks_extra_unknown",
+      name: "Unknown extra candidate",
+      activityAt: "2026-12-22T00:00:00.000Z",
+    },
+  ];
+  const sortingNames = [
+    "Beta newest",
+    "Gamma same",
+    "Delta older",
+    "Zulu epoch",
+    "Alpha invalid",
+    "Alpha missing",
+  ];
+  function decorate(workspace: FleetWorkspace): FleetWorkspace {
+    if (workspace.id === neighborId) {
+      return { ...workspace, creationSource: "bunny", source: "bunny" };
+    }
+    if (workspace.id === fixtureWorkspaceId) {
+      return { ...workspace, creationSource: "other" };
+    }
+    return workspace;
+  }
+  function inject(workspaces: FleetWorkspace[]): FleetWorkspace[] {
+    const base: FleetWorkspace[] = [];
+    for (const workspace of workspaces) base.push(decorate(workspace));
+    const template = base[0] ?? {
+      segment: null,
+      spaces: [],
+      assignments: [],
+      deliverables: [],
+      decisions: [],
+      attention: [],
+      audit: [],
+      reviewBatches: [],
+    };
+    const extra: FleetWorkspace[] = [];
+    for (const entry of synthetics) {
+      let exists = false;
+      for (const workspace of base) if (workspace.id === entry.id) exists = true;
+      if (exists) continue;
+      extra.push({
+        ...template,
+        id: entry.id,
+        name: entry.name,
+        directory: null,
+        source: entry.creationSource === "bunny" ? "bunny" : undefined,
+        creationSource: entry.creationSource,
+        activityAt: entry.activityAt,
+        segment: null,
+        spaces: [],
+        assignments: [],
+        deliverables: [],
+        decisions: [],
+        attention: [],
+        audit: [],
+        reviewBatches: [],
+      });
+    }
+    return [...base, ...extra];
+  }
+  function routeSocket(socket: WebSocketRoute) {
+    const server = socket.connectToServer();
+    const assemble = createWsFrameAssembler();
+    function receive(raw: string | Buffer) {
+      const frame = assemble(raw);
+      if (!frame) return;
+      const envelope = frame.text ? JSON.parse(frame.text) : undefined;
+      const message = envelope?.message ?? envelope;
+      const event: BunnyEvent | undefined =
+        message?.type === "plugin.rpc.event" ? message.payload.event : undefined;
+      if (event?.type === "snapshot") {
+        message.payload.event = { ...event, workspaces: inject(event.workspaces) };
+      } else if (event?.type === "workspace") {
+        message.payload.event = { ...event, workspace: decorate(event.workspace) };
+      } else {
+        sendWsFrames(socket, frame.frames);
+        return;
+      }
+      socket.send(JSON.stringify(envelope));
+    }
+    server.onMessage(receive);
+  }
+  await page.routeWebSocket(daemonWsRoutePattern(), routeSocket);
+  const confirmClient = await confirmBunnyInputHost(page, testInfo);
+  await withBunnyPanel(page, async ({ client, workspaceId }) => {
+    await confirmClient();
+    fixtureWorkspaceId = workspaceId;
+    const button = (name: string) => bunnyInputButton(page, name);
+    const title = "Same name workspace";
+    const session = await page.context().newCDPSession(page);
+    const neighbor = await seedWorkspace({ repoPrefix: "bunny-input-selection-" });
+    neighborId = neighbor.workspaceId;
+    try {
+      await client.setWorkspaceTitle(workspaceId, title);
+      await client.invokePluginRpc("bunny", createSpace.name, {
+        workspaceId: neighbor.workspaceId,
+        name: "Neighbor identity matter",
+        goal: "Identify same-name workspace",
+      });
+      await client.setWorkspaceTitle(neighbor.workspaceId, title);
+      expect(neighbor.workspaceId).not.toBe(workspaceId);
+      const panel = page.getByTestId("plugin-panel-safe-area");
+      const candidate = (name: string) => panel.getByRole("button", { name, exact: true });
+      const own = panel
+        .getByRole("button", { name: title, exact: true })
+        .filter({ hasText: "当前" });
+      const other = panel
+        .getByRole("button", { name: title, exact: true })
+        .filter({ hasNotText: "当前" });
+      const search = page.getByRole("textbox", { name: "搜索工作区" });
+      const picker = button("全部工作区").locator("..");
+      const candidateOrder = async () => {
+        const names = await picker.getByRole("button").evaluateAll((elements) => {
+          const labels: string[] = [];
+          for (const element of elements) labels.push(element.getAttribute("aria-label") ?? "");
+          return labels;
+        });
+        const ordered: string[] = [];
+        for (const name of names) if (sortingNames.includes(name)) ordered.push(name);
+        return ordered;
+      };
+      async function expectCurrentMatter() {
+        await expect(button("Bunny Docs")).toBeVisible();
+        await expect(button("Neighbor identity matter")).toHaveCount(0);
+      }
+      async function expectOtherMatter() {
+        await expect(button("Neighbor identity matter")).toBeVisible();
+        await expect(button("Bunny Docs")).toHaveCount(0);
+      }
+      async function expectBunnyCandidates() {
+        await expect(other).toBeVisible();
+        await expect(candidate("Bunny extra candidate")).toBeVisible();
+        await expect(own).toHaveCount(0);
+        await expect(candidate("Other extra candidate")).toHaveCount(0);
+        await expect(candidate("Unknown extra candidate")).toHaveCount(0);
+        await expect(candidate("Alpha missing")).toHaveCount(0);
+      }
+      async function expectOtherCandidates() {
+        await expect(own).toBeVisible();
+        await expect(candidate("Other extra candidate")).toBeVisible();
+        await expect(other).toHaveCount(0);
+        await expect(candidate("Bunny extra candidate")).toHaveCount(0);
+        await expect(candidate("Unknown extra candidate")).toHaveCount(0);
+        await expect(candidate("Alpha missing")).toBeVisible();
+      }
+      async function expectAllCandidates() {
+        await expect(own).toBeVisible();
+        await expect(other).toBeVisible();
+        await expect(candidate("Bunny extra candidate")).toBeVisible();
+        await expect(candidate("Other extra candidate")).toBeVisible();
+        await expect(candidate("Unknown extra candidate")).toBeVisible();
+        await expect(candidate("Alpha missing")).toBeVisible();
+        expect(await candidateOrder()).toEqual(sortingNames);
+      }
+      async function expectEmptySearchRestores(assertCandidates: () => Promise<void>) {
+        await search.fill("No possible workspace");
+        await expect(page.getByText("没有匹配的工作区。")).toBeVisible();
+        await expectCurrentMatter();
+        await search.clear();
+        await expect(page.getByText("没有匹配的工作区。")).toHaveCount(0);
+        await assertCandidates();
+        await expectCurrentMatter();
+      }
+      for (const viewport of bunnyInputViewports) {
+        await page.setViewportSize(viewport);
+        for (const input of bunnyInputs) {
+          await activateBunnyInput(session, input, button("全部来源"));
+          await expect(own).toBeVisible();
+          await expect(other).toBeVisible();
+          await activateBunnyInput(session, input, own);
+          await expectCurrentMatter();
+          await activateBunnyInput(session, input, button("Bunny 创建"));
+          await expectBunnyCandidates();
+          await expectCurrentMatter();
+          await expectEmptySearchRestores(expectBunnyCandidates);
+          await activateBunnyInput(session, input, button("非 Bunny 创建"));
+          await expectOtherCandidates();
+          await expectCurrentMatter();
+          await expectEmptySearchRestores(expectOtherCandidates);
+          await activateBunnyInput(session, input, button("全部来源"));
+          await expectAllCandidates();
+          await expectCurrentMatter();
+          await expectEmptySearchRestores(expectAllCandidates);
+          await testInfo.attach("workspace-identity-" + viewport.width + "-" + input, {
+            body: JSON.stringify({
+              selected: workspaceId,
+              neighbor: neighbor.workspaceId,
+              sources: { bunny: "bunny", other: "other", unknown: "unknown" },
+              order: await candidateOrder(),
+              synthetic: synthetics.map(({ id, name, creationSource, activityAt }) => ({
+                id,
+                name,
+                creationSource: creationSource ?? "unknown",
+                activityAt: activityAt ?? null,
+              })),
+            }),
+            contentType: "application/json",
+          });
+          await capture(page, testInfo, "workspace-identity-" + viewport.width + "-" + input);
+          await activateBunnyInput(session, input, other);
+          await expectOtherMatter();
+        }
+      }
+      await testInfo.attach("workspace-identity-ids", {
+        body: JSON.stringify({ selected: workspaceId, neighbor: neighbor.workspaceId }),
+        contentType: "application/json",
+      });
+    } finally {
+      await session.detach();
+      await neighbor.cleanup();
+    }
+  });
+});
+
 test.describe("plugin workspace panels and Command Center", () => {
   test.describe.configure({ timeout: 240_000 });
+
+  function bunnyScrollLimit(element: HTMLElement) {
+    return element.scrollHeight - element.clientHeight;
+  }
+
+  function bunnyScrollRoom(element: HTMLElement) {
+    return {
+      up: element.scrollTop,
+      down: element.scrollHeight - element.clientHeight - element.scrollTop,
+    };
+  }
+
+  function bunnyScrollHit(element: HTMLElement, point: { x: number; y: number }) {
+    return element.contains(document.elementFromPoint(point.x, point.y));
+  }
 
   test("Bunny adapts its task cards and dispatch form to narrow touch viewports", async ({
     page,
   }, testInfo) => {
     const gate = await installDaemonWebSocketGate(page);
     await page.emulateMedia({ colorScheme: "dark" });
+    function browserDate(value: string) {
+      return new Intl.DateTimeFormat("sv-SE", {
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+      }).format(new Date(value));
+    }
     await withBunnyPanel(page, async ({ client, workspaceId, spaceId, agentId }) => {
       const button = (name: string) => page.getByRole("button", { name, exact: true });
       const title = page.getByRole("textbox", { name: "标题", exact: true });
       const longTitle = "A".repeat(120);
       const names = [longTitle, "Second task"];
+      const createdAt = [];
       for (const name of names) {
-        await client.invokePluginRpc("bunny", createAssignment.name, {
-          workspaceId,
-          agentId,
-          spaceId,
-          title: name,
-          brief: "Check the pane layout",
-          role: "worker",
-        });
+        const task = createAssignment.output.parse(
+          await client.invokePluginRpc("bunny", createAssignment.name, {
+            workspaceId,
+            agentId,
+            spaceId,
+            title: name,
+            brief: "Check the pane layout",
+            role: "worker",
+          }),
+        );
+        createdAt.push(task.createdAt);
       }
       await button("Bunny Docs").click();
       await button("打开派发表单").click();
       await title.fill("Keep this draft");
-      const first = page.getByText(longTitle, { exact: true });
-      const second = page.getByText("Second task", { exact: true });
+      const dates = [];
+      for (const value of createdAt) dates.push(await page.evaluate(browserDate, value));
+      expect(dates[0]).toBe(dates[1]);
+      const dateHeader = button(`▾ ${dates[0]} · 2`);
+      const dateGroup = dateHeader.locator("..");
+      const first = dateGroup.getByText(longTitle, { exact: true });
+      const second = dateGroup.getByText("Second task", { exact: true });
       const progress = page.getByRole("progressbar", { name: "已完成任务" });
       await expect(progress).toHaveAttribute("aria-valuemax", "2");
       await expect(first).toBeVisible();
@@ -1093,23 +4373,122 @@ test.describe("plugin workspace panels and Command Center", () => {
         await capture(page, testInfo, `bunny-orbit-${width}-light`);
         await progress.scrollIntoViewIfNeeded();
         const list = await bunnyScroller(progress);
+        const dispatchTarget = page.getByText(/派到「Bunny Docs」/);
+        const notes = page.getByRole("textbox", { name: "说明", exact: true });
+        await button("打开派发表单").click();
+        await notes.fill("Keep these dispatch notes");
+        await title.scrollIntoViewIfNeeded();
+        const form = await bunnyScroller(title);
+        expect(
+          await form.evaluate(isNestedBunnyScroller, list),
+          "The dispatch form must scroll independently inside the task content",
+        ).toBe(true);
+        await form.evaluate(setScrollOffset, 0);
+        const header = button("打开派发表单");
+        const headerBefore = await header.boundingBox();
+        const formReading = await scrollBunnyContent({
+          page,
+          session: touch,
+          content: dispatchTarget,
+          scroller: form,
+          outer: list,
+          input: "touchscreen",
+          direction: 1,
+        });
+        expect(await header.boundingBox()).toEqual(headerBefore);
+        await expect(title).toHaveValue("Keep this draft");
+        await expect(notes).toHaveValue("Keep these dispatch notes");
+        await expect(dispatchTarget).toContainText("Bunny Docs");
         const readings = [];
         for (const input of ["trackpad", "touchscreen"] as const) {
-          await list.evaluate(setScrollOffset, 0);
+          await progress.scrollIntoViewIfNeeded();
           readings.push(
             await scrollBunnyContent({
               page,
               session: touch,
               content: progress,
               scroller: list,
+              outer: form,
               input,
               direction: 1,
             }),
           );
           await expect(title).toHaveValue("Keep this draft");
-          await expect(page.getByRole("heading", { name: "进行中", exact: true })).toBeVisible();
+          await expect(dateHeader).toBeVisible();
+          await expect(first).toBeVisible();
+          await expect(second).toBeVisible();
           await expect(page.getByText(/派到「Bunny Docs」/)).toBeVisible();
         }
+        await form.evaluate(setScrollOffset, await form.evaluate(bunnyScrollLimit));
+        await list.evaluate(setScrollOffset, 24);
+        const boundaryReadings = [];
+        for (const direction of [1, -1] as const) {
+          const limit = await form.evaluate(bunnyScrollLimit);
+          for (const content of [button("派发任务"), title]) {
+            if (direction > 0 || (await form.evaluate(scrollOffset)) === 0) break;
+            await scrollBunnyContent({
+              page,
+              session: touch,
+              content,
+              scroller: form,
+              outer: list,
+              input: "touchscreen",
+              direction,
+            });
+          }
+          const before = await settledBunnyOffsets(form, list);
+          expect(before.top).toBe(direction > 0 ? limit : 0);
+          const room = await list.evaluate(bunnyScrollRoom);
+          expect(direction > 0 ? room.down : room.up).toBeGreaterThan(0);
+          const heading = await header.boundingBox();
+          const formBounds = await form.boundingBox();
+          if (!formBounds) throw new Error("Expected a visible dispatch scroller");
+          const boundaryPoint = { x: formBounds.x + 5, y: formBounds.y + formBounds.height / 2 };
+          expect(await form.evaluate(bunnyScrollHit, boundaryPoint)).toBe(true);
+          const shot = `bunny-dispatch-boundary-${width}-${direction}`;
+          await capture(page, testInfo, `${shot}-before`);
+          await touch.send("Input.dispatchTouchEvent", {
+            type: "touchStart",
+            touchPoints: [boundaryPoint],
+          });
+          for (const delta of [30, 60, 90]) {
+            await touch.send("Input.dispatchTouchEvent", {
+              type: "touchMove",
+              touchPoints: [{ x: boundaryPoint.x, y: boundaryPoint.y - direction * delta }],
+            });
+          }
+          const during = await readBunnyOffsets(form, list);
+          await capture(page, testInfo, `${shot}-during`);
+          await touch.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+          const released = await readBunnyOffsets(form, list);
+          const settled = await settledBunnyOffsets(form, list);
+          expect([during, released, settled]).toEqual([before, before, before]);
+          expect(await header.boundingBox()).toEqual(heading);
+          boundaryReadings.push({
+            direction,
+            point: boundaryPoint,
+            room,
+            before,
+            during,
+            released,
+            settled,
+          });
+          await capture(page, testInfo, `${shot}-settled`);
+        }
+        await testInfo.attach(`bunny-dispatch-boundaries-${width}`, {
+          body: JSON.stringify(boundaryReadings),
+          contentType: "application/json",
+        });
+        await expect(title).toHaveValue("Keep this draft");
+        await expect(notes).toHaveValue("Keep these dispatch notes");
+        await expect(dispatchTarget).toBeVisible();
+
+        expectNoBunnyActions(gate);
+        await testInfo.attach(`bunny-dispatch-touch-${width}`, {
+          body: JSON.stringify(formReading),
+          contentType: "application/json",
+        });
+        await form.dispose();
         await testInfo.attach(`bunny-list-input-${width}`, {
           body: JSON.stringify(readings),
           contentType: "application/json",
@@ -1118,9 +4497,1109 @@ test.describe("plugin workspace panels and Command Center", () => {
         await list.dispose();
       }
       expectNoBunnyActions(gate);
+      await touch.send("Emulation.setTimezoneOverride", { timezoneId: "UTC" });
+      const { earlier, later } = await seedBunnyMidnightGroups(workspaceId, spaceId, longTitle);
+      expect(await client.reloadPlugin("bunny")).toMatchObject({ status: "running" });
+      await page.setViewportSize(WIDE_VIEWPORT);
+      await page.goto(buildAgentRoute(workspaceId, agentId));
+      await runCommand(page, "Open Bunny");
+      await touch.send("Emulation.setTouchEmulationEnabled", { enabled: true });
+      await button("Bunny Docs").click();
+      const expanded = button(`▾ ${earlier} · 1`);
+      const folded = button(`▸ ${earlier} · 1`);
+      const dateHeaders = page.getByRole("button", { name: /^[▸▾] \d{4}-\d{2}-\d{2} · 1$/ });
+
+      function deletionCount() {
+        let count = 0;
+        for (const request of gate.getClientRequests("plugin.rpc.invoke.request")) {
+          if ("method" in request && request.method === "bunny.assignment.delete") count += 1;
+        }
+        return count;
+      }
+
+      function readDateHit(node: Element) {
+        const { x, y, width, height } = node.getBoundingClientRect();
+        const point = { x: x + width / 2, y: y + height / 2 };
+        const actual = document.elementFromPoint(point.x, point.y);
+        return {
+          point,
+          target: node.textContent,
+          hitLabel: actual?.closest("[role=button]")?.textContent,
+          matched: node.contains(actual),
+        };
+      }
+
+      async function tapDate(header: typeof expanded) {
+        await header.scrollIntoViewIfNeeded();
+        const hit = await header.evaluate(readDateHit);
+        expect(hit.matched).toBe(true);
+        await touch.send("Input.dispatchTouchEvent", {
+          type: "touchStart",
+          touchPoints: [hit.point],
+        });
+        await touch.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+        return hit;
+      }
+
+      function readEntryLabels(nodes: Element[]) {
+        const labels: (string | null)[] = [];
+        for (const node of nodes) labels.push(node.getAttribute("aria-label"));
+        return labels;
+      }
+
+      async function checkDateGroup(width: number, view: "事项" | "任务") {
+        await button(view).click();
+        const matters = view === "事项";
+        const targetTitle = matters ? "Previous day matter" : `查看任务详情 ${longTitle}`;
+        const otherTitle = matters ? "Bunny Docs" : "查看任务详情 Second task";
+        const entries = page.getByRole("button", {
+          name: new RegExp(`^(?:${targetTitle}|${otherTitle})$`),
+        });
+        const chosen = matters ? button("Bunny Docs") : page.getByText(/派到「Bunny Docs」/);
+        const settledScroller = await bunnyScroller(chosen);
+        await settledBunnyOffsets(settledScroller, null);
+        await settledScroller.dispose();
+        const beforeDeletes = deletionCount();
+        const expectedHeaders = [`▾ ${later} · 1`, `▾ ${earlier} · 1`];
+        // Older task groups may begin collapsed. Open the target before measuring the two taps.
+        if (await folded.isVisible()) await tapDate(folded);
+        await expect(dateHeaders).toHaveText(expectedHeaders);
+        await expect(entries).toHaveCount(2);
+        await expect(chosen).toBeVisible();
+        const entryOrder = await entries.evaluateAll(readEntryLabels);
+        expect(entryOrder).toEqual([otherTitle, targetTitle]);
+        const selection = await chosen.getAttribute("class");
+        expect(selection).toBeTruthy();
+
+        async function assertState(labels: string[], visible: (string | null)[]) {
+          await expect(dateHeaders).toHaveText(labels);
+          await expect(entries).toHaveCount(visible.length);
+          expect(await entries.evaluateAll(readEntryLabels)).toEqual(visible);
+          await expect(chosen).toBeVisible();
+          await expect(chosen).toHaveAttribute("class", selection!);
+          await expect(button("关闭任务详情")).toHaveCount(0);
+          await expect(page.getByText(/^删除任务「.*」？$/)).toHaveCount(0);
+          expect(deletionCount()).toBe(beforeDeletes);
+          expect(page.viewportSize()?.width).toBe(width);
+          return { headers: labels, entries: visible, selection };
+        }
+
+        const label = `bunny-midnight-${matters ? "matters" : "tasks"}-${width}`;
+        const initial = await assertState(expectedHeaders, entryOrder);
+        await capture(page, testInfo, `${label}-initial`);
+        const collapseHit = await tapDate(expanded);
+        const collapsed = await assertState([expectedHeaders[0], `▸ ${earlier} · 1`], [otherTitle]);
+        await capture(page, testInfo, `${label}-collapsed`);
+        const restoreHit = await tapDate(folded);
+        const restored = await assertState(expectedHeaders, entryOrder);
+        await capture(page, testInfo, `${label}-restored`);
+        await testInfo.attach(label, {
+          body: JSON.stringify({
+            width,
+            view,
+            initial,
+            collapseHit,
+            collapsed,
+            restoreHit,
+            restored,
+          }),
+          contentType: "application/json",
+        });
+      }
+
+      for (const viewport of [WIDE_VIEWPORT, COMPACT_VIEWPORT, { width: 320, height: 844 }]) {
+        await page.setViewportSize(viewport);
+        await checkDateGroup(viewport.width, "事项");
+        await checkDateGroup(viewport.width, "任务");
+      }
+      expectNoBunnyActions(gate);
+      for (const width of [390, 320]) {
+        await page.setViewportSize({ width, height: 844 });
+        const formToggle = button("打开派发表单");
+        await tapBunnyControl(touch, formToggle);
+        const assignmentTitle = `Touch dispatch at ${width}`;
+        await title.fill(assignmentTitle);
+        const notes = page.getByRole("textbox", { name: "说明", exact: true });
+        await notes.fill("Verify selected matter");
+        const form = await bunnyScroller(title);
+        const submit = button("派发任务");
+        await title.focus();
+        const reveal = {
+          page,
+          session: touch,
+          scroller: form,
+          input: "touchscreen",
+          direction: 1,
+        } as const;
+        const readings = [await scrollBunnyContent({ ...reveal, content: title })];
+        if ((await form.evaluate(scrollOffset)) < (await form.evaluate(bunnyScrollLimit))) {
+          readings.push(await scrollBunnyContent({ ...reveal, content: notes }));
+        }
+        await testInfo.attach(`bunny-dispatch-button-geometry-${width}`, {
+          body: JSON.stringify({
+            viewport: page.viewportSize(),
+            form: await form.boundingBox(),
+            submit: await submit.boundingBox(),
+            readings,
+          }),
+          contentType: "application/json",
+        });
+        await expect(submit).toBeInViewport({ ratio: 1 });
+        const bounds = (await submit.boundingBox())!;
+        const point = { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 };
+        expect(await form.evaluate(bunnyScrollHit, point)).toBe(true);
+        const before = bunnyAssignmentRequests(gate).length;
+        await touch.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [point] });
+        await touch.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+        await expect(button(`查看任务详情 ${assignmentTitle}`)).toBeVisible();
+        expect(bunnyAssignmentRequests(gate).slice(before)).toEqual([
+          expect.objectContaining({
+            input: expect.objectContaining({
+              workspaceId,
+              spaceId,
+              title: assignmentTitle,
+            }),
+          }),
+        ]);
+        await capture(page, testInfo, `bunny-touch-dispatch-result-${width}`);
+        await form.dispose();
+      }
       await touch.detach();
     });
   });
+
+  test("Bunny confirms deletion and keeps adjacent history after reload", async ({
+    page,
+  }, testInfo) => {
+    const host = await startIsolatedHostDaemon("bunny-delete-fixture");
+    let restartedHost: { home: string; port: number; oldPid: number; pid: number } | null = null;
+    try {
+      expect(host.port).not.toBe(6767);
+      expect(host.getPid()).toBeGreaterThan(0);
+      assertOutsideGitCheckout(host.paseoHome);
+      const workspace = await seedWorkspace({ repoPrefix: "bunny-delete-", port: host.port });
+      const { client, workspaceId, repoPath } = workspace;
+      const prior = await client.getDaemonConfig();
+      let neighbor: SeededWorkspace | undefined;
+      let installed = false;
+      try {
+        await client.patchDaemonConfig({ pluginsEnabled: true });
+        await client.installDirectoryPlugin(path.resolve(__dirname, "../../../../plugins/bunny"));
+        installed = true;
+        neighbor = await seedWorkspace({ repoPrefix: "bunny-delete-neighbor-", port: host.port });
+        const adjacentSession = await neighbor.client.createAgent({
+          provider: "mock",
+          model: "ten-second-stream",
+          cwd: neighbor.repoPath,
+          workspaceId: neighbor.workspaceId,
+        });
+        const coordinator = await client.createAgent({
+          provider: "mock",
+          model: "ten-second-stream",
+          cwd: repoPath,
+          workspaceId,
+        });
+        const matter = createSpace.output.parse(
+          await client.invokePluginRpc("bunny", createSpace.name, {
+            workspaceId,
+            name: "Deletion fixture matter",
+            goal: "Keep adjacent assignments",
+          }),
+        );
+        const file = path.join(repoPath, "kept.txt");
+        await writeFile(file, "Retained after deletion");
+        const tasks: ReturnType<typeof createAssignment.output.parse>[] = [];
+        const failurePrompt = "Emit a synthetic turn failure";
+        const detailBrief = `${failurePrompt}. ${"Inspect the adjacent task. ".repeat(240).trim()}`;
+        for (const title of ["Delete this task", "Keep this task"]) {
+          tasks.push(
+            createAssignment.output.parse(
+              await client.invokePluginRpc("bunny", createAssignment.name, {
+                workspaceId,
+                spaceId: matter.id,
+                agentId: coordinator.id,
+                title,
+                brief: title === "Keep this task" ? detailBrief : failurePrompt,
+                role: "worker",
+              }),
+            ),
+          );
+        }
+        const route = buildAgentRoute(workspaceId, coordinator.id, host.serverId);
+        const onHost = async (firstVisit = false) => {
+          await page.setViewportSize(WIDE_VIEWPORT);
+          await addConnectedHostAndReload(page, {
+            serverId: host.serverId,
+            label: "Bunny deletion fixture",
+            port: host.port,
+            destination: route,
+          });
+          if (firstVisit) await approveClientPluginsInUi(page, ["bunny"]);
+          await runCommand(page, "Open Bunny");
+          await page.getByRole("button", { name: "Deletion fixture matter", exact: true }).click();
+          await page.getByRole("button", { name: "任务", exact: true }).click();
+          await page.setViewportSize(COMPACT_VIEWPORT);
+        };
+        await page.setViewportSize(WIDE_VIEWPORT);
+        await gotoAppShell(page);
+        await onHost(true);
+        const target = page.getByRole("button", { name: "删除任务 Delete this task" });
+        const kept = page.getByRole("button", { name: "查看任务详情 Keep this task" });
+        await expect(page.getByText(/实现 · 失败/)).toHaveCount(2);
+        const touch = await page.context().newCDPSession(page);
+        await touch.send("Emulation.setTouchEmulationEnabled", { enabled: true });
+        const confirmation = page.getByText("删除任务「Delete this task」？", { exact: true });
+        const list = page.getByRole("button", { name: /^查看任务详情 /, includeHidden: true });
+        const ids = Object.fromEntries(tasks.map(({ id, title }) => [`查看任务详情 ${title}`, id]));
+        const readOrder = () =>
+          list.evaluateAll((rows, taskIds) => {
+            const order = [];
+            for (const row of rows) order.push(taskIds[row.getAttribute("aria-label") ?? ""]);
+            return order;
+          }, ids);
+        const order = await readOrder();
+        expect(order).toHaveLength(tasks.length);
+        expect(order).toEqual(expect.arrayContaining(tasks.map(({ id }) => id)));
+        await kept.click();
+        const body = page.getByText(detailBrief, { exact: true });
+        await expect(body).toBeVisible();
+        const detail = await bunnyScroller(body);
+        await detail.evaluate(setScrollOffset, 120);
+        await selectBunnyTaskText(body);
+        const before = {
+          offset: await detail.evaluate(scrollOffset),
+          selection: await readBunnySelection(page),
+        };
+        expect(before.offset).toBeGreaterThan(0);
+        expect(before.selection.text).not.toBe("");
+        const close = page.getByRole("button", { name: "关闭任务详情", exact: true });
+        const background = page.getByRole("button", {
+          name: "删除任务 Delete this task",
+          includeHidden: true,
+        });
+        await background.scrollIntoViewIfNeeded();
+        const hit = await background.evaluate((element) => {
+          const { x, y, width, height } = element.getBoundingClientRect();
+          const point = { x: x + width / 2, y: y + height / 2 };
+          const node = document.elementFromPoint(point.x, point.y);
+          return {
+            point,
+            reachable: element.contains(node),
+            target: node?.outerHTML.split(">")[0],
+          };
+        });
+        expect(hit.target).toBeTruthy();
+        await capture(page, testInfo, "bunny-delete-detail-before");
+        await touch.send("Input.dispatchTouchEvent", {
+          type: "touchStart",
+          touchPoints: [hit.point],
+        });
+        await touch.send("Input.dispatchTouchEvent", {
+          type: hit.reachable ? "touchEnd" : "touchCancel",
+          touchPoints: [],
+        });
+        if (hit.reachable) {
+          await expect(confirmation).toBeVisible();
+          await page.getByRole("button", { name: "取消", exact: true }).click();
+        }
+        await expect(confirmation).toHaveCount(0);
+        await expect(body).toBeVisible();
+        const after = {
+          offset: await detail.evaluate(scrollOffset),
+          selection: await readBunnySelection(page),
+        };
+        expect(after).toEqual(before);
+        expect(await readOrder()).toEqual(order);
+        await capture(page, testInfo, "bunny-delete-detail-after");
+        await testInfo.attach("bunny-delete-detail-hit", {
+          body: JSON.stringify({ hit, taskId: tasks[1].id, order, before, after }),
+          contentType: "application/json",
+        });
+        await close.click();
+        await expect(page.getByLabel("Bottom sheet backdrop", { exact: true })).toHaveCount(0);
+        await detail.dispose();
+        await tapBunnyControl(touch, target);
+        await expect(confirmation).toBeVisible();
+        await page.getByRole("button", { name: "取消", exact: true }).click();
+        await expect(confirmation).toHaveCount(0);
+        await expect(target).toBeVisible();
+        expect(await readOrder()).toEqual(order);
+        await tapBunnyControl(touch, target);
+        await expect(confirmation).toBeVisible();
+        await capture(page, testInfo, "bunny-delete-confirmation");
+        await page.getByRole("button", { name: "确认删除", exact: true }).click();
+        await expect(target).toHaveCount(0);
+        await expect(kept).toBeVisible();
+        await touch.detach();
+        await gotoAppShell(page);
+        const oldPid = host.getPid()!;
+        await host.restart();
+        expect(host.getPid()).toBeGreaterThan(0);
+        expect(host.getPid()).not.toBe(oldPid);
+        await client.connect();
+        await neighbor.client.connect();
+        restartedHost = {
+          home: host.paseoHome,
+          port: host.port,
+          oldPid,
+          pid: host.getPid()!,
+        };
+        await testInfo.attach("bunny-delete-restarted-host", {
+          body: JSON.stringify(restartedHost),
+          contentType: "application/json",
+        });
+        await onHost();
+        await expect(kept).toBeVisible();
+        await expect(target).toHaveCount(0);
+        expect(await readFile(file, "utf8")).toBe("Retained after deletion");
+        expect((await client.fetchWorkspaces()).entries.map((item) => item.id)).toEqual(
+          expect.arrayContaining([workspaceId, neighbor.workspaceId]),
+        );
+        expect(await client.fetchAgent({ agentId: adjacentSession.id })).toMatchObject({
+          agent: { id: adjacentSession.id },
+        });
+        for (const task of tasks) {
+          expect(task.agentId).toBeTruthy();
+          expect(await client.fetchAgent({ agentId: task.agentId! })).toMatchObject({
+            agent: { id: task.agentId },
+          });
+        }
+        await capture(page, testInfo, "bunny-delete-after-restart");
+      } finally {
+        try {
+          await page.goto("about:blank");
+          await client.connect();
+          if (installed) await client.removePlugin("bunny");
+        } finally {
+          try {
+            await client.patchDaemonConfig({
+              pluginsEnabled: prior.config.pluginsEnabled ?? false,
+            });
+          } finally {
+            await neighbor?.cleanup();
+            await workspace.cleanup();
+            await recordDeleteCleanup(
+              testInfo,
+              host,
+              workspace,
+              neighbor,
+              prior.config.pluginsEnabled ?? false,
+            );
+          }
+        }
+      }
+    } finally {
+      await closeDeleteHostAndRecordRelease(testInfo, host, restartedHost);
+    }
+  });
+
+  test("Bunny refreshes a matter brief through the chief turn", async ({ page }, testInfo) => {
+    const gate = await installDaemonWebSocketGate(page);
+    await withBunnyPanel(page, async ({ client, workspaceId, spaceId, agentId }) => {
+      const button = (name: string) => page.getByRole("button", { name, exact: true });
+      const savedBrief = "Keep the prior brief. Emit a synthetic turn failure.";
+      await client.invokePluginRpc("bunny", writeContext.name, {
+        workspaceId,
+        spaceId,
+        revision: 1,
+        context: savedBrief,
+      });
+      await button("Bunny Docs").click();
+      await expect(page.getByText("尚未触发自动更新")).toBeVisible();
+      await client.invokePluginRpc("bunny", createAssignment.name, {
+        workspaceId,
+        spaceId,
+        agentId,
+        title: "Task that triggers the rewrite",
+        brief: "Check the guide",
+        role: "worker",
+      });
+      await expect(page.getByText(/更新失败 · 触发于/)).toBeVisible({ timeout: 30_000 });
+      await expect(
+        page.getByText("Requested mock provider failure", { exact: true }),
+      ).toBeVisible();
+      await expect(page.getByText(savedBrief, { exact: true })).toBeVisible();
+      await capture(page, testInfo, "bunny-brief-failure");
+
+      const beforeRetry = (await client.fetchAgents({ scope: "active" })).entries.length;
+      await button("编辑简报").click();
+      await page
+        .getByRole("textbox", { name: "事项简报" })
+        .fill("Preserve the latest user revision.");
+      await button("保存简报").click();
+      await expect(page.getByText("Preserve the latest user revision.")).toBeVisible();
+      await button("重试更新简报").click();
+      await expect(page.getByText(/主管正在重写 · 触发于/)).toBeVisible();
+      const chiefStatus = async () => (await client.fetchAgent({ agentId }))?.agent.status;
+      await expect.poll(chiefStatus).toBe("running");
+      await expect(page.getByText(/上次自动更新/)).toBeVisible({ timeout: 30_000 });
+      await expect(page.getByText("Preserve the latest user revision.")).toHaveCount(0);
+      expect((await client.fetchAgents({ scope: "active" })).entries.length).toBe(beforeRetry);
+      expect(bunnyAssignmentRequests(gate)).toHaveLength(0);
+      await capture(page, testInfo, "bunny-brief-rewritten");
+      const home = process.env.E2E_PASEO_HOME;
+      if (!home) throw new Error("Missing the isolated Bunny worker home");
+      assertOutsideGitCheckout(home);
+      const filename = path.join(home, "plugin-settings", "bunny", "data", "ledger.json");
+      const snapshot = JSON.parse(await readFile(filename, "utf8"));
+      const [saved] = bunnySpace.array().parse(snapshot.workspaces[workspaceId].spaces);
+      expect(saved).toMatchObject({ id: spaceId, revision: 4, briefRefresh: { state: "saved" } });
+      expect(saved.context.trim()).not.toBe("");
+      expect(saved.context).not.toContain(savedBrief);
+
+      await button("任务").click();
+      await page.getByRole("textbox", { name: "标题" }).fill("Read the rewritten brief");
+      await page.getByRole("textbox", { name: "说明" }).fill("Verify the current context");
+      await button("派发任务").click();
+      await expect(button("查看任务详情 Read the rewritten brief")).toBeVisible();
+      expect(bunnyAssignmentRequests(gate)).toHaveLength(1);
+      const nextAssignments = JSON.parse(await readFile(filename, "utf8")).workspaces[workspaceId]
+        .assignments;
+      const next = nextAssignments.at(-1);
+      if (next?.title !== "Read the rewritten brief" || !next.agentId)
+        throw new Error("Expected the next Bunny worker session");
+      await page.goto(buildAgentRoute(workspaceId, next.agentId));
+      const excerpt = saved.context.trim().slice(0, 60);
+      await expect(page.getByText(excerpt, { exact: false }).first()).toBeVisible();
+    });
+  });
+
+  test("Bunny runs the bound workflow in the matter workspace", async ({ page }, testInfo) => {
+    const gate = await installDaemonWebSocketGate(page);
+    await withBunnyPanel(page, async ({ client, workspaceId, agentId }) => {
+      const button = (name: string) => page.getByRole("button", { name, exact: true });
+      const plugin = "agent-orchestration";
+      const treeTitles = ["Bunny workflow target", "Bunny workflow neighbor"];
+      const trees = [];
+      let installed = false;
+      const archived = new Map<string, { directory: string; checkoutRemoved: boolean }>();
+      const archiveTree = async (title: string, id: string, directory: string) => {
+        expect(await findBunnyWorkspace(client, title)).toMatchObject({
+          id,
+          workspaceDirectory: directory,
+        });
+        const actual = await realpath(directory);
+        await cleanBunnyWorkspace(
+          client,
+          title,
+          "worktree",
+          clearBunnyWorkflowFixtures.bind(null, actual),
+        );
+        expect(await findBunnyWorkspace(client, title)).toBeUndefined();
+        let checkoutRemoved = false;
+        try {
+          await lstat(actual);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+          checkoutRemoved = true;
+        }
+        archived.set(id, { directory: actual, checkoutRemoved });
+        expect(checkoutRemoved).toBe(true);
+      };
+      try {
+        for (const [index, title] of treeTitles.entries()) {
+          const tree = createBunnyWorkspace.output.parse(
+            await client.invokePluginRpc("bunny", createBunnyWorkspace.name, {
+              title,
+              agentId,
+              requestId: `workflow-tree-${index}`,
+              worktree: { workspaceId, action: "branch-off", branchName: `bunny-test-${index}` },
+            }),
+          );
+          if (!tree.directory) throw new Error("Missing temporary workflow worktree");
+          trees.push({ ...tree, directory: tree.directory });
+        }
+        const [target, neighbor] = trees;
+        expect(target.workspaceId).not.toBe(neighbor.workspaceId);
+        const matter = createSpace.output.parse(
+          await client.invokePluginRpc("bunny", createSpace.name, {
+            workspaceId: target.workspaceId,
+            name: "Bound workflow matter",
+            goal: "Verify workspace isolation and approval",
+          }),
+        );
+        const script = "fixture.py";
+        const scriptPath = path.join(target.directory, script);
+        const markerPath = path.join(target.directory, "executed.txt");
+        const releasePath = path.join(target.directory, "finish-workflow");
+        const python = (marker: string, waitForReceipt = false) =>
+          [
+            "from pathlib import Path",
+            "import time",
+            `assert Path.cwd() == Path(${JSON.stringify(target.directory)})`,
+            `Path("executed.txt").write_text(${JSON.stringify(marker)})`,
+            ...(waitForReceipt
+              ? [
+                  "for _ in range(200):",
+                  '    if Path("finish-workflow").exists(): break',
+                  "    time.sleep(0.1)",
+                  'else: raise RuntimeError("Bunny did not report running")',
+                ]
+              : []),
+            "",
+          ].join("\n");
+        await writeFile(scriptPath, python("old script"));
+        await writeFile(
+          path.join(neighbor.directory, script),
+          'raise RuntimeError("Wrong tree")\n',
+        );
+        await client.invokePluginRpc("bunny", bindWorkflow.name, {
+          workspaceId: target.workspaceId,
+          agentId,
+          spaceId: matter.id,
+          path: script,
+        });
+        const nearby = createSpace.output.parse(
+          await client.invokePluginRpc("bunny", createSpace.name, {
+            workspaceId: neighbor.workspaceId,
+            name: "Neighbor workflow matter",
+            goal: "Keep a separate destination and draft",
+          }),
+        );
+        await writeFile(
+          path.join(neighbor.directory, "neighbor.py"),
+          'print("neighbor fixture")\n',
+        );
+        await client.invokePluginRpc("bunny", bindWorkflow.name, {
+          workspaceId: neighbor.workspaceId,
+          agentId,
+          spaceId: nearby.id,
+          path: "neighbor.py",
+        });
+        await button("Bound workflow matter").click();
+        await button("任务").click();
+        await expect(button("普通 Agent")).toBeVisible();
+        await expect(button("实现")).toBeVisible();
+        const ordinary = createAssignment.output.parse(
+          await client.invokePluginRpc("bunny", createAssignment.name, {
+            workspaceId: target.workspaceId,
+            spaceId: matter.id,
+            agentId,
+            title: "Ordinary assignment before workflow approval",
+            brief: "Emit a synthetic turn failure",
+          }),
+        );
+        expect(ordinary.workflow).toBeUndefined();
+        await button("固定工作流").click();
+        await expect(button("实现")).toHaveCount(0);
+        const title = page.getByRole("textbox", { name: "标题", exact: true });
+        const selectMatter = async (name: string) => {
+          await button("事项").click();
+          await button(name).click();
+          await button("任务").click();
+        };
+        await title.fill("Target-specific draft");
+        await selectMatter("Neighbor workflow matter");
+        await expect(title).toHaveValue("");
+        await button("固定工作流").click();
+        await expect(page.getByText("neighbor.py", { exact: true })).toBeVisible();
+        await title.fill("Neighbor-specific draft");
+        await selectMatter("Bound workflow matter");
+        await expect(title).toHaveValue("Target-specific draft");
+        await expect(page.getByText(script, { exact: true })).toBeVisible();
+        const dispatch = async (label: string) =>
+          createAssignment.output.parse(
+            await client.invokePluginRpc("bunny", createAssignment.name, {
+              workspaceId: target.workspaceId,
+              spaceId: matter.id,
+              agentId,
+              title: label,
+              brief: "Run the bound fixture",
+              mode: "workflow",
+              expectedWorkflowPath: script,
+              requestId: label,
+            }),
+          );
+        const pending = await dispatch("Approved revised script");
+        await expect(page.getByText("固定工作流 · 等待编排插件接收")).toBeVisible();
+        await expect(lstat(markerPath)).rejects.toMatchObject({ code: "ENOENT" });
+        await expect(page.getByText(/编排插件尚未响应/)).toBeVisible({ timeout: 30_000 });
+        const repo = path.resolve(__dirname, "../../../..");
+        const pluginPath = path.join(repo, "plugins", plugin);
+        const runningPlugin = await client.installDirectoryPlugin(pluginPath);
+        installed = true;
+        expect(runningPlugin).toMatchObject({ id: plugin, path: pluginPath, status: "running" });
+        const versionFiles = [
+          "plugins/bunny/index.server.ts",
+          "plugins/agent-orchestration/index.server.ts",
+          "plugins/agent-orchestration/server/runner.ts",
+          "packages/client/dist/daemon-client.js",
+          "packages/protocol/dist/messages.js",
+        ];
+        const hashes: Record<string, string> = {};
+        for (const file of versionFiles) {
+          hashes[file] = createHash("sha256")
+            .update(await readFile(path.join(repo, file)))
+            .digest("hex");
+        }
+        await testInfo.attach("bunny-workflow-loaded-inputs", {
+          body: JSON.stringify({ pluginPath: runningPlugin.path, files: hashes }),
+          contentType: "application/json",
+        });
+        await approveClientPluginsInUi(page, [plugin]);
+        const inspectRun = async (workerId: string) =>
+          inspect.output.parse(
+            await client.invokePluginRpc(plugin, inspect.name, { agentId: workerId }),
+          ).run;
+        if (!pending.agentId) throw new Error("No agent for the bound workflow");
+        const workerId = pending.agentId;
+        await expect.poll(inspectRun.bind(null, workerId)).toMatchObject({ status: "approval" });
+        const original = (await inspectRun(workerId))!;
+        expect(original.script?.trim()).toBe(python("old script").trim());
+        await writeFile(scriptPath, python("reviewed script", true));
+        const approveRun = async (id: string, run: NonNullable<typeof original>) =>
+          client.invokePluginRpc(plugin, approve.name, {
+            agentId: id,
+            runId: run.id,
+            digest: run.digest,
+            autoRetry: false,
+            autoOptimize: false,
+          });
+        await expect(approveRun(workerId, original)).rejects.toThrow(/bound workflow changed/);
+        await expect(lstat(markerPath)).rejects.toMatchObject({ code: "ENOENT" });
+        const revised = (await inspectRun(workerId))!;
+        expect(revised.id).toBe(original.id);
+        expect(revised.digest).not.toBe(original.digest);
+        await button("打开工作流审批").click();
+        await expect(button("Approve and run")).toBeVisible();
+        await capture(page, testInfo, "bunny-workflow-reapproval");
+        await approveRun(workerId, revised);
+        await expect
+          .poll(readBunnyAssignment.bind(null, target.workspaceId, pending.id))
+          .toMatchObject({ status: "running", workflow: { runId: revised.id, stage: "running" } });
+        await writeFile(releasePath, "Running receipt verified", { flag: "wx" });
+        await expect.poll(inspectRun.bind(null, workerId)).toMatchObject({
+          id: revised.id,
+          status: "done",
+        });
+        await expect
+          .poll(readBunnyAssignment.bind(null, target.workspaceId, pending.id))
+          .toMatchObject({ status: "succeeded", workflow: { runId: revised.id, stage: "done" } });
+        expect(await readFile(markerPath, "utf8")).toBe("reviewed script");
+        await expect(lstat(path.join(neighbor.directory, "executed.txt"))).rejects.toMatchObject({
+          code: "ENOENT",
+        });
+
+        const metadataClient = client as typeof client &
+          Pick<import("@getpaseo/client/internal/daemon-client").DaemonClient, "setAgentMetadata">;
+        const late = {
+          requestId: revised.id,
+          runId: revised.id,
+          status: "running",
+          summary: "late fixture receipt",
+        };
+        const terminal = await readBunnyAssignment(target.workspaceId, pending.id);
+        await writeFile(scriptPath, 'raise RuntimeError("Bunny bound fixture failure")\n');
+        const adjacentTerminals = new Map();
+        for (const outcome of ["failed", "canceled"] as const) {
+          const task = await dispatch(`Workflow ${outcome}`);
+          if (!task.agentId) throw new Error("No agent for the bound workflow");
+          const id = task.agentId;
+          await expect.poll(inspectRun.bind(null, id)).toMatchObject({ status: "approval" });
+          const run = (await inspectRun(id))!;
+          if (outcome === "failed") {
+            await approveRun(id, run);
+          } else {
+            expect(
+              await metadataClient.setAgentMetadata(workerId, {
+                "bunny.workflowReceipt": late,
+              }),
+            ).toMatchObject({ "bunny.workflowReceipt": late });
+            await client.invokePluginRpc(plugin, cancelWorkflow.name, {
+              agentId: id,
+              runId: run.id,
+            });
+          }
+          await expect
+            .poll(inspectRun.bind(null, id))
+            .toMatchObject({ id: run.id, status: outcome });
+          await expect
+            .poll(readBunnyAssignment.bind(null, target.workspaceId, task.id))
+            .toMatchObject({ status: outcome, workflow: { runId: run.id, stage: outcome } });
+          // The later assignment's terminal receipt must be consumed after the late metadata write.
+          expect(await readBunnyAssignment(target.workspaceId, pending.id)).toEqual(terminal);
+          adjacentTerminals.set(task.id, await readBunnyAssignment(target.workspaceId, task.id));
+        }
+        expect(await readBunnyAssignment(target.workspaceId, pending.id)).toMatchObject({
+          status: "succeeded",
+          workflow: { runId: revised.id, stage: "done" },
+        });
+        const activeBefore = (await client.fetchAgents({ scope: "active" })).entries.length;
+        await switchWorkspaceViaSidebar({ page, serverId: getServerId(), workspaceId });
+        await expect(button("事项")).toBeVisible();
+        await selectMatter("Neighbor workflow matter");
+        await expect(title).toHaveValue("Neighbor-specific draft");
+        await page
+          .getByRole("textbox", { name: "说明", exact: true })
+          .fill("Only the selected neighbor");
+        await gate.holdNextClientRequest("plugin.rpc.invoke.request");
+        await button("派发任务").click();
+        await gate.waitForHeldClientRequest();
+        try {
+          const request = bunnyAssignmentRequests(gate).at(-1);
+          expect(request).toMatchObject({
+            input: {
+              workspaceId: neighbor.workspaceId,
+              spaceId: nearby.id,
+              mode: "workflow",
+              expectedWorkflowPath: "neighbor.py",
+            },
+          });
+          await archiveTree(treeTitles[1], neighbor.workspaceId, neighbor.directory);
+        } finally {
+          gate.releaseHeldClientRequest();
+        }
+        await expect(page.getByText(/工作区不可用|已归档/).first()).toBeVisible();
+        expect((await client.fetchAgents({ scope: "active" })).entries.length).toBe(activeBefore);
+        expect(bunnyAssignmentRequests(gate)).toHaveLength(1);
+        expect(await readBunnyAssignment(target.workspaceId, pending.id)).toEqual(terminal);
+        await capture(page, testInfo, "bunny-workflow-target-gone");
+        await selectMatter("Bound workflow matter");
+        await expect(page.getByText("固定工作流 · 已完成", { exact: true })).toBeVisible();
+        expect(await readBunnyAssignment(target.workspaceId, pending.id)).toEqual(terminal);
+        expect(await readFile(markerPath, "utf8")).toBe("reviewed script");
+        expect((await inspectRun(workerId))?.status).toBe("done");
+        expect((await client.fetchAgents({ scope: "active" })).entries.length).toBe(activeBefore);
+        for (const [id, snapshot] of adjacentTerminals) {
+          expect(await readBunnyAssignment(target.workspaceId, id)).toEqual(snapshot);
+        }
+      } finally {
+        try {
+          if (installed) await client.removePlugin(plugin);
+        } finally {
+          for (const [index, tree] of trees.entries()) {
+            if (archived.has(tree.workspaceId)) continue;
+            await archiveTree(treeTitles[index]!, tree.workspaceId, tree.directory);
+          }
+          await testInfo.attach("bunny-workflow-archived-trees", {
+            body: JSON.stringify(Object.fromEntries(archived)),
+            contentType: "application/json",
+          });
+        }
+      }
+    });
+  });
+
+  historicalWorkspaceTest(
+    "Bunny filters and searches workspaces without losing selection",
+    async ({ page }, testInfo) => {
+      const gate = await installDaemonWebSocketGate(page);
+      await withBunnyPanel(
+        page,
+        async ({ client, workspaceId, workspaceDirectory, agentId, spaceId }) => {
+          const button = (name: string) => page.getByRole("button", { name, exact: true });
+          const search = page.getByRole("textbox", { name: "搜索工作区" });
+          const all = button("全部工作区");
+          const picker = all.locator("..");
+          const workspaceButton = (name: string) =>
+            picker.getByRole("button", { name, exact: true });
+          const ownTitle = "Fixture workspace selected";
+          const bunnyTitle = "Fixture workspace created by Bunny";
+          const bunnyTree = "Fixture workspace Bunny worktree";
+          const hostTree = "Fixture workspace host worktree";
+          const legacyTitle = "Fixture workspace legacy directory with a long display name";
+          const claimedHostTitle = "Fixture workspace host directory with marker";
+          const added: SeededWorkspace[] = [];
+          const home = process.env.E2E_PASEO_HOME;
+          if (!home) throw new Error("Missing the isolated Bunny worker home");
+          const legacyRoot = home + "-bunny-workspaces";
+          assertOutsideGitCheckout(legacyRoot);
+          const legacyDirectory = path.join(legacyRoot, "workspace-" + "1".repeat(24));
+          const claimedHostDirectory = path.join(legacyRoot, "workspace-" + "2".repeat(24));
+          const openedDirectory = path.join(legacyRoot, "workspace-" + "3".repeat(24));
+          const openedTitle = "Fixture workspace opened by host";
+          try {
+            await client.setWorkspaceTitle(workspaceId, ownTitle);
+            const directoryRequest = {
+              agentId,
+              title: bunnyTitle,
+              requestId: "workspace-filter-directory",
+            };
+            const created = createBunnyWorkspace.output.parse(
+              await client.invokePluginRpc("bunny", createBunnyWorkspace.name, directoryRequest),
+            );
+            expect(
+              createBunnyWorkspace.output.parse(
+                await client.invokePluginRpc("bunny", createBunnyWorkspace.name, directoryRequest),
+              ),
+            ).toEqual(created);
+            await client.invokePluginRpc("bunny", createBunnyWorkspace.name, {
+              agentId,
+              title: bunnyTree,
+              requestId: "workspace-filter-worktree",
+              worktree: { workspaceId, action: "branch-off", branchName: "bunny-filter-worktree" },
+            });
+            const fixtureClient = client as unknown as Pick<
+              import("@getpaseo/client/internal/daemon-client").DaemonClient,
+              "openProject" | "setWorkspaceMetadata"
+            >;
+            await mkdir(openedDirectory);
+            const opened = await fixtureClient.openProject(openedDirectory);
+            expect(opened.workspace?.creationSource).toBe("other");
+            if (!opened.workspace) throw new Error("Missing newly opened workspace");
+            await client.setWorkspaceTitle(opened.workspace.id, openedTitle);
+            // The worker loaded this record from its pre-start registry fixture.
+            const legacy = await fixtureClient.openProject(legacyDirectory);
+            if (!legacy.workspace)
+              throw new Error(legacy.error ?? "Missing legacy directory workspace");
+            expect(legacy.workspace.id).toBe("wks_0000000000000001");
+            expect(legacy.workspace.creationSource).toBeUndefined();
+            await client.setWorkspaceTitle(legacy.workspace.id, legacyTitle);
+            const reopened = await fixtureClient.openProject(legacyDirectory);
+            expect(reopened.workspace?.id).toBe(legacy.workspace.id);
+            expect(reopened.workspace?.creationSource).toBeUndefined();
+            const ordinaryTree = await client.createWorkspace({
+              source: {
+                kind: "worktree",
+                cwd: workspaceDirectory,
+                action: "branch-off",
+                worktreeSlug: "bunny-filter-host",
+              },
+              title: hostTree,
+            });
+            if (!ordinaryTree.workspace)
+              throw new Error(ordinaryTree.error ?? "Missing normal host worktree");
+            await mkdir(claimedHostDirectory);
+            const claimedHostInput = {
+              source: { kind: "directory" as const, path: claimedHostDirectory },
+              title: claimedHostTitle,
+              metadata: { "bunny.createdWorkspace": true },
+            };
+            const claimedHost = await client.createWorkspace(claimedHostInput);
+            if (!claimedHost.workspace)
+              throw new Error(claimedHost.error ?? "Missing host fixture with a mutable marker");
+            expect(claimedHost.workspace).toMatchObject({ creationSource: "other" });
+            expect(await findBunnyWorkspace(client, claimedHostTitle)).toMatchObject({
+              id: claimedHost.workspace.id,
+              creationSource: "other",
+              metadata: { "bunny.createdWorkspace": true },
+            });
+            for (let i = 0; i < 8; i += 1) {
+              added.push(
+                await seedWorkspace({
+                  repoPrefix: "bunny-filter-directory-",
+                  title: `Fixture workspace candidate ${i} with a long display name`,
+                  git: false,
+                }),
+              );
+            }
+            const detailBrief = "Check scroll isolation. ".repeat(300).trim();
+            const backgroundTasks = [];
+            for (let i = 0; i < 10; i += 1) {
+              const task = await client.invokePluginRpc("bunny", createAssignment.name, {
+                workspaceId,
+                spaceId,
+                agentId,
+                title: `Background task ${i}`,
+                brief: i === 9 ? detailBrief : "Check scroll isolation",
+              });
+              backgroundTasks.push(createAssignment.output.parse(task));
+            }
+            await workspaceButton(ownTitle).click();
+            await button("Bunny Docs").click();
+            await button("任务").click();
+            const title = page.getByRole("textbox", { name: "标题", exact: true });
+            await title.fill("Draft remains on the selected workspace");
+            await search.fill("fixture workspace");
+            await button("Bunny 创建").click();
+            await expect(workspaceButton(bunnyTitle)).toHaveText(bunnyTitle);
+            await expect(workspaceButton(bunnyTree)).toHaveText(bunnyTree);
+            await expect(workspaceButton(hostTree)).toHaveCount(0);
+            await expect(workspaceButton(legacyTitle)).toHaveCount(0);
+            await expect(workspaceButton(ownTitle)).toHaveCount(0);
+            await expect(workspaceButton(claimedHostTitle)).toHaveCount(0);
+            await button("非 Bunny 创建").click();
+            await expect(workspaceButton(bunnyTitle)).toHaveCount(0);
+            await expect(workspaceButton(bunnyTree)).toHaveCount(0);
+            await expect(workspaceButton(claimedHostTitle)).toHaveText(claimedHostTitle);
+            await expect(workspaceButton(hostTree)).toHaveText(hostTree);
+            await expect(workspaceButton(openedTitle)).toHaveText(openedTitle);
+            await fixtureClient.setWorkspaceMetadata(claimedHost.workspace.id, {
+              "bunny.createdWorkspace": false,
+            });
+            expect((await fixtureClient.openProject(claimedHostDirectory)).workspace).toMatchObject(
+              {
+                id: claimedHost.workspace.id,
+                creationSource: "other",
+                metadata: { "bunny.createdWorkspace": false },
+              },
+            );
+            await expect(workspaceButton(claimedHostTitle)).toHaveText(claimedHostTitle);
+            await expect(workspaceButton(legacyTitle)).toHaveCount(0);
+            await expect(workspaceButton(ownTitle)).toHaveText(`${ownTitle} · 当前`);
+            await search.fill(legacyDirectory);
+            await expect(page.getByText("没有匹配的工作区。")).toBeVisible();
+            await button("全部来源").click();
+            await expect(workspaceButton(legacyTitle)).toHaveText(`${legacyTitle} · 来源未确认`);
+            await expect(workspaceButton(claimedHostTitle)).toHaveCount(0);
+            await search.fill("fixture workspace");
+            await expect(workspaceButton(claimedHostTitle)).toHaveText(claimedHostTitle);
+            await expect(workspaceButton(bunnyTitle)).toHaveText(bunnyTitle);
+            await expect(workspaceButton(bunnyTree)).toHaveText(bunnyTree);
+            await expect(page.getByText(/派到「Bunny Docs」/)).toBeVisible();
+            await search.fill("no workspace matches this");
+            await expect(page.getByText("没有匹配的工作区。")).toBeVisible();
+            await expect(title).toHaveValue("Draft remains on the selected workspace");
+            await search.clear();
+            await button("全部来源").click();
+            await expect(page.getByText(/派到「Bunny Docs」/)).toBeVisible();
+            const order = await picker.getByRole("button").allTextContents();
+            const newest = order.indexOf("Fixture workspace candidate 7 with a long display name");
+            const oldest = order.indexOf("Fixture workspace candidate 0 with a long display name");
+            expect(newest).toBeGreaterThanOrEqual(0);
+            expect(oldest).toBeGreaterThan(newest);
+
+            const earlier = added[0]!;
+            const active = await earlier.client.createAgent({
+              provider: "mock",
+              model: "ten-second-stream",
+              cwd: earlier.workspaceDirectory,
+              workspaceId: earlier.workspaceId,
+            });
+            await earlier.client.sendAgentMessage(
+              active.id,
+              "Record activity in the earlier workspace",
+            );
+            const compared = picker.getByRole("button", {
+              name: /^Fixture workspace candidate [07] with a long display name$/,
+            });
+            await expect(compared).toHaveText([
+              "Fixture workspace candidate 0 with a long display name",
+              "Fixture workspace candidate 7 with a long display name",
+            ]);
+            await expect(title).toHaveValue("Draft remains on the selected workspace");
+            await expect(page.getByText(/派到「Bunny Docs」/)).toBeVisible();
+
+            const touch = await page.context().newCDPSession(page);
+            for (const viewport of [WIDE_VIEWPORT, COMPACT_VIEWPORT]) {
+              await page.setViewportSize(viewport);
+              const taskRegion = page.getByText(/派到「Bunny Docs」/);
+              await expect(taskRegion).toBeVisible();
+              const list = await bunnyScroller(all);
+              const tasks = await bunnyScroller(
+                page.getByRole("progressbar", { name: "已完成任务" }),
+              );
+              await tasks.evaluate(setScrollOffset, 24);
+              expect(await tasks.evaluate(scrollOffset)).toBe(24);
+              const form = await bunnyScroller(title);
+              if (viewport.width === COMPACT_VIEWPORT.width) {
+                expect(await form.evaluate(isNestedBunnyScroller, tasks)).toBe(true);
+              }
+              await list.evaluate(setScrollOffset, 0);
+              const point = await bunnyScrollPoint(picker, list, 1);
+              const assignment = backgroundTasks[9];
+              await button(`查看任务详情 ${assignment.title}`).click();
+              const body = page.getByText(detailBrief, { exact: true });
+              await expect(body).toBeVisible();
+              const detail = await bunnyScroller(body);
+              await detail.evaluate(setScrollOffset, 120);
+              await selectBunnyTaskText(body);
+              function readHit(target: HTMLElement, { x, y }: { x: number; y: number }) {
+                const node = document.elementFromPoint(x, y);
+                return { reachable: target.contains(node), target: node?.outerHTML.split(">")[0] };
+              }
+              const hit = await list.evaluate(readHit, point);
+              expect(hit.target).toBeTruthy();
+              const readState = async () => ({
+                offsets: await readBunnyOffsets(list, tasks, form),
+                detailOffset: await detail.evaluate(scrollOffset),
+                selection: await readBunnySelection(page),
+                selectedWorkspace: await picker
+                  .getByRole("button", { name: ownTitle, exact: true, includeHidden: true })
+                  .getAttribute("class"),
+              });
+              const before = await readState();
+              expect(before.detailOffset).toBeGreaterThan(0);
+              expect(before.selection.text).not.toBe("");
+              expect(before.selectedWorkspace).toBeTruthy();
+              await capture(page, testInfo, `bunny-workspace-detail-before-${viewport.width}`);
+              await page.mouse.move(point.x, point.y);
+              await page.mouse.wheel(0, 120);
+              await settledBunnyOffsets(list, tasks, form);
+              const after = await readState();
+              expect({
+                ...after,
+                offsets: { ...after.offsets, top: before.offsets.top },
+              }).toEqual(before);
+              expect(
+                hit.reachable
+                  ? after.offsets.top > before.offsets.top
+                  : after.offsets.top === before.offsets.top,
+              ).toBe(true);
+              await expect(body).toBeVisible();
+              await capture(page, testInfo, `bunny-workspace-detail-after-${viewport.width}`);
+              await testInfo.attach(`bunny-workspace-detail-hit-${viewport.width}`, {
+                body: JSON.stringify({
+                  point,
+                  hit,
+                  taskId: assignment.id,
+                  workspaceId,
+                  before,
+                  after,
+                }),
+                contentType: "application/json",
+              });
+              await button("关闭任务详情").click();
+              await expect(body).toHaveCount(0);
+              await detail.dispose();
+              await tasks.evaluate(setScrollOffset, 24);
+              async function candidateReceivesInput() {
+                return (await list.evaluate(readHit, point)).reachable;
+              }
+              await expect.poll(candidateReceivesInput).toBe(true);
+              const position = await taskRegion.boundingBox();
+              expect(position).not.toBeNull();
+              for (const input of ["touchscreen", "trackpad"] as const) {
+                await list.evaluate(setScrollOffset, 0);
+                const result = await scrollBunnyContent({
+                  page,
+                  session: touch,
+                  scroller: list,
+                  outer: tasks,
+                  form,
+                  content: picker,
+                  input,
+                  direction: 1,
+                });
+                await testInfo.attach(`bunny-workspace-${viewport.width}-${input}`, {
+                  body: JSON.stringify(result),
+                  contentType: "application/json",
+                });
+                expect(await taskRegion.boundingBox()).toEqual(position);
+                await expect(title).toHaveValue("Draft remains on the selected workspace");
+                await expect(taskRegion).toBeVisible();
+              }
+              await form.dispose();
+              await tasks.dispose();
+              await list.dispose();
+            }
+            const label = workspaceButton(legacyTitle).getByText("· 来源未确认", { exact: true });
+            await label.scrollIntoViewIfNeeded();
+            await expect(label).toBeInViewport({ ratio: 1 });
+            const bounds = (await label.boundingBox())!;
+            const buttonBounds = (await workspaceButton(legacyTitle).boundingBox())!;
+            expect(bounds.x).toBeGreaterThanOrEqual(buttonBounds.x);
+            expect(bounds.x + bounds.width).toBeLessThanOrEqual(
+              buttonBounds.x + buttonBounds.width,
+            );
+            expect(bounds.x + bounds.width).toBeLessThanOrEqual(COMPACT_VIEWPORT.width);
+            await capture(page, testInfo, "bunny-workspace-unknown-narrow");
+            await touch.detach();
+            expect(bunnyAssignmentRequests(gate)).toHaveLength(0);
+            await capture(page, testInfo, "bunny-workspace-filters");
+          } finally {
+            for (const workspace of added.toReversed()) await workspace.cleanup();
+            await cleanBunnyWorkspace(client, hostTree, "worktree");
+            await cleanBunnyWorkspace(client, bunnyTree, "worktree");
+            await cleanBunnyWorkspace(client, claimedHostTitle, "directory");
+            await cleanBunnyWorkspace(client, openedTitle, "directory");
+            await cleanBunnyWorkspace(client, legacyTitle, "directory");
+            await cleanBunnyWorkspace(client, bunnyTitle, "directory");
+          }
+        },
+      );
+    },
+  );
 
   test("Bunny opens task details with pointer, keyboard and touch without dispatching", async ({
     page,
@@ -1218,7 +5697,72 @@ test.describe("plugin workspace panels and Command Center", () => {
     page,
   }, testInfo) => {
     const brief = "Review the live assignment before submitting. ".repeat(160).trim();
+    function browserDate(value: string) {
+      return new Intl.DateTimeFormat("sv-SE", {
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+      }).format(new Date(value));
+    }
+    let targetWorkspace: string | undefined;
+    let publishFixture:
+      | ((update: (workspace: FleetWorkspace) => FleetWorkspace) => void)
+      | undefined;
+    function observedWorkspace(event: BunnyEvent) {
+      if (event.type === "snapshot")
+        return event.workspaces.find((item) => item.id === targetWorkspace);
+      if (event.type === "workspace" && event.workspace.id === targetWorkspace)
+        return event.workspace;
+    }
+    function routeSocket(socket: WebSocketRoute) {
+      const server = socket.connectToServer();
+      const assemble = createWsFrameAssembler();
+      function receive(raw: string | Buffer) {
+        const frame = assemble(raw);
+        if (!frame) return;
+        const envelope = frame.text ? JSON.parse(frame.text) : undefined;
+        const message = envelope?.message ?? envelope;
+        const event = message?.type === "plugin.rpc.event" ? message.payload?.event : undefined;
+        const workspace = event && observedWorkspace(event);
+        if (workspace) {
+          publishFixture = (update) => {
+            message.payload.event = { type: "workspace", workspace: update(workspace) };
+            socket.send(JSON.stringify(envelope));
+          };
+        }
+        sendWsFrames(socket, frame.frames);
+      }
+      server.onMessage(receive);
+    }
+    await page.routeWebSocket(daemonWsRoutePattern(), routeSocket);
+    function withNeighbors(
+      workspace: FleetWorkspace,
+      taskId: string,
+      priorDay: string,
+      moved: boolean,
+    ) {
+      const target = workspace.assignments.find((item) => item.id === taskId);
+      if (!target || target.status !== "canceled") throw new Error("Missing canceled assignment");
+      return {
+        ...workspace,
+        spaces: workspace.spaces.map((item) =>
+          item.id === target.spaceId ? { ...item, longTaskId: "prior-day-neighbor" } : item,
+        ),
+        assignments: [
+          ...workspace.assignments.filter((item) => item.id !== taskId),
+          { ...target, createdAt: moved ? priorDay : target.createdAt },
+          { ...target, id: "current-day-neighbor", title: "Current day neighbor" },
+          {
+            ...target,
+            id: "prior-day-neighbor",
+            title: "Prior day neighbor",
+            createdAt: priorDay,
+          },
+        ],
+      };
+    }
     await withBunnyPanel(page, async ({ client, workspaceId, spaceId, agentId }) => {
+      targetWorkspace = workspaceId;
       const title = "Live assignment";
       const worker = createAssignment.output.parse(
         await client.invokePluginRpc("bunny", createAssignment.name, {
@@ -1231,7 +5775,11 @@ test.describe("plugin workspace panels and Command Center", () => {
       );
       if (!worker.agentId) throw new Error("Expected a running child");
       await page.getByRole("button", { name: "任务", exact: true }).click();
-      const entry = page.getByRole("button", { name: `查看任务详情 ${title}`, exact: true });
+      const date = await page.evaluate(browserDate, worker.createdAt);
+      const dateHeader = page.getByRole("button", { name: `▾ ${date} · 1`, exact: true });
+      const entry = dateHeader
+        .locator("..")
+        .getByRole("button", { name: `查看任务详情 ${title}`, exact: true });
       await entry.click();
       const body = page.getByText(brief, { exact: true });
       await expect(body).toBeVisible();
@@ -1255,10 +5803,70 @@ test.describe("plugin workspace panels and Command Center", () => {
         contentType: "application/json",
       });
       await capture(page, testInfo, "bunny-live-detail-canceled");
+      // Only the isolated browser subscription receives a different creation date.
+      // The real cancellation above leaves the production ledger date unchanged.
+      const priorDay = new Date(Date.parse(worker.createdAt) - 172_800_000).toISOString();
+      const destination = await page.evaluate(browserDate, priorDay);
+      const publish = publishFixture;
+      if (!publish) throw new Error("Missing the live Bunny workspace event");
+      function seedNeighbors(snapshot: FleetWorkspace) {
+        return withNeighbors(snapshot, worker.id, priorDay, false);
+      }
+      publish(seedNeighbors);
+      const currentNeighbor = page.getByRole("button", {
+        name: "查看任务详情 Current day neighbor",
+      });
+      const priorNeighbor = page.getByRole("button", { name: "查看任务详情 Prior day neighbor" });
+      const from = page.getByRole("button", { name: new RegExp(`${date} · 2`) });
+      const to = page.getByRole("button", { name: new RegExp(`${destination} · 1`) });
+      await expect(
+        from.locator("..").getByRole("button", { name: `查看任务详情 ${title}`, exact: true }),
+      ).toHaveCount(1);
+      await expect(to).toHaveCount(1);
+      await expect(body).toBeVisible();
+      await capture(page, testInfo, "bunny-live-detail-before-date-move");
+      function moveTarget(snapshot: FleetWorkspace) {
+        return withNeighbors(snapshot, worker.id, priorDay, true);
+      }
+      publish(moveTarget);
+      const originalGroup = page
+        .getByRole("button", { name: new RegExp(`${date} · 1`) })
+        .locator("..");
+      const newGroup = page
+        .getByRole("button", { name: new RegExp(`${destination} · 2`) })
+        .locator("..");
+      await expect(
+        originalGroup.getByRole("button", { name: `查看任务详情 ${title}`, exact: true }),
+      ).toHaveCount(0);
+      await expect(
+        newGroup.getByRole("button", { name: `查看任务详情 ${title}`, exact: true }),
+      ).toHaveCount(1);
+      await expect(
+        originalGroup.getByRole("button", { name: "查看任务详情 Current day neighbor" }),
+      ).toHaveCount(1);
+      await expect(
+        newGroup.getByRole("button", { name: "查看任务详情 Prior day neighbor" }),
+      ).toHaveCount(1);
+      await expect(currentNeighbor).toHaveCount(1);
+      await expect(priorNeighbor).toHaveCount(1);
+      await expect(body).toBeVisible();
+      expect(await scroller.evaluate(scrollOffset)).toBe(before);
+      expect(await readBunnySelection(page)).toEqual(selection);
+      await capture(page, testInfo, "bunny-live-detail-after-date-move");
+      await testInfo.attach("bunny-live-detail-date-move", {
+        body: JSON.stringify({ taskId: worker.id, date, destination, offset: before, selection }),
+        contentType: "application/json",
+      });
+      function restoreSnapshot(snapshot: FleetWorkspace) {
+        return snapshot;
+      }
+      publish(restoreSnapshot);
       await scroller.dispose();
       await page.getByRole("button", { name: "关闭任务详情", exact: true }).click();
       await expect(body).toHaveCount(0);
-      await expect(page.getByRole("heading", { name: "待处理", exact: true })).toBeVisible();
+      // A live status change leaves createdAt and the task's date group intact.
+      await expect(dateHeader).toBeVisible();
+      await expect(entry.getByText(/实现 · 已取消/)).toBeVisible();
     });
   });
 
@@ -1423,8 +6031,14 @@ test.describe("plugin workspace panels and Command Center", () => {
         const ledger = JSON.parse(await readFile(ledgerFile, "utf8"));
         const bucket = ledger.workspaces[workspaceId];
         if (!bucket) throw new Error("Missing Bunny workspace bucket");
-        const old = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000).toISOString();
-        const [year, month, day] = old.slice(0, 10).split("-");
+        const dayMs = 24 * 60 * 60 * 1000;
+        const oldDate = new Date(Date.now() - 3 * dayMs).toISOString().slice(0, 10);
+        const old = `${oldDate}T12:00:00.000Z`;
+        // Shanghai midnight on the following date is still oldDate in the UTC browser.
+        const [year, month, day] = new Date(Date.parse(old) + dayMs)
+          .toISOString()
+          .slice(0, 10)
+          .split("-");
         const oldSlash = `${month}/${day}/${year}`;
         const recent = new Date(Date.now() - 60 * 60 * 1000).toISOString();
         const now = new Date().toISOString();
@@ -1469,6 +6083,10 @@ test.describe("plugin workspace panels and Command Center", () => {
         // Four hours newer than the cutoff in UTC, four hours older in Shanghai.
         const localDate = new Date(Date.now() - 20 * 60 * 60 * 1000).toISOString().slice(0, -1);
         const localDone = make("as_local_done", "Shanghai local date", "succeeded", localDate);
+        const localInstant = Date.parse(`${localDate}+08:00`);
+        const localUtcDate = new Date(localInstant).toISOString().slice(0, 10);
+        expect(localInstant).toBeLessThan(Date.now() - dayMs);
+        expect(Date.parse(`${localDate}Z`)).toBeGreaterThan(Date.now() - dayMs);
         bucket.assignments = [
           oldDone,
           oldFailed,
@@ -1516,19 +6134,37 @@ test.describe("plugin workspace panels and Command Center", () => {
         await runCommand(page, "Open Bunny");
         await button("Bunny Docs").click();
         await button("任务").click();
-        await expect(page.getByText("Old done", { exact: true })).toHaveCount(0);
-        await expect(page.getByText("Old failed", { exact: true })).toHaveCount(0);
-        await expect(page.getByText("Old open", { exact: true })).toHaveCount(0);
+        const oldExpanded = button(`▾ ${oldDate} · 4`);
+        const oldCollapsed = button(`▸ ${oldDate} · 4`);
+        const localCollapsed = button(`▸ ${localUtcDate} · 1`);
+        const localExpanded = button(`▾ ${localUtcDate} · 1`);
+        const oldTasks = ["Old done", "Old failed", "Old open", "Long line"];
+        await expect(oldExpanded).toBeVisible();
+        for (const title of oldTasks) {
+          await expect(oldExpanded.locator("..").getByText(title, { exact: true })).toBeVisible();
+        }
+        await expect(localCollapsed).toBeVisible();
         await expect(button("查看任务详情 Shanghai local date")).toHaveCount(0);
-        await expect(page.getByText("Long line", { exact: true })).toBeVisible();
         await expect(page.getByText("Recent done", { exact: true })).toBeVisible();
         await expect(button("查看任务详情 Ambiguous date")).toBeVisible();
+        await oldExpanded.click();
+        await expect(oldCollapsed).toBeVisible();
+        for (const title of oldTasks) {
+          await expect(page.getByText(title, { exact: true })).toHaveCount(0);
+        }
+        await expect(localCollapsed).toBeVisible();
+        await expect(page.getByText("Recent done", { exact: true })).toBeVisible();
         await capture(page, testInfo, "bunny-old-folded");
-        await button("展开超过一天的任务").click();
-        await expect(page.getByText("Old done", { exact: true })).toBeVisible();
-        await expect(page.getByText("Old failed", { exact: true })).toBeVisible();
-        await expect(page.getByText("Old open", { exact: true })).toBeVisible();
-        await expect(button("查看任务详情 Shanghai local date")).toBeVisible();
+        await localCollapsed.click();
+        await expect(
+          localExpanded.locator("..").getByText("Shanghai local date", { exact: true }),
+        ).toBeVisible();
+        await expect(oldCollapsed).toBeVisible();
+        await oldCollapsed.click();
+        for (const title of oldTasks) {
+          await expect(oldExpanded.locator("..").getByText(title, { exact: true })).toBeVisible();
+        }
+        await expect(localExpanded).toBeVisible();
         await capture(page, testInfo, "bunny-old-expanded");
         await button("清理旧任务").click();
         await expect(page.getByText("Old done", { exact: true })).toHaveCount(0);
@@ -1538,7 +6174,8 @@ test.describe("plugin workspace panels and Command Center", () => {
         await expect(page.getByText("Long line", { exact: true })).toBeVisible();
         await expect(page.getByText("Recent done", { exact: true })).toBeVisible();
         await expect(button("查看任务详情 Ambiguous date")).toBeVisible();
-        await expect(button("收起超过一天的任务")).toBeVisible();
+        await expect(button(`▾ ${oldDate} · 2`)).toBeVisible();
+        await expect(localExpanded).toHaveCount(0);
         await capture(page, testInfo, "bunny-old-cleaned");
         await button("交付物").click();
         await expect(page.getByText("long.md", { exact: true })).toBeVisible();
@@ -2555,7 +7192,7 @@ test.describe("plugin workspace panels and Command Center", () => {
       await page.getByLabel("Name", { exact: true }).fill("Confirm code");
       await page.getByRole("button", { name: "Apply changes" }).click();
       await expect(page.getByRole("button", { name: "Confirm code" })).toBeVisible();
-      await verifyWideCanvasGestures(page);
+      await verifyWideCanvasGestures(page, testInfo);
       await expect(page.getByText("Otherwise", { exact: true })).toBeVisible();
       await capture(page, testInfo, "workflow-canvas");
       await page.setViewportSize({ width: COMPACT_VIEWPORT.width, height: 620 });

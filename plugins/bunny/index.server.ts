@@ -13,6 +13,9 @@ import {
   ackAttention,
   cancelDecision,
   cleanupAssignments,
+  bindWorkflow,
+  deleteAssignment,
+  retryBriefRefresh,
   createAssignment,
   createDecision,
   createSpace,
@@ -73,7 +76,8 @@ export default function contribute(server: PluginServerContext) {
   const service = new BunnyService(new Ledger(path.join(directory, "ledger.json")));
   server.onReady?.((paseo) => {
     void service
-      .settle(paseo)
+      .recoverBriefRefreshes(paseo)
+      .then(() => service.settle(paseo))
       .catch((error) => console.error("Could not settle Bunny assignments", error));
   });
 
@@ -589,6 +593,7 @@ export default function contribute(server: PluginServerContext) {
       throw error;
     }
   });
+  server.handle(bindWorkflow, (input, { paseo }) => service.bindWorkflow(paseo, input));
   server.handle(createAssignment, (input, { paseo }) =>
     service.createAssignment(paseo, { ...input, coordinatorAgentId: input.agentId }),
   );
@@ -598,6 +603,10 @@ export default function contribute(server: PluginServerContext) {
   server.handle(cleanupAssignments, ({ workspaceId, spaceId, agentId }, { paseo }) =>
     service.cleanup(paseo, workspaceId, { spaceId, agentId }),
   );
+  server.handle(retryBriefRefresh, ({ workspaceId, spaceId }, { paseo }) =>
+    service.retryBriefRefresh(paseo, workspaceId, spaceId),
+  );
+  server.handle(deleteAssignment, (input, { paseo }) => service.deleteAssignment(paseo, input));
   server.handle(retryAssignment, ({ workspaceId, agentId, assignmentId }, { paseo }) =>
     service.retry(paseo, { workspaceId, agentId, assignmentId }),
   );

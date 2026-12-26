@@ -6,7 +6,18 @@ import type { PaseoApi, PaseoWorkspace, PaseoWorkspaceListResult } from "@getpas
 import type { BunnyEvent, Decision, FleetView, FleetWorkspace } from "../shared/contracts.js";
 import type { Ledger } from "./ledger.js";
 
-type Location = Pick<FleetWorkspace, "name" | "directory">;
+type Location = Pick<
+  FleetWorkspace,
+  "name" | "directory" | "source" | "creationSource" | "activityAt"
+>;
+
+export const workspaceOrigin = "bunny.createdWorkspace";
+
+function bunnyWorkspaceRoot() {
+  const defaultHome = path.join(homedir(), ".paseo");
+  const home = path.resolve(process.env.PASEO_HOME || defaultHome);
+  return home === defaultHome ? path.join(homedir(), "Paseo", "Bunny") : home + "-bunny-workspaces";
+}
 
 // Ordinary projects must live outside daemon state. Paseo reserves its own
 // workspaces/ subtree for managed, projectless workspaces.
@@ -16,10 +27,7 @@ export async function withWorkspaceFolder<T>(
   submit: (directory: string) => Promise<T>,
 ) {
   signal?.throwIfAborted();
-  const defaultHome = path.join(homedir(), ".paseo");
-  const home = path.resolve(process.env.PASEO_HOME || defaultHome);
-  const root =
-    home === defaultHome ? path.join(homedir(), "Paseo", "Bunny") : home + "-bunny-workspaces";
+  const root = bunnyWorkspaceRoot();
   // A key owns one folder even if a retry changes the title and is rejected.
   const suffix = createHash("sha256").update(key).digest("hex").slice(0, 24);
   const directory = path.join(root, "workspace-" + suffix);
@@ -41,8 +49,22 @@ export async function withWorkspaceFolder<T>(
   }
 }
 
+function workspaceActivity(workspace: PaseoWorkspace) {
+  if (workspace.activityAt) return workspace.activityAt;
+  return [workspace.lastUserMessageAt, workspace.updatedAt, workspace.createdAt].reduce<
+    string | undefined
+  >((latest, candidate) => {
+    if (!candidate) return latest;
+    const time = Date.parse(candidate);
+    return Number.isFinite(time) && (!latest || time > Date.parse(latest)) ? candidate : latest;
+  }, undefined);
+}
+
 function describe(workspace: PaseoWorkspace): Location {
   return {
+    source: workspace.creationSource === "bunny" ? "bunny" : undefined,
+    creationSource: workspace.creationSource ?? "unknown",
+    activityAt: workspaceActivity(workspace),
     name: workspace.title || workspace.name,
     directory: workspace.archivingAt ? null : workspace.workspaceDirectory || null,
   };
@@ -123,13 +145,16 @@ export async function watchFleet(
           const id = update.workspace.id;
           const next = describe(update.workspace);
           const prior = names.get(id);
-          // Ignore activity, diff and usage updates that don't change Bunny's view.
+          // Ignore updates that do not affect the workspace list.
           if (
             !snapshot &&
             updating !== id &&
             !changes.has(id) &&
             prior?.name === next.name &&
-            prior.directory === next.directory
+            prior.directory === next.directory &&
+            prior.source === next.source &&
+            prior.creationSource === next.creationSource &&
+            prior.activityAt === next.activityAt
           )
             return;
           changes.set(id, next);
@@ -152,7 +177,8 @@ export async function watchFleet(
         names.clear();
         const { workspaces } = await fleet(paseo, ledger, first, beforeView, onExpired);
         if (snapshot || signal.aborted) continue;
-        for (const { id, name, directory } of workspaces) names.set(id, { name, directory });
+        for (const { id, name, directory, source, creationSource, activityAt } of workspaces)
+          names.set(id, { name, directory, source, creationSource, activityAt });
         await push({ type: "snapshot", workspaces });
         continue;
       }

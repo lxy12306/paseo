@@ -279,7 +279,11 @@ test("workspace parentage survives reload and parent archive without changing pl
 test("worktree workspace creation records its caller independently of its source project", async () => {
   const sourceCwd = path.join(tmpDir, "repo");
   gitRoots.add(sourceCwd);
-  const parent = await provisioning.createWorkspaceForDirectory(path.join(tmpDir, "other"));
+  await provisioning.findOrCreateWorkspaceForDirectory(sourceCwd, "other");
+  const parent = await provisioning.findOrCreateWorkspaceForDirectory(
+    path.join(tmpDir, "other"),
+    "other",
+  );
   const child = await provisioning.createWorkspaceForWorktree({
     sourceCwd,
     repoRoot: sourceCwd,
@@ -288,12 +292,14 @@ test("worktree workspace creation records its caller independently of its source
     branch: "child",
     baseBranch: "main",
     title: null,
+    creationSource: "bunny",
     callerWorkspaceId: parent.workspaceId,
   });
   expect(child.parentWorkspaceId).toBe(parent.workspaceId);
   expect(child.projectId).not.toBe(parent.projectId);
   expect(await workspaceRegistry.get(child.workspaceId)).toMatchObject({
     parentWorkspaceId: parent.workspaceId,
+    creationSource: "bunny",
   });
 });
 
@@ -372,17 +378,25 @@ test("re-opening an active workspace by exact path returns the same record witho
 
 test("re-opening Windows-equivalent workspace cwd spellings reuses the active and archived record", async () => {
   const cwd = path.join(tmpDir, "workspace");
-  const created = await provisioning.findOrCreateWorkspaceForDirectory(cwd);
+  const created = await provisioning.findOrCreateWorkspaceForDirectory(cwd, "other");
+  expect(created.creationSource).toBe("other");
   await workspaceRegistry.upsert({ ...created, cwd: `${cwd}${path.sep}` });
 
-  const active = await provisioning.findOrCreateWorkspaceForDirectory(cwd);
+  const active = await provisioning.findOrCreateWorkspaceForDirectory(cwd, "bunny");
+  expect(active.creationSource).toBe("other");
   expect(active.workspaceId).toBe(created.workspaceId);
   expect(await workspaceRegistry.listAll()).toHaveLength(1);
 
   await workspaceRegistry.archive(created.workspaceId, ARCHIVED_AT);
-  const reopened = await provisioning.findOrCreateWorkspaceForDirectory(cwd);
+  const reopened = await provisioning.findOrCreateWorkspaceForDirectory(cwd, "bunny");
+  expect(reopened.creationSource).toBe("other");
   expect(reopened).toMatchObject({ workspaceId: created.workspaceId, archivedAt: null });
   expect(await workspaceRegistry.listAll()).toHaveLength(1);
+  const oldCwd = path.join(tmpDir, "legacy-record");
+  const legacy = await provisioning.findOrCreateWorkspaceForDirectory(oldCwd);
+  const openedLegacy = await provisioning.findOrCreateWorkspaceForDirectory(oldCwd, "other");
+  expect(openedLegacy.workspaceId).toBe(legacy.workspaceId);
+  expect(openedLegacy.creationSource).toBeUndefined();
 });
 
 test("re-opening refreshes mutable checkout metadata without renaming the workspace", async () => {

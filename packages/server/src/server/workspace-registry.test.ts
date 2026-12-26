@@ -480,6 +480,7 @@ describe("workspace registries", () => {
         cwd: "/tmp/repo",
         kind: "local_checkout",
         displayName: "main",
+        creationSource: "bunny",
         createdAt: "2026-03-01T00:00:00.000Z",
         updatedAt: "2026-03-01T00:00:00.000Z",
       }),
@@ -492,8 +493,24 @@ describe("workspace registries", () => {
         cwd: "/tmp/repo",
         kind: "local_checkout",
         displayName: "feature/workspace",
+        creationSource: "other",
         createdAt: "2026-03-01T00:00:00.000Z",
         updatedAt: "2026-03-02T00:00:00.000Z",
+      }),
+    );
+    await workspaceRegistry.update("/tmp/repo", (record) => ({
+      ...record,
+      metadata: { "bunny.createdWorkspace": false },
+    }));
+    await workspaceRegistry.upsert(
+      createPersistedWorkspaceRecord({
+        workspaceId: "legacy",
+        projectId: null,
+        cwd: path.join(tmpDir, "legacy"),
+        kind: "directory",
+        displayName: "legacy",
+        createdAt: "2026-03-01T00:00:00.000Z",
+        updatedAt: "2026-03-01T00:00:00.000Z",
       }),
     );
     await workspaceRegistry.archive("/tmp/repo", "2026-03-03T00:00:00.000Z");
@@ -502,6 +519,18 @@ describe("workspace registries", () => {
     expect(archived?.displayName).toBe("feature/workspace");
     expect(archived?.archivedAt).toBe("2026-03-03T00:00:00.000Z");
 
+    const reloaded = new FileBackedWorkspaceRegistry(
+      path.join(tmpDir, "projects", "workspaces.v2.json"),
+      logger,
+    );
+    expect(await reloaded.get("/tmp/repo")).toMatchObject({
+      creationSource: "bunny",
+      metadata: { "bunny.createdWorkspace": false },
+    });
+    const legacy = await reloaded.get("legacy");
+    expect(legacy?.workspaceId).toBe("legacy");
+    expect(legacy?.creationSource).toBeUndefined();
+    await workspaceRegistry.remove("legacy");
     await workspaceRegistry.remove("/tmp/repo");
     expect(mutations.at(-1)).toEqual({
       kind: "remove",

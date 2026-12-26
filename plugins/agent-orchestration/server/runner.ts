@@ -107,6 +107,45 @@ const maxPosts = 40;
 const swarmTurnTimeout = 30 * 60 * 1000;
 const workflowTurnTimeout = 12 * 60 * 60 * 1000;
 const permissionPoll = 1000;
+const bunnyWorkflowRequest = z.object({
+  runId: z.uuid(),
+  workspaceId: z.string().min(1),
+  directory: z.string().min(1),
+  identity: z.string().min(1),
+  path: z
+    .string()
+    .max(4096)
+    .refine(
+      (value) =>
+        !isAbsolute(value) &&
+        !value.includes("\\") &&
+        value.split("/").every((part) => part && part !== "." && part !== "..") &&
+        value.endsWith(".py"),
+    ),
+  brief: z.string().min(1).max(8000),
+});
+type BunnyWorkflowRequest = z.infer<typeof bunnyWorkflowRequest>;
+const bunnyRequestKey = "bunny.workflowRequest";
+const bunnyReceiptKey = "bunny.workflowReceipt";
+
+function getBunnyRequest(parent: PaseoAgent) {
+  return bunnyWorkflowRequest.safeParse(parent.metadata?.[bunnyRequestKey]).data;
+}
+
+function bunnyReceipt(run: Run) {
+  return {
+    requestId: run.id,
+    runId: run.id,
+    status: run.status,
+    retryAttempt: (run.execution ?? []).reduce(
+      (count, step) => count + Math.max(0, (step.attempt ?? 0) - 1),
+      0,
+    ),
+    summary: run.summary?.slice(0, 8000) ?? null,
+    error: run.error?.slice(0, 2000) ?? null,
+  };
+}
+
 const activeStatuses = new Set<Run["status"]>(["planning", "approval", "running"]);
 const interruptedOptimizationError =
   "Workflow optimization was interrupted before finishing. Existing optimization records and shared files were preserved.";
@@ -423,6 +462,13 @@ export class Orchestration {
   private readonly cleanups = new Map<string, Promise<void>>();
   private readonly runUpdates = new Map<string, Promise<unknown>>();
   private stopping = false;
+  private readonly bunnyRequests = new Map<string, Promise<unknown>>();
+  private readonly bunnyReceipts = new Map<string, Promise<unknown>>();
+  private readonly pendingBunnyTerminalReceipts = new Map<
+    string,
+    { timer?: ReturnType<typeof setTimeout>; requested: boolean }
+  >();
+  private readonly lastBunnyReceipt = new WeakMap<State, string>();
   private states = new Map<string, State>();
   private watchers = new Map<string, Set<(run: Run | null) => void>>();
   private readonly indicatorWatchers = new Set<() => void>();
@@ -1270,6 +1316,90 @@ ${JSON.stringify(evidence, null, 2)}`,
     );
   }
 
+  async restoreBunnyRequests(paseo: PaseoApi) {
+    await this.restore(paseo);
+    let cursor: string | undefined;
+    do {
+      const page = await paseo.agents.list({
+        filter: { labels: { "bunny/workflow": "fixed" } },
+        page: { cursor, limit: 200 },
+      });
+      await Promise.allSettled(
+        page.entries.map(({ agent }) => this.acceptBunnyRequest(agent.id, paseo)),
+      );
+      cursor = page.pageInfo.nextCursor ?? undefined;
+    } while (cursor && !this.stopping);
+  }
+
+  async acceptBunnyRequest(agentId: string, paseo: PaseoApi) {
+    return serialize(this.bunnyRequests, agentId, async () => {
+      const handle = paseo.agents.ref(agentId);
+      const parent = (await handle.refresh())?.agent;
+      const request = parent && getBunnyRequest(parent);
+      if (!parent || parent.archivedAt || this.stopping || !request) return;
+      try {
+        await this.restore(paseo);
+        const saved = await this.store.load(request.runId);
+        if (saved && saved.owner !== agentId)
+          throw new Error("The request belongs to another agent.");
+        const active = this.states.get(agentId);
+        if (active?.run.id === request.runId) {
+          this.publish(active);
+          return;
+        }
+        if (saved) {
+          if (!activeStatuses.has(saved.run.status))
+            await this.publishBunnyTerminalReceipt(paseo, agentId, saved.run);
+          return;
+        }
+        if (parent.metadata?.[bunnyReceiptKey]) return;
+        await this.openWorkflow(
+          agentId,
+          { kind: "file", path: request.path },
+          undefined,
+          paseo,
+          request,
+        );
+      } catch (error) {
+        if (this.stopping) return;
+        // A persisted run is authoritative on reconnect, including when the receipt write failed.
+        if ((await this.store.load(request.runId))?.owner === agentId) throw error;
+        await handle.setMetadata({
+          [bunnyReceiptKey]: {
+            requestId: request.runId,
+            status: "failed",
+            error: errorText(error).slice(0, 2000),
+          },
+        });
+      }
+    });
+  }
+
+  private async bunnyTarget(parent: PaseoAgent, request: BunnyWorkflowRequest, paseo: PaseoApi) {
+    const { target } = await resolveWorkflowTarget(paseo, parent);
+    if (
+      target.workspaceId !== request.workspaceId ||
+      target.directory !== request.directory ||
+      target.identity !== request.identity
+    ) {
+      throw new Error("The Bunny workflow workspace changed or is unavailable.");
+    }
+    return target;
+  }
+
+  private async verifyBunnySource(state: State, digest: string) {
+    const request = getBunnyRequest(state.parent);
+    if (request?.runId !== state.run.id) return;
+    const target = await this.bunnyTarget(state.parent, request, state.paseo);
+    const selected = await readWorkflowSourceFile(target.directory, request.path);
+    this.currentReview(state.parent.id, state.run.id, digest);
+    if (scriptDigest(selected.script) !== digest || selected.path !== state.run.path) {
+      state.run.path = selected.path;
+      await this.propose(state.parent.id, selected.script, undefined, false);
+      throw new Error("The bound workflow changed. Review the current script before approving it.");
+    }
+  }
+
   private async readWorkflow(agentId: string, source: WorkflowOpenSource, directory: string) {
     if (source.kind === "history") {
       const entry = await this.store.load(source.runId);
@@ -1292,13 +1422,16 @@ ${JSON.stringify(evidence, null, 2)}`,
     source: WorkflowOpenSource,
     review: ReplaceWorkflowReview | undefined,
     paseo: PaseoApi,
+    fixed?: BunnyWorkflowRequest,
   ) {
     await this.restore(paseo);
     const parent = (await paseo.agents.ref(agentId).refresh())?.agent;
     if (!parent || parent.archivedAt) throw new Error("Open a workspace agent to browse files.");
     const current = review ? this.currentReview(agentId, review.runId, review.digest) : undefined;
     if (current) await this.verifyWorkflowTarget(current);
-    const { target } = await resolveWorkflowTarget(paseo, parent, current?.run.target);
+    const target = fixed
+      ? await this.bunnyTarget(parent, fixed, paseo)
+      : (await resolveWorkflowTarget(paseo, parent, current?.run.target)).target;
     const selected = await this.readWorkflow(agentId, source, target.directory);
     const definition = parseWorkflowSource(selected.script);
     if (definition && !this.dataDirectory)
@@ -1313,7 +1446,15 @@ ${JSON.stringify(evidence, null, 2)}`,
     }
     await this.launch(
       agentId,
-      { mode: "workflow", ...selected, forceReview: true, replaceReview: replacement, target },
+      {
+        mode: "workflow",
+        ...selected,
+        request: fixed?.brief ?? selected.request,
+        forceReview: true,
+        replaceReview: replacement,
+        target,
+        fixedRunId: fixed?.runId,
+      },
       paseo,
       true,
     );
@@ -1596,6 +1737,16 @@ ${JSON.stringify(evidence, null, 2)}`,
     } else emit(initial);
   }
 
+  private async availableRunOwner(paseo: PaseoApi, agentId: string, fixedRunId?: string) {
+    const parent = (await paseo.agents.ref(agentId).refresh())?.agent;
+    if (!parent || parent.archivedAt || parent.providerUnavailable) {
+      throw new Error("Open an available parent agent before starting orchestration.");
+    }
+    if (getBunnyRequest(parent)?.runId !== fixedRunId)
+      throw new Error("This conversation belongs to a fixed Bunny workflow.");
+    return parent;
+  }
+
   private async initialize(
     agentId: string,
     mode: Mode,
@@ -1605,6 +1756,7 @@ ${JSON.stringify(evidence, null, 2)}`,
     completedRunId?: string,
     openTarget?: Run["target"],
     policy?: StoredSwarmPolicy,
+    fixedRunId?: string,
   ) {
     await this.restore(paseo);
     const previous = this.states.get(agentId);
@@ -1618,10 +1770,7 @@ ${JSON.stringify(evidence, null, 2)}`,
       await this.stopDiagnosis(previous);
     }
     this.assertAvailable(agentId, replacement);
-    const parent = (await paseo.agents.ref(agentId).refresh())?.agent;
-    if (!parent || parent.archivedAt || parent.providerUnavailable) {
-      throw new Error("Open an available parent agent before starting orchestration.");
-    }
+    const parent = await this.availableRunOwner(paseo, agentId, fixedRunId);
     this.assertAvailable(agentId, replacement);
     if (completedRunId && this.get(agentId, completedRunId).run.status !== "done")
       throw new Error("Only completed workflows can run from the start.");
@@ -1636,7 +1785,7 @@ ${JSON.stringify(evidence, null, 2)}`,
     const state: State = {
       run: {
         target,
-        id: randomUUID(),
+        id: fixedRunId ?? randomUUID(),
         startedAt: Date.now(),
         schemaVersion: 1,
         eventsSeq: 0,
@@ -1740,6 +1889,7 @@ ${JSON.stringify(evidence, null, 2)}`,
       replaceReview?: Pick<ReplaceWorkflowReview, "runId" | "digest">;
       target?: Run["target"];
       policyId?: string;
+      fixedRunId?: string;
     },
     paseo: PaseoApi,
     fromAgent = false,
@@ -1756,6 +1906,7 @@ ${JSON.stringify(evidence, null, 2)}`,
       undefined,
       input.target,
       policy,
+      input.fixedRunId,
     );
     const ctx = this.execution(state);
     const sendUserRequest = (text: string) =>
@@ -1828,7 +1979,7 @@ ${JSON.stringify(evidence, null, 2)}`,
     state.run.status = "approval";
     await this.store.save(agentId, state.run);
     this.publish(state);
-    if (!autoApprove) return;
+    if (!autoApprove || getBunnyRequest(state.parent)) return;
     const key = "agent-orchestration/allow-" + digest;
     const workspace = state.parent.workspaceId
       ? state.paseo.workspaces.ref(state.parent.workspaceId)
@@ -2152,7 +2303,10 @@ ${JSON.stringify(evidence, null, 2)}`,
   ) {
     await this.verifyWorkflowTarget(state);
     state.abort.signal.throwIfAborted();
-    if (digest) this.currentReview(state.parent.id, state.run.id, digest);
+    if (digest) {
+      await this.verifyBunnySource(state, digest);
+      this.currentReview(state.parent.id, state.run.id, digest);
+    }
     const autoOptimize =
       options.autoOptimize ?? state.run.definition?.autoOptimize ?? Boolean(this.optimizations);
     if (autoOptimize && !this.optimizations) {
@@ -2277,7 +2431,7 @@ ${JSON.stringify(evidence, null, 2)}`,
     if (workflow) {
       if (state.run.status !== "approval" || !digest || digest !== state.run.digest)
         throw new Error("Review the current script before approving it.");
-      if (remember) {
+      if (remember && !getBunnyRequest(state.parent)) {
         await this.verifyWorkflowTarget(state);
         this.currentReview(agentId, runId, digest);
         if (remember === "workspace" && !state.parent.workspaceId)
@@ -3063,6 +3217,11 @@ ${JSON.stringify(evidence, null, 2)}`,
 
   async dispose() {
     this.stopping = true;
+    for (const { timer } of this.pendingBunnyTerminalReceipts.values()) {
+      if (timer) clearTimeout(timer);
+    }
+    this.pendingBunnyTerminalReceipts.clear();
+    await Promise.allSettled(this.bunnyRequests.values());
     await Promise.allSettled([...this.deferred.values()].map((record) => record.stop));
     await Promise.allSettled(
       [...this.states.values()].map((state) => {
@@ -3095,6 +3254,7 @@ ${JSON.stringify(evidence, null, 2)}`,
         return Promise.allSettled([state.job, state.stop, state.structured.settle()]);
       }),
     );
+    await Promise.allSettled(this.bunnyReceipts.values());
   }
 
   board(agentId: string, input?: { sinceSeq?: number; limit?: number }) {
@@ -3593,9 +3753,90 @@ ${JSON.stringify(evidence, null, 2)}`,
     throw new Error("This agent is not a member of an active swarm phase.");
   }
 
+  private async publishBunnyTerminalReceipt(paseo: PaseoApi, agentId: string, run: Run) {
+    const pending = this.pendingBunnyTerminalReceipts;
+    if (this.stopping) return;
+    const existing = pending.get(run.id);
+    if (existing) {
+      existing.requested = true;
+      return;
+    }
+    pending.set(run.id, { requested: false });
+    await this.attemptBunnyTerminalReceipt(paseo, agentId, run.id, 100);
+  }
+
+  private async attemptBunnyTerminalReceipt(
+    paseo: PaseoApi,
+    agentId: string,
+    runId: string,
+    retryDelay: number,
+  ) {
+    const pending = this.pendingBunnyTerminalReceipts;
+    const attempt = pending.get(runId);
+    if (!attempt) return;
+    attempt.requested = false;
+    let complete = false;
+    try {
+      complete = await serialize(this.bunnyReceipts, agentId, async () => {
+        if (this.stopping) return true;
+        const handle = paseo.agents.ref(agentId);
+        const parent = (await handle.refresh())?.agent;
+        if (!parent || parent.archivedAt || getBunnyRequest(parent)?.runId !== runId) return true;
+        const saved = await this.store.load(runId);
+        if (saved?.owner !== agentId) return true;
+        if (activeStatuses.has(saved.run.status)) return false;
+        const receipt = bunnyReceipt(saved.run);
+        if (JSON.stringify(parent.metadata?.[bunnyReceiptKey]) !== JSON.stringify(receipt))
+          await handle.setMetadata({ [bunnyReceiptKey]: receipt });
+        return true;
+      });
+    } catch (error) {
+      if (retryDelay === 100)
+        console.error("Could not publish Bunny workflow receipt", runId, error);
+    }
+    if ((complete && !attempt.requested) || this.stopping) {
+      pending.delete(runId);
+      return;
+    }
+    attempt.timer = setTimeout(() => {
+      void this.attemptBunnyTerminalReceipt(
+        paseo,
+        agentId,
+        runId,
+        Math.min(retryDelay * 2, 30_000),
+      );
+    }, retryDelay);
+    attempt.timer.unref();
+  }
+
   private publish(state: State) {
     if (this.states.get(state.parent.id) !== state) return;
-    this.notify(state.parent.id, this.view(state.run));
+    const run = this.view(state.run);
+    this.notify(state.parent.id, run);
+    const request = getBunnyRequest(state.parent);
+    if (request?.runId !== run.id) return;
+    const receipt = bunnyReceipt(run);
+    const serialized = JSON.stringify(receipt);
+    if (this.lastBunnyReceipt.get(state) === serialized) return;
+    this.lastBunnyReceipt.set(state, serialized);
+    const publication = activeStatuses.has(run.status)
+      ? serialize(this.bunnyReceipts, state.parent.id, async () => {
+          const handle = state.paseo.agents.ref(state.parent.id);
+          const parent = (await handle.refresh())?.agent;
+          if (!parent || parent.archivedAt || getBunnyRequest(parent)?.runId !== run.id) return;
+          const saved = await this.store.load(run.id);
+          if (
+            saved?.owner !== state.parent.id ||
+            JSON.stringify(bunnyReceipt(saved.run)) !== serialized
+          )
+            return;
+          await handle.setMetadata({ [bunnyReceiptKey]: receipt });
+        })
+      : this.publishBunnyTerminalReceipt(state.paseo, state.parent.id, run);
+    void publication.catch((error) => {
+      if (this.lastBunnyReceipt.get(state) === serialized) this.lastBunnyReceipt.delete(state);
+      console.error("Could not publish Bunny workflow receipt", run.id, error);
+    });
   }
 
   observeWorkspaceIndicators(emit: (workspaces: Record<string, WorkflowIndicator>) => void) {

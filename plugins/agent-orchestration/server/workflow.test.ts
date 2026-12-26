@@ -71,6 +71,323 @@ async function directory() {
   return root;
 }
 
+async function bunnyFixedFixture() {
+  const root = await realpath(await directory());
+  const home = path.join(root, "data");
+  const workspace = path.join(root, "matter");
+  const other = path.join(root, "chief");
+  await Promise.all([mkdir(workspace), mkdir(other)]);
+  const source = path.join(workspace, "workflow.py");
+  await writeFile(source, 'print("from the matter")');
+  await writeFile(path.join(other, "workflow.py"), 'print("from the chief")');
+  const info = await lstat(workspace, { bigint: true });
+  const runId = randomUUID();
+  const request = {
+    runId,
+    workspaceId: "matter",
+    directory: workspace,
+    identity: `${info.dev}:${info.ino}`,
+    path: "workflow.py",
+    brief: "Run the matter workflow",
+  };
+  const parent = {
+    id: randomUUID(),
+    workspaceId: "matter",
+    cwd: workspace,
+    metadata: { "bunny.workflowRequest": request } as Record<string, unknown>,
+  };
+  let mounted = workspace;
+  const receipts: unknown[] = [];
+  const missed: unknown[] = [];
+  let failRefreshStatus: string | undefined;
+  let failedRefreshes = 0;
+  let remainingRefreshFailures = 0;
+  let resolveTerminal!: (value: unknown) => void;
+  const terminalReceipt = new Promise<unknown>((resolve) => {
+    resolveTerminal = resolve;
+  });
+  let failStatus: string | undefined;
+  const send = vi.fn(async () => {});
+  const paseo = {
+    agents: {
+      ref: () => ({
+        refresh: async () => {
+          if (
+            failRefreshStatus &&
+            (await new WorkflowStore(home).load(runId))?.run.status === failRefreshStatus
+          ) {
+            remainingRefreshFailures -= 1;
+            if (remainingRefreshFailures === 0) failRefreshStatus = undefined;
+            failedRefreshes += 1;
+            throw new Error("Injected owner refresh failure");
+          }
+          return { agent: parent };
+        },
+        timeline: { refetch: async () => ({ entries: [] }) },
+        setMetadata: async (patch: Record<string, unknown>) => {
+          const receipt = patch["bunny.workflowReceipt"] as { status?: string };
+          if (failStatus && receipt?.status === failStatus) {
+            failStatus = undefined;
+            missed.push(receipt);
+            throw new Error("Injected receipt write failure");
+          }
+          Object.assign(parent.metadata, patch);
+          receipts.push(patch["bunny.workflowReceipt"]);
+          if (["done", "failed", "canceled"].includes(receipt?.status ?? ""))
+            resolveTerminal(receipt);
+        },
+        send,
+      }),
+    },
+    workspaces: {
+      ref: (id: string) => ({
+        refresh: async () => ({ id, workspaceDirectory: id === "matter" ? mounted : other }),
+      }),
+    },
+  } as unknown as PaseoApi;
+  return {
+    home,
+    parent,
+    request,
+    paseo,
+    source,
+    other,
+    receipts,
+    missed,
+    terminalReceipt,
+    failNextTerminalRefresh: (status: string, count = 1) => {
+      failRefreshStatus = status;
+      remainingRefreshFailures = count;
+    },
+    failedRefreshes: () => failedRefreshes,
+    failNextReceipt: (status: string) => {
+      failStatus = status;
+    },
+    send,
+    move: () => {
+      mounted = other;
+    },
+  };
+}
+
+test("Bunny 事项固定工作流 opens the matter source once and restores the same pending approval", async () => {
+  const { home, parent, request, paseo, source, receipts, missed, failNextReceipt } =
+    await bunnyFixedFixture();
+  const first = new Orchestration(home);
+  try {
+    await Promise.all([
+      first.acceptBunnyRequest(parent.id, paseo),
+      first.acceptBunnyRequest(parent.id, paseo),
+    ]);
+    const review = first.inspect(parent.id);
+    expect(review, review?.error).toMatchObject({
+      id: request.runId,
+      status: "approval",
+      script: 'print("from the matter")',
+    });
+    expect((await new WorkflowStore(home).records()).map(({ run }) => run.id)).toEqual([
+      request.runId,
+    ]);
+  } finally {
+    await first.dispose();
+  }
+  const resumed = new Orchestration(home);
+  try {
+    await resumed.acceptBunnyRequest(parent.id, paseo);
+    const old = resumed.inspect(parent.id)!;
+    await writeFile(source, 'print("changed on disk")');
+    await expect(resumed.approve(parent.id, old.id, old.digest)).rejects.toThrow(
+      "bound workflow changed",
+    );
+    expect(resumed.inspect(parent.id)).toMatchObject({
+      id: old.id,
+      status: "approval",
+      script: 'print("changed on disk")',
+    });
+    await expect(resumed.approve(parent.id, old.id, old.digest)).rejects.toThrow("current script");
+    failNextReceipt("canceled");
+    await resumed.cancel(parent.id, old.id);
+    await vi.waitFor(() =>
+      expect(receipts.at(-1)).toMatchObject({
+        requestId: request.runId,
+        runId: request.runId,
+        status: "canceled",
+      }),
+    );
+    expect(missed).toEqual([receipts.at(-1)]);
+  } finally {
+    await resumed.dispose();
+  }
+});
+
+test("Bunny 事项固定工作流 rejects a changed workspace before creating a run", async () => {
+  const { home, parent, request, paseo, move, receipts } = await bunnyFixedFixture();
+  move();
+  const runner = new Orchestration(home);
+  try {
+    await runner.acceptBunnyRequest(parent.id, paseo);
+    expect(await new WorkflowStore(home).records()).toEqual([]);
+    expect(receipts).toEqual([
+      { requestId: request.runId, status: "failed", error: expect.any(String) },
+    ]);
+  } finally {
+    await runner.dispose();
+  }
+});
+
+test.each([
+  { script: 'print("real output")', status: "done" },
+  { script: 'raise RuntimeError("fixture failure")', status: "failed" },
+])(
+  "Bunny 事项固定工作流 publishes the actual $status result of the approved script",
+  async ({ script, status }) => {
+    const {
+      home,
+      parent,
+      request,
+      paseo,
+      source,
+      receipts,
+      missed,
+      failNextReceipt,
+      failNextTerminalRefresh,
+      failedRefreshes,
+      terminalReceipt,
+      send,
+    } = await bunnyFixedFixture();
+    const executionMarker = path.join(path.dirname(source), "executed-once");
+    await writeFile(
+      source,
+      [
+        "from pathlib import Path",
+        "with Path('executed-once').open('x') as marker: marker.write('one execution')",
+        script,
+      ].join("\n"),
+    );
+    const runner = new Orchestration(home);
+    try {
+      await runner.acceptBunnyRequest(parent.id, paseo);
+      const run = runner.inspect(parent.id)!;
+      expect(run.status).toBe("approval");
+      expect(send).not.toHaveBeenCalled();
+      failNextReceipt(status);
+      const refreshFailures = status === "done" ? 4 : 1;
+      failNextTerminalRefresh(status, refreshFailures);
+      await runner.approve(parent.id, run.id, run.digest, { autoOptimize: false });
+      expect(await terminalReceipt).toMatchObject({
+        requestId: request.runId,
+        runId: request.runId,
+        status,
+      });
+      expect(receipts).toEqual(
+        expect.arrayContaining([expect.objectContaining({ status: "running" })]),
+      );
+      expect(failedRefreshes()).toBe(refreshFailures);
+      expect(
+        receipts.filter((receipt) => (receipt as { status?: string })?.status === status),
+      ).toHaveLength(1);
+      expect(missed).toEqual([receipts.at(-1)]);
+      expect((await new WorkflowStore(home).load(run.id))?.run.status).toBe(status);
+      if (status === "failed") await checkPendingBunnyReceiptAfterRetry();
+      expect(await readFile(executionMarker, "utf8")).toBe("one execution");
+    } finally {
+      await runner.dispose();
+    }
+  },
+);
+
+async function checkPendingBunnyReceiptAfterRetry() {
+  const fixture = await bunnyFixedFixture();
+  const { home, parent, request, paseo, receipts, missed, terminalReceipt, send } = fixture;
+  const store = new WorkflowStore(home);
+  const worker = {
+    id: randomUUID(),
+    cwd: parent.cwd,
+    workspaceId: parent.workspaceId,
+    status: "closed",
+  };
+  const run = agentRun(worker.id, "read-only");
+  run.id = request.runId;
+  run.status = "failed";
+  run.error = "The agent failed before finishing its task.";
+  run.sharedDirectory = await store.createSharedDirectory(run.id);
+  const step = run.execution!.find((node) => node.kind === "agent-turn")!;
+  Object.assign(step, { status: "failed", attempt: 1, error: run.error });
+  run.target = (await resolveWorkflowTarget(paseo, parent)).target;
+  await store.save(parent.id, run);
+  const startTurn = vi.fn(async () => "retry-turn");
+  const workerHandle = {
+    id: worker.id,
+    refresh: async () => ({ agent: worker }),
+    startTurn,
+    waitForFinish: async () => ({ status: "idle", lastMessage: "Finished" }),
+    closeSession: async () => {},
+  };
+  const refreshEntered = Promise.withResolvers<void>();
+  const releaseRefresh = Promise.withResolvers<void>();
+  let holdRefresh = false;
+  const owner = paseo.agents.ref(parent.id);
+  const client = {
+    ...paseo,
+    agents: {
+      ref: (id: string) =>
+        id === worker.id
+          ? workerHandle
+          : {
+              ...owner,
+              refresh: async () => {
+                if (holdRefresh) {
+                  holdRefresh = false;
+                  refreshEntered.resolve();
+                  await releaseRefresh.promise;
+                }
+                return owner.refresh();
+              },
+            },
+    },
+  } as unknown as PaseoApi;
+  const runner = new Orchestration(home);
+  const scheduled = Promise.withResolvers<() => void>();
+  const realTimeout = globalThis.setTimeout;
+  let held: ReturnType<typeof setTimeout> | undefined;
+  const timer = vi.spyOn(globalThis, "setTimeout").mockImplementation((fn, timeoutMs, ...args) => {
+    if (timeoutMs !== 100 || held) return realTimeout(fn, timeoutMs, ...args);
+    held = realTimeout(() => {}, 30_000);
+    scheduled.resolve(() => fn(...args));
+    return held;
+  });
+  try {
+    fixture.failNextReceipt("failed");
+    await runner.acceptBunnyRequest(parent.id, client);
+    const release = await scheduled.promise;
+    expect(missed).toMatchObject([{ runId: run.id, status: "failed" }]);
+    holdRefresh = true;
+    release();
+    await refreshEntered.promise;
+    expect((await store.load(run.id))?.run.status).toBe("failed");
+    await runner.retryWithAi(parent.id, run.id, { skipDiagnosis: true });
+    await expect.poll(async () => (await store.load(run.id))?.run.status).toBe("done");
+    expect(receipts).not.toEqual(
+      expect.arrayContaining([expect.objectContaining({ status: "done" })]),
+    );
+    releaseRefresh.resolve();
+    expect(await terminalReceipt).toMatchObject({ runId: run.id, status: "done", retryAttempt: 1 });
+    expect(receipts).not.toEqual(
+      expect.arrayContaining([expect.objectContaining({ status: "failed" })]),
+    );
+    expect(
+      receipts.filter((receipt) => (receipt as { status?: string })?.status === "done"),
+    ).toHaveLength(1);
+    expect(startTurn).toHaveBeenCalledTimes(1);
+    expect(send).not.toHaveBeenCalled();
+  } finally {
+    releaseRefresh.resolve();
+    timer.mockRestore();
+    if (held) clearTimeout(held);
+    await runner.dispose();
+  }
+}
+
 // Persist the launch directory in synthetic snapshots that exercise restoration.
 async function saveBoundWorkflow(
   store: WorkflowStore,

@@ -7155,7 +7155,7 @@ export class Session {
       ? await this.buildProjectPlacementForWorkspace(workspace, resolvedProjectRecord)
       : undefined;
 
-    return projectWorkspaceDescriptorRecord({
+    const descriptor = projectWorkspaceDescriptorRecord({
       workspace,
       resolvedProjectRecord,
       snapshot,
@@ -7164,6 +7164,7 @@ export class Session {
       scripts: await this.buildWorkspaceScriptPayloadSnapshot(workspace, resolvedProjectRecord),
       project,
     });
+    return { ...descriptor, creationSource: workspace.creationSource };
   }
 
   private describeWorkspaceRecordWithGitData(
@@ -7205,6 +7206,7 @@ export class Session {
         ? { labels: result.workspace.labels }
         : {}),
       metadata: result.workspace.metadata,
+      creationSource: result.workspace.creationSource,
       archivingAt: null,
       status: "done",
       statusEnteredAt: result.workspace.createdAt,
@@ -7574,6 +7576,11 @@ export class Session {
     await this.restoreWorkspaceAndEmit(record.workspaceId);
   }
 
+  private get workspaceCreationSource(): NonNullable<WorkspaceDescriptorPayload["creationSource"]> {
+    // The host reserves plugin client IDs when admitting the connection.
+    return parsePluginClientId(this.clientId) === "bunny" ? "bunny" : "other";
+  }
+
   private async createPaseoWorktree(
     input: CreatePaseoWorktreeInput,
   ): Promise<CreatePaseoWorktreeResult> {
@@ -7582,7 +7589,13 @@ export class Session {
       worktreeManagers: this.pluginRuntime,
       github: this.github,
       workspaceGitService: this.workspaceGitService,
-      workspaceProvisioning: this.workspaceProvisioning,
+      workspaceProvisioning: {
+        createWorkspaceForWorktree: (workspace) =>
+          this.workspaceProvisioning.createWorkspaceForWorktree({
+            ...workspace,
+            creationSource: this.workspaceCreationSource,
+          }),
+      },
     });
     void Promise.all([
       this.gitMutation.notifyGitMutation(input.cwd, "create-worktree"),
@@ -8655,6 +8668,7 @@ export class Session {
       workspaceId,
       title: explicitTitle ?? promptTitle,
       metadata: request.metadata,
+      creationSource: this.workspaceCreationSource,
       expectsInitialAgent: Boolean(request.firstAgentContext),
       ...backgroundIntent,
     });
@@ -8715,6 +8729,7 @@ export class Session {
           expectsInitialAgent: Boolean(request.firstAgentContext),
           workspaceId,
           metadata: request.metadata,
+          creationSource: this.workspaceCreationSource,
           ...backgroundIntent,
         },
       );
@@ -8826,7 +8841,10 @@ export class Session {
         for (const workspaceRecord of await this.workspaceRegistry.listActive()) {
           workspacesBefore.set(workspaceRecord.workspaceId, workspaceRecord);
         }
-        const workspace = await this.workspaceProvisioning.findOrCreateWorkspaceForDirectory(cwd);
+        const workspace = await this.workspaceProvisioning.findOrCreateWorkspaceForDirectory(
+          cwd,
+          this.workspaceCreationSource,
+        );
         return { workspace, projectsBefore, workspacesBefore };
       });
       if (!opened) {

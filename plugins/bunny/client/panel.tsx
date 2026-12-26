@@ -7,14 +7,26 @@ import {
   type PluginAgentPanelProps,
 } from "@getpaseo/plugin/client";
 import { Modal } from "@getpaseo/plugin/client/ui";
-import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import {
+  Platform,
   Pressable,
   ScrollView,
   Text,
   TextInput,
   View,
+  useWindowDimensions,
   type LayoutChangeEvent,
+  type NativeScrollEvent,
+  type NativeSyntheticEvent,
   type StyleProp,
   type ViewStyle,
 } from "react-native";
@@ -29,11 +41,13 @@ import {
 import { taskStatus } from "./segment.js";
 import {
   ackAttention,
+  bindWorkflow,
   applyBunnyEvent,
   cancelDecision,
   isBunnyChild,
   listDecisions,
   cleanupAssignments,
+  deleteAssignment,
   createAssignment,
   createSpace,
   createWorkspace,
@@ -42,6 +56,7 @@ import {
   newSegment,
   respondDecision,
   retryAssignment,
+  retryBriefRefresh,
   reviewBatchRpc,
   setLongTask,
   updateSpace,
@@ -91,10 +106,12 @@ const blankNewSpace: NewSpaceValues = {
   goal: "",
 };
 const DAY_MS = 24 * 60 * 60 * 1000;
-const blankTask: { title: string; brief: string; role: Role } = {
+type TaskMode = "agent" | "workflow";
+const blankTask: { title: string; brief: string; role: Role; mode: TaskMode } = {
   title: "",
   brief: "",
   role: "worker",
+  mode: "agent",
 };
 const emptyAttention: AttentionItem[] = [];
 
@@ -935,6 +952,84 @@ function DecisionNote({
   );
 }
 
+interface BunnyWheelEvent {
+  deltaX?: number;
+  deltaY?: number;
+  deltaMode?: number;
+  nativeEvent?: { deltaX?: number; deltaY?: number; deltaMode?: number };
+  preventDefault?: () => void;
+}
+
+function bunnyScrollGuardEvents(onWheel: (event: BunnyWheelEvent) => void) {
+  return Platform.OS === "web" ? { onWheel } : {};
+}
+
+function scrollWheelAfterGuard(node: HTMLElement, event: BunnyWheelEvent, baseY: number) {
+  const source = event.nativeEvent ?? event;
+  const deltaX = source.deltaX ?? 0;
+  const deltaY = source.deltaY ?? 0;
+  const mode = source.deltaMode ?? 0;
+  let scale = 1;
+  if (mode === 1) scale = 16;
+  else if (mode === 2) scale = node.clientHeight;
+  const maxY = Math.max(0, node.scrollHeight - node.clientHeight);
+  const maxX = Math.max(0, node.scrollWidth - node.clientWidth);
+  node.scrollTop = Math.max(0, Math.min(maxY, baseY + deltaY * scale));
+  node.scrollLeft = Math.max(0, Math.min(maxX, node.scrollLeft + deltaX * scale));
+}
+
+interface WebScrollGuard {
+  node: HTMLElement | null;
+  overflow: string;
+  locked: boolean;
+  timers: ReturnType<typeof setTimeout>[];
+}
+
+function clearWebScrollGuard(guard: WebScrollGuard) {
+  for (const timer of guard.timers) clearTimeout(timer);
+  guard.timers = [];
+  if (guard.node) {
+    guard.node.style.overflowY = guard.overflow;
+    guard.node = null;
+  }
+  guard.locked = false;
+}
+
+function startWebScrollGuard(
+  guard: WebScrollGuard,
+  node: HTMLElement | null,
+  y: number,
+  applied: (y: number) => void,
+) {
+  if (!node) return;
+  for (const timer of guard.timers) clearTimeout(timer);
+  guard.timers = [];
+  if (!guard.node) {
+    guard.node = node;
+    guard.overflow = node.style.overflowY;
+    guard.node.style.overflowY = "hidden";
+  }
+  guard.locked = true;
+  const setTarget = () => {
+    const max = Math.max(0, node.scrollHeight - node.clientHeight);
+    const target = Math.max(0, Math.min(y, max));
+    node.scrollTop = target;
+    node.scrollLeft = 0;
+    applied(target);
+  };
+  guard.timers.push(
+    setTimeout(() => {
+      setTarget();
+      guard.timers.push(
+        setTimeout(() => {
+          setTarget();
+          clearWebScrollGuard(guard);
+        }, 100),
+      );
+    }, 20),
+  );
+}
+
 export function BunnyPanel({
   theme,
   layout,
@@ -950,15 +1045,180 @@ export function BunnyPanel({
   const [view, setView] = useState<ViewName>(params.view ?? "spaces");
   const [dispatchFirst, setDispatchFirst] = useState(false);
   const contentScroll = useRef<ScrollView>(null);
-  const selectView = useCallback((target: ViewName) => {
-    setDispatchFirst(false);
-    setView(target);
+  const scrollPositions = useRef<Record<string, number>>({});
+  const pendingScroll = useRef<{ view: ViewName; y: number } | null>(null);
+  const scrollGuard = useRef<{ view: ViewName; y: number } | null>(null);
+  const scrollGuardTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const webScrollGuard = useRef<WebScrollGuard>({
+    node: null,
+    overflow: "",
+    locked: false,
+    timers: [],
+  });
+  const currentScrollY = useRef(0);
+  const currentScrollOwner = useRef<ViewName | null>(null);
+  const lastScrollAt = useRef(0);
+  const [contentHeight, setContentHeight] = useState(0);
+  const clearScrollGuard = useCallback(() => {
+    if (scrollGuardTimer.current != null) clearTimeout(scrollGuardTimer.current);
+    scrollGuardTimer.current = null;
+    scrollGuard.current = null;
+    pendingScroll.current = null;
+    clearWebScrollGuard(webScrollGuard.current);
   }, []);
+  const lockWebScroll = useCallback((target: ViewName, y: number) => {
+    if (Platform.OS !== "web") return;
+    const ref = contentScroll.current as unknown as {
+      getScrollableNode?: () => HTMLElement | null;
+    } | null;
+    const node = ref?.getScrollableNode?.() ?? null;
+    startWebScrollGuard(webScrollGuard.current, node, y, (actual) => {
+      currentScrollY.current = actual;
+      currentScrollOwner.current = target;
+      if (target === "spaces" || target === "tasks") scrollPositions.current[target] = actual;
+    });
+  }, []);
+  const handleScrollWheel = useCallback(
+    (event: BunnyWheelEvent) => {
+      const guard = webScrollGuard.current;
+      const pending = pendingScroll.current;
+      const pendingY = pending && pending.view === view ? pending.y : null;
+      const node =
+        guard.node ??
+        (
+          contentScroll.current as unknown as {
+            getScrollableNode?: () => HTMLElement | null;
+          } | null
+        )?.getScrollableNode?.() ??
+        null;
+      const manual = guard.locked || pendingY != null;
+      if (!manual || !node) {
+        clearScrollGuard();
+        return;
+      }
+      const baseY = pendingY ?? node.scrollTop;
+      event.preventDefault?.();
+      clearScrollGuard();
+      scrollWheelAfterGuard(node, event, baseY);
+    },
+    [clearScrollGuard, view],
+  );
+  const armScrollGuard = useCallback((target: ViewName, y: number) => {
+    if (scrollGuardTimer.current != null) clearTimeout(scrollGuardTimer.current);
+    scrollGuard.current = { view: target, y };
+    scrollGuardTimer.current = setTimeout(() => {
+      scrollGuardTimer.current = null;
+      scrollGuard.current = null;
+    }, 120);
+  }, []);
+  useEffect(() => clearScrollGuard, [clearScrollGuard]);
+  const applyPendingScroll = useCallback(
+    (target: ViewName) => {
+      const pending = pendingScroll.current;
+      if (!pending || pending.view !== target) return;
+      pendingScroll.current = null;
+      contentScroll.current?.scrollTo({ y: pending.y, animated: false });
+      armScrollGuard(target, pending.y);
+    },
+    [armScrollGuard],
+  );
+  const onContentLayout = useCallback(
+    (event: LayoutChangeEvent) => {
+      setContentHeight(event.nativeEvent.layout.height);
+      applyPendingScroll(view);
+    },
+    [applyPendingScroll, view],
+  );
+  useLayoutEffect(() => {
+    if (!pendingScroll.current || pendingScroll.current.view !== view) return;
+    const frame = requestAnimationFrame(() => applyPendingScroll(view));
+    return () => cancelAnimationFrame(frame);
+  }, [applyPendingScroll, contentHeight, view]);
+  const onContentScroll = useCallback(
+    (event: NativeSyntheticEvent<NativeScrollEvent>) => {
+      const y = event.nativeEvent.contentOffset.y;
+      const guard = scrollGuard.current;
+      if (guard && view === guard.view) {
+        if (webScrollGuard.current.locked) return;
+        const maxY = Math.max(
+          0,
+          event.nativeEvent.contentSize.height - event.nativeEvent.layoutMeasurement.height,
+        );
+        const targetY = Math.min(guard.y, maxY);
+        if (Math.abs(y - targetY) > 0.5) {
+          contentScroll.current?.scrollTo({ y: targetY, animated: false });
+        } else {
+          currentScrollY.current = y;
+          currentScrollOwner.current = view;
+          if (view === "spaces" || view === "tasks") scrollPositions.current[view] = y;
+        }
+        armScrollGuard(view, targetY);
+        return;
+      }
+      if (Math.abs(y - currentScrollY.current) > 0.5) lastScrollAt.current = Date.now();
+      if (pendingScroll.current) return;
+      currentScrollY.current = y;
+      currentScrollOwner.current = view;
+      if (view === "spaces" || view === "tasks") scrollPositions.current[view] = y;
+    },
+    [armScrollGuard, view],
+  );
+  const changeView = useCallback(
+    (target: ViewName) => {
+      if (target === view) return;
+      const currentRemembers = view === "spaces" || view === "tasks";
+      const currentPending = pendingScroll.current;
+      if (
+        currentRemembers &&
+        currentScrollOwner.current === view &&
+        (!currentPending || currentPending.view !== view)
+      ) {
+        scrollPositions.current[view] = currentScrollY.current;
+      }
+      const targetRemembers = target === "spaces" || target === "tasks";
+      if (currentRemembers && targetRemembers) {
+        const y = scrollPositions.current[target] ?? 0;
+        pendingScroll.current = { view: target, y };
+        armScrollGuard(target, y);
+        if (Date.now() - lastScrollAt.current < 180) lockWebScroll(target, y);
+        else clearWebScrollGuard(webScrollGuard.current);
+      } else {
+        pendingScroll.current = null;
+        clearScrollGuard();
+      }
+      setView(target);
+    },
+    [armScrollGuard, clearScrollGuard, lockWebScroll, view],
+  );
+  const selectView = useCallback(
+    (target: ViewName) => {
+      setDispatchFirst(false);
+      changeView(target);
+    },
+    [changeView],
+  );
   const openDispatch = useCallback(() => {
     setDispatchFirst(true);
+    const currentPending = pendingScroll.current;
+    if (
+      (view === "spaces" || view === "tasks") &&
+      currentScrollOwner.current === view &&
+      (!currentPending || currentPending.view !== view)
+    ) {
+      scrollPositions.current[view] = currentScrollY.current;
+    }
+    scrollPositions.current.tasks = 0;
+    if (view === "tasks") {
+      pendingScroll.current = null;
+      clearScrollGuard();
+    } else {
+      pendingScroll.current = { view: "tasks", y: 0 };
+      armScrollGuard("tasks", 0);
+      if (Date.now() - lastScrollAt.current < 180) lockWebScroll("tasks", 0);
+    }
     setView("tasks");
     contentScroll.current?.scrollTo({ y: 0, animated: false });
-  }, []);
+  }, [armScrollGuard, clearScrollGuard, lockWebScroll, view]);
   const [filter, setFilter] = useState("all");
   const [needsReopen, setNeedsReopen] = useState(params.notice === "reopen");
   const { snapshot, stopped, live, reconnect, setCreated, notice, failure } = useBunnyFleet();
@@ -974,16 +1234,20 @@ export function BunnyPanel({
     [],
   );
 
+  const changeViewRef = useRef(changeView);
+  changeViewRef.current = changeView;
   useEffect(() => {
-    if (params.view) setView(params.view);
+    if (params.view) changeViewRef.current(params.view);
     setNeedsReopen(params.notice === "reopen");
   }, [params.view, params.notice, revision]);
-  const workspaces = useMemo(() => {
-    const list = snapshot?.workspaces ?? [];
-    const current = list.find((item) => item.id === workspaceId);
-    const rest = list.filter((item) => item.id !== workspaceId);
-    return current ? [current, ...rest] : list;
-  }, [snapshot, workspaceId]);
+  useEffect(() => {
+    scrollPositions.current = {};
+    pendingScroll.current = null;
+    currentScrollY.current = 0;
+    currentScrollOwner.current = null;
+    clearScrollGuard();
+  }, [clearScrollGuard, workspaceId]);
+  const workspaces = useMemo(() => snapshot?.workspaces ?? [], [snapshot]);
   const selection = useSelection(workspaces, workspaceId, filter, selectedId);
   const { selected, targetId, canCreate, targetLabel } = selection;
   const filterWorkspace = useCallback(
@@ -1038,6 +1302,7 @@ export function BunnyPanel({
 
   const setChief = useCallback(() => enableChief(true), [enableChief]);
   const beginSegment = useCallback(() => recordSegment(targetId), [recordSegment, targetId]);
+  const guardEvents = bunnyScrollGuardEvents(handleScrollWheel);
 
   return (
     <View style={styles.screen} onLayout={onLayout}>
@@ -1050,32 +1315,13 @@ export function BunnyPanel({
         onDispatch={openDispatch}
         canDispatch={Boolean(live && selection.writable && !child)}
       />
-      <ScrollView
-        horizontal
-        style={styles.workspaceBar}
-        showsHorizontalScrollIndicator={false}
-        contentContainerStyle={styles.workspaceChoices}
-      >
-        <Choice
-          styles={styles}
-          value="all"
-          label="全部"
-          accessibilityLabel="全部工作区"
-          current={filter}
-          onSelect={filterWorkspace}
-        />
-        {workspaces.map((workspace) => (
-          <Choice
-            key={workspace.id}
-            styles={styles}
-            value={workspace.id}
-            current={filter}
-            label={workspace.id === workspaceId ? `${workspace.name} · 当前` : workspace.name}
-            accessibilityLabel={workspace.name}
-            onSelect={filterWorkspace}
-          />
-        ))}
-      </ScrollView>
+      <WorkspacePicker
+        styles={styles}
+        workspaces={workspaces}
+        workspaceId={workspaceId}
+        current={filter}
+        onSelect={filterWorkspace}
+      />
       {enabled === false && !child ? (
         <Pressable
           accessibilityRole="button"
@@ -1107,7 +1353,16 @@ export function BunnyPanel({
         </View>
       ) : null}
       {error ? <Text style={styles.error}>{error}</Text> : null}
-      <ScrollView ref={contentScroll} contentContainerStyle={styles.content}>
+      <ScrollView
+        ref={contentScroll}
+        onLayout={onContentLayout}
+        onScroll={onContentScroll}
+        onTouchStart={clearScrollGuard}
+        onScrollBeginDrag={clearScrollGuard}
+        {...guardEvents}
+        scrollEventThrottle={16}
+        contentContainerStyle={styles.content}
+      >
         {!live && !stopped ? <Text style={styles.meta}>正在读取账本…</Text> : null}
         {snapshot ? (
           <PanelContent
@@ -1120,12 +1375,14 @@ export function BunnyPanel({
             styles={styles}
             compact={compact}
             dispatchFirst={dispatchFirst}
+            contentHeight={contentHeight}
             view={view}
             filter={filter}
             selection={selection}
             onWorkspaceCreated={onWorkspaceCreated}
             setSelectedId={setSelectedId}
             openAgent={openAgent}
+            openWorkspace={navigation?.openWorkspace}
             openFile={openFile}
             canOpenElsewhere={Boolean(navigation?.openWorkspace)}
           />
@@ -1233,6 +1490,39 @@ function ContextBanner({
   );
 }
 
+function useAssignmentDraft(selected: Placed<Space> | null, agentId: string) {
+  const addAssignment = useRpc(createAssignment);
+  const workflowRequests = useRef(new Map<string, string>());
+  return useFormDraft(selected?.id ?? "", blankTask, (values) => {
+    if (!selected) throw new Error("先选择一个事项。");
+    const path = values.mode === "workflow" ? selected.workflow?.path : undefined;
+    if (values.mode === "workflow" && !path) throw new Error("请先绑定事项工作流。");
+    const signature = JSON.stringify([
+      selected.workspaceId,
+      selected.id,
+      values.title,
+      values.brief,
+      path,
+    ]);
+    let requestId = path ? workflowRequests.current.get(signature) : undefined;
+    if (path && !requestId) {
+      requestId = newRequestId();
+      workflowRequests.current.set(signature, requestId);
+    }
+    return addAssignment({
+      workspaceId: selected.workspaceId,
+      spaceId: selected.id,
+      agentId,
+      ...values,
+      requestId,
+      expectedWorkflowPath: path,
+    }).then((result) => {
+      if (requestId) workflowRequests.current.delete(signature);
+      return result;
+    });
+  });
+}
+
 function PanelContent({
   agentId,
   setModified,
@@ -1243,12 +1533,14 @@ function PanelContent({
   styles,
   compact,
   dispatchFirst,
+  contentHeight,
   view,
   filter,
   selection,
   onWorkspaceCreated,
   setSelectedId,
   openAgent,
+  openWorkspace,
   openFile,
   canOpenElsewhere,
 }: {
@@ -1261,12 +1553,14 @@ function PanelContent({
   styles: Styles;
   compact: boolean;
   dispatchFirst: boolean;
+  contentHeight: number;
   view: ViewName;
   filter: string;
   selection: ReturnType<typeof useSelection>;
   onWorkspaceCreated: OnWorkspaceCreated;
   setSelectedId: React.Dispatch<React.SetStateAction<string | null>>;
   openAgent: (agentId: string) => void;
+  openWorkspace?: (input: { workspaceId: string }) => void;
   openFile: (file: Placed<Deliverable>) => void;
   canOpenElsewhere: boolean;
 }) {
@@ -1279,7 +1573,6 @@ function PanelContent({
   const [worktreeSourceId, setWorktreeSourceId] = useState("");
   const [error, setError] = useState("");
   const addSpace = useRpc(createSpace);
-  const addAssignment = useRpc(createAssignment);
   const decisionQueue = useDecisionQueue();
   const clearSelection = useCallback(() => setSelectedId(null), [setSelectedId]);
   const chooseSpace = useCallback(
@@ -1321,15 +1614,7 @@ function PanelContent({
     live,
     onWorkspaceCreated,
   });
-  const task = useFormDraft(selected?.id ?? "", blankTask, (values) => {
-    if (!selected) throw new Error("先选择一个事项。");
-    return addAssignment({
-      workspaceId: selected.workspaceId,
-      spaceId: selected.id,
-      agentId,
-      ...values,
-    });
-  });
+  const task = useAssignmentDraft(selected, agentId);
   const modified =
     [drafts, newSpace, workspace, task, newTarget].some((draft) => draft.modified) ||
     decisionQueue.modified;
@@ -1414,6 +1699,7 @@ function PanelContent({
   const setGoal = useCallback((goal: string) => newSpace.edit({ goal }), [newSpace]);
   const setTitle = useCallback((title: string) => task.edit({ title }), [task]);
   const setBrief = useCallback((brief: string) => task.edit({ brief }), [task]);
+  const setMode = useCallback((mode: TaskMode) => task.edit({ mode }), [task]);
   const setRole = useCallback((role: Role) => task.edit({ role }), [task]);
   return (
     <>
@@ -1462,7 +1748,9 @@ function PanelContent({
       {view === "tasks" ? (
         <Tasks
           styles={styles}
+          compact={compact}
           dispatchFirst={dispatchFirst}
+          contentHeight={contentHeight}
           tasks={tasks}
           workspaceFilter={filter}
           selected={selected}
@@ -1475,12 +1763,15 @@ function PanelContent({
           title={task.values.title}
           brief={task.values.brief}
           role={task.values.role}
+          mode={task.values.mode}
+          onMode={setMode}
           pending={task.pending}
           onTitle={setTitle}
           onBrief={setBrief}
           onRole={setRole}
           onCreate={submitAssignment}
           onOpen={openAgent}
+          openWorkspace={openWorkspace}
         />
       ) : null}
       {view === "library" ? (
@@ -1507,6 +1798,13 @@ function PanelContent({
       {selected && view === "spaces" ? (
         <>
           {writable ? <SpaceStatus key={selected.id} space={selected} styles={styles} /> : null}
+          <WorkflowBinding
+            key={selected.id}
+            styles={styles}
+            space={selected}
+            agentId={agentId}
+            writable={writable && live && !child}
+          />
           <Brief styles={styles} space={selected} writable={writable} {...drafts} />
         </>
       ) : null}
@@ -1631,6 +1929,7 @@ function ActionFor<T>({
   selected,
   children,
   accessibilityLabel,
+  accessibilityHint,
   style,
 }: {
   value: T;
@@ -1638,6 +1937,7 @@ function ActionFor<T>({
   selected?: boolean;
   children: ReactNode;
   accessibilityLabel: string;
+  accessibilityHint?: string;
   style?: StyleProp<ViewStyle>;
 }) {
   const press = useCallback(() => onSelect(value), [onSelect, value]);
@@ -1646,6 +1946,7 @@ function ActionFor<T>({
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={accessibilityLabel}
+      accessibilityHint={accessibilityHint}
       accessibilityState={state}
       onPress={press}
       style={style}
@@ -1661,6 +1962,7 @@ function Choice<T extends string>({
   current,
   label,
   accessibilityLabel,
+  accessibilityHint,
   onSelect,
 }: {
   styles: Styles;
@@ -1668,19 +1970,221 @@ function Choice<T extends string>({
   current: T;
   label: string;
   accessibilityLabel?: string;
+  accessibilityHint?: string;
   onSelect: (value: T) => void;
 }) {
   const selected = value === current;
+  const textStyle = selected ? styles.tabSelectedText : styles.tabText;
+  const tabStyle = selected ? styles.tabSelected : styles.tab;
+  const limitedTabStyle = useMemo(() => [tabStyle, styles.workspaceChoice], [tabStyle, styles]);
+  const limitedTextStyle = useMemo(
+    () => [textStyle, styles.workspaceChoiceName],
+    [textStyle, styles],
+  );
   return (
     <ActionFor
       value={value}
       selected={selected}
       onSelect={onSelect}
       accessibilityLabel={accessibilityLabel ?? label}
-      style={selected ? styles.tabSelected : styles.tab}
+      accessibilityHint={accessibilityHint}
+      style={accessibilityHint ? limitedTabStyle : tabStyle}
     >
-      <Text style={selected ? styles.tabSelectedText : styles.tabText}>{label}</Text>
+      {accessibilityHint ? (
+        <View style={styles.workspaceChoiceLabel}>
+          <Text numberOfLines={1} style={limitedTextStyle}>
+            {label}
+          </Text>
+          <Text style={textStyle}>{` · ${accessibilityHint}`}</Text>
+        </View>
+      ) : (
+        <Text style={textStyle}>{label}</Text>
+      )}
     </ActionFor>
+  );
+}
+
+function workspaceActivityTime(workspace: FleetWorkspace) {
+  const time = Date.parse(workspace.activityAt ?? "");
+  return Number.isFinite(time) ? time : -Infinity;
+}
+
+function WorkspacePicker({
+  styles,
+  workspaces,
+  workspaceId,
+  current,
+  onSelect,
+}: {
+  styles: Styles;
+  workspaces: FleetWorkspace[];
+  workspaceId: string;
+  current: string;
+  onSelect: (id: string) => void;
+}) {
+  const [source, setSource] = useState<"all" | "bunny" | "other">("all");
+  const [query, setQuery] = useState("");
+  const search = query.trim().toLowerCase();
+  const visible = workspaces
+    .map((item) => ({
+      ...item,
+      creationSource: item.creationSource ?? "unknown",
+    }))
+    .filter((item) => source === "all" || item.creationSource === source)
+    .filter((item) =>
+      [item.name, item.directory].some((value) => value?.toLowerCase().includes(search)),
+    )
+    .sort((a, b) => {
+      const right = workspaceActivityTime(b);
+      const left = workspaceActivityTime(a);
+      return right === left
+        ? a.name.localeCompare(b.name) || a.id.localeCompare(b.id)
+        : right - left;
+    });
+  return (
+    <View style={styles.workspaceBar}>
+      <View style={styles.tabs}>
+        <Choice
+          styles={styles}
+          value="all"
+          current={source}
+          label="全部来源"
+          onSelect={setSource}
+        />
+        <Choice
+          styles={styles}
+          value="bunny"
+          current={source}
+          label="Bunny 创建"
+          onSelect={setSource}
+        />
+        <Choice
+          styles={styles}
+          value="other"
+          current={source}
+          label="非 Bunny 创建"
+          onSelect={setSource}
+        />
+        <TextInput
+          accessibilityLabel="搜索工作区"
+          placeholder="搜索工作区"
+          placeholderTextColor={styles.meta.color}
+          value={query}
+          onChangeText={setQuery}
+          style={styles.workspaceSearch}
+        />
+      </View>
+      <ScrollView
+        nestedScrollEnabled
+        style={styles.workspaceList}
+        keyboardShouldPersistTaps="handled"
+      >
+        <View style={styles.tabs}>
+          <Choice
+            styles={styles}
+            value="all"
+            label="全部工作区"
+            current={current}
+            onSelect={onSelect}
+          />
+          {visible.map((item) => {
+            const name = item.id === workspaceId ? `${item.name} · 当前` : item.name;
+            const hint = item.creationSource === "unknown" ? "来源未确认" : undefined;
+            return (
+              <Choice
+                key={item.id}
+                styles={styles}
+                value={item.id}
+                label={name}
+                accessibilityLabel={item.name}
+                accessibilityHint={hint}
+                current={current}
+                onSelect={onSelect}
+              />
+            );
+          })}
+        </View>
+        {visible.length === 0 ? <Text style={styles.meta}>没有匹配的工作区。</Text> : null}
+      </ScrollView>
+    </View>
+  );
+}
+
+function DateGroups<T extends { id: string; createdAt: string }>({
+  styles,
+  items,
+  render,
+  expand,
+}: {
+  styles: Styles;
+  items: T[];
+  render: (item: T) => ReactNode;
+  expand?: (item: T) => boolean;
+}) {
+  const [overrides, setOverrides] = useState<Record<string, boolean>>({});
+  const groups = new Map<string, T[]>();
+  const entries = items.map((item) => ({ item, time: Date.parse(item.createdAt) }));
+  entries.sort(
+    (a, b) =>
+      (Number.isNaN(b.time) ? -Infinity : b.time) - (Number.isNaN(a.time) ? -Infinity : a.time),
+  );
+  for (const { item, time } of entries) {
+    const date = new Date(time);
+    const key = Number.isNaN(time)
+      ? "日期未知"
+      : `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+    const group = groups.get(key);
+    if (group) group.push(item);
+    else groups.set(key, [item]);
+  }
+  const toggle = useCallback((date: string, expanded: boolean) => {
+    setOverrides((prior) => ({ ...prior, [date]: !expanded }));
+  }, []);
+  return Array.from(groups, ([date, group]) => (
+    <DateGroup
+      key={date}
+      styles={styles}
+      date={date}
+      count={group.length}
+      expanded={overrides[date] ?? (!expand || group.some(expand))}
+      onToggle={toggle}
+    >
+      {group.map(render)}
+    </DateGroup>
+  ));
+}
+
+function DateGroup({
+  styles,
+  date,
+  count,
+  expanded,
+  onToggle,
+  children,
+}: {
+  styles: Styles;
+  date: string;
+  count: number;
+  expanded: boolean;
+  onToggle: (date: string, expanded: boolean) => void;
+  children: ReactNode;
+}) {
+  const state = useMemo(() => ({ expanded }), [expanded]);
+  const toggle = useCallback(() => onToggle(date, expanded), [onToggle, date, expanded]);
+  return (
+    <View style={styles.taskGroup}>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityState={state}
+        onPress={toggle}
+        style={styles.secondary}
+      >
+        <Text style={styles.secondaryText}>
+          {expanded ? "▾" : "▸"} {date} · {count}
+        </Text>
+      </Pressable>
+      {expanded ? <View style={styles.grid}>{children}</View> : null}
+    </View>
   );
 }
 
@@ -1941,6 +2445,29 @@ function Spaces({
   onCreate: () => void;
 }) {
   const showCreate = creating && (spaceMode === "existing" ? canCreate : true);
+  const renderSpace = useCallback(
+    (item: Placed<Space>) => (
+      <ActionFor
+        key={item.id}
+        accessibilityLabel={item.name}
+        selected={item.id === selectedId}
+        value={item.id}
+        onSelect={onSelect}
+        style={item.id === selectedId ? styles.gridSelected : styles.gridCard}
+      >
+        <View style={styles.cardHeading}>
+          <OrbitEmblem name="layers" color={styles.activeNavText.color} />
+          <Text style={styles.cardTitle}>{item.name}</Text>
+        </View>
+        <Text style={styles.body}>{item.goal}</Text>
+        <Text style={styles.meta}>
+          {showWorkspace ? `${item.workspaceName} · ` : ""}
+          {item.status === "done" ? "已完成" : "进行中"} · 简报 v{item.revision}
+        </Text>
+      </ActionFor>
+    ),
+    [selectedId, onSelect, showWorkspace, styles],
+  );
   return (
     <View>
       <View style={styles.createActions}>
@@ -2019,28 +2546,7 @@ function Spaces({
         </View>
       ) : null}
       {spaces.length === 0 ? <Text style={styles.meta}>还没有事项。</Text> : null}
-      <View style={styles.grid}>
-        {spaces.map((item) => (
-          <ActionFor
-            key={item.id}
-            accessibilityLabel={item.name}
-            selected={item.id === selectedId}
-            value={item.id}
-            onSelect={onSelect}
-            style={item.id === selectedId ? styles.gridSelected : styles.gridCard}
-          >
-            <View style={styles.cardHeading}>
-              <OrbitEmblem name="layers" color={styles.activeNavText.color} />
-              <Text style={styles.cardTitle}>{item.name}</Text>
-            </View>
-            <Text style={styles.body}>{item.goal}</Text>
-            <Text style={styles.meta}>
-              {showWorkspace ? `${item.workspaceName} · ` : ""}
-              {item.status === "done" ? "已完成" : "进行中"} · 简报 v{item.revision}
-            </Text>
-          </ActionFor>
-        ))}
-      </View>
+      <DateGroups styles={styles} items={spaces} render={renderSpace} />
     </View>
   );
 }
@@ -2235,7 +2741,9 @@ function useTaskDetail(
 
 function Tasks({
   styles,
+  compact,
   dispatchFirst,
+  contentHeight,
   child,
   agentId,
   cleanupTarget,
@@ -2248,6 +2756,9 @@ function Tasks({
   title,
   brief,
   role,
+  mode,
+  onMode,
+  openWorkspace,
   pending,
   onTitle,
   onBrief,
@@ -2256,7 +2767,9 @@ function Tasks({
   onOpen,
 }: {
   styles: Styles;
+  compact: boolean;
   dispatchFirst: boolean;
+  contentHeight: number;
   tasks: Placed<Assignment>[];
   workspaceFilter: string;
   child: boolean;
@@ -2269,6 +2782,9 @@ function Tasks({
   title: string;
   brief: string;
   role: Role;
+  mode: TaskMode;
+  onMode: (mode: TaskMode) => void;
+  openWorkspace?: (input: { workspaceId: string }) => void;
   pending: boolean;
   onTitle: (value: string) => void;
   onBrief: (value: string) => void;
@@ -2276,7 +2792,11 @@ function Tasks({
   onCreate: () => void;
   onOpen: (agentId: string) => void;
 }) {
-  const [showOld, setShowOld] = useState(false);
+  const { height } = useWindowDimensions();
+  const dispatchScrollStyle = useMemo(
+    () => ({ ...styles.dispatchScroll, maxHeight: Math.min(200, (contentHeight || height) * 0.4) }),
+    [styles, contentHeight, height],
+  );
   const [cleanupError, setCleanupError] = useState("");
   const { detailTask, openDetail, closeDetail } = useTaskDetail(
     tasks,
@@ -2291,48 +2811,46 @@ function Tasks({
     onError: (reason) => setCleanupError(problem(reason)),
   });
   useEffect(() => {
-    setShowOld(false);
     setCleanupError("");
   }, [selected?.id, selected?.workspaceId]);
-  const longTasks = new Set(longTaskIds);
+  const longTasks = useMemo(() => new Set(longTaskIds), [longTaskIds]);
   const staleBefore = Date.now() - DAY_MS;
-  const isStale = (item: Assignment) =>
-    !longTasks.has(item.id) && Date.parse(item.createdAt) < staleBefore;
-  const currentTasks = tasks.filter((item) => !isStale(item));
-  const oldTasks = tasks.filter(isStale);
-  const groups = [
-    {
-      label: "待处理",
-      items: currentTasks.filter((item) =>
-        ["failed", "canceled", "needs_summary"].includes(item.status),
-      ),
-    },
-    {
-      label: "进行中",
-      items: currentTasks.filter((item) => item.status === "running" || item.status === "queued"),
-    },
-    { label: "已完成", items: currentTasks.filter((item) => item.status === "succeeded") },
-  ];
+  const expandDate = useCallback(
+    (item: Assignment) => longTasks.has(item.id) || !(Date.parse(item.createdAt) < staleBefore),
+    [longTasks, staleBefore],
+  );
   const runCleanup = useCallback(() => {
     if (cleanupTarget) cleanupMutation.mutate(cleanupTarget);
   }, [cleanupMutation, cleanupTarget]);
-  const toggleOld = useCallback(() => setShowOld((value) => !value), []);
-  const oldState = useMemo(() => ({ expanded: showOld }), [showOld]);
-  const renderTask = (item: Placed<Assignment>) => (
-    <TaskCard
-      key={item.id}
-      styles={styles}
-      item={item}
-      agentId={agentId}
-      selected={selected}
-      writable={writable}
-      showWorkspace={showWorkspace}
-      longTask={longTasks.has(item.id)}
-      onOpen={onOpen}
-      onDetail={openDetail}
-    />
+  const renderTask = useCallback(
+    (item: Placed<Assignment>) => (
+      <TaskCard
+        key={item.id}
+        styles={styles}
+        item={item}
+        agentId={agentId}
+        selected={selected}
+        writable={writable}
+        showWorkspace={showWorkspace}
+        longTask={longTasks.has(item.id)}
+        onOpen={onOpen}
+        openWorkspace={openWorkspace}
+        onDetail={openDetail}
+      />
+    ),
+    [
+      styles,
+      agentId,
+      selected,
+      writable,
+      showWorkspace,
+      longTasks,
+      onOpen,
+      openDetail,
+      openWorkspace,
+    ],
   );
-  const dispatchForm =
+  const dispatchCard =
     selected && writable ? (
       <View style={styles.card}>
         <Text style={styles.meta}>
@@ -2340,18 +2858,14 @@ function Tasks({
         </Text>
         <Field styles={styles} label="标题" value={title} onChange={onTitle} />
         <Field styles={styles} label="说明" value={brief} onChange={onBrief} multiline />
-        <View style={styles.tabs}>
-          {roles.map((item) => (
-            <Choice
-              key={item.id}
-              styles={styles}
-              value={item.id}
-              current={role}
-              label={item.label}
-              onSelect={onRole}
-            />
-          ))}
-        </View>
+        <TaskModeFields
+          styles={styles}
+          workflow={selected.workflow}
+          mode={mode}
+          onMode={onMode}
+          role={role}
+          onRole={onRole}
+        />
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="派发任务"
@@ -2363,6 +2877,18 @@ function Tasks({
         </Pressable>
       </View>
     ) : null;
+  const dispatchForm =
+    dispatchCard && compact ? (
+      <ScrollView
+        style={dispatchScrollStyle}
+        nestedScrollEnabled
+        keyboardShouldPersistTaps="handled"
+      >
+        {dispatchCard}
+      </ScrollView>
+    ) : (
+      dispatchCard
+    );
 
   return (
     <View>
@@ -2386,40 +2912,65 @@ function Tasks({
         </View>
       ) : null}
       {tasks.length === 0 ? <Text style={styles.meta}>还没有任务。</Text> : null}
-      {groups
-        .filter(({ items }) => items.length > 0)
-        .map(({ label, items }) => (
-          <View key={label} style={styles.taskGroup}>
-            <View style={styles.cardHeading}>
-              <Text accessibilityRole="header" style={styles.title}>
-                {label}
-              </Text>
-              <Text style={styles.count}>{items.length}</Text>
-            </View>
-            <View style={styles.grid}>{items.map(renderTask)}</View>
-          </View>
-        ))}
-      {oldTasks.length ? (
-        <View>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={showOld ? "收起超过一天的任务" : "展开超过一天的任务"}
-            accessibilityState={oldState}
-            onPress={toggleOld}
-            style={styles.secondary}
-          >
-            <Text style={styles.secondaryText}>
-              {showOld
-                ? `收起超过一天的任务 (${oldTasks.length})`
-                : `展开超过一天的任务 (${oldTasks.length})`}
-            </Text>
-          </Pressable>
-          {showOld ? <View style={styles.grid}>{oldTasks.map(renderTask)}</View> : null}
-        </View>
-      ) : null}
+      <DateGroups styles={styles} items={tasks} render={renderTask} expand={expandDate} />
       {dispatchFirst ? null : dispatchForm}
       <TaskDetail styles={styles} item={detailTask} onClose={closeDetail} />
     </View>
+  );
+}
+
+function TaskModeFields({
+  styles,
+  workflow,
+  mode,
+  onMode,
+  role,
+  onRole,
+}: {
+  styles: Styles;
+  workflow: Space["workflow"];
+  mode: TaskMode;
+  onMode: (value: TaskMode) => void;
+  role: Role;
+  onRole: (role: Role) => void;
+}) {
+  return (
+    <>
+      {workflow || mode === "workflow" ? (
+        <View style={styles.tabs}>
+          <Choice
+            styles={styles}
+            value="agent"
+            label="普通 Agent"
+            current={mode}
+            onSelect={onMode}
+          />
+          <Choice
+            styles={styles}
+            value="workflow"
+            label="固定工作流"
+            current={mode}
+            onSelect={onMode}
+          />
+        </View>
+      ) : null}
+      {mode === "workflow" ? (
+        <Text style={styles.meta}>{workflow?.path ?? "请重新绑定工作流或改选普通 Agent。"}</Text>
+      ) : (
+        <View style={styles.tabs}>
+          {roles.map((item) => (
+            <Choice
+              key={item.id}
+              styles={styles}
+              value={item.id}
+              current={role}
+              label={item.label}
+              onSelect={onRole}
+            />
+          ))}
+        </View>
+      )}
+    </>
   );
 }
 
@@ -2453,6 +3004,7 @@ function TaskCard({
   showWorkspace,
   longTask,
   onOpen,
+  openWorkspace,
   onDetail,
 }: {
   styles: Styles;
@@ -2463,6 +3015,7 @@ function TaskCard({
   showWorkspace: boolean;
   longTask: boolean;
   onOpen: (agentId: string) => void;
+  openWorkspace?: (input: { workspaceId: string }) => void;
   onDetail: (item: Placed<Assignment>) => void;
 }) {
   const agent = useAgent(item.agentId ?? "");
@@ -2496,6 +3049,9 @@ function TaskCard({
         ) : null}
         {item.summary ? <Text style={styles.body}>{item.summary}</Text> : null}
       </ActionFor>
+      {item.workflow ? (
+        <WorkflowProgress styles={styles} item={item} openWorkspace={openWorkspace} />
+      ) : null}
       <TaskActions
         styles={styles}
         item={item}
@@ -2507,6 +3063,54 @@ function TaskCard({
         onOpen={onOpen}
       />
     </View>
+  );
+}
+
+function WorkflowProgress({
+  styles,
+  item,
+  openWorkspace,
+}: {
+  styles: Styles;
+  item: Placed<Assignment>;
+  openWorkspace?: (input: { workspaceId: string }) => void;
+}) {
+  const layout = useWorkspaceLayout(item.workspaceId);
+  const [error, setError] = useState("");
+  const open = useCallback(() => {
+    if (!item.agentId) return;
+    try {
+      layout.open({
+        panelId: "agent-orchestration/orchestration",
+        params: { agentId: item.agentId },
+      });
+      openWorkspace?.({ workspaceId: item.workspaceId });
+      setError("");
+    } catch (reason) {
+      setError(`编排面板不可用。请检查编排插件。 ${problem(reason)}`);
+    }
+  }, [layout, item.agentId, item.workspaceId, openWorkspace]);
+  const labels = {
+    planning: "正在准备",
+    approval: "等待审批",
+    running: "执行中",
+    done: "已完成",
+    failed: "失败",
+    canceled: "已取消",
+  };
+  const stage = item.workflow?.stage;
+  return (
+    <>
+      <Text style={styles.meta}>固定工作流 · {stage ? labels[stage] : "等待编排插件接收"}</Text>
+      {item.agentId && (!stage || item.workflow?.runId) ? (
+        <Pressable accessibilityRole="button" onPress={open} style={styles.secondary}>
+          <Text style={styles.secondaryText}>
+            {stage === "approval" ? "打开工作流审批" : "查看编排"}
+          </Text>
+        </Pressable>
+      ) : null}
+      {error ? <Text style={styles.error}>{error}</Text> : null}
+    </>
   );
 }
 
@@ -2574,6 +3178,20 @@ function TaskActions({
   failed: boolean;
   onOpen: (agentId: string) => void;
 }) {
+  const remove = useRpc(deleteAssignment);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const deletion = useMutation({
+    mutationFn: () => remove({ workspaceId: item.workspaceId, agentId, assignmentId: item.id }),
+    onSuccess: () => setConfirmDelete(false),
+  });
+  const openDelete = useCallback(() => setConfirmDelete(true), []);
+  const confirm = useCallback(() => deletion.mutate(), [deletion]);
+  const closeDelete = useCallback(() => {
+    if (!deletion.isPending) {
+      setConfirmDelete(false);
+      deletion.reset();
+    }
+  }, [deletion]);
   const setLongTaskRpc = useRpc(setLongTask);
   const retryRpc = useRpc(retryAssignment);
   const [error, setError] = useState("");
@@ -2621,7 +3239,7 @@ function TaskActions({
           <Text style={styles.secondaryText}>{longTaskLabel}</Text>
         </Pressable>
       ) : null}
-      {failed ? (
+      {failed && !item.workflow ? (
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={`重试任务 ${item.title}`}
@@ -2632,8 +3250,42 @@ function TaskActions({
           <Text style={styles.secondaryText}>{retryMutation.isPending ? "重试中…" : "重试"}</Text>
         </Pressable>
       ) : null}
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`删除任务 ${item.title}`}
+        onPress={openDelete}
+        style={styles.secondary}
+      >
+        <Text style={styles.secondaryText}>删除任务</Text>
+      </Pressable>
+      {confirmDelete ? (
+        <Modal title={`删除任务「${item.title}」？`} open onOpenChange={closeDelete}>
+          <Modal.Content>
+            <Text style={styles.body}>将移除该任务及其交付物索引。项目文件和会话会保留。</Text>
+            {deletion.error ? <Text style={styles.error}>{problem(deletion.error)}</Text> : null}
+            <Pressable
+              accessibilityRole="button"
+              disabled={deletion.isPending}
+              onPress={closeDelete}
+              style={styles.secondary}
+            >
+              <Text style={styles.secondaryText}>取消</Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              disabled={deletion.isPending}
+              onPress={confirm}
+              style={styles.secondary}
+            >
+              <Text style={styles.secondaryText}>
+                {deletion.isPending ? "删除中…" : "确认删除"}
+              </Text>
+            </Pressable>
+          </Modal.Content>
+        </Modal>
+      ) : null}
       {error ? <Text style={styles.error}>{error}</Text> : null}
-      {item.agentId ? (
+      {item.agentId && !item.workflow ? (
         <ActionFor
           accessibilityLabel={`打开任务 ${item.title}`}
           value={item.agentId}
@@ -2707,6 +3359,98 @@ function Library({
   );
 }
 
+function WorkflowBinding({
+  styles,
+  space,
+  agentId,
+  writable,
+}: {
+  styles: Styles;
+  space: Placed<Space>;
+  agentId: string;
+  writable: boolean;
+}) {
+  const bind = useRpc(bindWorkflow);
+  const [draft, setDraft] = useState<string | null>(null);
+  const mutation = useMutation({
+    mutationFn: (path: string | null) =>
+      bind({ workspaceId: space.workspaceId, spaceId: space.id, agentId, path }),
+    onSuccess: () => setDraft(null),
+  });
+  const path = draft ?? space.workflow?.path ?? "";
+  const save = useCallback(() => mutation.mutate(path.trim() || null), [mutation, path]);
+  return (
+    <View style={styles.card}>
+      <Text style={styles.title}>固定工作流</Text>
+      {writable ? (
+        <>
+          <Field styles={styles} label="事项工作区内的 .py 路径" value={path} onChange={setDraft} />
+          <Pressable
+            accessibilityRole="button"
+            disabled={mutation.isPending || draft === null}
+            onPress={save}
+            style={styles.secondary}
+          >
+            <Text style={styles.secondaryText}>
+              {mutation.isPending ? "保存中…" : "保存工作流绑定"}
+            </Text>
+          </Pressable>
+        </>
+      ) : (
+        <Text style={styles.meta}>{space.workflow?.path ?? "未绑定"}</Text>
+      )}
+      {mutation.error ? <Text style={styles.error}>{problem(mutation.error)}</Text> : null}
+    </View>
+  );
+}
+
+function BriefRefreshStatus({
+  styles,
+  space,
+  writable,
+}: {
+  styles: Styles;
+  space: Placed<Space>;
+  writable: boolean;
+}) {
+  const retryRefresh = useRpc(retryBriefRefresh);
+  const retry = useMutation({
+    mutationFn: () => retryRefresh({ workspaceId: space.workspaceId, spaceId: space.id }),
+  });
+  const refresh = space.briefRefresh;
+  const labels = {
+    queued: "等待主管更新",
+    running: "主管正在重写",
+    saved: "已更新",
+    failed: "更新失败",
+  };
+  const runRetry = useCallback(() => retry.mutate(), [retry]);
+  return (
+    <>
+      <Text style={styles.meta}>
+        {refresh
+          ? `${labels[refresh.state]} · 触发于 ${stamp(refresh.triggeredAt)}`
+          : "尚未触发自动更新"}
+      </Text>
+      {refresh?.updatedAt ? (
+        <Text style={styles.meta}>上次自动更新 {stamp(refresh.updatedAt)}</Text>
+      ) : null}
+      {refresh?.error ? <Text style={styles.error}>{refresh.error}</Text> : null}
+      {refresh?.state === "failed" && writable ? (
+        <Pressable
+          accessibilityRole="button"
+          onPress={runRetry}
+          disabled={retry.isPending}
+          style={styles.secondary}
+        >
+          <Text style={styles.secondaryText}>{retry.isPending ? "正在重试…" : "重试更新简报"}</Text>
+        </Pressable>
+      ) : null}
+      {retry.error ? <Text style={styles.error}>{problem(retry.error)}</Text> : null}
+    </>
+  );
+}
+
 function Brief({
   styles,
   space,
@@ -2719,7 +3463,7 @@ function Brief({
   onCancel,
 }: {
   styles: Styles;
-  space: Space;
+  space: Placed<Space>;
   writable: boolean;
 } & ReturnType<typeof useBriefDrafts>) {
   const conflicted = editing?.conflict !== undefined;
@@ -2728,6 +3472,7 @@ function Brief({
   return (
     <View style={styles.card}>
       <Text style={styles.title}>简报</Text>
+      <BriefRefreshStatus styles={styles} space={space} writable={writable} />
       {space.projects.length ? <Text style={styles.meta}>{space.projects.join(" · ")}</Text> : null}
       {editing ? (
         <View>
@@ -2957,7 +3702,16 @@ function createStyles(colors: Colors, compact: boolean) {
     taskDanger: { color: dark ? "#ff8994" : "#b6333c" },
     taskWarning: { color: dark ? "#ffbc60" : "#955200" },
     content: { padding: pad, paddingTop: 0 },
-    workspaceBar: { flexGrow: 0, flexShrink: 0 },
+    dispatchScroll: {
+      flexGrow: 0,
+      ...Platform.select({ web: { overscrollBehaviorY: "contain" } }),
+    },
+    workspaceBar: { flexGrow: 0, flexShrink: 0, paddingHorizontal: pad, gap: 4 },
+    workspaceList: { maxHeight: 84 },
+    workspaceChoice: { maxWidth: "100%" as const, flexShrink: 1, marginRight: 0 },
+    workspaceChoiceLabel: { flexDirection: "row" as const, alignItems: "center" as const },
+    workspaceChoiceName: { flexShrink: 1, minWidth: 0 },
+    workspaceSearch: { color: colors.foreground, minWidth: 100, flex: 1, padding: 4 },
     createActions: { flexDirection: "row" as const, flexWrap: "wrap" as const, gap: 8 },
     tabs: {
       flexDirection: "row" as const,
@@ -2966,7 +3720,6 @@ function createStyles(colors: Colors, compact: boolean) {
       padding: pad,
       paddingBottom: 8,
     },
-    workspaceChoices: { flexDirection: "row" as const, paddingHorizontal: pad, paddingVertical: 8 },
     tab: {
       marginRight: 8,
       paddingVertical: 6,
