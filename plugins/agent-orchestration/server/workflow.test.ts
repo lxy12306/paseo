@@ -6456,13 +6456,27 @@ test.each([0, 31])(
   },
 );
 
-test.each(["unavailable", "canceled"])(
-  "parallel cleanup never adopts or redispatches an unverified sibling turn (%s)",
+test.each(["unavailable", "canceled", "completed", "stop retry"])(
+  "parallel cleanup checks stopped siblings after the retry checkpoint (%s)",
   async (outcome) => {
-    const { runner, worker, workers, handle, coordinator, nodes, inspect, launch, create } =
-      await retryFixture();
+    const {
+      runner,
+      worker,
+      workers,
+      handle,
+      coordinator,
+      nodes,
+      inspect,
+      launch,
+      create,
+      parent,
+      store,
+    } = await retryFixture();
     const active = Promise.withResolvers<void>();
     const delayed = Promise.withResolvers<{ status: string; lastMessage: string }>();
+    let retryStarted = false;
+    const finishRetry = Promise.withResolvers<void>();
+    let savedRetryStatus: string | undefined;
     const { handle: sibling, worker: second } = await retryFixture();
     second.cwd = worker.cwd;
     workers.set(second.id, sibling);
@@ -6470,15 +6484,19 @@ test.each(["unavailable", "canceled"])(
     vi.spyOn(sibling, "refresh").mockImplementation(async () => ({
       agent: { ...second, activeTurn: running ? { turnId: "sibling-turn" } : null },
     }));
-    sibling.startTurn.mockImplementation(async () => {
+    sibling.startTurn.mockImplementationOnce(async () => {
       running = true;
       return "sibling-turn";
     });
-    sibling.waitForFinish.mockImplementation(async () => {
+    sibling.waitForFinish.mockImplementation(async (_, turnId) => {
+      if (turnId !== "sibling-turn") return { status: "idle", lastMessage: "Reviewed" };
       if (running) {
         active.resolve();
         return delayed.promise;
       }
+      const saved = await store.load(inspect().id);
+      savedRetryStatus = saved?.run.execution?.find((step) => step.key === "work")?.status;
+      if (outcome === "completed") return { status: "idle", lastMessage: "Already reviewed" };
       if (outcome === "canceled")
         return {
           status: "error",
@@ -6527,15 +6545,38 @@ test.each(["unavailable", "canceled"])(
         return { status: "timeout", lastMessage: "" };
       })
       .mockImplementationOnce(async (_, turnId) => {
+        retryStarted = true;
+        await finishRetry.promise;
         await runner.writeArtifact(handle.id, "kept.md", "done", { turnId });
         await runner.writeArtifact(handle.id, "missing.md", "done", { turnId });
         return { status: "idle", lastMessage: "Complete" };
       });
     try {
-      await launch();
+      const id = await launch();
+      await expect.poll(() => retryStarted || inspect().status === "failed").toBe(true);
+      expect(retryStarted).toBe(true);
+      expect(sibling.waitForFinish).toHaveBeenCalledTimes(1);
+      if (outcome === "stop retry") {
+        await runner.cancel(parent.id, id);
+        expect(inspect().status).toBe("canceled");
+        expect(sibling.waitForFinish).toHaveBeenCalledTimes(1);
+        expect(sibling.startTurn).toHaveBeenCalledTimes(1);
+        return;
+      }
+      finishRetry.resolve();
       await expect.poll(() => inspect().status).not.toBe("running");
       expect(sibling.closeSession).toHaveBeenCalledExactlyOnceWith("sibling-turn");
       expect(sibling.startTurn).toHaveBeenCalledTimes(1);
+      expect(savedRetryStatus).toBe("done");
+      if (outcome === "completed") {
+        expect(inspect().status).toBe("done");
+        expect(inspect().execution?.find((step) => step.key === "other-work")).toMatchObject({
+          attempt: 1,
+          result: "Already reviewed",
+          status: "done",
+        });
+        return;
+      }
       expect(inspect().status).toBe("failed");
       expect(inspect().error?.split("\n")[0]).toBe(inspect().recovery?.previousError);
       expect(inspect().execution?.find((step) => step.nodeId === "other-work")).toMatchObject({
@@ -6545,7 +6586,19 @@ test.each(["unavailable", "canceled"])(
         outcome === "unavailable" ? "Sibling outcome unavailable" : "sibling-turn",
       );
       expect(coordinator.startTurn).toHaveBeenCalledTimes(1);
+      expect(
+        (await store.load(id))!.run.execution?.find((step) => step.key === "work"),
+      ).toMatchObject({
+        status: "done",
+        attempt: 2,
+      });
+      await runner.retryWithAi(parent.id, id, { skipDiagnosis: true });
+      await expect.poll(() => inspect().status).toBe("done");
+      expect(handle.startTurn).toHaveBeenCalledTimes(2);
+      expect(sibling.startTurn).toHaveBeenCalledTimes(2);
+      expect(await store.read(id, "kept.md")).toBe("done");
     } finally {
+      finishRetry.resolve();
       active.resolve();
       delayed.resolve({ status: "idle", lastMessage: "Late" });
       await runner.dispose();

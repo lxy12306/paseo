@@ -76,6 +76,10 @@ export class StructuredWorkflow {
   private readonly active = new Map<string, ExecutionNode | null>();
   private readonly turnFailures = new Map<string, Map<string, string>>();
   private readonly wake = new Map<string, () => void>();
+  private releaseRetry?: () => void;
+  private readonly retryCommitted = new Promise<void>((resolve) => {
+    this.releaseRetry = resolve;
+  });
   private stopping = false;
   private readonly nodes = new Map<string, ExecutionNode>();
   private readonly branchTasks = new Map<
@@ -500,6 +504,33 @@ export class StructuredWorkflow {
     await Promise.all(tasks);
   }
 
+  // A stopped sibling's old turn can be unavailable. Looking it up immediately
+  // would abort the retry and alternate the two failed branches indefinitely.
+  private async waitForParallelRetry(entry: ExecutionNode) {
+    const { recovery } = this.ctx.run;
+    if (
+      recovery?.status !== "retrying" ||
+      recovery.node === entry.key ||
+      !entry.interrupted ||
+      !entry.turnId ||
+      entry.stoppedTurnId !== entry.turnId
+    )
+      return;
+    const target = this.nodes.get(recovery.node);
+    if (!target) return;
+    for (const { branches, scope } of this.branchTasks.values()) {
+      if (!target.key.startsWith(scope) || !entry.key.startsWith(scope)) continue;
+      const own = branches.find((branch) => findWorkflowNode(branch, entry.nodeId));
+      if (
+        own &&
+        branches.some((branch) => branch !== own && findWorkflowNode(branch, target.nodeId))
+      ) {
+        await untilAbort(this.retryCommitted, this.ctx.signal);
+        return;
+      }
+    }
+  }
+
   private checkFailedTurn(entry: ExecutionNode) {
     if (
       entry.kind === "agent-turn" &&
@@ -558,6 +589,7 @@ export class StructuredWorkflow {
       if (outcome) run.outcome = outcome;
       if (completedMember) Object.assign(member, completedMember);
       syncRecoveryTarget(run, entry);
+      if (run.recovery?.node === entry.key) this.releaseRetry?.();
       this.ctx.publish();
     });
   }
@@ -582,6 +614,7 @@ export class StructuredWorkflow {
           await this.createAgent(entry, node);
           break;
         case "agent-turn":
+          await this.waitForParallelRetry(entry);
           return await this.turn(entry, node, scope);
         case "approval":
         case "user-input":
