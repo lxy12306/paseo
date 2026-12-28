@@ -7,6 +7,8 @@ import {
   workflowDefinition,
   type ExecutionNode,
 } from "./workflow-definition.js";
+import { deliveryStateSchema } from "./delivery.js";
+import { verificationContextSchema, verificationExecutionSchema } from "./verification.js";
 
 export const maxParallel = 6;
 export const maxBoardText = 8000;
@@ -371,8 +373,28 @@ export function canPublishOriginalWorkflow(run: Pick<Run, "definition" | "optimi
   return !run.definition && run.optimization?.versionError === optimizationSourceApprovalError;
 }
 
+export const workflowPreflightCheck = z.object({
+  nodeId: z.string(),
+  label: z.string(),
+  target: z.enum(["primary", "backup"]).optional(),
+  kind: z.enum(["model", "thinking", "profile", "host", "workdir", "toolchain", "compileSource"]),
+  config: z.record(z.string(), z.json()).optional(),
+  status: z.enum(["compatible", "incompatible", "unknown"]),
+  message: z.string().min(1),
+});
+export const workflowPreflight = z.object({
+  status: z.enum(["passed", "failed", "unknown"]),
+  checkedAt: z.number(),
+  checks: z.array(workflowPreflightCheck),
+});
+export type WorkflowPreflight = z.infer<typeof workflowPreflight>;
+
 export const run = z.object({
   id: z.string(),
+  preflight: workflowPreflight.optional(),
+  delivery: deliveryStateSchema.optional(),
+  verifications: z.array(verificationExecutionSchema).optional(),
+  verificationContext: verificationContextSchema.optional(),
   target: z
     .object({
       directory: z.string(),

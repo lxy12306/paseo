@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import {
+  PaseoApiProvider,
   PluginTranslationProvider,
   PluginTranslationRuntime,
   PluginRpcProvider,
@@ -2328,6 +2329,226 @@ test("legacy Python publication recovery requires explicit confirmation", async 
       destinationDirectory: undefined,
       originalSourceOnly: true,
     });
+  } finally {
+    dispose();
+  }
+});
+
+test("create-agent backup Provider/model/thinking can be configured, saved and reopened without touching the primary", async () => {
+  const runtime = new PluginTranslationRuntime({
+    getLocale: () => "en",
+    subscribe: () => () => {},
+  });
+  // eslint-disable-next-line react-perf/jsx-no-new-object-as-prop
+  // eslint-disable-next-line react-perf/jsx-no-new-object-as-prop
+  const paseo = {
+    providers: {
+      listAvailable: async () => ({
+        providers: [
+          { provider: "codex", available: true },
+          { provider: "pi", available: true },
+        ],
+      }),
+      listModels: async (provider: string) => ({
+        models:
+          provider === "pi"
+            ? [
+                { id: "m1", label: "Model 1" },
+                {
+                  id: "m2",
+                  label: "Model 2",
+                  thinkingOptions: [
+                    { id: "low", label: "Low" },
+                    { id: "high", label: "High" },
+                  ],
+                },
+              ]
+            : [{ id: "c1", label: "Codex 1" }],
+      }),
+    },
+    config: {
+      get: async () => ({
+        config: {
+          agentProfiles: [
+            { id: "backup-profile", name: "Backup Profile", provider: "codex", model: "c1" },
+          ],
+        },
+      }),
+    },
+  } as unknown as Parameters<typeof PaseoApiProvider>[0]["paseo"];
+  const source = workflowSource({
+    version: 1,
+    nodes: [
+      {
+        kind: "create-agent",
+        id: "worker",
+        label: "Worker",
+        access: "write",
+        provider: "codex",
+        model: "c1",
+        thinking: "high",
+      },
+      {
+        kind: "create-agent",
+        id: "plain",
+        label: "Plain",
+        access: "read-only",
+        provider: "pi",
+        model: "m1",
+      },
+    ],
+  });
+  const save = vi.fn();
+  try {
+    render(
+      // eslint-disable-next-line react-perf/jsx-no-new-object-as-prop
+      <PaseoApiProvider paseo={paseo}>
+        <PluginTranslationProvider runtime={runtime}>
+          <WorkflowEditor
+            agentId="agent"
+            runId="run"
+            initialSource={source}
+            definition={parseWorkflowSource(source)!}
+            digest="reviewed"
+            theme={colors}
+            disabled={false}
+            save={save}
+            askAi={vi.fn()}
+            dirty={vi.fn()}
+            onOpeningChange={vi.fn()}
+          />
+        </PluginTranslationProvider>
+      </PaseoApiProvider>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Expand workflow graph" }));
+    const canvas = screen.getByTestId("workflow-canvas") as HTMLElement & {
+      __reactLayoutHandler(event: {
+        nativeEvent: { layout: { width: number; height: number } };
+      }): void;
+    };
+    act(() =>
+      canvas.__reactLayoutHandler({ nativeEvent: { layout: { width: 900, height: 350 } } }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Worker" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add backup Agent" }));
+    const models = screen.getAllByLabelText<HTMLInputElement>("Model ID");
+    expect(models).toHaveLength(2);
+    const piButtons = await screen.findAllByRole("button", { name: "pi" });
+    fireEvent.click(piButtons.at(-1)!);
+    const backupModel = await screen.findByRole("button", { name: "Model 2" });
+    fireEvent.click(backupModel);
+    const low = await screen.findByRole("button", { name: "Low" });
+    fireEvent.click(low);
+    fireEvent.click(screen.getByRole("button", { name: "Apply changes" }));
+    expect(save).toHaveBeenCalledTimes(1);
+    const saved = parseWorkflowSource(save.mock.lastCall![0])!;
+    expect(saved.nodes[0]).toMatchObject({
+      kind: "create-agent",
+      provider: "codex",
+      model: "c1",
+      thinking: "high",
+      backup: { provider: "pi", model: "m2", thinking: "low" },
+    });
+    expect(saved.nodes[1]).toMatchObject({
+      kind: "create-agent",
+      id: "plain",
+      provider: "pi",
+      model: "m1",
+    });
+    expect(saved.nodes[1]).not.toHaveProperty("backup");
+
+    cleanup();
+    render(
+      // eslint-disable-next-line react-perf/jsx-no-new-object-as-prop
+      <PaseoApiProvider paseo={paseo}>
+        <PluginTranslationProvider runtime={runtime}>
+          <WorkflowEditor
+            agentId="agent"
+            runId="run"
+            initialSource={save.mock.lastCall![0]}
+            definition={parseWorkflowSource(save.mock.lastCall![0])!}
+            digest="reviewed"
+            theme={colors}
+            disabled={false}
+            save={save}
+            askAi={vi.fn()}
+            dirty={vi.fn()}
+            onOpeningChange={vi.fn()}
+          />
+        </PluginTranslationProvider>
+      </PaseoApiProvider>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Expand workflow graph" }));
+    const reopenedCanvas = screen.getByTestId("workflow-canvas") as typeof canvas;
+    act(() =>
+      reopenedCanvas.__reactLayoutHandler({
+        nativeEvent: { layout: { width: 360, height: 520 } },
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Worker" }));
+    expect(screen.getAllByLabelText<HTMLInputElement>("Model ID")[1]?.value).toBe("m2");
+    expect(screen.getByRole("button", { name: "Remove backup Agent" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Plain" }));
+    expect(screen.getAllByLabelText<HTMLInputElement>("Model ID")[0]?.value).toBe("m1");
+    expect(screen.getByRole("button", { name: "Add backup Agent" })).toBeTruthy();
+  } finally {
+    cleanup();
+    runtime.dispose();
+  }
+});
+
+test("the panel shows failed and unknown session close states and keeps legacy steps readable", async () => {
+  const { panel, mount, publish, dispose } = panelFixture("en");
+  const run: Run = {
+    id: crypto.randomUUID(),
+    request: "Close",
+    mode: "workflow",
+    status: "failed",
+    script: workflowSource(definition),
+    definition,
+    digest: "approved",
+    members: [],
+    posts: [],
+    execution: [
+      {
+        key: "shared-directory",
+        nodeId: "shared-directory",
+        label: "Create shared directory",
+        kind: "shared-directory",
+        status: "done",
+      },
+      {
+        key: "work",
+        nodeId: "work",
+        label: "Work",
+        kind: "agent-turn",
+        status: "failed",
+        error: "Turn failed",
+        close: { status: "failed", message: "Provider close failed", at: 1 },
+      },
+    ],
+  };
+  try {
+    await mount(panel);
+    publish(run);
+    await screen.findByText(/Session close failed: Provider close failed/);
+    const unknownExecution = [...run.execution!];
+    const workIndex = unknownExecution.findIndex((item) => item.key === "work");
+    unknownExecution[workIndex] = {
+      ...unknownExecution[workIndex]!,
+      close: { status: "unknown", message: "close refused", at: 2 },
+    };
+    publish({ ...run, execution: unknownExecution });
+    await screen.findByText(/Session close unknown: close refused/);
+    publish({
+      ...run,
+      execution: run.execution!.map((item) => {
+        const { close: _close, ...legacy } = item;
+        return legacy;
+      }),
+    });
+    await screen.findByText("Work");
+    expect(screen.queryByText(/Session close/)).toBeNull();
   } finally {
     dispose();
   }

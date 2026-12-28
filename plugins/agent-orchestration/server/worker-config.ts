@@ -340,3 +340,165 @@ async function selectModel(
     throw new Error(`Model "${chosen.id}" does not offer thinking level "${thinking}".`);
   return chosen.id;
 }
+
+export interface WorkerTargetCheck {
+  kind: "model" | "thinking" | "profile";
+  status: "compatible" | "incompatible" | "unknown";
+  message: string;
+}
+
+export interface WorkerTargetPreflight {
+  provider?: string;
+  profile?: string;
+  model?: string;
+  thinking?: string;
+  status: "compatible" | "incompatible" | "unknown";
+  checks: WorkerTargetCheck[];
+}
+
+function combinedStatus(checks: WorkerTargetCheck[]) {
+  if (checks.some((check) => check.status === "incompatible")) return "incompatible" as const;
+  if (checks.some((check) => check.status === "unknown")) return "unknown" as const;
+  return "compatible" as const;
+}
+
+// eslint-disable-next-line complexity
+export async function checkWorkerTarget(
+  paseo: PaseoApi,
+  parent: PaseoAgent,
+  selection?: WorkerConfig,
+): Promise<WorkerTargetPreflight> {
+  const {
+    type = "self",
+    provider: requestedProvider,
+    model: requestedModel,
+    thinking: requestedThinking,
+  } = selection ?? {};
+  let defaults: Awaited<ReturnType<typeof workerDefaults>>;
+  try {
+    defaults = await workerDefaults(paseo, parent, type, requestedProvider);
+  } catch (error) {
+    return {
+      provider: requestedProvider ?? parent.provider,
+      profile: type !== "self" && type !== "research" ? type : undefined,
+      model: requestedModel,
+      thinking: requestedThinking,
+      status: "incompatible",
+      checks: [{ kind: "profile", status: "incompatible", message: errorTextForPreflight(error) }],
+    };
+  }
+  const provider = defaults.provider;
+  const inheritedModel = defaults.model;
+  const selectedModel =
+    requestedModel && requestedModel !== "inherit" ? requestedModel : inheritedModel;
+  const thinking = requestedThinking ?? defaults.thinkingOptionId;
+  const profile = type !== "self" && type !== "research" ? type : undefined;
+  const config = {
+    provider,
+    ...(profile ? { profile } : {}),
+    ...(selectedModel ? { model: selectedModel } : {}),
+    ...(thinking ? { thinking } : {}),
+  };
+  if (typeof paseo.providers?.listModels !== "function") {
+    return {
+      ...config,
+      status: "unknown",
+      checks: [
+        {
+          kind: "model",
+          status: "unknown",
+          message: "The host cannot list provider models to verify this Agent configuration.",
+        },
+      ],
+    };
+  }
+  let catalog: Awaited<ReturnType<PaseoApi["providers"]["listModels"]>>;
+  try {
+    catalog = await paseo.providers.listModels(provider, { cwd: parent.cwd });
+  } catch (error) {
+    return {
+      ...config,
+      status: "unknown",
+      checks: [
+        {
+          kind: "model",
+          status: "unknown",
+          message: `Could not verify models for provider "${provider}": ${errorTextForPreflight(error)}`,
+        },
+      ],
+    };
+  }
+  if (catalog.error) {
+    return {
+      ...config,
+      status: "unknown",
+      checks: [
+        {
+          kind: "model",
+          status: "unknown",
+          message: `Could not verify models for provider "${provider}": ${catalog.error}`,
+        },
+      ],
+    };
+  }
+  const selectable = (catalog.models ?? []).filter((model) => model.isSelectable !== false);
+  const checks: WorkerTargetCheck[] = [];
+  if (!selectable.length) {
+    checks.push({
+      kind: "model",
+      status: "incompatible",
+      message: `Provider "${provider}" has no selectable models.`,
+    });
+    return { ...config, status: combinedStatus(checks), checks };
+  }
+  const chosen = selectedModel
+    ? selectable.find(
+        (model) => model.id === selectedModel || model.aliases?.includes(selectedModel),
+      )
+    : (selectable.find((model) => model.isDefault) ?? selectable[0]);
+  if (!chosen) {
+    checks.push({
+      kind: "model",
+      status: "incompatible",
+      message: `Provider "${provider}" does not offer model "${selectedModel}".`,
+    });
+    return { ...config, status: combinedStatus(checks), checks };
+  }
+  checks.push({
+    kind: "model",
+    status: "compatible",
+    message: `Model ${provider}/${chosen.id} is available.`,
+  });
+  if (thinking) {
+    if (!chosen.thinkingOptions)
+      checks.push({
+        kind: "thinking",
+        status: "unknown",
+        message: `Provider "${provider}" did not report thinking options for model "${chosen.id}".`,
+      });
+    else if (!chosen.thinkingOptions.some((option) => option.id === thinking))
+      checks.push({
+        kind: "thinking",
+        status: "incompatible",
+        message: `Model "${chosen.id}" does not support thinking level "${thinking}".`,
+      });
+    else
+      checks.push({
+        kind: "thinking",
+        status: "compatible",
+        message: `Thinking level "${thinking}" is supported by model "${chosen.id}".`,
+      });
+  }
+  return {
+    ...config,
+    provider,
+    model: chosen.id,
+    ...(thinking ? { thinking } : {}),
+    status: combinedStatus(checks),
+    checks,
+  };
+}
+
+function errorTextForPreflight(error: unknown) {
+  return (error instanceof Error ? error.message : String(error)).slice(0, 1200);
+}

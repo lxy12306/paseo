@@ -2,7 +2,7 @@
   "format": 1,
   "version": 4,
   "entry": "paseo-code-change-gpt.py",
-  "sourceDigest": "5075bba366cf69dbe4ff650834bc536151a3fefc4068305711370e0cfd56552d",
+  "sourceDigest": "7bd6f29d92866e250705e4096b36e899834a3d09e7d2289d13a2519336e765fe",
   "lessons": [
     {
       "id": "baseline-and-round-scope",
@@ -204,9 +204,26 @@
     {
       "id": "scope-delta-review",
       "title": "同一运行只审批未覆盖的增量",
-      "guidance": "首份申请同时检查验收断言、对应源码行为、准备与清理。逐项标注原始许可和增量审批依据。复验先按工作树、行为、用例与隔离边界求差。仅补测不能授权源码修改，也不能撤销已有业务授权。区分单轮上限和用户明确限定的总次数。同范围失败或超时先核实终止与清理，下一轮复验沿用授权；结果不明先查回执。",
+      "guidance": "按受影响的行为选择定向测试，未修改的文件也可执行关联单例。仅对超出启动范围的操作列明差额。复验先按工作树、行为、用例与隔离边界求差。仅补测不能授权源码修改，也不能撤销已有业务授权。保留逐例次数，除用户明确限制外不设累计补验上限。复验先核实原执行结束、清理完成及实际修复或恢复，结果不明先查回执。",
       "nodes": ["plan", "implement", "scope_delta", "record_scope", "final_regression"]
     }
   ],
-  "scripts": []
+  "scripts": [
+    {
+      "id": "check-browser-receipt",
+      "filename": "check-browser-receipt.mjs",
+      "description": "按同一次执行校验测试进程退出和浏览器上下文创建、关闭事件。",
+      "usage": "node check-browser-receipt.mjs < receipt.json，输入含 registration、exit、events；时间为毫秒。仍须另核断言、宿主清理和授权。",
+      "sha256": "dad8fbb593806b7ee0caececd198bb0203e23352590a220da169242ec9f8893b",
+      "nodes": ["implement", "verify", "regression_repair", "verify_repair", "final_regression"]
+    },
+    {
+      "id": "prepare-browser",
+      "filename": "prepare-browser.mjs",
+      "description": "在独立临时根内准备仓库锁定版完整 Chromium，记录浏览器、帧与关闭事件。",
+      "usage": "从仓库根设置 PASEO_BROWSER_ROOT 与 PASEO_WORKFLOW_EXECUTION_ID 后运行 node scripts/prepare-browser.mjs。新空目录传 --install，已备好独占 browsers 副本时省略。触摸惯性可传 --inertia，macOS 帧抖动可传 --mac-vsync。保留输出与退出码，清理由调用方负责。",
+      "sha256": "ed99330e57f11dc25b5c8725cb404d8ce6929e8984a129dee04e852957810634",
+      "nodes": ["implement", "verify", "final_regression", "verify_repair", "regression_repair"]
+    }
+  ]
 }

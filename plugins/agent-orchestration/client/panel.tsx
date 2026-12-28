@@ -43,6 +43,8 @@ import {
   type Run,
 } from "../shared/contracts.js";
 import { workflowSource, type ExecutionNode } from "../shared/workflow-definition.js";
+import { deliverySummary } from "../shared/delivery.js";
+import { classifyVerificationEvidence, verificationSummary } from "../shared/verification.js";
 import { stepStatus, WorkflowCanvas } from "./workflow-canvas.js";
 import { WorkflowEditor } from "./workflow-editor.js";
 import { REVIEW_PANEL, reviewMessages, reviewTitle } from "./workflow-review.js";
@@ -1211,6 +1213,7 @@ function RunOutput({
         openAgent={openAgent}
         disabled={disabled}
       />
+      <RunDiagnostics run={run} styles={styles} />
       {run.sharedDirectory && (
         <SharedArtifacts agentId={agentId} run={run} colors={colors} openArtifact={openArtifact} />
       )}
@@ -1232,6 +1235,67 @@ function RunOutput({
         <Text selectable style={styles.text}>
           {run.summary}
         </Text>
+      )}
+    </>
+  );
+}
+
+function RunDiagnostics({ run, styles }: { run: Run; styles: Styles }) {
+  const { t } = useWorkflowTranslation();
+  const preflight = run.preflight;
+  const delivery = run.delivery;
+  const assessments = run.verificationContext
+    ? classifyVerificationEvidence(run.verifications ?? [], run.verificationContext)
+    : [];
+  return (
+    <>
+      {preflight && preflight.status !== "passed" && (
+        <View style={styles.card}>
+          <Text style={styles.section}>{t("preflightTitle")}</Text>
+          {preflight.checks
+            .filter((check) => check.status !== "compatible")
+            .map((check) => (
+              <Text
+                key={[check.nodeId, check.kind, check.target, check.message].join("-")}
+                selectable
+                style={check.status === "incompatible" ? styles.danger : styles.muted}
+              >
+                {check.label}
+                {check.target ? " (" + check.target + ")" : ""} · {check.kind} · {check.status}
+                {check.config ? " · " + JSON.stringify(check.config) : ""} · {check.message}
+              </Text>
+            ))}
+        </View>
+      )}
+      {delivery && (
+        <View style={styles.card}>
+          <Text style={styles.section}>{t("deliveryTitle")}</Text>
+          <Text selectable style={styles.text}>
+            {deliverySummary(delivery)}
+          </Text>
+          {delivery.approval && (
+            <Text style={styles.muted}>
+              {delivery.approval.nodeKey} · {delivery.approval.output} · {delivery.approval.status}
+            </Text>
+          )}
+          {delivery.status === "pending-push-confirmation" && (
+            <Text style={styles.muted}>{t("reconcilePending")}</Text>
+          )}
+        </View>
+      )}
+      {assessments.length > 0 && (
+        <View style={styles.card}>
+          <Text style={styles.section}>{t("verificationTitle")}</Text>
+          {assessments.map((assessment) => (
+            <Text
+              key={assessment.executionId}
+              selectable
+              style={assessment.classification === "actual-run" ? styles.text : styles.muted}
+            >
+              {verificationSummary([assessment])}
+            </Text>
+          ))}
+        </View>
       )}
     </>
   );
@@ -1397,6 +1461,7 @@ function workflowStepLabel(
   return stepStatus(t, node.status, status, node === sharedCleanupStep(run));
 }
 
+// eslint-disable-next-line complexity
 function WorkflowExecution({
   openReview,
   node,
@@ -1443,6 +1508,22 @@ function WorkflowExecution({
           <Action label={t("openAgent")} styles={styles} value={node.agentId} onPress={openAgent} />
         )}
       </View>
+      {node.switchReason && (
+        <Text selectable style={styles.muted}>
+          {t("switchReason")}: {node.switchReason}
+        </Text>
+      )}
+      {node.reconcile?.status === "unknown" && (
+        <Text selectable accessibilityRole="alert" style={styles.danger}>
+          {t("reconcilePending")}: {node.reconcile.message}
+        </Text>
+      )}
+      {node.close && node.close.status !== "closed" && (
+        <Text selectable style={node.close.status === "unknown" ? styles.danger : styles.muted}>
+          {t("sessionCloseStatus", { status: node.close.status })}
+          {node.close.message ? ": " + node.close.message : ""}
+        </Text>
+      )}
       {node.error && (
         <Text selectable accessibilityRole="alert" style={styles.danger}>
           {node.error}

@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { assertOutsideGitCheckout } from "../support/helpers/isolated-path";
 import { approveClientPluginsInUi } from "../support/helpers/plugin-execution-approval";
 import { pluginRequirements } from "../support/helpers/plugin-fixture";
@@ -19,7 +19,7 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { CDPSession, TestInfo, WebSocketRoute } from "@playwright/test";
-import { expect, test, type Page } from "../support/fixtures";
+import { expect, test as appTest, type Page } from "../support/fixtures";
 import { gotoAppShell } from "../support/helpers/app";
 import { openCommandCenter } from "../support/helpers/command-center";
 import { submitMessage } from "../support/helpers/composer";
@@ -78,6 +78,46 @@ import {
 const PLUGIN_ID = "workspace-panel-e2e";
 const WIDE_VIEWPORT = { width: 1280, height: 900 };
 const COMPACT_VIEWPORT = { width: 390, height: 844 };
+
+// Record the browser context's own creation and completed close for targeted
+// workflow evidence. Keep both files even when the test or later cleanup fails.
+const test = appTest.extend({
+  context: async ({ context }, provide, info) => {
+    const executionId = process.env.PASEO_WORKFLOW_EXECUTION_ID;
+    if (!executionId) return provide(context);
+    const identity = {
+      executionId,
+      contextId: randomUUID(),
+      testId: info.testId,
+      title: info.title,
+      retry: info.retry,
+      worker: info.workerIndex,
+    };
+    const record = async (event: "created" | "closed") => {
+      const file = info.outputPath(`browser-context-${event}.json`);
+      await writeFile(file, JSON.stringify({ ...identity, event, at: Date.now() }), {
+        flag: "wx",
+        flush: true,
+      });
+      await info.attach(`browser-context-${event}`, {
+        path: file,
+        contentType: "application/json",
+      });
+    };
+    await record("created");
+    let closed = false;
+    context.once("close", () => {
+      closed = true;
+    });
+    try {
+      await provide(context);
+    } finally {
+      await context.close();
+      expect(closed, "BrowserContext.close must emit close").toBe(true);
+      await record("closed");
+    }
+  },
+});
 
 function isSettledWorkspaceUrl(url: URL): boolean {
   return url.pathname.includes("/workspace/") && !url.searchParams.has("open");

@@ -20,6 +20,8 @@ const colors = {
   statusSuccess: "#58c080",
 };
 const noop = () => {};
+const compactPanelStyle = { height: "calc(100vh - 56px)", overflowY: "auto", overflowX: "hidden" };
+const widePanelStyle = { overflow: "visible" };
 const runtime = new PluginTranslationRuntime({ getLocale: () => "zh-CN", subscribe: () => noop });
 const source = window.workflowSource;
 const definition = parseWorkflowSource(source);
@@ -44,6 +46,34 @@ function Preview() {
   const [selected, select] = useState();
   const resetEditor = useCallback(() => reset((current) => current + 1), []);
   const showRunning = useCallback(() => setMode("running"), []);
+  const body =
+    mode === "running" ? (
+      <WorkflowCanvas
+        allowFreePan={!compact}
+        nodes={definition.nodes}
+        colors={colors}
+        selected={selected}
+        select={select}
+        runStatus="running"
+        execution={execution}
+      />
+    ) : (
+      <WorkflowEditor
+        compact={compact}
+        key={revision}
+        agentId="preview"
+        runId="preview"
+        definition={definition}
+        initialSource={source}
+        digest="draft"
+        theme={colors}
+        disabled={false}
+        save={save}
+        askAi={noop}
+        dirty={noop}
+        onOpeningChange={noop}
+      />
+    );
   return (
     <PluginTranslationProvider runtime={runtime}>
       <header>
@@ -55,33 +85,9 @@ function Preview() {
         </button>
         <span>画布模拟验收 · {window.buildId}</span>
       </header>
-      {mode === "running" ? (
-        <WorkflowCanvas
-          allowFreePan={!compact}
-          nodes={definition.nodes}
-          colors={colors}
-          selected={selected}
-          select={select}
-          runStatus="running"
-          execution={execution}
-        />
-      ) : (
-        <WorkflowEditor
-          compact={compact}
-          key={revision}
-          agentId="preview"
-          runId="preview"
-          definition={definition}
-          initialSource={source}
-          digest="draft"
-          theme={colors}
-          disabled={false}
-          save={save}
-          askAi={noop}
-          dirty={noop}
-          onOpeningChange={noop}
-        />
-      )}
+      <div data-testid="workflow-panel" style={compact ? compactPanelStyle : widePanelStyle}>
+        {body}
+      </div>
     </PluginTranslationProvider>
   );
 }

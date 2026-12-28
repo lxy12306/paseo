@@ -31,6 +31,8 @@ import {
   untilAbort,
 } from "./execution.js";
 import { PublicationFailure, type WorkflowStore } from "./workflow-store.js";
+import { preflightFailureMessage } from "./preflight.js";
+import { switchableProviderFailure } from "./provider-failure.js";
 
 type CreateAgent = Extract<WorkflowNode, { kind: "create-agent" }>;
 type AgentTurn = Extract<WorkflowNode, { kind: "agent-turn" }>;
@@ -452,6 +454,12 @@ export class StructuredWorkflow {
       entry.error = errorText(error);
       throw error;
     }
+    if (this.ctx.preflight) {
+      const preflight = await this.ctx.preflight();
+      run.preflight = preflight;
+      await this.checkpoint();
+      if (preflight.status !== "passed") throw new Error(preflightFailureMessage(preflight));
+    }
     await this.sequence(run.definition!.nodes, "");
   }
 
@@ -541,7 +549,7 @@ export class StructuredWorkflow {
   }
 
   // Inspect and new observers can read the live run while a save is still in flight.
-  commitSuccess(summary: string, optimization?: WorkflowOptimization) {
+  commitSuccess(summary: string, optimization?: WorkflowOptimization, delivery?: Run["delivery"]) {
     return this.enqueueWrite(async () => {
       const { run, parent } = this.ctx;
       this.assertRunning();
@@ -550,10 +558,12 @@ export class StructuredWorkflow {
         status: "done",
         summary,
         ...(optimization ? { optimization } : {}),
+        ...(delivery ? { delivery } : {}),
       });
       this.assertRunning();
       run.summary = summary;
       if (optimization) run.optimization = optimization;
+      if (delivery) run.delivery = delivery;
       run.status = "done";
       this.ctx.publish();
     });
@@ -738,6 +748,7 @@ export class StructuredWorkflow {
       return this.answer(entry.key, entry.answer);
     entry.answer = undefined;
     await this.checkpoint();
+    this.ctx.onNodeWaiting?.(entry);
     if (entry.answer === undefined) {
       const signal = this.ctx.signal;
       let onAbort: () => void = () => {};
@@ -771,11 +782,19 @@ export class StructuredWorkflow {
     const info = (await handle.refresh())?.agent;
     if (!info) throw new Error("The created Agent is unavailable.");
     entry.agentId = handle.id;
+    entry.activeTarget = "primary";
+    entry.activeConfig = {
+      provider: info.provider,
+      profile: node.profile,
+      model: info.model ?? node.model,
+      thinking: info.thinkingOptionId ?? node.thinking,
+    };
     this.agents.set(handle.id, Promise.resolve(handle));
     this.ctx.run.members.push({
       id: node.label,
       agentId: handle.id,
       provider: info.provider,
+      profile: node.profile,
       model: info.model ?? undefined,
       thinking: info.thinkingOptionId ?? undefined,
       directory: info.cwd,
@@ -865,6 +884,12 @@ export class StructuredWorkflow {
         return item.text.startsWith(this.turnHeader(entry, runId) + "\n\n");
       });
     } catch (error) {
+      entry.reconcile = {
+        kind: "turn",
+        status: "unknown",
+        message: "Could not verify the original Agent turn history.",
+        at: Date.now(),
+      };
       throw new TurnUnavailableError(
         "Could not verify the turn history. Check the original Agent. " + errorText(error),
       );
@@ -957,8 +982,15 @@ export class StructuredWorkflow {
         !entry.messageId &&
         entry.result !== undefined &&
         !(await this.missingOutputs(entry, node)).length
-      )
-        return;
+      ) {
+        entry.reconcile = {
+          kind: "turn",
+          status: "unknown",
+          message: "Could not verify the terminal state of the turn that saved this result.",
+          at: Date.now(),
+        };
+        await this.checkpoint().catch(() => undefined);
+      }
       throw new Error("Could not verify the previous turn. Check the Agent before retrying.");
     }
     entry.turnId = turnId;
@@ -979,11 +1011,24 @@ export class StructuredWorkflow {
           "The workflow stopped parallel turn " + turnId + ". Check its work before retrying.",
           { cause: error },
         );
+      if (
+        error instanceof TurnUnavailableError ||
+        /Check the original Agent|Could not verify/i.test(errorText(error))
+      ) {
+        entry.reconcile = {
+          kind: "turn",
+          status: "unknown",
+          message: errorText(error),
+          at: Date.now(),
+        };
+        await this.checkpoint().catch(() => undefined);
+      }
       if (error instanceof AgentTurnFailure) throw new AgentStepFailure(entry, error);
       // workflow_finish can precede the terminal event. Its value alone cannot
       // prove success or authorize downstream steps and End cleanup.
       throw error;
     }
+    entry.reconcile = undefined;
     await this.checkpoint();
   }
 
@@ -999,9 +1044,11 @@ export class StructuredWorkflow {
     node: AgentTurn,
     agent: PaseoAgentHandle,
     member: Member,
+    fresh = false,
   ) {
     // Legacy snapshots can contain a submitted result without an attempt counter.
-    const recovering = Boolean(entry.attempt || entry.turnId || entry.result !== undefined);
+    const recovering =
+      !fresh && Boolean(entry.attempt || entry.turnId || entry.result !== undefined);
     const { ctx } = this;
     ctx.signal.throwIfAborted();
     entry.status = "running";
@@ -1027,7 +1074,7 @@ export class StructuredWorkflow {
       }
       entry.status = "running";
     }
-    if (!recovering && node.outputs?.length)
+    if (!recovering && node.outputs?.length && !entry.outputBaseline)
       entry.outputBaseline = await this.outputBaseline(node.outputs);
     await this.dispatch(entry, node, agent, retry);
     await this.waitForRecordedTurn(entry, node, agent, member);
@@ -1097,68 +1144,370 @@ export class StructuredWorkflow {
     } catch (error) {
       ctx.signal.throwIfAborted();
       entry.turnId = await this.recordedTurn(entry, agent);
-      if (!entry.turnId)
+      if (!entry.turnId) {
+        entry.reconcile = {
+          kind: "turn",
+          status: "unknown",
+          message: "Could not verify whether the original Agent turn was admitted.",
+          at: Date.now(),
+        };
         throw new Error(
           "Could not verify admission. Check the original Agent before retrying. " +
             errorText(error),
           { cause: error },
         );
+      }
     }
   }
 
+  // eslint-disable-next-line complexity
   private async turn(entry: ExecutionNode, node: AgentTurn, scope: string) {
     const { ctx } = this;
-    // Bind recovery and artifacts to the original Paseo Agent.
-    const agentId = this.agentEntry(node.agent, scope).agentId!;
-    if (entry.agentId && entry.agentId !== agentId)
-      throw new Error("The original Agent no longer matches this step.");
-    const agent = await (this.agents.get(agentId) ?? Promise.resolve(ctx.ref(agentId)));
-    entry.agentId = agentId;
-    const before = (await agent.refresh())?.agent;
-    if (!before || before.archivedAt) throw new Error("The original Agent session is unavailable.");
-    for (const input of node.inputs ?? []) await this.store.read(ctx.run.id, input);
-    const readOnly = this.isReadOnly(before);
-    const workspace = await this.workspace;
+    const createEntry = this.agentEntry(node.agent, scope);
     const owner = ctx.run.id + ":" + entry.key;
-    const member = ctx.run.members.find((item) => item.agentId === agentId)!;
-    if (!readOnly) await this.acquireWriter(entry, workspace, owner);
-    let safeToRelease = false;
-    while (this.active.has(agentId)) await delay(100, undefined, { signal: ctx.signal });
-    ctx.signal.throwIfAborted();
-    this.active.set(agentId, entry);
-    // A fast failure hook may arrive before startTurn returns its receipt.
-    this.turnFailures.set(agentId, new Map());
-    member.status = "running";
-    member.error = undefined;
+    const workspace = await this.workspace;
+    let lockHeld = false;
+    let reservedAgent: string | undefined;
+    let fresh = false;
     try {
-      try {
-        await this.runAttempt(entry, node, agent, member);
-        if (!readOnly) {
-          await untilAbort(this.closeTurn(entry, agent, true), ctx.signal);
-          safeToRelease = true;
+      for (;;) {
+        const target = entry.activeTarget ?? "primary";
+        const agentId = target === "backup" ? createEntry.backupAgentId : createEntry.agentId;
+        if (!agentId)
+          throw new Error("Create the configured Agent before this turn: " + node.agent);
+        if (entry.agentId && entry.agentId !== agentId)
+          throw new Error("The original Agent no longer matches this step.");
+        const agent = await (this.agents.get(agentId) ?? Promise.resolve(ctx.ref(agentId)));
+        entry.agentId = agentId;
+        const before = (await agent.refresh())?.agent;
+        if (!before || before.archivedAt)
+          throw new Error("The original Agent session is unavailable.");
+        entry.activeTarget = target;
+        entry.activeConfig ??= {
+          provider: before.provider,
+          model: before.model ?? undefined,
+          thinking: before.thinkingOptionId ?? undefined,
+        };
+        for (const input of node.inputs ?? []) await this.store.read(ctx.run.id, input);
+        const readOnly = this.isReadOnly(before);
+        if (!readOnly && !lockHeld) {
+          await this.acquireWriter(entry, workspace, owner);
+          lockHeld = true;
         }
+        const member = ctx.run.members.find((item) => item.agentId === agentId)!;
+        while (this.active.has(agentId)) await delay(100, undefined, { signal: ctx.signal });
+        ctx.signal.throwIfAborted();
+        this.active.set(agentId, entry);
+        reservedAgent = agentId;
+        // A fast failure hook may arrive before startTurn returns its receipt.
+        this.turnFailures.set(agentId, new Map());
+        member.status = "running";
+        member.error = undefined;
+        let attemptError: unknown;
+        let stopped = false;
+        try {
+          const result = await this.runTurnBusiness(entry, node, agent, member, readOnly, fresh);
+          stopped = result.stopped;
+          attemptError = result.error;
+        } finally {
+          this.active.set(agentId, null);
+          this.turnFailures.delete(agentId);
+        }
+        if (attemptError === undefined) {
+          if (lockHeld) await this.store.release(workspace, owner);
+          await this.complete(entry, node.outcome);
+          return;
+        }
+        const switchReason = switchableProviderFailure(attemptError);
+        const createNode = findWorkflowNode(ctx.run.definition!.nodes, createEntry.nodeId);
+        const backup = createNode?.kind === "create-agent" ? createNode.backup : undefined;
+        const resultUnknown =
+          entry.reconcile?.status === "unknown" ||
+          attemptError instanceof TurnUnavailableError ||
+          (attemptError instanceof Error && /TurnUnavailableError/i.test(attemptError.name));
+        const remainingOutputs =
+          entry.result !== undefined
+            ? await this.missingOutputs(entry, node).catch(() => undefined)
+            : undefined;
+        const alreadySucceeded =
+          entry.result !== undefined &&
+          (remainingOutputs === undefined || remainingOutputs.length === 0);
+        if (
+          !ctx.signal.aborted &&
+          target === "primary" &&
+          backup &&
+          !entry.switches?.some((item) => item.role === "backup") &&
+          switchReason &&
+          !resultUnknown &&
+          !alreadySucceeded
+        ) {
+          // Confirm the original attempt can no longer continue writing before switching.
+          try {
+            await this.confirmOriginalStopped(entry, agent, readOnly);
+          } catch (stopError) {
+            throw new Error(
+              "Cannot switch to the backup Agent because the original attempt could not be stopped: " +
+                errorText(stopError),
+              { cause: stopError },
+            );
+          }
+          if (readOnly && lockHeld) {
+            await this.store.release(workspace, owner);
+            lockHeld = false;
+          }
+          const backupId = await this.activateBackup(
+            createEntry,
+            createNode as CreateAgent,
+            entry,
+            errorText(attemptError),
+          );
+          entry.activeTarget = "backup";
+          entry.agentId = backupId;
+          entry.backupAgentId = backupId;
+          entry.switchReason = switchReason;
+          entry.turnId = undefined;
+          entry.messageId = undefined;
+          entry.stoppedTurnId = undefined;
+          entry.result = undefined;
+          entry.error = undefined;
+          entry.interrupted = undefined;
+          entry.failedAt = undefined;
+          entry.reconcile = undefined;
+          await this.checkpoint();
+          this.active.delete(agentId);
+          reservedAgent = undefined;
+          fresh = true;
+          continue;
+        }
+        if (lockHeld && (stopped || readOnly)) {
+          await this.store.release(workspace, owner);
+          lockHeld = false;
+        }
+        if (target === "backup" && switchReason) {
+          const message =
+            `Both the primary and backup Agents are unavailable for ${node.label}. ` +
+            `Primary: ${entry.switchReason ?? "unavailable"}. Backup: ${errorText(attemptError)}`;
+          const blocked = new Error(message, { cause: attemptError });
+          this.recordFailure(entry, blocked);
+          throw blocked;
+        }
+        throw attemptError;
+      }
+    } finally {
+      // Keep the Agent reserved through completion. If shutdown was not confirmed,
+      // stopTurns must recheck the writer before releasing its persistent lock.
+      if (reservedAgent) this.active.delete(reservedAgent);
+    }
+  }
+
+  // eslint-disable-next-line complexity
+  private async runTurnBusiness(
+    entry: ExecutionNode,
+    node: AgentTurn,
+    agent: PaseoAgentHandle,
+    member: Member,
+    readOnly: boolean,
+    fresh: boolean,
+  ): Promise<{ stopped: boolean; error?: unknown }> {
+    let stopped = false;
+    let closeAttempted = false;
+    try {
+      const closeNeedsReconcile =
+        entry.close?.status === "failed" || entry.close?.status === "unknown";
+      const existingComplete =
+        entry.result !== undefined &&
+        (!node.outputs?.length || (await this.missingOutputs(entry, node)).length === 0);
+      if (existingComplete && closeNeedsReconcile) {
+        // This attempt already passed business verification and only its close
+        // state remained unresolved. Never dispatch or close a turn whose terminal
+        // state was not confirmed.
+        closeAttempted = true;
+        const closed = await this.closeWriter(entry, agent, readOnly);
+        if (!closed.ended) throw closed.error;
+        stopped = true;
+        entry.reconcile = undefined;
+      } else {
+        await this.runAttempt(entry, node, agent, member, fresh);
         const missing = await this.missingOutputs(entry, node);
         if (missing.length)
           throw new AgentStepFailure(
             entry,
             "The Agent did not publish its required workflow artifacts: " + missing.join(", "),
           );
-      } catch (error) {
-        if (!readOnly && !ctx.signal.aborted && !safeToRelease) {
-          safeToRelease = await untilAbort(this.closeTurn(entry, agent, true), ctx.signal).then(
-            () => true,
-            () => false,
-          );
+        if (!readOnly) {
+          closeAttempted = true;
+          const closed = await this.closeWriter(entry, agent, readOnly);
+          if (!closed.ended) throw closed.error;
+          stopped = true;
+        } else {
+          entry.close = { status: "closed", at: Date.now() };
+          entry.reconcile = undefined;
         }
-        throw error;
-      } finally {
-        this.active.set(agentId, null);
-        this.turnFailures.delete(agentId);
-        if (!readOnly && safeToRelease) await this.store.release(workspace, owner);
       }
-      await this.complete(entry, node.outcome);
-    } finally {
-      this.active.delete(agentId);
+      return { stopped };
+    } catch (error) {
+      const unknownTurn =
+        error instanceof TurnUnavailableError ||
+        (error instanceof Error && /TurnUnavailableError/i.test(error.name)) ||
+        entry.reconcile?.status === "unknown";
+      if (!readOnly && !this.ctx.signal.aborted && !stopped && !closeAttempted && !unknownTurn) {
+        stopped = await untilAbort(this.closeTurn(entry, agent, true), this.ctx.signal).then(
+          () => true,
+          () => false,
+        );
+      }
+      return { stopped, error };
     }
+  }
+
+  private async closeWriter(
+    entry: ExecutionNode,
+    agent: PaseoAgentHandle,
+    readOnly: boolean,
+  ): Promise<{ ended: true } | { ended: false; error: unknown }> {
+    if (readOnly) {
+      entry.close = { status: "closed", at: Date.now() };
+      entry.reconcile = undefined;
+      return { ended: true };
+    }
+    try {
+      await untilAbort(this.closeTurn(entry, agent, true), this.ctx.signal);
+      entry.close = { status: "closed", at: Date.now() };
+      entry.reconcile = undefined;
+      return { ended: true };
+    } catch (error) {
+      const message = errorText(error);
+      let snapshot: PaseoAgent | undefined;
+      let inspectFailed = false;
+      try {
+        snapshot = (await agent.refresh())?.agent;
+      } catch {
+        inspectFailed = true;
+      }
+      let ended = false;
+      if (
+        !inspectFailed &&
+        snapshot &&
+        !snapshot.activeTurn &&
+        snapshot.status !== "running" &&
+        snapshot.status !== "initializing"
+      ) {
+        try {
+          ended = !(await this.store.agentProcessAlive(agent.id));
+        } catch {
+          ended = false;
+        }
+      }
+      if (ended) {
+        // The business result and artifacts are confirmed and no writer process
+        // remains; record the close failure separately and reuse the result.
+        entry.close = { status: "failed", message, at: Date.now() };
+        entry.reconcile = undefined;
+        return { ended: true };
+      }
+      entry.close = {
+        status: inspectFailed || !snapshot ? "unknown" : "failed",
+        message,
+        at: Date.now(),
+      };
+      entry.reconcile = {
+        kind: "turn",
+        status: "unknown",
+        message:
+          "Could not confirm the Agent session closed after its result was saved: " + message,
+        at: Date.now(),
+      };
+      return { ended: false, error };
+    }
+  }
+
+  private async confirmOriginalStopped(
+    entry: ExecutionNode,
+    agent: PaseoAgentHandle,
+    readOnly: boolean,
+  ) {
+    const snapshot = (await agent.refresh())?.agent;
+    if (!snapshot) throw new Error("The original Agent session is unavailable.");
+    if (snapshot.activeTurn) {
+      if (await this.ownsTurn(entry, agent, snapshot.activeTurn.turnId)) {
+        entry.stoppedTurnId = snapshot.activeTurn.turnId;
+        await agent.closeSession(snapshot.activeTurn.turnId);
+      } else {
+        throw new Error("The original Agent has another active turn.");
+      }
+    }
+    const after = (await agent.refresh())?.agent;
+    if (!after) throw new Error("The original Agent session is unavailable.");
+    if (after.activeTurn) throw new Error("The original Agent turn is still active.");
+    if (after.status === "running" || after.status === "initializing")
+      throw new Error("The original Agent is still running.");
+    if (!readOnly && (await this.store.agentProcessAlive(agent.id)))
+      throw new Error("The original Agent process is still active.");
+  }
+
+  // eslint-disable-next-line complexity
+  private async activateBackup(
+    createEntry: ExecutionNode,
+    createNode: CreateAgent,
+    turnEntry: ExecutionNode,
+    failure: string,
+  ) {
+    let agentId = createEntry.backupAgentId;
+    const backup = createNode.backup!;
+    if (!agentId) {
+      const handle = await this.ctx.create(createNode.label + " (backup)", {
+        key: createEntry.key,
+        provider: backup.provider,
+        type: backup.profile,
+        model: backup.model,
+        thinking: backup.thinking,
+        readOnly: createNode.access === "read-only",
+        structured: true,
+        generation: 2,
+      });
+      const info = (await handle.refresh())?.agent;
+      if (!info) throw new Error("The backup Agent is unavailable.");
+      agentId = handle.id;
+      createEntry.backupAgentId = agentId;
+      this.agents.set(agentId, Promise.resolve(handle));
+      this.ctx.run.members.push({
+        id: createNode.label + " (backup)",
+        agentId,
+        provider: info.provider,
+        profile: backup.profile,
+        model: info.model ?? undefined,
+        thinking: info.thinkingOptionId ?? undefined,
+        directory: info.cwd,
+        phase: -1,
+        status: "waiting",
+      });
+    }
+    const info = (await this.ctx.ref(agentId).refresh())?.agent;
+    const primaryMember = this.ctx.run.members.find(
+      (item) => item.agentId === turnEntry.agentId && !item.id.endsWith(" (backup)"),
+    );
+    if (primaryMember) {
+      primaryMember.status = "retired";
+      primaryMember.error = "Switched to backup Agent: " + failure.slice(0, 500);
+    }
+    const reason = switchableProviderFailure(failure) ?? failure;
+    turnEntry.switches ??= [];
+    turnEntry.switches.push({
+      at: Date.now(),
+      reason,
+      role: "backup",
+      agentId,
+      provider: info?.provider,
+      profile: backup.profile,
+      model: info?.model ?? backup.model,
+      thinking: info?.thinkingOptionId ?? backup.thinking,
+    });
+    turnEntry.activeConfig = {
+      provider: info?.provider ?? backup.provider,
+      profile: backup.profile,
+      model: info?.model ?? backup.model,
+      thinking: info?.thinkingOptionId ?? backup.thinking,
+    };
+    return agentId;
   }
 }

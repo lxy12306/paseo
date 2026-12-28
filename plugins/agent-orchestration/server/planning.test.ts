@@ -1,4 +1,6 @@
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   childLists,
@@ -71,6 +73,156 @@ describe("GPT workflow scope approvals", () => {
   );
   const template = parseWorkflowSource(readFileSync(entry, "utf8"))!.nodes;
 
+  it("keeps targeted evidence repair in scope through review and recovery", () => {
+    expect(findWorkflowNode(template, "request")).toMatchObject({
+      question: expect.stringContaining("含未修改文件"),
+    });
+    for (const id of ["record_recovery", "record_regression_scope"]) {
+      const step = findWorkflowNode(template, id);
+      expect(step).toMatchObject({
+        inputs: expect.arrayContaining([
+          "request.json",
+          "scope.md",
+          expect.stringMatching(/-recovery\.txt$/),
+        ]),
+        outputs: expect.arrayContaining(["scope.md"]),
+        prompt: expect.stringContaining("可核验的来源标识"),
+      });
+    }
+    for (const id of [
+      "implement",
+      "verify",
+      "final_regression",
+      "regression_repair",
+      "verify_repair",
+    ]) {
+      expect(findWorkflowNode(template, id)).toMatchObject({
+        inputs: expect.arrayContaining(["scope.md"]),
+        prompt: expect.stringContaining("check-browser-receipt.mjs"),
+      });
+    }
+    expect(findWorkflowNode(template, "review_evidence")).toMatchObject({
+      inputs: expect.arrayContaining(["scope.md"]),
+      prompt: expect.stringContaining("不得用不同命中目标替代失败断言"),
+    });
+  });
+
+  it("uses evidence of progress instead of a lifetime retry allowance", async () => {
+    for (const id of [
+      "plan",
+      "implement",
+      "verify",
+      "resolve_blocker",
+      "review_evidence",
+      "adjudicate",
+      "triage",
+      "coverage_repair",
+      "device_repair",
+      "scope_delta",
+      "record_scope",
+      "record_operation",
+      "final_regression",
+      "record_regression_scope",
+      "regression_repair",
+      "verify_repair",
+    ]) {
+      const step = findWorkflowNode(template, id);
+      if (step?.kind !== "agent-turn") throw new Error("Missing step " + id);
+      expect(step.prompt, id).toContain("含未修改文件");
+      expect(step.prompt, id).toContain("不设累计补验上限");
+      expect(step.prompt, id).toContain("无实质进展");
+      expect(step.prompt, id).not.toMatch(
+        /合计最多两次|第二次补验|次数用尽|额度用尽|未改文件中的必要测试如需用户特批/,
+      );
+    }
+    const next = findWorkflowNode(template, "cycle_wait")!;
+    const report = { passed: false, receiptAttempts: [{ case: "fitted panel", count: 3 }] };
+    expect(
+      await evaluate([next], "gate.json", [
+        { ...report, done: false, reason: "collector fixed and verified" },
+      ]),
+    ).toEqual([true]);
+    expect(
+      await evaluate([next], "gate.json", [{ ...report, done: true, reason: "cleanup unknown" }]),
+    ).toEqual([false]);
+  });
+
+  it("routes missing browser capabilities to isolated preparation before waiting", () => {
+    for (const id of [
+      "plan",
+      "implement",
+      "verify",
+      "resolve_blocker",
+      "device_repair",
+      "final_regression",
+      "regression_repair",
+      "verify_repair",
+    ]) {
+      const step = findWorkflowNode(template, id);
+      if (step?.kind !== "agent-turn") throw new Error("Missing step " + id);
+      expect(step.prompt, id).toContain("prepare-browser.mjs");
+      expect(step.prompt, id).toContain("探针通过不代表验收通过");
+      expect(step.prompt, id).toContain("禁止下载");
+    }
+    const script = fileURLToPath(new URL("scripts/prepare-browser.mjs", entry));
+    const result = spawnSync(process.execPath, [script, "--install"], {
+      env: { ...process.env, PASEO_WORKFLOW_EXECUTION_ID: "" },
+      encoding: "utf8",
+    });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("PASEO_WORKFLOW_EXECUTION_ID");
+  });
+
+  it("requires an exit and a complete context lifecycle for the same browser execution", () => {
+    const script = fileURLToPath(new URL("scripts/check-browser-receipt.mjs", entry));
+    const registration = {
+      runId: "run",
+      node: "cycle:3/verify",
+      executionId: "case-1",
+      version: "build-a",
+      root: "/tmp/test",
+      testName: "zoom",
+      contextCount: 1,
+    };
+    const exit = { ...registration, startedAt: 10, endedAt: 20, exitCode: 0, signal: null };
+    const created = {
+      executionId: "case-1",
+      title: "zoom",
+      contextId: "ctx",
+      testId: "test",
+      worker: 0,
+      retry: 0,
+      at: 11,
+      event: "created",
+    };
+    const closed = { ...created, event: "closed", at: 19 };
+    const events = [created, closed];
+    const check = (patch: Record<string, unknown>) =>
+      spawnSync(process.execPath, [script], {
+        input: JSON.stringify({ registration, exit, events, ...patch }),
+        encoding: "utf8",
+      });
+    const result = check({});
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({
+      executionId: "case-1",
+      version: "build-a",
+      contextIds: ["ctx"],
+    });
+    for (const invalid of [
+      { exit: { ...exit, exitCode: null } },
+      { exit: { ...exit, version: "build-b" } },
+      { registration: { ...registration, contextCount: 2 } },
+      { events: [created] },
+      { events: [created, { ...closed, event: "closing" }] },
+      { events: [created, { ...closed, executionId: "other" }] },
+      { events: [created, { ...closed, contextId: "other" }] },
+      { events: [created, { ...closed, at: 21 }] },
+      { events: [created, closed, closed] },
+    ])
+      expect(check(invalid).status).toBe(1);
+  });
+
   // Replay successive reports through the real conditions without launching a model or accepting a prompt.
   async function evaluate(nodes: WorkflowNode[], file: string, reports: unknown[]) {
     const decisions = nodes.map((node) => {
@@ -105,7 +257,8 @@ describe("GPT workflow scope approvals", () => {
   it("reconciles a proposed expansion against existing grants before asking", async () => {
     const cycle = findWorkflowNode(template, "cycle");
     if (cycle?.kind !== "loop") throw new Error("Missing review cycle");
-    const [review, decision] = cycle.body.slice(-2);
+    const [review, decision, passed] = cycle.body.slice(-3);
+    expect(passed).toMatchObject({ id: "cycle_passed", otherwise: [{ id: "cycle_wait" }] });
     expect(review).toMatchObject({
       kind: "condition",
       condition: { file: "gate.json", key: "scopeRequested", equals: true },
@@ -152,9 +305,16 @@ describe("GPT workflow scope approvals", () => {
       return nodes.flatMap((node) => [node, ...childLists(node).flatMap(flatten)]);
     }
     const all = flatten(template);
-    expect(
-      all.filter((n) => n.kind === "approval" || n.kind === "user-input").map((n) => n.id),
-    ).toEqual(["request", "accept"]);
+    expect(all.filter((n) => n.kind === "approval").map((n) => n.id)).toEqual([
+      "request",
+      "accept",
+    ]);
+    expect(all.filter((n) => n.kind === "user-input").map((n) => n.id)).toEqual([
+      "wait_preflight",
+      "wait_cycle",
+      "wait_regression",
+      "wait_delivery",
+    ]);
     const publish = findWorkflowNode(template, "publish_choice");
     const commit = findWorkflowNode(template, "commit_choice");
     if (publish?.kind !== "condition" || commit?.kind !== "condition")
@@ -198,6 +358,7 @@ describe("GPT workflow scope approvals", () => {
       "triage",
       "coverage_repair",
       "device_repair",
+      "resolve_blocker",
       "scope_delta",
       "final_regression",
       "regression_repair",
@@ -238,6 +399,7 @@ describe("GPT workflow scope approvals", () => {
       expect(step.prompt, id).toContain("每例每轮最多一次");
       expect(step.prompt, id).toContain("同版已通过不重跑");
       expect(step.prompt, id).toContain("结果不明先查回执");
+      expect(step.prompt, id).toContain("同版不得逐轮重复补证");
     }
     const review = findWorkflowNode(template, "scope_review")!;
     const decision = findWorkflowNode(template, "scope_check")!;
@@ -262,7 +424,10 @@ describe("GPT workflow scope approvals", () => {
       const node = findWorkflowNode(template, id);
       if (node?.kind !== "condition") throw new Error("Missing reuse condition");
       expect(node.whenTrue).toEqual([]);
-      expect(node.otherwise[0]).toMatchObject({ id: approval, kind: "agent-turn" });
+      expect(node.otherwise.at(-1)).toMatchObject({ id: approval, kind: "agent-turn" });
+      expect(node.otherwise.map((step) => step.id)).toEqual(
+        file === "regression.json" ? ["wait_regression", approval] : [approval],
+      );
       const match = { covered: true, hasDelta: false, externalBlock: false };
       const proof = {
         match,

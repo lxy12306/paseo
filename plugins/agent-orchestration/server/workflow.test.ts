@@ -57,7 +57,10 @@ import {
 import { StructuredWorkflow } from "./structured-workflow.js";
 import { WorkflowStore } from "./workflow-store.js";
 import { scriptDigest, workflowFiles, readWorkflowSourceFile } from "./workflow.js";
-import { workerConfig } from "./worker-config.js";
+import { checkWorkerTarget, workerConfig } from "./worker-config.js";
+import { runWorkflowPreflight } from "./preflight.js";
+import { VerificationExecutor } from "./verification.js";
+import { classifyVerificationEvidence } from "../shared/verification.js";
 
 vi.mock("node:fs/promises", { spy: true });
 vi.mock("node:fs", { spy: true });
@@ -1739,7 +1742,12 @@ test.each(["   ", "x".repeat(6001), { large: "字".repeat(6100) }])(
       answer: approved,
       decision: true,
     });
-    run.execution!.at(-1)!.result = value;
+    Object.assign(run.execution!.at(-1)!, {
+      result: value,
+      attempt: 1,
+      turnId: "work-turn",
+      messageId: randomUUID(),
+    });
     run.script = workflowSource(run.definition!);
     await store.write(run.id, "answer.json", approved);
     await saveBoundWorkflow(store, parent, run);
@@ -1748,6 +1756,7 @@ test.each(["   ", "x".repeat(6001), { large: "字".repeat(6100) }])(
         ref: (id: string) => ({
           id,
           refresh: async () => ({ agent: id === worker.id ? worker : parent }),
+          waitForFinish: async () => ({ status: "idle", lastMessage: "Finished" }),
         }),
       },
     } as unknown as PaseoApi;
@@ -3345,7 +3354,7 @@ test.each(["before retirement", "later approval", "legacy approval", "unknown le
       if (mode === "unknown legacy") {
         expect(next.inspect(parent.id)?.error).toContain(path.basename(scratch));
         expect((await store.load(run.id))?.run.status).toBe("running");
-        expect(() => next.answer(parent.id, run.id, "ask", approved)).toThrow(
+        await expect(next.answer(parent.id, run.id, "ask", approved)).rejects.toThrow(
           "Missing publication record",
         );
         return;
@@ -4247,7 +4256,11 @@ async function retryFixture(
   const create = vi.fn(async () => handle);
   const workers = new Map<string, typeof handle>([[worker.id, handle]]);
   const paseo = {
-    agents: { create, ref: (id: string) => workers.get(id) ?? coordinator },
+    agents: {
+      create,
+      ref: (id: string) => workers.get(id) ?? coordinator,
+      list: vi.fn(async () => ({ entries: [], pageInfo: { nextCursor: null } })),
+    },
     providers: { listModels: async () => ({ models: [{ id: "test" }] }) },
   } as unknown as PaseoApi;
   const runner = setup ? await setup(root, paseo) : new Orchestration(root);
@@ -9115,7 +9128,11 @@ test("structured workflow autoOptimize stays inert when off, runs workspace-writ
     );
 
     const paseo = {
-      agents: { create, ref: (id: string) => agents.get(id) ?? coordinator },
+      agents: {
+        create,
+        ref: (id: string) => agents.get(id) ?? coordinator,
+        list: vi.fn(async () => ({ entries: [], pageInfo: { nextCursor: null } })),
+      },
       providers: { listModels: async () => ({ models: [{ id: "gpt-5.4" }] }) },
     } as unknown as PaseoApi;
 
@@ -9566,7 +9583,7 @@ test("the GPT last entry loads the versioned script and its portable lessons", a
     folder,
     alias + "/paseo-code-change-gpt.py",
   );
-  expect(entry).toMatch(/^paseo-code-change-gpt-v[1-9]\d*\/paseo-code-change-gpt\.py$/);
+  expect(entry).toBe("paseo-code-change-gpt-v4/paseo-code-change-gpt.py");
   const loaded = await readWorkflowVersion(path.join(folder, entry), script);
   expect(loaded?.manifest.lessons.map((item) => item.id)).toEqual(
     expect.arrayContaining([
@@ -9610,46 +9627,53 @@ test("workflow version links stay inside the chosen directory and pin an opened 
 });
 
 test.each(["approve", "reject", "ordinary block"] as const)(
-  "GPT scope changes wait before the cycle exits and resume only after approval (%s)",
+  "a saved workflow with explicit scope approval still waits before resuming (%s)",
   async (mode) => {
-    const template = await gptWorkflowNodes();
-    const cycle = findWorkflowNode(template, "cycle");
-    if (cycle?.kind !== "loop") throw new Error("Missing cycle");
-    const gate = cycle.body.at(-1);
-    if (gate?.kind !== "condition" || gate.id !== "scope_check")
-      throw new Error("Missing scope check before loop exit");
-    const [approval, record] = gate.whenTrue;
-    if (approval?.kind !== "approval" || record?.kind !== "agent-turn")
-      throw new Error("Missing scope approval or handoff");
-    expect(approval.inputs).toEqual(
-      expect.arrayContaining([
-        "request.json",
-        "scope.md",
-        "gate.json",
-        "next.md",
-        "changes.json",
-        "round.json",
-      ]),
-    );
-    expect(record.inputs).toContain(approval.output);
-    expect(record.outputs).toEqual(expect.arrayContaining(["scope.md", "gate.json"]));
-    expect(findWorkflowNode(template, "implement")).toMatchObject({
-      inputs: expect.arrayContaining(["scope.md"]),
-    });
+    // Older approved snapshots keep their own gates even when the current template changes.
+    const approval = {
+      ...approvalStep,
+      id: "scope_approval",
+      inputs: ["next.md", "scope.md", "request.json", "gate.json", "changes.json", "round.json"],
+      output: "scope-approval.json",
+    };
     const { runner, nodes, handle, launch, inspect, store, parent } = await retryFixture();
     const work = nodes.pop()!;
     if (work.kind !== "agent-turn") throw new Error("Missing test worker");
-    // Drive the real approval, loop exit and next iteration with deterministic worker reports.
-    work.outputs = [
-      ...new Set([
-        ...(approval.inputs ?? []),
-        ...(record.inputs ?? []).filter((name) => name !== approval.output),
-      ]),
-    ];
+    work.outputs = approval.inputs;
     nodes.push({
-      ...cycle,
+      kind: "loop",
+      id: "cycle",
+      label: "Review",
       maxIterations: 3,
-      body: [work, { ...gate, whenTrue: [approval, { ...record, agent: "worker" }] }],
+      until: { file: "gate.json", key: "passed", equals: true },
+      body: [
+        work,
+        {
+          kind: "condition",
+          id: "scope_check",
+          label: "Scope",
+          condition: { file: "gate.json", key: "scopeRequested", equals: true },
+          whenTrue: [
+            approval,
+            {
+              ...work,
+              id: "record_scope",
+              inputs: [approval.output, "scope.md"],
+              outputs: ["scope.md", "gate.json"],
+            },
+          ],
+          otherwise: [
+            {
+              kind: "condition",
+              id: "blocked",
+              label: "Blocked",
+              condition: { file: "gate.json", key: "passed", equals: false },
+              whenTrue: [{ ...approvalStep, id: "resume_cycle" }],
+              otherwise: [],
+            },
+          ],
+        },
+      ],
       onLimit: [],
     });
     let turns = 0;
@@ -9657,7 +9681,7 @@ test.each(["approve", "reject", "ordinary block"] as const)(
       turns++;
       const handoff = turns === 2;
       const scopeRequested = turns === 1 && mode !== "ordinary block";
-      for (const file of (handoff ? record.outputs : work.outputs) ?? []) {
+      for (const file of handoff ? ["scope.md", "gate.json"] : approval.inputs) {
         const content =
           file === "gate.json"
             ? JSON.stringify({ done: !handoff, passed: turns === 3, scopeRequested })
@@ -9745,8 +9769,30 @@ test("GPT preflight leaves write checks to the engineer, including for a read-on
   const template = await gptWorkflowNodes();
   expect(findWorkflowNode(template, "scout")).toMatchObject({ access: "read-only" });
   expect(findWorkflowNode(template, "engineer")).toMatchObject({ access: "write" });
-  const gate = findWorkflowNode(template, "ready");
-  if (gate?.kind !== "condition") throw new Error("Missing preflight gate");
+  const preflight = findWorkflowNode(template, "preflight");
+  if (preflight?.kind !== "loop") throw new Error("Missing preflight loop");
+  expect(preflight.body.map((step) => step.id)).toEqual(["baseline", "preflight_ready"]);
+  for (const [id, stage] of [
+    ["preflight", "preflight"],
+    ["finish", "delivery"],
+  ]) {
+    const loop = findWorkflowNode(template, id);
+    if (loop?.kind !== "loop") throw new Error("Missing loop " + id);
+    expect(loop.body.at(-1)).toMatchObject({
+      kind: "condition",
+      condition: loop.until,
+      whenTrue: [],
+      otherwise: [{ id: "wait_" + stage, kind: "user-input" }],
+    });
+  }
+  const gate = {
+    kind: "condition" as const,
+    label: "Ready",
+    id: "ready",
+    condition: preflight.until,
+    whenTrue: [],
+    otherwise: [],
+  };
   const facts = { binding: true, repository: true, scope: true, preserve: true };
   await expectWorkflowGate(gate, { preflight: facts, scoutWritable: false, ready: false }, true);
   for (const key of Object.keys(facts)) {
@@ -9761,7 +9807,7 @@ test("GPT preflight leaves write checks to the engineer, including for a read-on
     prompt: expect.stringContaining("实际写权限"),
     inputs: expect.arrayContaining(["request.json"]),
   });
-  expect(gate.otherwise[0]).toMatchObject({ kind: "approval", id: "resume_preflight" });
+  expect(findWorkflowNode(template, "resume_preflight")).toBeUndefined();
   for (const id of ["preflight", "cycle", "regression_cycle", "finish"]) {
     expect(findWorkflowNode(template, id)).toMatchObject({
       kind: "loop",
@@ -9995,12 +10041,16 @@ test("GPT delivery rechecks the approved coverage before selecting a publisher",
   const review = findWorkflowNode(template, "coverage_check");
   if (before?.kind !== "condition" || review?.kind !== "condition")
     throw new Error("Missing coverage gate");
-  const [approval, delivery] = before.whenTrue;
-  expect(approval?.id).toBe("accept");
+  const [delivery] = before.whenTrue;
+  expect(delivery?.id).toBe("coverage_before_delivery");
   if (delivery?.kind !== "condition") throw new Error("Missing delivery check");
   expect(delivery.condition).toEqual(review.condition);
   expect(delivery.whenTrue[0]?.id).toBe("publish_choice");
-  expect(delivery.otherwise[0]).toMatchObject({ id: "coverage_blocked", kind: "approval" });
+  expect(delivery.otherwise).toEqual([]);
+  expect(delivery.whenTrue[0]).toMatchObject({
+    kind: "condition",
+    whenTrue: [{ id: "accept", kind: "approval" }, { id: "publisher" }, { id: "push_fork" }],
+  });
   const report = { passed: true, coverage: completeCoverage, coverageEvidence };
   await expectWorkflowGate(before, { ...report, coverageEvidence: undefined }, false);
   await expectWorkflowGate(
@@ -10048,10 +10098,7 @@ test("GPT approval rejects corrected coverage evidence at the same version befor
       path.join(inspect().sharedDirectory!, "checks.json"),
       JSON.stringify(corrected),
     );
-    const answer = JSON.stringify({
-      approved: true,
-      values: { delivery: "提交并推送到 fork/main" },
-    });
+    const answer = approved;
     await expect(submit("accept", answer, revisions)).rejects.toThrow("checks.json changed");
     expect(await store.list(run.id)).not.toContain("acceptance.json");
     expect(inspect().execution?.at(-1)?.status).toBe("waiting");
@@ -10094,7 +10141,7 @@ test.each([
     expect(regression.body[0]).toMatchObject({
       id: "final_regression",
       agent: "engineer",
-      outputs: ["regression.json"],
+      outputs: ["regression.json", "audit-history.json"],
     });
     expect(regression.until).toEqual(gate.condition);
     expect(delivery.condition).toEqual(gate.condition);
@@ -10103,13 +10150,84 @@ test.each([
       agent: "engineer",
       outputs: expect.arrayContaining(["changes.json"]),
     });
-    expect(findWorkflowNode(regression.body, "regression_approval")).toMatchObject({
-      kind: "approval",
-      inputs: expect.arrayContaining(["regression.json", "scope.md"]),
+    expect(findWorkflowNode(regression.body, "regression_approval")).toBeUndefined();
+    expect(findWorkflowNode(regression.body, "record_regression_scope")).toMatchObject({
+      kind: "agent-turn",
+      agent: "lead",
+      inputs: expect.arrayContaining(["regression.json", "scope.md", "request.json"]),
+      outputs: ["scope.md"],
     });
     await expectWorkflowGate(gate, { verdict }, passed);
   },
 );
+
+test("GPT stops on a blocked implementation before device review and waits for new evidence", async () => {
+  const template = await gptWorkflowNodes();
+  const cycle = findWorkflowNode(template, "cycle");
+  if (cycle?.kind !== "loop") throw new Error("Missing cycle");
+  const { runner, nodes, handle, launch, inspect, store, parent } = await retryFixture();
+  nodes.pop();
+  const calls: string[] = [];
+  // Use the real routing and waiting nodes. Only model outputs are simulated.
+  function fixture(branch: WorkflowDefinition["nodes"]): WorkflowDefinition["nodes"] {
+    return branch.map((node) => {
+      if (node.kind === "condition")
+        return { ...node, whenTrue: fixture(node.whenTrue), otherwise: fixture(node.otherwise) };
+      if (node.kind === "user-input") return node;
+      if (node.kind === "parallel") return { ...node, branches: node.branches.map(fixture) };
+      if (node.kind !== "agent-turn") throw new Error("Unexpected step " + node.id);
+      return {
+        ...node,
+        agent: "worker",
+        inputs: node.id === "record_recovery" ? ["cycle-recovery.txt"] : [],
+        outputs: node.id === "implement" ? ["changes.json", "scope.md"] : node.outputs,
+      };
+    });
+  }
+  nodes.push({ ...cycle, body: fixture(cycle.body) });
+  handle.waitForFinish.mockImplementation(async (_, turnId) => {
+    const step = inspect().execution!.at(-1)!;
+    const node = findWorkflowNode(nodes, step.nodeId);
+    if (node?.kind !== "agent-turn") throw new Error("Unexpected turn");
+    calls.push(step.key);
+    const report = {
+      status: "blocked",
+      blocker: "scope",
+      passed: false,
+      done: true,
+      scopeRequested: false,
+    };
+    for (const name of node.outputs ?? [])
+      await runner.writeArtifact(handle.id, name, JSON.stringify(report), { turnId });
+    return { status: "idle", lastMessage: "Recorded" };
+  });
+  try {
+    const id = await launch();
+    await expect.poll(() => inspect().execution?.at(-1)?.status).toBe("waiting");
+    const key = "cycle:1/wait_cycle";
+    expect((await store.load(id))?.run.execution?.at(-1)).toMatchObject({ key, status: "waiting" });
+    expect(calls).toEqual(["cycle:1/implement", "cycle:1/verify", "cycle:1/resolve_blocker"]);
+    const wait = findWorkflowNode(template, "wait_cycle");
+    if (wait?.kind !== "user-input") throw new Error("Missing recovery input");
+    const revisions: Record<string, string> = {};
+    for (const file of wait.inputs ?? [])
+      revisions[file] = (await store.readVersioned(id, file)).revision;
+    await runner.answer(parent.id, id, key, "Original cleanup receipt recovered", revisions);
+    // The supplied lead did not resolve the blocker. A second cycle must wait again.
+    await expect
+      .poll(() => inspect().execution?.at(-1))
+      .toMatchObject({ key: "cycle:2/wait_cycle", status: "waiting" });
+    expect(calls.slice(3)).toEqual([
+      "cycle:1/record_recovery",
+      "cycle:2/implement",
+      "cycle:2/verify",
+      "cycle:2/resolve_blocker",
+    ]);
+    expect(await store.read(id, wait.output)).toBe("Original cleanup receipt recovered");
+  } finally {
+    await runner.dispose();
+  }
+});
 
 test.each(["failure", "blocked", "missing"] as const)(
   "final regression resumes in place after %s without reopening CR",
@@ -10120,9 +10238,10 @@ test.each(["failure", "blocked", "missing"] as const)(
     const { runner, nodes, handle, launch, inspect, parent, store } = await retryFixture();
     const work = nodes.pop()!;
     if (work.kind !== "agent-turn") throw new Error("Missing worker");
-    // Keep the production decisions and approval. Replace only model turns with recorded results.
+    // Keep the production decisions and replace only model turns with recorded results.
     function fixture(branch: WorkflowDefinition["nodes"]): WorkflowDefinition["nodes"] {
       return branch.map((node) => {
+        if (node.kind === "user-input") return { ...node, inputs: ["regression.json"] };
         if (node.kind === "condition")
           return { ...node, whenTrue: fixture(node.whenTrue), otherwise: fixture(node.otherwise) };
         if (node.kind === "agent-turn")
@@ -10132,7 +10251,6 @@ test.each(["failure", "blocked", "missing"] as const)(
             inputs: [],
             outputs: node.id === "final_regression" ? ["regression.json"] : [],
           };
-        if (node.kind === "approval") return { ...node, inputs: ["regression.json"] };
         throw new Error("Unexpected step " + node.id);
       });
     }
@@ -10166,11 +10284,11 @@ test.each(["failure", "blocked", "missing"] as const)(
       const id = await launch();
       if (mode === "blocked") {
         await expect.poll(() => inspect().execution?.at(-1)?.status).toBe("waiting");
-        expect(inspect().status).toBe("running");
         expect(calls).toEqual(["final_regression"]);
-        const revision = (await store.readVersioned(id, "regression.json")).revision;
-        await runner.answer(parent.id, id, inspect().execution!.at(-1)!.key, approved, {
-          "regression.json": revision,
+        const key = "regression_cycle:1/wait_regression";
+        expect(inspect().execution?.at(-1)?.key).toBe(key);
+        await runner.answer(parent.id, id, key, "Environment restored", {
+          "regression.json": (await store.readVersioned(id, "regression.json")).revision,
         });
       }
       await expect.poll(() => inspect().status, { timeout: 5000 }).toBe("done");
@@ -10234,7 +10352,7 @@ test.each(["simulation", "not_applicable", "failed", "missing"])(
     expect(verify.outputs).toContain(gate.condition.file);
     expect(verify.prompt).toContain("node paseo-workflows/canvas-qa/simulate.mjs");
     expect(findWorkflowNode(template, "device_accept")).toBeUndefined();
-    expect(delivery.whenTrue[0]?.id).toBe("accept");
+    expect(delivery.whenTrue[0]?.id).toBe("coverage_before_delivery");
     expect(gate.whenTrue[0]?.id).toBe("coverage_check");
     expect(gate.otherwise[0]).toMatchObject({
       kind: "agent-turn",
@@ -13190,4 +13308,2925 @@ test("an identical source revision publishes after a prior run's write failure",
 
 test("explicitly resubmitted verified assets publish after a prior run's write failure without a source revision", async () => {
   await exerciseResubmittedPublication("pass\n");
+});
+
+// ---- R15-R19 implementation coverage ----
+function gitFixture(repo: string) {
+  const git = (args: string[], cwd = repo) =>
+    execCommand("git", args, { cwd, env: { ...process.env, LC_ALL: "C" } });
+  return git;
+}
+
+async function backupFixture(options: {
+  primaryWait: "unavailable" | "quota" | "business-missing" | "success" | "unknown" | "timeout";
+  backupWait?: "unavailable" | "quota" | "success" | "unknown";
+  stopPrimary?: boolean;
+  outputs?: string[];
+  access?: "read-only" | "write";
+  primaryCloseError?: string;
+  closeFailureState?: "active" | "ended" | "refresh-error";
+  primaryErrorText?: string;
+  backupErrorText?: string;
+  nodes?: WorkflowDefinition["nodes"];
+}) {
+  const dataRoot = await directory();
+  const workspace = await directory();
+  const store = new WorkflowStore(dataRoot);
+  const access = options.access ?? "read-only";
+  const parent = {
+    id: randomUUID(),
+    cwd: workspace,
+    provider: "codex",
+    model: "main-model",
+    status: "idle",
+  } as PaseoAgent;
+  const primaryId = randomUUID();
+  const backupId = randomUUID();
+  let primaryTurn: string | undefined;
+  let primaryClosed = false;
+  let failPrimaryRefresh = false;
+  let primaryCloseError = options.primaryCloseError;
+  const primaryAgent: PaseoAgent = {
+    id: primaryId,
+    cwd: workspace,
+    workspaceId: null,
+    provider: "codex",
+    model: "main-model",
+    status: "idle",
+    labels: { "agent-orchestration/access": access },
+    options:
+      access === "write"
+        ? { sandbox_mode: "danger-full-access", approval_policy: "never" }
+        : { sandbox_mode: "read-only", approval_policy: "never" },
+  } as PaseoAgent;
+  let currentRunId = "";
+  let runner!: Orchestration;
+  const primaryHandle = {
+    id: primaryId,
+    cwd: workspace,
+    workspaceId: null,
+    refresh: async () => {
+      if (failPrimaryRefresh) throw new Error("Provider session inspection unavailable.");
+      return {
+        agent: (() => {
+          let status: "idle" | "running" | "closed" = "idle";
+          if (primaryClosed) status = "closed";
+          else if (primaryTurn) status = "running";
+          return {
+            ...primaryAgent,
+            status,
+            activeTurn:
+              primaryTurn && !primaryClosed ? { turnId: primaryTurn, startedAt: null } : null,
+          };
+        })(),
+      };
+    },
+    startTurn: vi.fn(async () => {
+      primaryTurn = "primary-turn";
+      return primaryTurn;
+    }),
+    waitForFinish: vi.fn(async (_timeout: number, turnId?: string) => {
+      if (
+        (options.primaryWait === "unavailable" ||
+          options.primaryWait === "quota" ||
+          options.primaryWait === "success") &&
+        currentRunId &&
+        options.outputs?.length
+      )
+        await store.write(currentRunId, options.outputs[0]!, "primary-confirmed");
+      if (options.primaryWait === "unavailable" || options.primaryWait === "quota") {
+        const message =
+          options.primaryErrorText ??
+          (options.primaryWait === "quota"
+            ? "Insufficient quota: 429 quota exhausted"
+            : "Service unavailable: HTTP 503 provider outage");
+        await runner?.parentTurnEnded(primaryId, turnId ?? null, message);
+        return { status: "error", error: message };
+      }
+      if (options.primaryWait === "unknown")
+        return {
+          status: "error",
+          error: options.primaryErrorText ?? "Service unavailable: HTTP 503 rate limit",
+        };
+      if (options.primaryWait === "timeout") return { status: "timeout" };
+      if (options.primaryWait === "business-missing")
+        return { status: "idle", lastMessage: "Finished without required output" };
+      return { status: "idle", lastMessage: "Primary finished" };
+    }),
+    closeSession: vi.fn(async (turnId: string | null) => {
+      if (options.stopPrimary && turnId) return;
+      if (primaryCloseError) {
+        if (options.closeFailureState === "ended") {
+          primaryTurn = undefined;
+          primaryClosed = true;
+        } else if (options.closeFailureState === "refresh-error") {
+          failPrimaryRefresh = true;
+        }
+        throw new Error(primaryCloseError);
+      }
+      if (turnId) primaryTurn = undefined;
+      primaryClosed = true;
+    }),
+    timeline: { refetch: async () => ({ entries: [] }) },
+  };
+  let backupTurn: string | undefined;
+  const backupAgent: PaseoAgent = {
+    id: backupId,
+    cwd: workspace,
+    workspaceId: null,
+    provider: "pi",
+    model: "backup-model",
+    thinkingOptionId: "low",
+    status: "idle",
+    labels: { "agent-orchestration/access": "read-only" },
+  } as PaseoAgent;
+  const backupHandle = {
+    id: backupId,
+    cwd: workspace,
+    workspaceId: null,
+    refresh: async () => ({
+      agent: {
+        ...backupAgent,
+        status: backupTurn ? "running" : "idle",
+        activeTurn: backupTurn ? { turnId: backupTurn, startedAt: null } : null,
+      },
+    }),
+    startTurn: vi.fn(async () => {
+      backupTurn = "backup-turn";
+      return backupTurn;
+    }),
+    waitForFinish: vi.fn(async (_timeout: number, turnId?: string) => {
+      backupTurn = undefined;
+      if (options.backupWait === "unavailable" || options.backupWait === "quota") {
+        const message =
+          options.backupErrorText ??
+          (options.backupWait === "quota"
+            ? "Insufficient quota: backup 429"
+            : "Service unavailable: backup HTTP 503 outage");
+        await runner?.parentTurnEnded(backupId, turnId ?? null, message);
+        return { status: "error", error: message };
+      }
+      if (options.backupWait === "unknown")
+        return {
+          status: "error",
+          error: options.backupErrorText ?? "Check the original Agent turn before retrying. 503",
+        };
+      return { status: "idle", lastMessage: "Backup completed" };
+    }),
+    closeSession: vi.fn(async () => {
+      backupTurn = undefined;
+    }),
+    timeline: { refetch: async () => ({ entries: [] }) },
+  };
+  const handles = new Map<string, unknown>([
+    [primaryId, primaryHandle],
+    [backupId, backupHandle],
+  ]);
+  const create = vi.fn(async () => (create.mock.calls.length === 1 ? primaryHandle : backupHandle));
+  const ownerHandle = {
+    id: parent.id,
+    refresh: async () => ({ agent: parent }),
+    timeline: { refetch: async () => ({ entries: [] }) },
+    send: vi.fn(async () => {}),
+  };
+  const listModels = vi.fn(async (provider: string) =>
+    provider === "pi"
+      ? {
+          models: [
+            {
+              id: "backup-model",
+              thinkingOptions: [
+                { id: "low", label: "Low" },
+                { id: "high", label: "High" },
+              ],
+            },
+          ],
+        }
+      : {
+          models: [
+            {
+              id: "main-model",
+              thinkingOptions: [{ id: "high", label: "High" }],
+            },
+          ],
+        },
+  );
+  const paseo = {
+    agents: {
+      create,
+      ref: (id: string) => (id === parent.id ? ownerHandle : handles.get(id)),
+    },
+    providers: { listModels },
+    config: {
+      get: async () => ({
+        config: {
+          agentProfiles: [
+            {
+              id: "main-profile",
+              name: "Main Profile",
+              provider: "codex",
+              model: "main-model",
+              thinkingOptionId: "high",
+            },
+            {
+              id: "backup-profile",
+              name: "Backup Profile",
+              provider: "pi",
+              model: "backup-model",
+              thinkingOptionId: "low",
+            },
+          ],
+        },
+      }),
+    },
+  } as unknown as PaseoApi;
+  runner = new Orchestration(dataRoot);
+  const nodes: WorkflowDefinition["nodes"] = options.nodes ?? [
+    {
+      kind: "create-agent",
+      id: "worker",
+      label: "Worker",
+      access,
+      provider: "codex",
+      model: "main-model",
+      backup: { provider: "pi", model: "backup-model", thinking: "low" },
+    },
+    {
+      kind: "agent-turn",
+      id: "work",
+      label: "Work",
+      agent: "worker",
+      prompt: "Do the work",
+      ...(options.outputs?.length ? { outputs: options.outputs } : {}),
+    },
+  ];
+  async function launch() {
+    const script = workflowSource({ version: 1, nodes });
+    await runner.launch(
+      parent.id,
+      { mode: "workflow", request: "Backup", script, forceReview: true },
+      paseo,
+    );
+    const draft = runner.inspect(parent.id)!;
+    currentRunId = draft.id;
+    await runner.approve(parent.id, draft.id, draft.digest, {
+      autoOptimize: false,
+      autoRetry: false,
+    });
+    return draft.id;
+  }
+  return {
+    dataRoot,
+    workspace,
+    store,
+    parent,
+    paseo,
+    runner,
+    nodes,
+    primaryId,
+    backupId,
+    primaryHandle,
+    backupHandle,
+    create,
+    listModels,
+    launch,
+    inspect: () => runner.inspect(parent.id)!,
+    allowPrimaryRefresh: () => {
+      failPrimaryRefresh = false;
+    },
+    clearPrimaryCloseError: () => {
+      primaryCloseError = undefined;
+    },
+  };
+}
+
+test("R15 create-agent backup configuration round-trips and preserves legacy single-Agent nodes", () => {
+  const withBackup = workflowDefinition.parse({
+    version: 1,
+    nodes: [
+      {
+        kind: "create-agent",
+        id: "worker",
+        label: "Worker",
+        access: "write",
+        provider: "pi",
+        model: "main-model",
+        thinking: "high",
+        backup: { profile: "backup-profile", model: "backup-model", thinking: "low" },
+      },
+      { kind: "agent-turn", id: "work", label: "Work", agent: "worker", prompt: "Do it" },
+    ],
+  });
+  expect(parseWorkflowSource(workflowSource(withBackup))).toEqual(withBackup);
+  expect(
+    workflowDefinition.safeParse({
+      version: 1,
+      nodes: [
+        {
+          kind: "create-agent",
+          id: "worker",
+          label: "Worker",
+          access: "write",
+          backup: { provider: "pi", profile: "profile" },
+        },
+      ],
+    }).success,
+  ).toBe(false);
+  expect(
+    workflowDefinition.parse({
+      version: 1,
+      nodes: [
+        { kind: "create-agent", id: "worker", label: "Worker", access: "write" },
+        { kind: "agent-turn", id: "work", label: "Work", agent: "worker", prompt: "Do it" },
+      ],
+    }).nodes[0],
+  ).toMatchObject({ kind: "create-agent", access: "write" });
+});
+
+test("R15 switches to the backup only on a confirmed provider outage and keeps confirmed artifacts", async () => {
+  const fixture = await backupFixture({
+    primaryWait: "unavailable",
+    backupWait: "success",
+    outputs: ["result.md"],
+  });
+  try {
+    const id = await fixture.launch();
+    await vi.waitFor(async () => expect((await fixture.store.load(id))?.run.status).toBe("done"));
+    const run = (await fixture.store.load(id))!.run;
+    const step = run.execution!.find((item) => item.key === "work");
+    expect(step).toMatchObject({
+      status: "done",
+      activeTarget: "backup",
+      backupAgentId: fixture.backupId,
+      result: "Backup completed",
+    });
+    expect(step?.switchReason).toMatch(/service unavailable/i);
+    expect(step?.switchReason).not.toMatch(/quota/i);
+    expect(step?.switches?.[0]).toMatchObject({
+      role: "backup",
+      agentId: fixture.backupId,
+      provider: "pi",
+      model: "backup-model",
+      thinking: "low",
+    });
+    expect(fixture.primaryHandle.startTurn).toHaveBeenCalledTimes(1);
+    expect(fixture.backupHandle.startTurn).toHaveBeenCalledTimes(1);
+    expect(fixture.primaryHandle.closeSession).toHaveBeenCalledWith("primary-turn");
+    expect(fixture.create).toHaveBeenCalledTimes(2);
+    expect(run.members).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          agentId: fixture.backupId,
+          provider: "pi",
+          model: "backup-model",
+          thinking: "low",
+        }),
+      ]),
+    );
+    expect(run.preflight?.status).toBe("passed");
+    expect(await fixture.store.read(id, "result.md")).toBe("primary-confirmed");
+    expect(await fixture.store.owns(fixture.workspace, id + ":work")).toBe(false);
+  } finally {
+    await fixture.runner.dispose();
+  }
+});
+
+test("R15 keeps business failures on the primary and blocks without looping when both Agents are unavailable", async () => {
+  const business = await backupFixture({
+    primaryWait: "business-missing",
+    outputs: ["missing.md"],
+  });
+  try {
+    const id = await business.launch();
+    await vi.waitFor(async () =>
+      expect((await business.store.load(id))?.run.status).toBe("failed"),
+    );
+    const run = (await business.store.load(id))!.run;
+    expect(run.error).toMatch(/did not publish|missing\.md/);
+    expect(run.execution!.find((item) => item.key === "work")).toMatchObject({
+      activeTarget: "primary",
+      status: "failed",
+    });
+    expect(business.create).toHaveBeenCalledTimes(1);
+    expect(business.backupHandle.startTurn).not.toHaveBeenCalled();
+  } finally {
+    await business.runner.dispose();
+  }
+  const unavailable = await backupFixture({
+    primaryWait: "unavailable",
+    backupWait: "unavailable",
+  });
+  try {
+    const id = await unavailable.launch();
+    await vi.waitFor(async () =>
+      expect((await unavailable.store.load(id))?.run.status).toBe("failed"),
+    );
+    const run = (await unavailable.store.load(id))!.run;
+    expect(run.error).toMatch(/Both the primary and backup Agents are unavailable/);
+    expect(unavailable.primaryHandle.startTurn).toHaveBeenCalledTimes(1);
+    expect(unavailable.backupHandle.startTurn).toHaveBeenCalledTimes(1);
+    expect(unavailable.create).toHaveBeenCalledTimes(2);
+  } finally {
+    await unavailable.runner.dispose();
+  }
+});
+
+test("R15 does not switch while the original attempt still cannot be stopped", async () => {
+  const fixture = await backupFixture({
+    primaryWait: "unavailable",
+    stopPrimary: true,
+  });
+  try {
+    const id = await fixture.launch();
+    await vi.waitFor(async () => expect((await fixture.store.load(id))?.run.status).toBe("failed"));
+    const run = (await fixture.store.load(id))!.run;
+    expect(run.error).toMatch(/could not be stopped|still active/i);
+    expect(fixture.create).toHaveBeenCalledTimes(1);
+    expect(fixture.backupHandle.startTurn).not.toHaveBeenCalled();
+    expect(run.execution!.find((item) => item.key === "work")).toMatchObject({
+      activeTarget: "primary",
+    });
+  } finally {
+    await fixture.runner.dispose();
+  }
+});
+
+test("R16 preflight reports inherited thinking incompatibility and environment mismatch before business dispatch", async () => {
+  const fixture = await retryFixture();
+  const previousHost = process.env.PASEO_WORKFLOW_HOST;
+  const previousCompile = process.env.PASEO_WORKFLOW_COMPILE_SOURCE;
+  try {
+    fixture.nodes.splice(
+      0,
+      fixture.nodes.length,
+      { kind: "create-agent", id: "worker", label: "Worker", access: "read-only" },
+      {
+        kind: "agent-turn",
+        id: "work",
+        label: "Work",
+        agent: "worker",
+        prompt: "Do the work",
+      },
+    );
+    process.env.PASEO_WORKFLOW_HOST = "daemon";
+    process.env.PASEO_WORKFLOW_COMPILE_SOURCE = "local";
+    const script = workflowSource({
+      version: 1,
+      environment: { host: "isolated", compileSource: "workspace" },
+      nodes: fixture.nodes,
+    });
+    await fixture.runner.launch(
+      fixture.parent.id,
+      { mode: "workflow", request: "Preflight", script, forceReview: true },
+      fixture.paseo,
+    );
+    const draft = fixture.inspect();
+    await fixture.runner.approve(fixture.parent.id, draft.id, draft.digest, {
+      autoOptimize: false,
+      autoRetry: false,
+    });
+    await vi.waitFor(async () => {
+      expect((await fixture.store.load(draft.id))?.run.status).toBe("failed");
+    });
+    const failed = (await fixture.store.load(draft.id))!.run;
+    expect(failed.error).toContain("preflight failed");
+    expect(failed.preflight?.status).toBe("failed");
+    expect(failed.preflight?.checks).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ kind: "host", status: "incompatible" }),
+        expect.objectContaining({ kind: "compileSource", status: "incompatible" }),
+      ]),
+    );
+    expect(fixture.create).not.toHaveBeenCalled();
+    expect(fixture.handle.startTurn).not.toHaveBeenCalled();
+
+    process.env.PASEO_WORKFLOW_HOST = "isolated";
+    process.env.PASEO_WORKFLOW_COMPILE_SOURCE = "workspace";
+    await fixture.runner.launch(
+      fixture.parent.id,
+      { mode: "workflow", request: "Preflight fixed", script, forceReview: true },
+      fixture.paseo,
+    );
+    const fixed = fixture.inspect();
+    await fixture.runner.approve(fixture.parent.id, fixed.id, fixed.digest, {
+      autoOptimize: false,
+      autoRetry: false,
+    });
+    await vi.waitFor(async () =>
+      expect((await fixture.store.load(fixed.id))?.run.status).toBe("done"),
+    );
+    expect((await fixture.store.load(fixed.id))!.run.preflight?.status).toBe("passed");
+    expect(fixture.create).toHaveBeenCalledTimes(1);
+  } finally {
+    if (previousHost === undefined) delete process.env.PASEO_WORKFLOW_HOST;
+    else process.env.PASEO_WORKFLOW_HOST = previousHost;
+    if (previousCompile === undefined) delete process.env.PASEO_WORKFLOW_COMPILE_SOURCE;
+    else process.env.PASEO_WORKFLOW_COMPILE_SOURCE = previousCompile;
+    await fixture.runner.dispose();
+  }
+});
+
+test("R16 preflight blocks a child Agent inheriting an unsupported low thinking level and starts after correction", async () => {
+  const fixture = await retryFixture();
+  try {
+    fixture.parent.thinkingOptionId = "low";
+    fixture.paseo.providers.listModels = vi.fn(async () => ({
+      models: [{ id: "test", thinkingOptions: [{ id: "high", label: "High" }] }],
+    })) as unknown as PaseoApi["providers"]["listModels"];
+    fixture.nodes.splice(
+      0,
+      fixture.nodes.length,
+      { kind: "create-agent", id: "worker", label: "Worker", access: "read-only" },
+      {
+        kind: "agent-turn",
+        id: "work",
+        label: "Work",
+        agent: "worker",
+        prompt: "Do the work",
+      },
+    );
+    const id = await fixture.launch();
+    await vi.waitFor(async () => expect((await fixture.store.load(id))?.run.status).toBe("failed"));
+    const run = (await fixture.store.load(id))!.run;
+    expect(run.preflight?.status).toBe("failed");
+    expect(run.preflight?.checks).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          nodeId: "worker",
+          target: "primary",
+          kind: "thinking",
+          status: "incompatible",
+          config: expect.objectContaining({ thinking: "low" }),
+        }),
+      ]),
+    );
+    expect(fixture.create).not.toHaveBeenCalled();
+    expect(fixture.handle.startTurn).not.toHaveBeenCalled();
+
+    fixture.nodes[0] = {
+      kind: "create-agent",
+      id: "worker",
+      label: "Worker",
+      access: "read-only",
+      thinking: "high",
+    };
+    const fixedId = await fixture.launch();
+    await vi.waitFor(async () =>
+      expect((await fixture.store.load(fixedId))?.run.status).toBe("done"),
+    );
+    expect((await fixture.store.load(fixedId))!.run.preflight?.status).toBe("passed");
+    expect(fixture.create).toHaveBeenCalledTimes(1);
+    expect(fixture.handle.startTurn).toHaveBeenCalledTimes(1);
+  } finally {
+    await fixture.runner.dispose();
+  }
+});
+
+test("R16 distinguishes unknown model catalogs from incompatible thinking", async () => {
+  const parent = { id: randomUUID(), cwd: "/workspace", provider: "codex" } as PaseoAgent;
+  const unknown = {
+    providers: { listModels: async () => ({ error: "catalog offline", models: [] }) },
+  } as unknown as PaseoApi;
+  const checked = await checkWorkerTarget(unknown, parent, {
+    key: "worker",
+    provider: "pi",
+    thinking: "low",
+    structured: true,
+  });
+  expect(checked.status).toBe("unknown");
+  expect(checked.checks[0]).toMatchObject({ kind: "model", status: "unknown" });
+  const incompatible = {
+    providers: {
+      listModels: async () => ({
+        models: [{ id: "test", thinkingOptions: [{ id: "high", label: "High" }] }],
+      }),
+    },
+  } as unknown as PaseoApi;
+  const outcome = await checkWorkerTarget(incompatible, parent, {
+    key: "worker",
+    model: "test",
+    thinking: "low",
+    structured: true,
+  });
+  expect(outcome.status).toBe("incompatible");
+  expect(outcome.checks).toEqual(
+    expect.arrayContaining([expect.objectContaining({ kind: "thinking", status: "incompatible" })]),
+  );
+});
+
+test("R17 rechecks the original turn after a lost receipt and pauses when the outcome stays unknown", async () => {
+  const fixture = await retryFixture();
+  fixture.nodes.splice(
+    0,
+    fixture.nodes.length,
+    { kind: "create-agent", id: "worker", label: "Worker", access: "read-only" },
+    { kind: "agent-turn", id: "work", label: "Work", agent: "worker", prompt: "Finish" },
+  );
+  fixture.handle.waitForFinish
+    .mockRejectedValueOnce(new Error("network disconnected"))
+    .mockResolvedValueOnce({ status: "idle", lastMessage: "Saved result" });
+  try {
+    const id = await fixture.launch({ autoOptimize: false, autoRetry: false });
+    await vi.waitFor(async () => expect((await fixture.store.load(id))?.run.status).toBe("done"));
+    const run = (await fixture.store.load(id))!.run;
+    expect(run.execution!.find((item) => item.key === "work")?.result).toBe("Saved result");
+    expect(fixture.handle.startTurn).toHaveBeenCalledTimes(1);
+    expect(fixture.handle.waitForFinish).toHaveBeenCalledTimes(2);
+  } finally {
+    await fixture.runner.dispose();
+  }
+  const unknown = await retryFixture();
+  unknown.nodes.splice(
+    0,
+    unknown.nodes.length,
+    { kind: "create-agent", id: "worker", label: "Worker", access: "read-only" },
+    { kind: "agent-turn", id: "work", label: "Work", agent: "worker", prompt: "Finish" },
+  );
+  unknown.handle.waitForFinish.mockRejectedValue(new Error("network disconnected"));
+  try {
+    const id = await unknown.launch({ autoOptimize: false, autoRetry: false });
+    await vi.waitFor(async () => expect((await unknown.store.load(id))?.run.status).toBe("failed"));
+    const run = (await unknown.store.load(id))!.run;
+    const step = run.execution!.find((item) => item.key === "work");
+    expect(step?.reconcile).toMatchObject({ kind: "turn", status: "unknown" });
+    expect(run.error).toMatch(/Check the original Agent/);
+    expect(unknown.handle.startTurn).toHaveBeenCalledTimes(1);
+    expect(unknown.handle.waitForFinish).toHaveBeenCalledTimes(2);
+  } finally {
+    await unknown.runner.dispose();
+  }
+});
+
+test("R18 binds reports and cleanup receipts to execution IDs and classifies evidence", async () => {
+  const root = await realpath(await directory());
+  const executor = new VerificationExecutor();
+  const environment = {
+    host: "daemon",
+    cwd: root,
+    toolchain: process.execPath,
+    compileSource: "workspace",
+  };
+  const firstDir = await mkdtemp(path.join(root, "verify-a-"));
+  const secondDir = await mkdtemp(path.join(root, "verify-b-"));
+  await writeFile(path.join(firstDir, "report.txt"), "pass");
+  await writeFile(path.join(secondDir, "keep.txt"), "keep");
+  const first = executor.create({
+    executionId: "exec-current",
+    runId: "run-1",
+    nodeId: "verify",
+    nodeKey: "verify",
+    round: 2,
+    sourceVersion: "rev-a",
+    environment,
+    temporaryDirectories: [firstDir],
+    status: "running",
+    startedAt: 1,
+  });
+  executor.attachReport(first.executionId, {
+    path: "report.txt",
+    summary: "passed",
+    status: "passed",
+  });
+  expect(() =>
+    executor.attachReport(first.executionId, { executionId: "exec-other", path: "wrong.txt" }),
+  ).toThrow(/belongs to execution/);
+  await expect(executor.cleanup(first.executionId, secondDir)).rejects.toThrow(
+    /not registered to execution/,
+  );
+  expect(await readFile(path.join(secondDir, "keep.txt"), "utf8")).toBe("keep");
+  const receipt = await executor.cleanup(first.executionId, firstDir);
+  expect(receipt).toMatchObject({ executionId: "exec-current", status: "removed" });
+  await expect(
+    executor.attachCleanupReceipt(first.executionId, { ...receipt, executionId: "exec-other" }),
+  ).rejects.toThrow(/belongs to execution/);
+  expect(await readdir(firstDir).catch(() => "missing")).toBe("missing");
+  expect(await readFile(path.join(secondDir, "keep.txt"), "utf8")).toBe("keep");
+  const aliasTarget = await mkdtemp(path.join(root, "verify-alias-real-"));
+  await writeFile(path.join(aliasTarget, "alias.txt"), "alias");
+  const aliasLink = path.join(root, "verify-alias-link");
+  await symlink(aliasTarget, aliasLink);
+  const aliasExecution = executor.create({
+    executionId: "exec-alias",
+    runId: "run-1",
+    nodeId: "verify",
+    round: 2,
+    sourceVersion: "rev-a",
+    environment,
+    temporaryDirectories: [aliasLink],
+    status: "running",
+    startedAt: 1,
+  });
+  const aliasReceipt = await executor.cleanup(aliasExecution.executionId, aliasLink);
+  expect(aliasReceipt.directory).toBe(aliasTarget);
+  expect(await readdir(aliasTarget).catch(() => "missing")).toBe("missing");
+  await expect(
+    executor.attachCleanupReceipt(aliasExecution.executionId, {
+      executionId: aliasExecution.executionId,
+      directory: aliasTarget,
+      status: "removed",
+      at: 2,
+    }),
+  ).resolves.toBe(aliasExecution);
+
+  const missing = executor.create({
+    executionId: "exec-missing",
+    runId: "run-1",
+    nodeId: "verify",
+    nodeKey: "verify",
+    round: 2,
+    sourceVersion: "rev-a",
+    environment,
+    status: "running",
+    startedAt: 1,
+  });
+  const reused = executor.create({
+    executionId: "exec-reused",
+    runId: "run-other",
+    nodeId: "verify",
+    nodeKey: "verify",
+    round: 2,
+    sourceVersion: "rev-a",
+    environment,
+    status: "passed",
+    startedAt: 1,
+  });
+  executor.attachReport(reused.executionId, { path: "old-report", status: "passed" });
+  const history = executor.create({
+    executionId: "exec-history",
+    runId: "run-1",
+    nodeId: "verify",
+    nodeKey: "verify",
+    round: 1,
+    sourceVersion: "rev-old",
+    environment,
+    status: "passed",
+    startedAt: 1,
+  });
+  executor.attachReport(history.executionId, { path: "old-round", status: "passed" });
+  const crossRound = executor.create({
+    executionId: "exec-cross-round",
+    runId: "run-1",
+    nodeId: "verify",
+    nodeKey: "loop:1/verify",
+    round: 1,
+    sourceVersion: "rev-a",
+    environment,
+    status: "passed",
+    startedAt: 1,
+  });
+  executor.attachReport(crossRound.executionId, { path: "earlier-same-version", status: "passed" });
+  const futureRound = executor.create({
+    executionId: "exec-future-round",
+    runId: "run-1",
+    nodeId: "verify",
+    nodeKey: "verify",
+    round: 3,
+    sourceVersion: "rev-a",
+    environment,
+    status: "passed",
+    startedAt: 1,
+  });
+  executor.attachReport(futureRound.executionId, { path: "future-round", status: "passed" });
+  const wrongEnv = executor.create({
+    executionId: "exec-env",
+    runId: "run-1",
+    nodeId: "verify",
+    nodeKey: "verify",
+    round: 2,
+    sourceVersion: "rev-a",
+    environment: { ...environment, host: "local" },
+    status: "passed",
+    startedAt: 1,
+  });
+  executor.attachReport(wrongEnv.executionId, { path: "local-report", status: "passed" });
+  const wrongSource = executor.create({
+    executionId: "exec-source",
+    runId: "run-1",
+    nodeId: "verify",
+    nodeKey: "verify",
+    round: 2,
+    sourceVersion: "rev-b",
+    environment,
+    status: "passed",
+    startedAt: 1,
+  });
+  executor.attachReport(wrongSource.executionId, { path: "other-source", status: "passed" });
+  const mismatchedReceipt = executor.create({
+    executionId: "exec-receipt-ok",
+    runId: "run-1",
+    nodeId: "verify",
+    nodeKey: "verify",
+    round: 2,
+    sourceVersion: "rev-a",
+    environment,
+    status: "passed",
+    startedAt: 1,
+  });
+  executor.attachReport(mismatchedReceipt.executionId, { path: "ok", status: "passed" });
+  const badReceipt = executor.create({
+    executionId: "exec-receipt-bad",
+    runId: "run-1",
+    nodeId: "verify",
+    nodeKey: "verify",
+    round: 2,
+    sourceVersion: "rev-a",
+    environment,
+    status: "passed",
+    startedAt: 1,
+  });
+  executor.attachReport(badReceipt.executionId, { path: "ok", status: "passed" });
+  badReceipt.cleanups = [
+    { receiptId: "r", executionId: "exec-other", directory: root, status: "removed", at: 1 },
+  ];
+  const wrongInstance = executor.create({
+    executionId: "exec-wrong-instance",
+    runId: "run-1",
+    nodeId: "verify",
+    nodeKey: "loop:9/verify",
+    round: 2,
+    sourceVersion: "rev-a",
+    environment,
+    status: "passed",
+    startedAt: 1,
+  });
+  executor.attachReport(wrongInstance.executionId, { path: "wrong-instance", status: "passed" });
+  const missingInstance = executor.create({
+    executionId: "exec-missing-instance",
+    runId: "run-1",
+    nodeId: "verify",
+    round: 2,
+    sourceVersion: "rev-a",
+    environment,
+    status: "passed",
+    startedAt: 1,
+  });
+  executor.attachReport(missingInstance.executionId, {
+    path: "missing-instance",
+    status: "passed",
+  });
+  const assessments = classifyVerificationEvidence(
+    [
+      first,
+      missing,
+      reused,
+      history,
+      crossRound,
+      futureRound,
+      wrongEnv,
+      wrongSource,
+      mismatchedReceipt,
+      badReceipt,
+      wrongInstance,
+      missingInstance,
+    ],
+    {
+      runId: "run-1",
+      nodeId: "verify",
+      nodeKey: "verify",
+      round: 2,
+      sourceVersion: "rev-a",
+      environment,
+    },
+  );
+  const byId = Object.fromEntries(assessments.map((item) => [item.executionId, item]));
+  expect(byId["exec-current"]?.classification).toBe("actual-run");
+  expect(byId["exec-missing"]?.classification).toBe("missing");
+  expect(byId["exec-reused"]).toMatchObject({
+    classification: "same-version-reference",
+    original: { runId: "run-other" },
+  });
+  expect(byId["exec-history"]?.classification).toBe("history");
+  expect(byId["exec-cross-round"]).toMatchObject({
+    classification: "same-version-reference",
+    original: { runId: "run-1", nodeId: "verify", round: 1 },
+    reasons: expect.arrayContaining([expect.stringContaining("Earlier round 1")]),
+  });
+  expect(byId["exec-future-round"]?.classification).toBe("mismatch");
+  expect(byId["exec-env"]?.classification).toBe("mismatch");
+  expect(byId["exec-source"]?.classification).toBe("mismatch");
+  expect(byId["exec-receipt-bad"]).toMatchObject({
+    classification: "mismatch",
+    reasons: expect.arrayContaining([
+      expect.stringContaining("Cleanup receipt belongs to another"),
+    ]),
+  });
+  expect(byId["exec-receipt-ok"]?.classification).toBe("actual-run");
+  expect(byId["exec-wrong-instance"]).toMatchObject({
+    classification: "mismatch",
+    reasons: expect.arrayContaining([expect.stringContaining("Execution key loop:9/verify")]),
+  });
+  expect(byId["exec-missing-instance"]).toMatchObject({
+    classification: "mismatch",
+    reasons: expect.arrayContaining([expect.stringContaining("Missing execution instance key")]),
+  });
+
+  const fixture = await reviewFixture([approvalStep]);
+  const verifyDir = await mkdtemp(path.join(fixture.root, "verify-persist-"));
+  await writeFile(path.join(verifyDir, "tmp.txt"), "tmp");
+  const audit = await fixture.runner.addVerification(fixture.parent.id, fixture.run.id, {
+    executionId: "exec-persist",
+    runId: fixture.run.id,
+    nodeId: "ask",
+    nodeKey: "ask",
+    round: 1,
+    sourceVersion: fixture.run.digest!,
+    environment: {
+      host: "daemon",
+      cwd: fixture.root,
+      toolchain: process.execPath,
+      compileSource: "workspace",
+    },
+    temporaryDirectories: [verifyDir],
+    status: "running",
+    startedAt: 1,
+  });
+  expect(audit.executionId).toBe("exec-persist");
+  await fixture.runner.recordVerificationReport(fixture.parent.id, fixture.run.id, "exec-persist", {
+    path: "report.json",
+    status: "passed",
+  });
+  await expect(
+    fixture.runner.recordVerificationCleanup(fixture.parent.id, fixture.run.id, "exec-persist", {
+      executionId: "other",
+      directory: verifyDir,
+      status: "removed",
+      at: 1,
+    }),
+  ).rejects.toThrow(/belongs to execution/);
+  await fixture.runner.recordVerificationCleanup(
+    fixture.parent.id,
+    fixture.run.id,
+    "exec-persist",
+    {
+      receiptId: "receipt-1",
+      executionId: "exec-persist",
+      directory: verifyDir,
+      status: "removed",
+      at: 2,
+    },
+  );
+  const aliasDir = await mkdtemp(path.join(fixture.root, "verify-persist-alias-"));
+  await writeFile(path.join(aliasDir, "tmp.txt"), "tmp");
+  const aliasPath = path.join(fixture.root, "verify-persist-link");
+  await symlink(aliasDir, aliasPath);
+  await fixture.runner.addVerification(fixture.parent.id, fixture.run.id, {
+    executionId: "exec-alias-persist",
+    runId: fixture.run.id,
+    nodeId: "ask",
+    nodeKey: "ask",
+    round: 1,
+    sourceVersion: fixture.run.digest!,
+    environment: {
+      host: "daemon",
+      cwd: fixture.root,
+      toolchain: process.execPath,
+      compileSource: "workspace",
+    },
+    temporaryDirectories: [aliasPath],
+    status: "running",
+    startedAt: 1,
+  });
+  await fixture.runner.recordVerificationCleanup(
+    fixture.parent.id,
+    fixture.run.id,
+    "exec-alias-persist",
+    {
+      receiptId: "receipt-alias",
+      executionId: "exec-alias-persist",
+      directory: aliasDir,
+      status: "removed",
+      at: 2,
+    },
+  );
+  await rm(verifyDir, { recursive: true, force: true });
+  const saved = (await fixture.store.load(fixture.run.id))!.run;
+  expect(saved.verifications?.[0]).toMatchObject({
+    executionId: "exec-persist",
+    report: { executionId: "exec-persist", status: "passed" },
+    cleanups: [{ executionId: "exec-persist", receiptId: "receipt-1" }],
+  });
+  expect(
+    saved.verifications?.find((item) => item.executionId === "exec-alias-persist"),
+  ).toMatchObject({
+    cleanups: [{ executionId: "exec-alias-persist", receiptId: "receipt-alias" }],
+  });
+  expect(saved.verificationContext).toMatchObject({
+    runId: fixture.run.id,
+    nodeId: "ask",
+    nodeKey: "ask",
+    round: 1,
+  });
+  await fixture.runner.dispose();
+});
+
+test("R15 switches on explicit quota exhaustion but not for unknown receipts, timeout or already completed attempts", async () => {
+  const quota = await backupFixture({ primaryWait: "quota", backupWait: "success" });
+  try {
+    const id = await quota.launch();
+    await vi.waitFor(async () => expect((await quota.store.load(id))?.run.status).toBe("done"));
+    const run = (await quota.store.load(id))!.run;
+    const step = run.execution!.find((item) => item.key === "work");
+    expect(step).toMatchObject({ status: "done", activeTarget: "backup" });
+    expect(step?.switchReason).toMatch(/insufficient quota|quota exhausted/i);
+    expect(step?.switchReason).not.toMatch(/service unavailable/i);
+    expect(quota.primaryHandle.startTurn).toHaveBeenCalledTimes(1);
+    expect(quota.backupHandle.startTurn).toHaveBeenCalledTimes(1);
+    expect(quota.create).toHaveBeenCalledTimes(2);
+  } finally {
+    await quota.runner.dispose();
+  }
+  const unknown = await backupFixture({ primaryWait: "unknown", outputs: ["result.md"] });
+  try {
+    const id = await unknown.launch();
+    await vi.waitFor(async () => expect((await unknown.store.load(id))?.run.status).toBe("failed"));
+    const run = (await unknown.store.load(id))!.run;
+    const step = run.execution!.find((item) => item.key === "work");
+    expect(step).toMatchObject({ activeTarget: "primary", status: "failed" });
+    expect(step?.reconcile).toMatchObject({ kind: "turn", status: "unknown" });
+    expect(run.error).toMatch(/Check the original Agent/);
+    expect(unknown.create).toHaveBeenCalledTimes(1);
+    expect(unknown.backupHandle.startTurn).not.toHaveBeenCalled();
+    expect(unknown.primaryHandle.startTurn).toHaveBeenCalledTimes(1);
+  } finally {
+    await unknown.runner.dispose();
+  }
+  const timeout = await backupFixture({ primaryWait: "timeout" });
+  try {
+    const id = await timeout.launch();
+    await vi.waitFor(async () => expect((await timeout.store.load(id))?.run.status).toBe("failed"));
+    expect(timeout.create).toHaveBeenCalledTimes(1);
+    expect(timeout.backupHandle.startTurn).not.toHaveBeenCalled();
+    expect(
+      (await timeout.store.load(id))!.run.execution!.find((item) => item.key === "work"),
+    ).toMatchObject({ activeTarget: "primary" });
+  } finally {
+    await timeout.runner.dispose();
+  }
+  const completed = await backupFixture({
+    primaryWait: "success",
+    access: "write",
+    outputs: ["result.md"],
+    primaryCloseError: "Service unavailable: HTTP 503 close failure",
+  });
+  try {
+    const id = await completed.launch();
+    await vi.waitFor(async () =>
+      expect((await completed.store.load(id))?.run.status).toBe("failed"),
+    );
+    const run = (await completed.store.load(id))!.run;
+    const step = run.execution!.find((item) => item.key === "work");
+    expect(step).toMatchObject({ activeTarget: "primary", result: "Primary finished" });
+    expect(run.error).toMatch(/close failure/);
+    expect(completed.create).toHaveBeenCalledTimes(1);
+    expect(completed.backupHandle.startTurn).not.toHaveBeenCalled();
+    expect(await completed.store.read(id, "result.md")).toBe("primary-confirmed");
+  } finally {
+    await completed.runner.dispose();
+  }
+});
+
+test("R15 profile activeConfig persists for primary and backup profile switches across reload", async () => {
+  const primary = await backupFixture({
+    primaryWait: "success",
+    nodes: [
+      {
+        kind: "create-agent",
+        id: "worker",
+        label: "Worker",
+        access: "read-only",
+        profile: "main-profile",
+      },
+      { kind: "agent-turn", id: "work", label: "Work", agent: "worker", prompt: "Do it" },
+    ],
+  });
+  let primaryRunId = "";
+  try {
+    primaryRunId = await primary.launch();
+    await vi.waitFor(async () =>
+      expect((await primary.store.load(primaryRunId))?.run.status).toBe("done"),
+    );
+    const saved = (await primary.store.load(primaryRunId))!.run;
+    const workerConfigStep = saved.execution!.find((item) => item.key === "worker");
+    expect(workerConfigStep?.activeConfig).toMatchObject({
+      provider: "codex",
+      profile: "main-profile",
+      model: "main-model",
+    });
+  } finally {
+    await primary.runner.dispose();
+  }
+  const reopenedPrimary = new Orchestration(primary.dataRoot);
+  try {
+    await reopenedPrimary.restore(primary.paseo);
+    const restored = reopenedPrimary.inspect(primary.parent.id)!;
+    expect(restored.execution!.find((item) => item.key === "worker")?.activeConfig).toMatchObject({
+      provider: "codex",
+      profile: "main-profile",
+    });
+  } finally {
+    await reopenedPrimary.dispose();
+  }
+
+  const backup = await backupFixture({
+    primaryWait: "unavailable",
+    backupWait: "success",
+    nodes: [
+      {
+        kind: "create-agent",
+        id: "worker",
+        label: "Worker",
+        access: "read-only",
+        profile: "main-profile",
+        backup: { profile: "backup-profile" },
+      },
+      { kind: "agent-turn", id: "work", label: "Work", agent: "worker", prompt: "Do it" },
+    ],
+  });
+  let backupRunId = "";
+  try {
+    backupRunId = await backup.launch();
+    await vi.waitFor(async () =>
+      expect((await backup.store.load(backupRunId))?.run.status).toBe("done"),
+    );
+    const saved = (await backup.store.load(backupRunId))!.run;
+    const step = saved.execution!.find((item) => item.key === "work");
+    expect(step).toMatchObject({
+      activeTarget: "backup",
+      activeConfig: {
+        provider: "pi",
+        profile: "backup-profile",
+        model: "backup-model",
+        thinking: "low",
+      },
+    });
+    expect(step?.switches?.[0]).toMatchObject({ profile: "backup-profile", provider: "pi" });
+  } finally {
+    await backup.runner.dispose();
+  }
+  const reopenedBackup = new Orchestration(backup.dataRoot);
+  try {
+    await reopenedBackup.restore(backup.paseo);
+    const restored = reopenedBackup.inspect(backup.parent.id)!;
+    expect(restored.execution!.find((item) => item.key === "work")).toMatchObject({
+      activeTarget: "backup",
+      activeConfig: { provider: "pi", profile: "backup-profile" },
+    });
+  } finally {
+    await reopenedBackup.dispose();
+  }
+});
+
+test("R16 preflight toolchain matching supports names, path suffixes and exact paths while respecting segment and unknown values", async () => {
+  const parent = { id: randomUUID(), cwd: "/workspace", provider: "codex" } as PaseoAgent;
+  const paseo = {
+    providers: { listModels: async () => ({ models: [{ id: "test" }] }) },
+  } as unknown as PaseoApi;
+  const env = { PASEO_WORKFLOW_TOOLCHAIN: "/usr/local/bin/node" };
+  for (const [toolchain, compatible] of [
+    ["node", true],
+    ["bin/node", true],
+    ["/usr/local/bin/node", true],
+    ["/usr/local/bin", false],
+    ["in/node", false],
+    ["ode", false],
+    ["/other/bin/node", false],
+    ["unknown", false],
+  ] as const) {
+    const definition = workflowDefinition.parse({
+      version: 1,
+      environment: { toolchain },
+      nodes: [],
+    });
+    const preflightResult = await runWorkflowPreflight({
+      definition,
+      parent,
+      paseo,
+      cwd: "/workspace",
+      env,
+    });
+    expect(preflightResult.checks.find((check) => check.kind === "toolchain")?.status).toBe(
+      compatible ? "compatible" : "incompatible",
+    );
+  }
+});
+
+test("R17 close success, explicit failure and unknown keep confirmed work and reuse it without redispatch", async () => {
+  const nodes: WorkflowDefinition["nodes"] = [
+    {
+      kind: "create-agent",
+      id: "worker",
+      label: "Worker",
+      access: "write",
+      provider: "codex",
+      model: "main-model",
+      backup: { provider: "pi", model: "backup-model", thinking: "low" },
+    },
+    {
+      kind: "agent-turn",
+      id: "work",
+      label: "Work",
+      agent: "worker",
+      prompt: "Do the work",
+      outputs: ["result.md"],
+    },
+    {
+      kind: "condition",
+      id: "consume",
+      label: "Consume",
+      condition: { file: "result.md", equals: "primary-confirmed" },
+      whenTrue: [],
+      otherwise: [],
+    },
+  ];
+  const closedOk = await backupFixture({ primaryWait: "success", outputs: ["result.md"], nodes });
+  try {
+    const id = await closedOk.launch();
+    await vi.waitFor(async () => expect((await closedOk.store.load(id))?.run.status).toBe("done"));
+    const run = (await closedOk.store.load(id))!.run;
+    expect(run.execution!.find((item) => item.key === "work")).toMatchObject({
+      status: "done",
+      result: "Primary finished",
+      close: { status: "closed" },
+    });
+    expect(run.execution!.find((item) => item.key === "consume")?.decision).toBe(true);
+    expect(closedOk.primaryHandle.startTurn).toHaveBeenCalledTimes(1);
+    expect(closedOk.create).toHaveBeenCalledTimes(1);
+    expect(closedOk.backupHandle.startTurn).not.toHaveBeenCalled();
+    expect(await closedOk.store.owns(closedOk.workspace, id + ":work")).toBe(false);
+  } finally {
+    await closedOk.runner.dispose();
+  }
+
+  const explicitFailure = await backupFixture({
+    primaryWait: "success",
+    outputs: ["result.md"],
+    nodes,
+    access: "write",
+    primaryCloseError: "Provider close failed explicitly",
+    closeFailureState: "ended",
+  });
+  try {
+    const id = await explicitFailure.launch();
+    await vi.waitFor(async () =>
+      expect((await explicitFailure.store.load(id))?.run.status).toBe("done"),
+    );
+    const run = (await explicitFailure.store.load(id))!.run;
+    expect(run.execution!.find((item) => item.key === "work")).toMatchObject({
+      status: "done",
+      result: "Primary finished",
+      close: { status: "failed", message: "Provider close failed explicitly" },
+    });
+    expect(run.execution!.find((item) => item.key === "consume")?.decision).toBe(true);
+    expect(await explicitFailure.store.read(id, "result.md")).toBe("primary-confirmed");
+    expect(explicitFailure.primaryHandle.startTurn).toHaveBeenCalledTimes(1);
+    expect(explicitFailure.create).toHaveBeenCalledTimes(1);
+    expect(explicitFailure.backupHandle.startTurn).not.toHaveBeenCalled();
+    expect(await explicitFailure.store.owns(explicitFailure.workspace, id + ":work")).toBe(false);
+  } finally {
+    await explicitFailure.runner.dispose();
+  }
+
+  const unknown = await backupFixture({
+    primaryWait: "success",
+    outputs: ["result.md"],
+    nodes,
+    access: "write",
+    primaryCloseError: "Provider close status unknown",
+    closeFailureState: "refresh-error",
+  });
+  let unknownId = "";
+  try {
+    unknownId = await unknown.launch();
+    await vi.waitFor(async () =>
+      expect((await unknown.store.load(unknownId))?.run.status).toBe("failed"),
+    );
+    const run = (await unknown.store.load(unknownId))!.run;
+    const step = run.execution!.find((item) => item.key === "work");
+    expect(step).toMatchObject({
+      status: "failed",
+      result: "Primary finished",
+      close: { status: "unknown", message: "Provider close status unknown" },
+      reconcile: { kind: "turn", status: "unknown" },
+    });
+    expect(await unknown.store.read(unknownId, "result.md")).toBe("primary-confirmed");
+    expect(unknown.create).toHaveBeenCalledTimes(1);
+    expect(unknown.primaryHandle.startTurn).toHaveBeenCalledTimes(1);
+    expect(unknown.backupHandle.startTurn).not.toHaveBeenCalled();
+    expect(await unknown.store.owns(await realpath(unknown.workspace), unknownId + ":work")).toBe(
+      true,
+    );
+  } finally {
+    await unknown.runner.dispose();
+  }
+  const reopened = new Orchestration(unknown.dataRoot);
+  try {
+    await reopened.restore(unknown.paseo);
+    await vi.waitFor(() => expect(reopened.inspect(unknown.parent.id)?.status).toBe("failed"));
+    expect(unknown.primaryHandle.startTurn).toHaveBeenCalledTimes(1);
+    expect(unknown.create).toHaveBeenCalledTimes(1);
+    expect(await unknown.store.owns(await realpath(unknown.workspace), unknownId + ":work")).toBe(
+      true,
+    );
+    unknown.allowPrimaryRefresh();
+    unknown.clearPrimaryCloseError();
+    await reopened.retryWithAi(unknown.parent.id, unknownId, { skipDiagnosis: true });
+    await vi.waitFor(async () =>
+      expect((await unknown.store.load(unknownId))?.run.status).toBe("done"),
+    );
+    const recovered = (await unknown.store.load(unknownId))!.run;
+    expect(recovered.execution!.find((item) => item.key === "work")).toMatchObject({
+      status: "done",
+      result: "Primary finished",
+      close: { status: "closed" },
+    });
+    expect(recovered.execution!.find((item) => item.key === "consume")?.decision).toBe(true);
+    expect(unknown.primaryHandle.startTurn).toHaveBeenCalledTimes(1);
+    expect(unknown.create).toHaveBeenCalledTimes(1);
+    expect(unknown.backupHandle.startTurn).not.toHaveBeenCalled();
+    expect(await unknown.store.owns(await realpath(unknown.workspace), unknownId + ":work")).toBe(
+      false,
+    );
+  } finally {
+    await reopened.dispose();
+  }
+});
+
+test("R18 registered directory identity rejects repointed aliases, replacement and preserves originals", async () => {
+  const root = await realpath(await directory());
+  const executor = new VerificationExecutor();
+  const environment = {
+    host: "daemon",
+    cwd: root,
+    toolchain: process.execPath,
+    compileSource: "workspace",
+  };
+  const dirA = await mkdtemp(path.join(root, "verify-A-"));
+  const dirB = await mkdtemp(path.join(root, "verify-B-"));
+  await writeFile(path.join(dirA, "a.txt"), "keep-A");
+  await writeFile(path.join(dirB, "b.txt"), "keep-B");
+  const alias = path.join(root, "moving-alias");
+  await symlink(dirA, alias);
+  const execution = executor.create({
+    executionId: "exec-repoint",
+    runId: "run-1",
+    nodeId: "verify",
+    nodeKey: "verify",
+    round: 1,
+    sourceVersion: "rev-a",
+    environment,
+    temporaryDirectories: [alias],
+    status: "passed",
+    startedAt: 0,
+  });
+  expect(execution.temporaryDirectoryIdentities?.[0]?.canonical).toBe(dirA);
+  await rm(alias, { force: true });
+  await symlink(dirB, alias);
+  await expect(executor.cleanup(execution.executionId, alias)).rejects.toThrow(/not registered/);
+  await expect(
+    executor.attachCleanupReceipt(execution.executionId, {
+      executionId: execution.executionId,
+      directory: alias,
+      status: "removed",
+      at: 0,
+    }),
+  ).rejects.toThrow(/not registered/);
+  expect(await readFile(path.join(dirA, "a.txt"), "utf8")).toBe("keep-A");
+  expect(await readFile(path.join(dirB, "b.txt"), "utf8")).toBe("keep-B");
+
+  const replaced = await mkdtemp(path.join(root, "verify-replace-"));
+  await writeFile(path.join(replaced, "old.txt"), "old");
+  const replaceAlias = path.join(root, "replace-alias");
+  await symlink(replaced, replaceAlias);
+  const replaceExecution = executor.create({
+    executionId: "exec-replace",
+    runId: "run-1",
+    nodeId: "verify",
+    nodeKey: "verify",
+    round: 1,
+    sourceVersion: "rev-a",
+    environment,
+    temporaryDirectories: [replaceAlias],
+    status: "passed",
+    startedAt: 0,
+  });
+  await rm(replaced, { recursive: true, force: true });
+  await mkdir(replaced);
+  await writeFile(path.join(replaced, "new.txt"), "new");
+  await expect(executor.cleanup(replaceExecution.executionId, replaceAlias)).rejects.toThrow(
+    /changed after registration/,
+  );
+  await expect(
+    executor.attachCleanupReceipt(replaceExecution.executionId, {
+      executionId: replaceExecution.executionId,
+      directory: replaceAlias,
+      status: "removed",
+      at: 0,
+    }),
+  ).rejects.toThrow(/changed after registration/);
+  expect(await readFile(path.join(replaced, "new.txt"), "utf8")).toBe("new");
+
+  const legacyDir = await mkdtemp(path.join(root, "verify-legacy-"));
+  await writeFile(path.join(legacyDir, "legacy.txt"), "legacy");
+  const legacyExecution = executor.create({
+    executionId: "exec-legacy",
+    runId: "run-1",
+    nodeId: "verify",
+    nodeKey: "verify",
+    round: 1,
+    sourceVersion: "rev-a",
+    environment,
+    temporaryDirectories: [legacyDir],
+    status: "passed",
+    startedAt: 0,
+  });
+  legacyExecution.temporaryDirectoryIdentities = undefined;
+  const legacyReceipt = await executor.cleanup(legacyExecution.executionId, legacyDir);
+  expect(legacyReceipt).toMatchObject({
+    executionId: "exec-legacy",
+    status: "removed",
+    at: expect.any(Number),
+  });
+  expect(await readdir(legacyDir).catch(() => "missing")).toBe("missing");
+  await expect(executor.cleanup(legacyExecution.executionId, legacyDir)).resolves.toEqual(
+    legacyReceipt,
+  );
+  // Recreate the same path: a duplicate cleanup must not remove the replacement.
+  await mkdir(legacyDir);
+  await writeFile(path.join(legacyDir, "replacement.txt"), "replacement");
+  await expect(executor.cleanup(legacyExecution.executionId, legacyDir)).rejects.toThrow(
+    /changed after registration/,
+  );
+  expect(await readFile(path.join(legacyDir, "replacement.txt"), "utf8")).toBe("replacement");
+  await expect(executor.cleanup("missing-execution", legacyDir)).rejects.toThrow(
+    /Unknown verification execution/,
+  );
+  const zeroDir = await mkdtemp(path.join(root, "verify-zero-"));
+  const zeroExecution = executor.create({
+    executionId: "exec-zero",
+    runId: "run-1",
+    nodeId: "verify",
+    nodeKey: "verify",
+    round: 1,
+    sourceVersion: "rev-a",
+    environment,
+    temporaryDirectories: [zeroDir],
+    status: "passed",
+    startedAt: 0,
+  });
+  await expect(
+    executor.attachCleanupReceipt(zeroExecution.executionId, {
+      executionId: zeroExecution.executionId,
+      directory: zeroDir,
+      status: "removed",
+      at: 0,
+    }),
+  ).resolves.toBe(zeroExecution);
+  expect(zeroExecution.cleanups?.at(-1)?.at).toBe(0);
+
+  const fixture = await reviewFixture([approvalStep]);
+  const persistDir = await mkdtemp(path.join(fixture.root, "verify-repoint-persist-"));
+  const persistAlias = path.join(fixture.root, "persist-alias");
+  await writeFile(path.join(persistDir, "keep.txt"), "keep");
+  await symlink(persistDir, persistAlias);
+  await fixture.runner.addVerification(fixture.parent.id, fixture.run.id, {
+    executionId: "exec-repoint-persist",
+    runId: fixture.run.id,
+    nodeId: "ask",
+    nodeKey: "ask",
+    round: 1,
+    sourceVersion: fixture.run.digest!,
+    environment: { ...environment, cwd: fixture.root },
+    temporaryDirectories: [persistAlias],
+    status: "running",
+    startedAt: 0,
+  });
+  const movedDir = await mkdtemp(path.join(fixture.root, "verify-moved-"));
+  await writeFile(path.join(movedDir, "moved.txt"), "moved");
+  await rm(persistAlias, { force: true });
+  await symlink(movedDir, persistAlias);
+  await expect(
+    fixture.runner.recordVerificationCleanup(
+      fixture.parent.id,
+      fixture.run.id,
+      "exec-repoint-persist",
+      {
+        executionId: "exec-repoint-persist",
+        directory: persistAlias,
+        status: "removed",
+        at: 0,
+      },
+    ),
+  ).rejects.toThrow(/not registered/);
+  expect(await readFile(path.join(persistDir, "keep.txt"), "utf8")).toBe("keep");
+  expect(await readFile(path.join(movedDir, "moved.txt"), "utf8")).toBe("moved");
+  await fixture.runner.dispose();
+});
+
+async function preSubmittedFixture(options: {
+  outputs?: boolean;
+  behavior: "running-success" | "failure" | "unknown" | "legacy-no-attempt";
+}) {
+  const fixture = await retryFixture();
+  const { root, store, parent, handle, worker } = fixture;
+  const run = agentRun(worker.id, "read-only");
+  const nodes = run.definition!.nodes;
+  if (options.outputs) {
+    const work = nodes.find((node) => node.id === "work");
+    if (work?.kind !== "agent-turn") throw new Error("Missing test work step");
+    work.outputs = ["kept.md"];
+    nodes.push({
+      kind: "condition",
+      id: "consume",
+      label: "Consume",
+      condition: { file: "kept.md", equals: "confirmed" },
+      whenTrue: [],
+      otherwise: [],
+    });
+  }
+  run.sharedDirectory = await store.createSharedDirectory(run.id);
+  if (options.outputs) await store.write(run.id, "kept.md", "confirmed");
+  const step = run.execution!.find((item) => item.key === "work")!;
+  Object.assign(step, {
+    status: "running",
+    result: "Pre-saved result",
+    outputBaseline: {},
+    ...(options.behavior === "legacy-no-attempt"
+      ? {}
+      : { attempt: 1, turnId: "work-turn", messageId: randomUUID() }),
+  });
+  await saveBoundWorkflow(store, parent, run);
+  let orchestration!: Orchestration;
+  const gate = Promise.withResolvers<void>();
+  const started = Promise.withResolvers<void>();
+  if (options.behavior === "running-success") {
+    handle.waitForFinish.mockImplementation(async () => {
+      started.resolve();
+      await gate.promise;
+      return { status: "idle", lastMessage: "Terminal success" };
+    });
+  } else if (options.behavior === "failure") {
+    handle.waitForFinish.mockImplementation(async () => {
+      started.resolve();
+      await gate.promise;
+      return { status: "error", error: "Turn failed after submit" };
+    });
+  } else {
+    handle.waitForFinish.mockRejectedValue(new Error("network disconnected"));
+  }
+  orchestration = new Orchestration(root);
+  return {
+    ...fixture,
+    run,
+    step,
+    orchestration,
+    started: started.promise,
+    release: () => {
+      gate.resolve();
+      return orchestration.parentTurnEnded(worker.id, "work-turn", "Turn failed after submit");
+    },
+    load: async () => (await store.load(run.id))!.run,
+  };
+}
+
+test("R17 entry.close missing keeps terminal verification for running, failed, unknown and legacy results", async () => {
+  const outputsCase = await preSubmittedFixture({ outputs: true, behavior: "running-success" });
+  try {
+    await outputsCase.orchestration.restore(outputsCase.paseo);
+    await outputsCase.started;
+    expect(outputsCase.handle.closeSession).not.toHaveBeenCalled();
+    expect(outputsCase.handle.startTurn).not.toHaveBeenCalled();
+    expect(
+      (await outputsCase.load()).execution?.find((item) => item.key === "consume"),
+    ).toBeUndefined();
+    outputsCase.release();
+    await vi.waitFor(async () => expect((await outputsCase.load()).status).toBe("done"));
+    const run = await outputsCase.load();
+    expect(run.execution!.find((item) => item.key === "work")).toMatchObject({
+      status: "done",
+      result: "Pre-saved result",
+      close: { status: "closed" },
+    });
+    expect(run.execution!.find((item) => item.key === "consume")?.decision).toBe(true);
+    expect(outputsCase.handle.waitForFinish).toHaveBeenCalledWith(expect.any(Number), "work-turn");
+    expect(outputsCase.handle.startTurn).not.toHaveBeenCalled();
+    expect(outputsCase.handle.closeSession).not.toHaveBeenCalled();
+  } finally {
+    await outputsCase.orchestration.dispose();
+  }
+
+  const failedCase = await preSubmittedFixture({ behavior: "failure" });
+  try {
+    await failedCase.orchestration.restore(failedCase.paseo);
+    await failedCase.started;
+    await failedCase.release();
+    await vi.waitFor(async () => expect((await failedCase.load()).status).toBe("failed"));
+    const run = await failedCase.load();
+    expect(run.execution!.find((item) => item.key === "work")).toMatchObject({
+      status: "failed",
+      result: "Pre-saved result",
+    });
+    expect(run.execution!.some((item) => item.key === "consume")).toBe(false);
+    expect(failedCase.handle.startTurn).not.toHaveBeenCalled();
+    expect(failedCase.handle.closeSession).not.toHaveBeenCalled();
+  } finally {
+    await failedCase.orchestration.dispose();
+  }
+
+  const unknownCase = await preSubmittedFixture({ outputs: true, behavior: "unknown" });
+  try {
+    await unknownCase.orchestration.restore(unknownCase.paseo);
+    await vi.waitFor(async () => expect((await unknownCase.load()).status).toBe("failed"));
+    const run = await unknownCase.load();
+    expect(run.execution!.find((item) => item.key === "work")).toMatchObject({
+      result: "Pre-saved result",
+      reconcile: { kind: "turn", status: "unknown" },
+    });
+    expect(run.execution!.some((item) => item.key === "consume")).toBe(false);
+    expect(unknownCase.handle.startTurn).not.toHaveBeenCalled();
+  } finally {
+    await unknownCase.orchestration.dispose();
+  }
+
+  const legacyCase = await preSubmittedFixture({
+    outputs: true,
+    behavior: "legacy-no-attempt",
+  });
+  try {
+    await legacyCase.orchestration.restore(legacyCase.paseo);
+    await vi.waitFor(async () => expect((await legacyCase.load()).status).toBe("failed"));
+    const run = await legacyCase.load();
+    expect(run.execution!.find((item) => item.key === "work")).toMatchObject({
+      result: "Pre-saved result",
+      reconcile: { kind: "turn", status: "unknown" },
+    });
+    expect(run.execution!.some((item) => item.key === "consume")).toBe(false);
+    expect(legacyCase.handle.startTurn).not.toHaveBeenCalled();
+    expect(legacyCase.handle.waitForFinish).not.toHaveBeenCalled();
+  } finally {
+    await legacyCase.orchestration.dispose();
+  }
+});
+
+test("R17 explicit business retry with an old result dispatches instead of reusing it", async () => {
+  const fixture = await retryFixture();
+  const run = agentRun(fixture.handle.id, "read-only");
+  const step = run.execution!.find((item) => item.key === "work")!;
+  Object.assign(step, {
+    status: "failed",
+    error: "Old failure",
+    failedAt: Date.now() - 1000,
+    attempt: 1,
+    turnId: "old-turn",
+    messageId: randomUUID(),
+    result: "Old result",
+  });
+  run.status = "failed";
+  run.error = "Old failure";
+  run.autoRetry = "disabled";
+  await saveBoundWorkflow(fixture.store, fixture.parent, run);
+  fixture.handle.waitForFinish.mockResolvedValue({
+    status: "idle",
+    lastMessage: "Fresh retry result",
+  });
+  const runner = new Orchestration(fixture.root);
+  try {
+    await runner.restore(fixture.paseo);
+    await vi.waitFor(() => expect(runner.inspect(fixture.parent.id)?.status).toBe("failed"));
+    await runner.retryWithAi(fixture.parent.id, run.id, { skipDiagnosis: true });
+    await vi.waitFor(async () =>
+      expect((await fixture.store.load(run.id))?.run.status).toBe("done"),
+    );
+    const saved = (await fixture.store.load(run.id))!.run;
+    expect(saved.execution!.find((item) => item.key === "work")).toMatchObject({
+      status: "done",
+      attempt: 2,
+      result: "Fresh retry result",
+    });
+    expect(fixture.handle.startTurn).toHaveBeenCalledTimes(1);
+  } finally {
+    await runner.dispose();
+  }
+});
+
+test("R18 duplicate registration is idempotent for identical requests and rejects identity or directory drift", async () => {
+  const root = await realpath(await directory());
+  const executor = new VerificationExecutor();
+  const environment = {
+    host: "daemon",
+    cwd: root,
+    toolchain: process.execPath,
+    compileSource: "workspace",
+  };
+  const dir = await mkdtemp(path.join(root, "verify-dup-"));
+  await writeFile(path.join(dir, "keep.txt"), "keep");
+  const base = {
+    executionId: "exec-dup",
+    runId: "run-1",
+    nodeId: "verify",
+    nodeKey: "loop:1/verify",
+    round: 1,
+    sourceVersion: "rev-a",
+    environment,
+    temporaryDirectories: [dir],
+    status: "passed",
+    startedAt: 0,
+  } as const;
+  const first = executor.create({ ...base });
+  executor.attachReport(first.executionId, { path: "report.json", status: "passed" });
+  const duplicate = executor.create({
+    ...base,
+    status: "running",
+    startedAt: 99,
+  });
+  expect(duplicate).toBe(first);
+  expect(first.report).toEqual({
+    executionId: "exec-dup",
+    path: "report.json",
+    status: "passed",
+  });
+  const identity = first.temporaryDirectoryIdentities?.[0]?.identity;
+  expect(identity).toBeTruthy();
+  expect(() => executor.create({ ...base, nodeKey: "loop:2/verify" })).toThrow(/different nodeKey/);
+  expect(() =>
+    executor.create({ ...base, environment: { ...environment, host: "local" } }),
+  ).toThrow(/different environment/);
+  expect(() => executor.create({ ...base, round: 2 })).toThrow(/different round/);
+  expect(() => executor.create({ ...base, sourceVersion: "rev-b" })).toThrow(
+    /different sourceVersion/,
+  );
+  expect(() => executor.create({ ...base, runId: "run-2" })).toThrow(/different runId/);
+  expect(() => executor.create({ ...base, nodeId: "other" })).toThrow(/different nodeId/);
+  const otherDir = await mkdtemp(path.join(root, "verify-dup-other-"));
+  expect(() => executor.create({ ...base, temporaryDirectories: [otherDir] })).toThrow(
+    /different directories/,
+  );
+  const alias = path.join(root, "dup-alias");
+  const dirB = await mkdtemp(path.join(root, "verify-dup-b-"));
+  await symlink(dir, alias);
+  const aliasExecution = executor.create({
+    ...base,
+    executionId: "exec-dup-alias",
+    temporaryDirectories: [alias],
+  });
+  expect(aliasExecution.temporaryDirectoryIdentities?.[0]?.canonical).toBe(dir);
+  await rm(alias, { force: true });
+  await symlink(dirB, alias);
+  expect(() =>
+    executor.create({
+      ...base,
+      executionId: "exec-dup-alias",
+      temporaryDirectories: [alias],
+    }),
+  ).toThrow(/different directory mapping/);
+  expect(await readFile(path.join(dir, "keep.txt"), "utf8")).toBe("keep");
+  expect(first.temporaryDirectoryIdentities?.[0]?.identity).toBe(identity);
+
+  const cleanedDir = await mkdtemp(path.join(root, "verify-dup-cleaned-"));
+  const cleanedAlias = path.join(root, "dup-cleaned-alias");
+  await writeFile(path.join(cleanedDir, "cleaned.txt"), "cleaned");
+  await symlink(cleanedDir, cleanedAlias);
+  const cleanedExecution = executor.create({
+    ...base,
+    executionId: "exec-dup-cleaned",
+    temporaryDirectories: [cleanedAlias],
+  });
+  executor.attachReport(cleanedExecution.executionId, {
+    path: "cleaned-report.json",
+    status: "passed",
+  });
+  const cleanedIdentity = cleanedExecution.temporaryDirectoryIdentities?.[0]?.identity;
+  const cleanedReceipt = await executor.cleanup(cleanedExecution.executionId, cleanedAlias);
+  expect(cleanedReceipt.status).toBe("removed");
+  expect(await readdir(cleanedDir).catch(() => "missing")).toBe("missing");
+  const reusedAfterCleanup = executor.create({
+    ...base,
+    executionId: "exec-dup-cleaned",
+    temporaryDirectories: [cleanedAlias],
+  });
+  expect(reusedAfterCleanup).toBe(cleanedExecution);
+  expect(reusedAfterCleanup.temporaryDirectoryIdentities?.[0]?.identity).toBe(cleanedIdentity);
+  expect(reusedAfterCleanup.report).toEqual({
+    executionId: "exec-dup-cleaned",
+    path: "cleaned-report.json",
+    status: "passed",
+  });
+  expect(reusedAfterCleanup.cleanups).toEqual([cleanedReceipt]);
+
+  const missingNoReceipt = await mkdtemp(path.join(root, "verify-dup-missing-"));
+  executor.create({
+    ...base,
+    executionId: "exec-dup-missing",
+    temporaryDirectories: [missingNoReceipt],
+  });
+  await rm(missingNoReceipt, { recursive: true, force: true });
+  expect(() =>
+    executor.create({
+      ...base,
+      executionId: "exec-dup-missing",
+      temporaryDirectories: [missingNoReceipt],
+    }),
+  ).toThrow(/different directory mapping/);
+
+  const missingFailed = await mkdtemp(path.join(root, "verify-dup-failed-"));
+  const failedExecution = executor.create({
+    ...base,
+    executionId: "exec-dup-failed",
+    temporaryDirectories: [missingFailed],
+  });
+  const failedIdentity = failedExecution.temporaryDirectoryIdentities?.[0];
+  failedExecution.cleanups = [
+    {
+      receiptId: "failed-receipt",
+      executionId: "exec-dup-failed",
+      directory: failedIdentity!.canonical,
+      directoryIdentity: failedIdentity!.identity,
+      status: "failed",
+      at: 0,
+    },
+  ];
+  await rm(missingFailed, { recursive: true, force: true });
+  expect(() =>
+    executor.create({
+      ...base,
+      executionId: "exec-dup-failed",
+      temporaryDirectories: [missingFailed],
+    }),
+  ).toThrow(/different directory mapping/);
+
+  const fixture = await reviewFixture([approvalStep]);
+  const runnerDir = await mkdtemp(path.join(fixture.root, "verify-runner-dup-"));
+  await writeFile(path.join(runnerDir, "keep.txt"), "keep");
+  const request = {
+    executionId: "exec-runner-dup",
+    runId: fixture.run.id,
+    nodeId: "ask",
+    nodeKey: "ask",
+    round: 1,
+    sourceVersion: fixture.run.digest!,
+    environment: { ...environment, cwd: fixture.root },
+    temporaryDirectories: [runnerDir],
+    status: "running" as const,
+    startedAt: 0,
+  };
+  await fixture.runner.addVerification(fixture.parent.id, fixture.run.id, request);
+  await fixture.runner.recordVerificationReport(
+    fixture.parent.id,
+    fixture.run.id,
+    "exec-runner-dup",
+    { path: "report.json", status: "passed" },
+  );
+  const savedFirst = (await fixture.store.load(fixture.run.id))!.run.verifications![0];
+  const reused = await fixture.runner.addVerification(fixture.parent.id, fixture.run.id, {
+    ...request,
+    status: "passed",
+  });
+  expect(reused).toMatchObject({
+    executionId: "exec-runner-dup",
+    report: { executionId: "exec-runner-dup", path: "report.json" },
+  });
+  expect(reused.temporaryDirectoryIdentities).toEqual(savedFirst.temporaryDirectoryIdentities);
+  await expect(
+    fixture.runner.addVerification(fixture.parent.id, fixture.run.id, {
+      ...request,
+      nodeKey: "loop:2/ask",
+    }),
+  ).rejects.toThrow(/different nodeKey/);
+  await expect(
+    fixture.runner.addVerification(fixture.parent.id, fixture.run.id, {
+      ...request,
+      environment: { ...request.environment, host: "local" },
+    }),
+  ).rejects.toThrow(/different environment/);
+  await expect(
+    fixture.runner.addVerification(fixture.parent.id, fixture.run.id, {
+      ...request,
+      round: 2,
+    }),
+  ).rejects.toThrow(/different round/);
+  await expect(
+    fixture.runner.addVerification(fixture.parent.id, fixture.run.id, {
+      ...request,
+      temporaryDirectories: [otherDir],
+    }),
+  ).rejects.toThrow(/different directories/);
+  const aliasRunner = path.join(fixture.root, "runner-dup-alias");
+  const runnerDirB = await mkdtemp(path.join(fixture.root, "verify-runner-dup-b-"));
+  await symlink(runnerDir, aliasRunner);
+  await fixture.runner.addVerification(fixture.parent.id, fixture.run.id, {
+    ...request,
+    executionId: "exec-runner-alias",
+    temporaryDirectories: [aliasRunner],
+  });
+  await rm(aliasRunner, { force: true });
+  await symlink(runnerDirB, aliasRunner);
+  await expect(
+    fixture.runner.addVerification(fixture.parent.id, fixture.run.id, {
+      ...request,
+      executionId: "exec-runner-alias",
+      temporaryDirectories: [aliasRunner],
+    }),
+  ).rejects.toThrow(/different directory mapping/);
+  expect(await readFile(path.join(runnerDir, "keep.txt"), "utf8")).toBe("keep");
+  await fixture.runner.recordVerificationCleanup(
+    fixture.parent.id,
+    fixture.run.id,
+    "exec-runner-dup",
+    {
+      receiptId: "runner-cleaned-receipt",
+      executionId: "exec-runner-dup",
+      directory: runnerDir,
+      status: "removed",
+      at: 0,
+    },
+  );
+  await rm(runnerDir, { recursive: true, force: true });
+  await fixture.runner.dispose();
+  const reopened = new Orchestration(fixture.root);
+  try {
+    await reopened.restore(fixture.paseo);
+    const runnerReusedAfterCleanup = await reopened.addVerification(
+      fixture.parent.id,
+      fixture.run.id,
+      {
+        ...request,
+      },
+    );
+    expect(runnerReusedAfterCleanup).toMatchObject({
+      executionId: "exec-runner-dup",
+      report: { executionId: "exec-runner-dup", path: "report.json" },
+      cleanups: [
+        expect.objectContaining({
+          receiptId: "runner-cleaned-receipt",
+          executionId: "exec-runner-dup",
+        }),
+      ],
+    });
+    expect(runnerReusedAfterCleanup.temporaryDirectoryIdentities).toEqual(
+      savedFirst.temporaryDirectoryIdentities,
+    );
+    await expect(
+      reopened.addVerification(fixture.parent.id, fixture.run.id, {
+        ...request,
+        nodeKey: "loop:9/ask",
+      }),
+    ).rejects.toThrow(/different nodeKey/);
+    const persisted = (await fixture.store.load(fixture.run.id))!.run.verifications!.find(
+      (item) => item.executionId === "exec-runner-dup",
+    );
+    expect(persisted).toMatchObject({
+      executionId: "exec-runner-dup",
+      report: { executionId: "exec-runner-dup", path: "report.json" },
+      cleanups: [expect.objectContaining({ receiptId: "runner-cleaned-receipt" })],
+    });
+  } finally {
+    await reopened.dispose();
+  }
+});
+
+test("R18 runner accepts legacy cleanup receipts after directories are deleted for normal and alias paths", async () => {
+  const fixture = await reviewFixture([approvalStep]);
+  await vi.waitFor(() =>
+    expect(
+      fixture.inspect().execution?.some((step) => step.key === "ask" && step.status === "waiting"),
+    ).toBe(true),
+  );
+  const reopened = new Orchestration(fixture.root);
+  const legacyDir = await mkdtemp(path.join(fixture.root, "verify-legacy-runner-"));
+  await writeFile(path.join(legacyDir, "old.txt"), "old");
+  const legacyAlias = path.join(fixture.root, "legacy-runner-alias");
+  await symlink(legacyDir, legacyAlias);
+  const legacyExecution = {
+    executionId: "exec-legacy-runner",
+    runId: fixture.run.id,
+    nodeId: "ask",
+    round: 1,
+    sourceVersion: fixture.run.digest!,
+    environment: {
+      host: "daemon",
+      cwd: fixture.root,
+      toolchain: process.execPath,
+      compileSource: "workspace",
+    },
+    temporaryDirectories: [legacyAlias],
+    status: "passed" as const,
+    startedAt: 0,
+  };
+  const saved = (await fixture.store.load(fixture.run.id))!.run;
+  saved.verifications = [legacyExecution];
+  await fixture.store.save(fixture.parent.id, saved);
+  await reopened.restore(fixture.paseo);
+  await rm(legacyDir, { recursive: true, force: true });
+  try {
+    const receipt = await reopened.recordVerificationCleanup(
+      fixture.parent.id,
+      fixture.run.id,
+      "exec-legacy-runner",
+      {
+        executionId: "exec-legacy-runner",
+        directory: legacyAlias,
+        status: "removed",
+        at: 0,
+      },
+    );
+    expect(receipt.cleanups?.at(-1)).toMatchObject({
+      executionId: "exec-legacy-runner",
+      at: 0,
+    });
+    expect((await fixture.store.load(fixture.run.id))!.run.verifications?.[0]).toMatchObject({
+      executionId: "exec-legacy-runner",
+      cleanups: [expect.objectContaining({ executionId: "exec-legacy-runner", at: 0 })],
+    });
+  } finally {
+    await reopened.dispose();
+    await fixture.runner.dispose();
+  }
+});
+
+test("R8 duplicate approval submissions persist and consume one request", async () => {
+  const after = {
+    kind: "approval" as const,
+    id: "after",
+    label: "After",
+    question: "Continue?",
+    output: "next.json",
+  };
+  const { runner, inspect, store, run, parent } = await reviewFixture([approvalStep, after]);
+  const commits = vi.spyOn(WorkflowStore.prototype, "commitInput");
+  try {
+    await expect
+      .poll(() =>
+        inspect().execution?.some((step) => step.key === "ask" && step.status === "waiting"),
+      )
+      .toBe(true);
+    const firstAnswer = JSON.stringify({ approved: true, values: {}, comment: "first" });
+    const secondAnswer = JSON.stringify({ approved: true, values: {}, comment: "second" });
+    await Promise.all([
+      runner.answer(parent.id, run.id, "ask", firstAnswer),
+      runner.answer(parent.id, run.id, "ask", firstAnswer),
+    ]);
+    const first = await store.readVersioned(run.id, "answer.json");
+    expect(first.contents).toBe(firstAnswer);
+    expect(commits).toHaveBeenCalledTimes(1);
+    await expect
+      .poll(() =>
+        inspect().execution?.some((step) => step.key === "after" && step.status === "waiting"),
+      )
+      .toBe(true);
+    await runner.answer(parent.id, run.id, "ask", firstAnswer);
+    await expect(runner.answer(parent.id, run.id, "ask", secondAnswer)).rejects.toThrow(
+      /no longer waiting/,
+    );
+    const final = await store.readVersioned(run.id, "answer.json");
+    expect(final).toEqual(first);
+    expect(commits).toHaveBeenCalledTimes(1);
+    expect(
+      inspect().execution?.filter((step) => step.kind === "approval" && step.nodeId === "after"),
+    ).toHaveLength(1);
+    expect(inspect().execution?.find((step) => step.key === "ask")).toMatchObject({
+      status: "done",
+      answer: firstAnswer,
+      decision: true,
+    });
+  } finally {
+    commits.mockRestore();
+    await runner.dispose();
+  }
+});
+
+test("H isolation lifecycle binds temporary roots, releases storage locks, and preserves legacy originals", async () => {
+  const temporary = process.env.TMPDIR;
+  expect(temporary).toBeTruthy();
+  const temporaryReal = await realpath(temporary!);
+  const { runner, root, store, run, parent, submit, inspect } = await reviewFixture([approvalStep]);
+  try {
+    const rootReal = await realpath(root);
+    expect(rootReal.startsWith(temporaryReal + path.sep)).toBe(true);
+    expect(rootReal.startsWith(process.cwd() + path.sep)).toBe(false);
+    const owner = randomUUID();
+    expect(await store.acquire(root, owner)).toBe(true);
+    expect(await store.owns(root, owner)).toBe(true);
+    const contender = randomUUID();
+    expect(await new WorkflowStore(root).acquire(root, contender)).toBe(false);
+    expect(await store.owns(root, owner)).toBe(true);
+    await store.release(root, owner);
+    expect(await store.owns(root, owner)).toBe(false);
+    const lockDir = path.join(root, "workspace-writers");
+    expect(await readdir(lockDir)).toEqual([]);
+    const legacy = path.join(root, "legacy-original.txt");
+    await writeFile(legacy, "legacy original");
+    const otherRun = randomUUID();
+    const otherShared = await store.createSharedDirectory(otherRun);
+    await writeFile(path.join(otherShared, "notes"), "other run");
+    const { revision } = await store.write(run.id, "notes", "one");
+    expect(revision).toMatch(/^[\da-f]{64}$/);
+    await expect
+      .poll(() =>
+        inspect().execution?.some((step) => step.key === "ask" && step.status === "waiting"),
+      )
+      .toBe(true);
+    await submit("ask");
+    await expect.poll(() => inspect().status).toBe("done");
+    const shared = path.join(root, "runs", run.id, "shared");
+    expect(await readFile(path.join(shared, "notes"), "utf8")).toBe("one");
+    await runner.deleteSharedDirectory(parent.id, run.id);
+    expect(await new WorkflowStore(root).sharedDirectoryStatus(run.id)).toBe("missing");
+    await expect(lstat(shared)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await readFile(legacy, "utf8")).toBe("legacy original");
+    expect(await readFile(path.join(otherShared, "notes"), "utf8")).toBe("other run");
+    expect((await lstat(otherShared)).isDirectory()).toBe(true);
+    expect(await readdir(lockDir)).toEqual([]);
+    const evidence = process.env.C12_H_EVIDENCE;
+    if (evidence)
+      await writeFile(
+        evidence,
+        JSON.stringify(
+          {
+            temporaryRoot: temporaryReal,
+            runRoot: rootReal,
+            underTemporaryRoot: rootReal.startsWith(temporaryReal + path.sep),
+            outsideCheckout: !rootReal.startsWith(process.cwd() + path.sep),
+            owner,
+            contenderRejected: true,
+            lockReleased: !(await store.owns(root, owner)),
+            lockDirectoryEntriesAfterRelease: await readdir(lockDir),
+            sharedStatusAfterCleanup: await new WorkflowStore(root).sharedDirectoryStatus(run.id),
+            otherRunPreserved: await readFile(path.join(otherShared, "notes"), "utf8"),
+            legacyOriginalPreserved: await readFile(legacy, "utf8"),
+          },
+          null,
+          2,
+        ),
+      );
+  } finally {
+    await runner.dispose();
+  }
+});
+
+async function deliveryFixture(deliveryValue: string, options: { pause?: boolean } = {}) {
+  const dataRoot = await directory();
+  const repo = await realpath(await directory());
+  const bare = path.join(await realpath(await directory()), "remote.git");
+  const git = gitFixture(repo);
+  await git(["init", "-b", "main"]);
+  await writeFile(path.join(repo, "base.txt"), "base");
+  await git(["add", "base.txt"]);
+  await git([
+    "-c",
+    "user.name=Fixture",
+    "-c",
+    "user.email=fixture@example.com",
+    "commit",
+    "-m",
+    "Initial",
+  ]);
+  await execCommand("git", ["init", "--bare", bare], { cwd: repo });
+  await git(["remote", "add", "fork", bare]);
+  const parent = {
+    id: randomUUID(),
+    cwd: repo,
+    provider: "codex",
+    model: "main-model",
+    status: "idle",
+  } as PaseoAgent;
+  const store = new WorkflowStore(dataRoot);
+  const ownerHandle = {
+    id: parent.id,
+    refresh: async () => ({ agent: parent }),
+    timeline: { refetch: async () => ({ entries: [] }) },
+    send: vi.fn(async () => {}),
+  };
+  const paseo = {
+    agents: { ref: () => ownerHandle },
+    providers: { listModels: async () => ({ models: [{ id: "main-model" }] }) },
+  } as unknown as PaseoApi;
+  const runner = new Orchestration(dataRoot);
+  const nodes: WorkflowDefinition["nodes"] = [
+    {
+      kind: "approval",
+      id: "request",
+      label: "Request",
+      question: "Delivery?",
+      fields: [
+        {
+          key: "delivery",
+          label: "Delivery",
+          type: "choice",
+          options: ["仅保留本地修改", "提交到本地分支", "提交并推送到 fork/main"],
+        },
+      ],
+      output: "request.json",
+    },
+    {
+      kind: "approval",
+      id: "accept",
+      label: "Accept",
+      question: "Push?",
+      output: "acceptance.json",
+    },
+    {
+      kind: "approval",
+      id: "hold",
+      label: "Hold",
+      question: "Ready?",
+      output: "hold.json",
+    },
+  ];
+  if (options.pause)
+    nodes.push({
+      kind: "user-input",
+      id: "pause",
+      label: "Pause",
+      question: "Pause?",
+      output: "pause.txt",
+    });
+  nodes.push({ kind: "end", id: "end", label: "End" });
+  const script = workflowSource({ version: 1, nodes });
+  async function start(approveOptions: { autoOptimize?: boolean } = {}) {
+    await runner.launch(
+      parent.id,
+      { mode: "workflow", request: "Deliver", script, forceReview: true },
+      paseo,
+    );
+    const draft = runner.inspect(parent.id)!;
+    await runner.approve(parent.id, draft.id, draft.digest, {
+      autoOptimize: approveOptions.autoOptimize ?? false,
+      autoRetry: false,
+    });
+    await vi.waitFor(() =>
+      expect(
+        runner
+          .inspect(parent.id)
+          ?.execution?.some((s) => s.key === "request" && s.status === "waiting"),
+      ).toBe(true),
+    );
+    return draft.id;
+  }
+  async function answer(id: string, node: string, approvedValue: string) {
+    await runner.answer(parent.id, id, node, approvedValue);
+  }
+  function answerRequest(id: string, delivery = deliveryValue) {
+    return answer(id, "request", JSON.stringify({ approved: true, values: { delivery } }));
+  }
+  const commit = async (content = "changed") => {
+    await writeFile(path.join(repo, "change.txt"), content);
+    await git(["add", "change.txt"]);
+    await git([
+      "-c",
+      "user.name=Fixture",
+      "-c",
+      "user.email=fixture@example.com",
+      "commit",
+      "-m",
+      "Change",
+    ]);
+    return (await git(["rev-parse", "HEAD"])).stdout.trim();
+  };
+  const bareRef = async (branch = "main") => {
+    const { stdout } = await execCommand("git", ["ls-remote", bare, "refs/heads/" + branch], {
+      cwd: repo,
+      env: { ...process.env, LC_ALL: "C" },
+    });
+    return stdout.trim().split(/\s+/)[0] ?? "";
+  };
+  return {
+    dataRoot,
+    repo,
+    bare,
+    parent,
+    store,
+    paseo,
+    runner,
+    start,
+    answer,
+    answerRequest,
+    commit,
+    bareRef,
+    git,
+    inspect: () => runner.inspect(parent.id)!,
+  };
+}
+
+test("R19 cancellation during completion reconciliation never publishes a terminal delivery", async () => {
+  const fixture = await deliveryFixture("仅保留本地修改");
+  const read = WorkflowStore.prototype.read;
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let armed = false;
+  let held = false;
+  const spy = vi
+    .spyOn(WorkflowStore.prototype, "read")
+    .mockImplementation(async function (this: WorkflowStore, id, name) {
+      if (armed && !held && name === "delivery.json") {
+        const saved = await this.load(id);
+        if (
+          saved?.run.status === "running" &&
+          saved.run.execution?.some((step) => step.kind === "end" && step.status === "done")
+        ) {
+          held = true;
+          entered.resolve();
+          await release.promise;
+        }
+      }
+      return read.call(this, id, name);
+    });
+  try {
+    const id = await fixture.start();
+    await fixture.answerRequest(id);
+    await vi.waitFor(() =>
+      expect(
+        fixture.inspect().execution?.some((s) => s.key === "accept" && s.status === "waiting"),
+      ).toBe(true),
+    );
+    await fixture.answer(id, "accept", JSON.stringify({ approved: true, values: {} }));
+    await vi.waitFor(() =>
+      expect(
+        fixture.inspect().execution?.some((s) => s.key === "hold" && s.status === "waiting"),
+      ).toBe(true),
+    );
+    armed = true;
+    const hold = fixture.answer(id, "hold", JSON.stringify({ approved: true, values: {} }));
+    await entered.promise;
+    const cancel = fixture.runner.cancel(fixture.parent.id, id);
+    await vi.waitFor(async () =>
+      expect((await fixture.store.load(id))?.run.status).toBe("canceled"),
+    );
+    release.resolve();
+    await Promise.allSettled([cancel, hold]);
+    for (const run of [fixture.inspect(), (await fixture.store.load(id))!.run]) {
+      expect(run.status).toBe("canceled");
+      expect(run.delivery?.status).not.toBe("local-retained");
+      expect(run.summary ?? "").not.toContain("Delivery: local-retained");
+    }
+    await fixture.runner.dispose();
+    const reopened = new Orchestration(fixture.dataRoot);
+    try {
+      await reopened.restore(fixture.paseo);
+      const restored = reopened.inspect(fixture.parent.id);
+      expect(restored?.status).toBe("canceled");
+      expect(restored?.delivery?.status).not.toBe("local-retained");
+    } finally {
+      await reopened.dispose();
+    }
+  } finally {
+    release.resolve();
+    spy.mockRestore();
+    await fixture.runner.dispose();
+  }
+});
+
+test("R19 optimization failure during completion reconciliation never publishes a terminal delivery", async () => {
+  const fixture = await deliveryFixture("仅保留本地修改");
+  const proto = Orchestration.prototype as unknown as {
+    workflowKeyFor(this: unknown, state: unknown): Promise<string>;
+  };
+  const original = proto.workflowKeyFor;
+  let keyCalls = 0;
+  const spy = vi.spyOn(proto, "workflowKeyFor").mockImplementation(function (
+    this: unknown,
+    state: unknown,
+  ) {
+    keyCalls += 1;
+    if (keyCalls > 1) return Promise.reject(new Error("optimization key failed"));
+    return original.call(this, state);
+  });
+  try {
+    const id = await fixture.start({ autoOptimize: true });
+    await fixture.answerRequest(id);
+    await vi.waitFor(() =>
+      expect(
+        fixture.inspect().execution?.some((s) => s.key === "accept" && s.status === "waiting"),
+      ).toBe(true),
+    );
+    await fixture.answer(id, "accept", JSON.stringify({ approved: true, values: {} }));
+    await vi.waitFor(() =>
+      expect(
+        fixture.inspect().execution?.some((s) => s.key === "hold" && s.status === "waiting"),
+      ).toBe(true),
+    );
+    await fixture.answer(id, "hold", JSON.stringify({ approved: true, values: {} }));
+    await vi.waitFor(() => expect(fixture.inspect().status).toBe("failed"));
+    const live = fixture.inspect();
+    expect(live.error).toContain("optimization key failed");
+    expect(live.delivery?.status).not.toBe("local-retained");
+    expect(live.summary ?? "").not.toContain("Delivery: local-retained");
+    const disk = (await fixture.store.load(id))!.run;
+    expect(disk.status).toBe("failed");
+    expect(disk.delivery?.status).not.toBe("local-retained");
+    expect(disk.summary ?? "").not.toContain("Delivery: local-retained");
+    await fixture.runner.dispose();
+    const reopened = new Orchestration(fixture.dataRoot);
+    try {
+      await reopened.restore(fixture.paseo);
+      expect(reopened.inspect(fixture.parent.id)?.status).toBe("failed");
+      expect(reopened.inspect(fixture.parent.id)?.delivery?.status).not.toBe("local-retained");
+    } finally {
+      await reopened.dispose();
+    }
+  } finally {
+    spy.mockRestore();
+    await fixture.runner.dispose();
+  }
+});
+
+test("R19 completion save failure never publishes a terminal delivery", async () => {
+  const fixture = await deliveryFixture("仅保留本地修改");
+  const save = WorkflowStore.prototype.save;
+  const spy = vi
+    .spyOn(WorkflowStore.prototype, "save")
+    .mockImplementation(async function (this: WorkflowStore, owner, run, assertCurrent) {
+      if (run.status === "done" && run.summary?.includes("Delivery: local-retained"))
+        throw new Error("completion save denied");
+      return save.call(this, owner, run, assertCurrent);
+    });
+  try {
+    const id = await fixture.start();
+    await fixture.answerRequest(id);
+    await vi.waitFor(() =>
+      expect(
+        fixture.inspect().execution?.some((s) => s.key === "accept" && s.status === "waiting"),
+      ).toBe(true),
+    );
+    await fixture.answer(id, "accept", JSON.stringify({ approved: true, values: {} }));
+    await vi.waitFor(() =>
+      expect(
+        fixture.inspect().execution?.some((s) => s.key === "hold" && s.status === "waiting"),
+      ).toBe(true),
+    );
+    await fixture.answer(id, "hold", JSON.stringify({ approved: true, values: {} }));
+    await vi.waitFor(() => expect(fixture.inspect().status).toBe("failed"));
+    const live = fixture.inspect();
+    expect(live.error).toContain("completion save denied");
+    expect(live.delivery?.status).not.toBe("local-retained");
+    expect(live.summary ?? "").not.toContain("Delivery: local-retained");
+    const disk = (await fixture.store.load(id))!.run;
+    expect(disk.status).toBe("failed");
+    expect(disk.delivery?.status).not.toBe("local-retained");
+    expect(disk.summary ?? "").not.toContain("Delivery: local-retained");
+    await fixture.runner.dispose();
+    const reopened = new Orchestration(fixture.dataRoot);
+    try {
+      await reopened.restore(fixture.paseo);
+      expect(reopened.inspect(fixture.parent.id)?.status).toBe("failed");
+      expect(reopened.inspect(fixture.parent.id)?.delivery?.status).not.toBe("local-retained");
+    } finally {
+      await reopened.dispose();
+    }
+  } finally {
+    spy.mockRestore();
+    await fixture.runner.dispose();
+  }
+});
+
+test.each([
+  ["仅保留本地修改", "local-retained"],
+  ["提交到本地分支", "blocked"],
+] as const)(
+  "R19 delayed running reconciliation cannot overwrite done delivery (%s)",
+  async (delivery, expected) => {
+    const fixture = await deliveryFixture(delivery, { pause: true });
+    const read = WorkflowStore.prototype.read;
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let armed = false;
+    let held = false;
+    const spy = vi
+      .spyOn(WorkflowStore.prototype, "read")
+      .mockImplementation(async function (this: WorkflowStore, id, name) {
+        if (armed && !held && name === "delivery.json") {
+          const saved = await this.load(id);
+          if (
+            saved?.run.status === "running" &&
+            !saved.run.execution?.some((step) => step.kind === "end")
+          ) {
+            held = true;
+            entered.resolve();
+            await release.promise;
+          }
+        }
+        return read.call(this, id, name);
+      });
+    try {
+      const id = await fixture.start();
+      await fixture.answerRequest(id);
+      await vi.waitFor(() =>
+        expect(
+          fixture.inspect().execution?.some((s) => s.key === "accept" && s.status === "waiting"),
+        ).toBe(true),
+      );
+      await fixture.answer(id, "accept", JSON.stringify({ approved: true, values: {} }));
+      await vi.waitFor(() =>
+        expect(
+          fixture.inspect().execution?.some((s) => s.key === "hold" && s.status === "waiting"),
+        ).toBe(true),
+      );
+      armed = true;
+      const hold = fixture.answer(id, "hold", JSON.stringify({ approved: true, values: {} }));
+      await entered.promise;
+      await vi.waitFor(() =>
+        expect(
+          fixture.inspect().execution?.some((s) => s.key === "pause" && s.status === "waiting"),
+        ).toBe(true),
+      );
+      const pause = fixture.answer(id, "pause", JSON.stringify({ approved: true, values: {} }));
+      await vi.waitFor(async () => {
+        const saved = (await fixture.store.load(id))?.run;
+        expect(saved?.status).toBe("done");
+        expect(saved?.delivery?.status).toBe(expected);
+        expect(saved?.summary).toContain(`Delivery: ${expected}`);
+      });
+      release.resolve();
+      await Promise.all([hold, pause]);
+      for (const run of [fixture.inspect(), (await fixture.store.load(id))!.run]) {
+        expect(run.status).toBe("done");
+        expect(run.delivery?.status).toBe(expected);
+        expect(run.summary).toContain(`Delivery: ${expected}`);
+      }
+      await fixture.runner.dispose();
+      const reopened = new Orchestration(fixture.dataRoot);
+      try {
+        await reopened.restore(fixture.paseo);
+        expect(reopened.inspect(fixture.parent.id)?.status).toBe("done");
+        expect(reopened.inspect(fixture.parent.id)?.delivery?.status).toBe(expected);
+        expect(reopened.inspect(fixture.parent.id)?.summary).toContain(`Delivery: ${expected}`);
+      } finally {
+        await reopened.dispose();
+      }
+    } finally {
+      release.resolve();
+      spy.mockRestore();
+      await fixture.runner.dispose();
+    }
+  },
+);
+
+test("R19 repeated reconciliation preserves completion timestamps and updates new receipts", async () => {
+  const fixture = await deliveryFixture("提交到本地分支");
+  try {
+    const id = await fixture.start();
+    await fixture.answerRequest(id);
+    await vi.waitFor(() =>
+      expect(
+        fixture.inspect().execution?.some((s) => s.key === "accept" && s.status === "waiting"),
+      ).toBe(true),
+    );
+    const head = await fixture.commit();
+    await fixture.store.write(
+      id,
+      "delivery.json",
+      JSON.stringify({
+        completed: true,
+        commit: head,
+        branch: "main",
+        receipt: "first-receipt",
+      }),
+    );
+    await fixture.answer(id, "accept", JSON.stringify({ approved: true, values: {} }));
+    await vi.waitFor(() =>
+      expect(
+        fixture.inspect().execution?.some((s) => s.key === "hold" && s.status === "waiting"),
+      ).toBe(true),
+    );
+    await fixture.answer(id, "hold", JSON.stringify({ approved: true, values: {} }));
+    await vi.waitFor(async () => {
+      const saved = (await fixture.store.load(id))?.run;
+      expect(saved?.status).toBe("done");
+      expect(saved?.delivery?.status).toBe("local-committed");
+    });
+    const done = (await fixture.store.load(id))!.run;
+    const doneMemory = fixture.inspect();
+    expect(doneMemory.delivery).toEqual(done.delivery);
+    expect(doneMemory.summary).toBe(done.summary);
+    expect(done.delivery).toMatchObject({
+      route: "commit",
+      status: "local-committed",
+      target: { commit: head, branch: "main" },
+      receipt: "first-receipt",
+      operation: { kind: "commit", status: "confirmed", commit: head },
+    });
+    expect(typeof done.delivery?.updatedAt).toBe("number");
+    expect(typeof done.delivery?.operation?.at).toBe("number");
+    expect(done.execution?.filter((s) => s.nodeId === "accept")).toHaveLength(1);
+    const future = done.delivery!.updatedAt! + 41_000;
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(future);
+    try {
+      const reopened = new Orchestration(fixture.dataRoot);
+      try {
+        await reopened.restore(fixture.paseo);
+        const fresh = reopened.inspect(fixture.parent.id)!;
+        expect(fresh.status).toBe("done");
+        expect(fresh.delivery).toEqual(done.delivery);
+        expect(fresh.summary).toBe(done.summary);
+        expect(fresh.execution?.filter((s) => s.nodeId === "accept")).toHaveLength(1);
+      } finally {
+        await reopened.dispose();
+      }
+      const disk = (await fixture.store.load(id))!.run;
+      expect(disk.delivery).toEqual(done.delivery);
+      expect(disk.summary).toBe(done.summary);
+
+      const nextHead = await fixture.commit("changed again");
+      await fixture.store.write(
+        id,
+        "delivery.json",
+        JSON.stringify({
+          completed: true,
+          commit: nextHead,
+          branch: "main",
+          receipt: "second-receipt",
+        }),
+      );
+      const updated = new Orchestration(fixture.dataRoot);
+      try {
+        await updated.restore(fixture.paseo);
+        const fresh = updated.inspect(fixture.parent.id)!;
+        expect(fresh.status).toBe("done");
+        expect(fresh.delivery).toMatchObject({
+          route: "commit",
+          status: "local-committed",
+          target: { commit: nextHead, branch: "main" },
+          receipt: "second-receipt",
+          operation: { kind: "commit", status: "confirmed", commit: nextHead, at: future },
+          updatedAt: future,
+        });
+        expect(fresh.summary).toContain(`commit ${nextHead}`);
+        expect(fresh.summary).toContain("second-receipt");
+        expect(fresh.execution?.filter((s) => s.nodeId === "accept")).toHaveLength(1);
+        const persisted = (await fixture.store.load(id))!.run;
+        expect(persisted.delivery).toEqual(fresh.delivery);
+        expect(persisted.summary).toBe(fresh.summary);
+      } finally {
+        await updated.dispose();
+      }
+    } finally {
+      nowSpy.mockRestore();
+    }
+  } finally {
+    await fixture.runner.dispose();
+  }
+});
+
+test("R19 local-retained delivery persists across panel reopen without commits or pushes", async () => {
+  const fixture = await deliveryFixture("仅保留本地修改");
+  try {
+    const id = await fixture.start();
+    const before = (await fixture.git(["rev-list", "--count", "HEAD"])).stdout.trim();
+    await fixture.answerRequest(id);
+    await vi.waitFor(() =>
+      expect(
+        fixture.inspect().execution?.some((s) => s.key === "accept" && s.status === "waiting"),
+      ).toBe(true),
+    );
+    await fixture.answer(id, "accept", JSON.stringify({ approved: true, values: {} }));
+    await vi.waitFor(() =>
+      expect(
+        fixture.inspect().execution?.some((s) => s.key === "hold" && s.status === "waiting"),
+      ).toBe(true),
+    );
+    await fixture.answer(id, "hold", JSON.stringify({ approved: true, values: {} }));
+    await vi.waitFor(async () => expect((await fixture.store.load(id))?.run.status).toBe("done"));
+    const run = (await fixture.store.load(id))!.run;
+    expect(run.delivery).toMatchObject({
+      route: "local",
+      status: "local-retained",
+    });
+    expect(run.delivery?.target?.commit).toBeUndefined();
+    expect(run.summary).toContain("Delivery: local-retained");
+    expect((await fixture.git(["rev-list", "--count", "HEAD"])).stdout.trim()).toBe(before);
+    expect(await fixture.bareRef()).toBe("");
+    await fixture.runner.dispose();
+    const reopened = new Orchestration(fixture.dataRoot);
+    try {
+      await reopened.restore(fixture.paseo);
+      expect(reopened.inspect(fixture.parent.id)?.delivery).toMatchObject({
+        route: "local",
+        status: "local-retained",
+      });
+    } finally {
+      await reopened.dispose();
+    }
+  } finally {
+    await fixture.runner.dispose();
+  }
+});
+
+test("R19 local commit records the actual target and receipt without touching the bare remote", async () => {
+  const fixture = await deliveryFixture("提交到本地分支");
+  try {
+    const id = await fixture.start();
+    await fixture.answerRequest(id);
+    await vi.waitFor(() =>
+      expect(
+        fixture.inspect().execution?.some((s) => s.key === "accept" && s.status === "waiting"),
+      ).toBe(true),
+    );
+    const head = await fixture.commit();
+    await fixture.store.write(
+      id,
+      "delivery.json",
+      JSON.stringify({ completed: true, commit: head, branch: "main", receipt: "commit-receipt" }),
+    );
+    await fixture.answer(id, "accept", JSON.stringify({ approved: true, values: {} }));
+    await fixture.answer(id, "hold", JSON.stringify({ approved: true, values: {} }));
+    await vi.waitFor(async () => expect((await fixture.store.load(id))?.run.status).toBe("done"));
+    const run = (await fixture.store.load(id))!.run;
+    expect(run.delivery).toMatchObject({
+      route: "commit",
+      status: "local-committed",
+      target: { commit: head, branch: "main" },
+      operation: { kind: "commit", status: "confirmed", commit: head },
+      receipt: "commit-receipt",
+    });
+    expect(run.summary).toContain(
+      "Delivery: local-retained".replace("local-retained", "local-committed"),
+    );
+    expect(await fixture.bareRef()).toBe("");
+    await fixture.runner.dispose();
+    const reopened = new Orchestration(fixture.dataRoot);
+    try {
+      await reopened.restore(fixture.paseo);
+      expect(reopened.inspect(fixture.parent.id)?.delivery).toMatchObject({
+        status: "local-committed",
+        target: { commit: head, branch: "main" },
+      });
+    } finally {
+      await reopened.dispose();
+    }
+  } finally {
+    await fixture.runner.dispose();
+  }
+});
+
+test("R19 push stays pending until the existing approval, reconciles the real remote receipt once, and survives reopen", async () => {
+  const fixture = await deliveryFixture("提交并推送到 fork/main");
+  try {
+    const id = await fixture.start();
+    await fixture.answerRequest(id);
+    await vi.waitFor(() =>
+      expect(
+        fixture.inspect().execution?.some((s) => s.key === "accept" && s.status === "waiting"),
+      ).toBe(true),
+    );
+    await vi.waitFor(() =>
+      expect(fixture.inspect().delivery?.status).toBe("pending-push-confirmation"),
+    );
+    expect(await fixture.bareRef()).toBe("");
+    expect(fixture.inspect().delivery?.approval).toMatchObject({
+      nodeKey: "accept",
+      output: "acceptance.json",
+      status: "pending",
+    });
+    const approvalCount = fixture
+      .inspect()
+      .execution!.filter((step) => step.kind === "approval" && step.nodeId === "accept").length;
+    expect(approvalCount).toBe(1);
+
+    await fixture.answer(id, "accept", JSON.stringify({ approved: true, values: {} }));
+    await vi.waitFor(() =>
+      expect(
+        fixture.inspect().execution?.some((s) => s.key === "hold" && s.status === "waiting"),
+      ).toBe(true),
+    );
+    await vi.waitFor(() => expect(fixture.inspect().delivery?.approval?.status).toBe("approved"));
+    const head = await fixture.commit();
+    const git = fixture.git;
+    await git(["push", "fork", "HEAD:refs/heads/main"]);
+    await fixture.store.write(
+      id,
+      "delivery.json",
+      JSON.stringify({
+        completed: true,
+        pushed: true,
+        commit: head,
+        remote: "fork",
+        branch: "main",
+        remoteRef: head,
+        range: "base.." + head,
+      }),
+    );
+    await fixture.answer(id, "hold", JSON.stringify({ approved: true, values: {} }));
+    await vi.waitFor(async () => {
+      const saved = (await fixture.store.load(id))?.run;
+      expect(saved?.status).toBe("done");
+      expect(saved?.delivery?.status).toBe("pushed");
+    });
+    const run = (await fixture.store.load(id))!.run;
+    expect(run.delivery).toMatchObject({
+      route: "push",
+      status: "pushed",
+      approval: { nodeKey: "accept", status: "approved" },
+      target: { remote: "fork", branch: "main", commit: head, remoteRef: head },
+      operation: { kind: "push", status: "confirmed", remoteRef: head },
+    });
+    expect(run.summary).toContain("Delivery: pushed");
+    expect(
+      run.execution!.filter((step) => step.kind === "approval" && step.nodeId === "accept"),
+    ).toHaveLength(1);
+    expect(await fixture.bareRef()).toBe(head);
+    await fixture.runner.dispose();
+    const reopened = new Orchestration(fixture.dataRoot);
+    try {
+      await reopened.restore(fixture.paseo);
+      const restored = reopened.inspect(fixture.parent.id);
+      expect(restored?.delivery).toMatchObject({
+        status: "pushed",
+        target: { commit: head, remoteRef: head },
+        approval: { nodeKey: "accept", status: "approved" },
+      });
+      expect(restored?.delivery?.receipt).toBeTruthy();
+    } finally {
+      await reopened.dispose();
+    }
+  } finally {
+    await fixture.runner.dispose();
+  }
+});
+
+test("R17/R19 reconciles a lost push receipt from the remote and rejects a mismatching or rejected confirmation", async () => {
+  const lost = await deliveryFixture("提交并推送到 fork/main");
+  try {
+    const id = await lost.start();
+    await lost.answerRequest(id);
+    await vi.waitFor(() =>
+      expect(
+        lost.inspect().execution?.some((s) => s.key === "accept" && s.status === "waiting"),
+      ).toBe(true),
+    );
+    await lost.answer(id, "accept", JSON.stringify({ approved: true, values: {} }));
+    await vi.waitFor(() =>
+      expect(
+        lost.inspect().execution?.some((s) => s.key === "hold" && s.status === "waiting"),
+      ).toBe(true),
+    );
+    const head = await lost.commit();
+    await lost.git(["push", "fork", "HEAD:refs/heads/main"]);
+    // No delivery.json receipt was saved before the disconnect.
+    await lost.answer(id, "hold", JSON.stringify({ approved: true, values: {} }));
+    await vi.waitFor(async () => {
+      const saved = (await lost.store.load(id))?.run;
+      expect(saved?.status).toBe("done");
+      expect(saved?.delivery?.status).toBe("pushed");
+    });
+    const run = (await lost.store.load(id))!.run;
+    expect(run.delivery).toMatchObject({
+      status: "pushed",
+      target: { commit: head, remoteRef: head },
+    });
+    expect(run.delivery?.receipt).toContain(head);
+  } finally {
+    await lost.runner.dispose();
+  }
+
+  const mismatch = await deliveryFixture("提交并推送到 fork/main");
+  try {
+    const id = await mismatch.start();
+    await mismatch.answerRequest(id);
+    await vi.waitFor(() =>
+      expect(
+        mismatch.inspect().execution?.some((s) => s.key === "accept" && s.status === "waiting"),
+      ).toBe(true),
+    );
+    await mismatch.answer(id, "accept", JSON.stringify({ approved: true, values: {} }));
+    await vi.waitFor(() =>
+      expect(
+        mismatch.inspect().execution?.some((s) => s.key === "hold" && s.status === "waiting"),
+      ).toBe(true),
+    );
+    await mismatch.commit();
+    await mismatch.store.write(
+      id,
+      "delivery.json",
+      JSON.stringify({ completed: true, pushed: true, commit: "deadbeef", remoteRef: "deadbeef" }),
+    );
+    await mismatch.answer(id, "hold", JSON.stringify({ approved: true, values: {} }));
+    await vi.waitFor(async () => {
+      const saved = (await mismatch.store.load(id))?.run;
+      expect(saved?.status).toBe("done");
+      expect(saved?.delivery?.status).toBe("reconciliation-unknown");
+    });
+    const run = (await mismatch.store.load(id))!.run;
+    expect(run.delivery?.status).toBe("reconciliation-unknown");
+    expect(run.delivery?.message).toMatch(/does not match|could not be verified|differs/i);
+  } finally {
+    await mismatch.runner.dispose();
+  }
+
+  const rejected = await deliveryFixture("提交并推送到 fork/main");
+  try {
+    const id = await rejected.start();
+    await rejected.answerRequest(id);
+    await vi.waitFor(() =>
+      expect(
+        rejected.inspect().execution?.some((s) => s.key === "accept" && s.status === "waiting"),
+      ).toBe(true),
+    );
+    await rejected.answer(id, "accept", JSON.stringify({ approved: false, values: {} }));
+    await vi.waitFor(() => expect(rejected.inspect().status).toBe("canceled"));
+    expect(rejected.inspect().delivery).toMatchObject({
+      status: "push-rejected",
+      approval: { nodeKey: "accept", status: "rejected" },
+    });
+    expect(await rejected.bareRef()).toBe("");
+  } finally {
+    await rejected.runner.dispose();
+  }
 });

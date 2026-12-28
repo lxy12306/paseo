@@ -48,6 +48,9 @@ interface Point {
   x: number;
   y: number;
 }
+interface WirePoint extends Point {
+  port: string;
+}
 type Card = Point & {
   kind: WorkflowNode["kind"] | "start";
   cleanup?: boolean;
@@ -102,21 +105,28 @@ function layoutWorkflow(nodes: WorkflowNode[], t: WorkflowTranslate, expanded: S
       y: padding,
     },
   ];
-  const segments = new Map<string, [Point, Point]>();
+  const segments = new Map<string, { from: Point; to: Point; edges: string[] }>();
   const labels: (Point & { label: string; groupId: string; laneId: string; closed: boolean })[] =
     [];
-  function segment(from: Point, to: Point) {
+  function segment(from: Point, to: Point, edge: string) {
     if (from.x === to.x && from.y === to.y) return;
-    segments.set(`${from.x}:${from.y}:${to.x}:${to.y}`, [from, to]);
+    const key = `${from.x}:${from.y}:${to.x}:${to.y}`;
+    const existing = segments.get(key);
+    if (existing) {
+      if (!existing.edges.includes(edge)) existing.edges.push(edge);
+      return;
+    }
+    segments.set(key, { from, to, edges: [edge] });
   }
-  function wire(from: Point, to: Point) {
+  function wire(from: WirePoint, to: WirePoint) {
+    const edge = `${from.port}->${to.port}`;
     const mid = Math.min(from.y + 24, (from.y + to.y) / 2);
-    segment(from, { x: from.x, y: mid });
-    segment({ x: from.x, y: mid }, { x: to.x, y: mid });
-    segment({ x: to.x, y: mid }, to);
+    segment(from, { x: from.x, y: mid }, edge);
+    segment({ x: from.x, y: mid }, { x: to.x, y: mid }, edge);
+    segment({ x: to.x, y: mid }, to, edge);
   }
 
-  function place(lane: Branch, x: number, from: Point, firstY: number): Point {
+  function place(lane: Branch, x: number, from: WirePoint, firstY: number): WirePoint {
     let previous = from;
     let y = firstY;
     for (const { node, branches, width } of lane.nodes) {
@@ -129,8 +139,8 @@ function layoutWorkflow(nodes: WorkflowNode[], t: WorkflowTranslate, expanded: S
         x,
         y,
       });
-      wire(previous, { x, y });
-      previous = { x, y: y + cardHeight };
+      wire(previous, { x, y, port: `node:${node.id}:in` });
+      previous = { x, y: y + cardHeight, port: `node:${node.id}:out` };
       if (branches.length) {
         let left = x - width / 2;
         const exits = branches.map((branch, index) => {
@@ -144,13 +154,26 @@ function layoutWorkflow(nodes: WorkflowNode[], t: WorkflowTranslate, expanded: S
             laneId: laneKey(node.id, index),
             closed: branch.closed ?? false,
           });
-          const port = { x: branchX, y: previous.y + gap + 8 };
+          const port: WirePoint = {
+            x: branchX,
+            y: previous.y + gap + 8,
+            port: `branch:${node.id}:${index}:in`,
+          };
           wire(previous, port);
-          return place(branch, branchX, port, port.y + 14);
+          return place(
+            branch,
+            branchX,
+            { ...port, port: `branch:${node.id}:${index}:out` },
+            port.y + 14,
+          );
         });
-        const join = { x, y: Math.max(...exits.map((end) => end.y)) + 34 };
+        const join: WirePoint = {
+          x,
+          y: Math.max(...exits.map((end) => end.y)) + 34,
+          port: `merge:${node.id}:in`,
+        };
         for (const end of exits) wire(end, join);
-        previous = join;
+        previous = { x: join.x, y: join.y, port: `merge:${node.id}:out` };
       }
       y = previous.y + gap;
     }
@@ -159,7 +182,7 @@ function layoutWorkflow(nodes: WorkflowNode[], t: WorkflowTranslate, expanded: S
   const end = place(
     root,
     center,
-    { x: center, y: padding + cardHeight },
+    { x: center, y: padding + cardHeight, port: "node:shared-directory:out" },
     padding + cardHeight + gap,
   );
   return { cards, segments, labels, width: root.width + padding * 2, height: end.y + padding };
@@ -872,16 +895,17 @@ function Graph({
             }}
           >
             <View pointerEvents="none" style={StyleSheet.absoluteFill}>
-              {[...layout.segments].map(([key, [from, to]]) => (
+              {[...layout.segments].map(([key, segment]) => (
                 <View
                   key={key}
+                  nativeID={"workflow-wire:" + segment.edges.slice().sort().join("|") + "|" + key}
                   style={[
                     styles.wire,
                     {
-                      left: Math.min(from.x, to.x),
-                      top: Math.min(from.y, to.y),
-                      width: Math.max(2, Math.abs(from.x - to.x) + 2),
-                      height: Math.max(2, Math.abs(from.y - to.y) + 2),
+                      left: Math.min(segment.from.x, segment.to.x),
+                      top: Math.min(segment.from.y, segment.to.y),
+                      width: Math.max(2, Math.abs(segment.from.x - segment.to.x) + 2),
+                      height: Math.max(2, Math.abs(segment.from.y - segment.to.y) + 2),
                     },
                   ]}
                 />

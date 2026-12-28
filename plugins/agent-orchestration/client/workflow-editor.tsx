@@ -16,6 +16,7 @@ import {
   workflowSource,
   workflowDefinition,
   overlaps,
+  type AgentTarget,
   type WorkflowDefinition,
   type WorkflowNode,
 } from "../shared/workflow-definition.js";
@@ -129,16 +130,18 @@ function Field({
   );
 }
 
-function AgentSettings({
-  node,
+function AgentTargetSettings({
+  value,
   change,
   styles,
   disabled,
+  allowInherit = true,
 }: {
-  node: AgentNode;
-  change(node: AgentNode): void;
+  value: AgentTarget;
+  change(next: AgentTarget): void;
   styles: Styles;
   disabled: boolean;
+  allowInherit?: boolean;
 }) {
   const { t } = useWorkflowTranslation();
   const paseo = usePaseo();
@@ -174,8 +177,8 @@ function AgentSettings({
       live = false;
     };
   }, [paseo]);
-  const selectedProfile = catalog.profiles.find((profile) => profile.id === node.profile);
-  const provider = node.provider ?? selectedProfile?.provider;
+  const selectedProfile = catalog.profiles.find((profile) => profile.id === value.profile);
+  const provider = value.provider ?? selectedProfile?.provider;
   useEffect(() => {
     let live = true;
     setModels([]);
@@ -194,36 +197,35 @@ function AgentSettings({
       live = false;
     };
   }, [paseo, provider]);
-  const selected = models.find(({ id }) => id === (node.model ?? selectedProfile?.model));
-
+  const selected = models.find(({ id }) => id === (value.model ?? selectedProfile?.model));
   return (
     <>
       <Text style={styles.muted}>{t("provider")}</Text>
       <View style={styles.buttons}>
-        <Button
-          disabled={disabled}
-          label={t("inherit")}
-          selected={!node.provider && !node.profile}
-          onPress={() =>
-            change({
-              ...node,
-              provider: undefined,
-              profile: undefined,
-              model: undefined,
-              thinking: undefined,
-            })
-          }
-          styles={styles}
-        />
+        {allowInherit && (
+          <Button
+            disabled={disabled}
+            label={t("inherit")}
+            selected={!value.provider && !value.profile}
+            onPress={() =>
+              change({
+                provider: undefined,
+                profile: undefined,
+                model: undefined,
+                thinking: undefined,
+              })
+            }
+            styles={styles}
+          />
+        )}
         {catalog.providers.map((item) => (
           <Button
             disabled={disabled}
             key={item.id}
             label={item.label}
-            selected={node.provider === item.id}
+            selected={value.provider === item.id}
             onPress={() =>
               change({
-                ...node,
                 provider: item.id,
                 profile: undefined,
                 model: undefined,
@@ -241,10 +243,9 @@ function AgentSettings({
               disabled={disabled}
               key={profile.id}
               label={profile.label}
-              selected={node.profile === profile.id}
+              selected={value.profile === profile.id}
               onPress={() =>
                 change({
-                  ...node,
                   provider: undefined,
                   profile: profile.id,
                   model: undefined,
@@ -259,8 +260,8 @@ function AgentSettings({
       <Field
         disabled={disabled}
         label={t("model")}
-        value={node.model ?? ""}
-        onChange={(model) => change({ ...node, model: model || undefined, thinking: undefined })}
+        value={value.model ?? ""}
+        onChange={(model) => change({ ...value, model: model || undefined, thinking: undefined })}
         styles={styles}
       />
       {models.length > 0 && (
@@ -271,7 +272,7 @@ function AgentSettings({
               key={model.id}
               label={model.label}
               selected={selected?.id === model.id}
-              onPress={() => change({ ...node, model: model.id, thinking: undefined })}
+              onPress={() => change({ ...value, model: model.id, thinking: undefined })}
               styles={styles}
             />
           ))}
@@ -280,21 +281,55 @@ function AgentSettings({
       <Field
         disabled={disabled}
         label={t("thinking")}
-        value={node.thinking ?? ""}
-        onChange={(thinking) => change({ ...node, thinking: thinking || undefined })}
+        value={value.thinking ?? ""}
+        onChange={(thinking) => change({ ...value, thinking: thinking || undefined })}
         styles={styles}
       />
+      {selected?.thinkingOptions && selected.thinkingOptions.length > 0 && (
+        <View style={styles.buttons}>
+          {selected.thinkingOptions.map((option) => (
+            <Button
+              disabled={disabled}
+              key={option.id}
+              label={option.label}
+              selected={value.thinking === option.id}
+              onPress={() => change({ ...value, thinking: option.id })}
+              styles={styles}
+            />
+          ))}
+        </View>
+      )}
+      {!!catalogError && <Text style={styles.muted}>{catalogError}</Text>}
+    </>
+  );
+}
+
+function AgentSettings({
+  node,
+  change,
+  styles,
+  disabled,
+}: {
+  node: AgentNode;
+  change(node: AgentNode): void;
+  styles: Styles;
+  disabled: boolean;
+}) {
+  const { t } = useWorkflowTranslation();
+  return (
+    <>
+      <AgentTargetSettings
+        value={{
+          provider: node.provider,
+          profile: node.profile,
+          model: node.model,
+          thinking: node.thinking,
+        }}
+        change={(next) => change({ ...node, ...next })}
+        styles={styles}
+        disabled={disabled}
+      />
       <View style={styles.buttons}>
-        {selected?.thinkingOptions?.map((option) => (
-          <Button
-            disabled={disabled}
-            key={option.id}
-            label={option.label}
-            selected={node.thinking === option.id}
-            onPress={() => change({ ...node, thinking: option.id })}
-            styles={styles}
-          />
-        ))}
         {(["write", "read-only"] as const).map((access) => (
           <Button
             disabled={disabled}
@@ -306,7 +341,32 @@ function AgentSettings({
           />
         ))}
       </View>
-      {!!catalogError && <Text style={styles.muted}>{catalogError}</Text>}
+      <Text style={styles.muted}>{t("backupAgent")}</Text>
+      {node.backup ? (
+        <>
+          <Text style={styles.muted}>{t("backupAgentHint")}</Text>
+          <AgentTargetSettings
+            value={node.backup}
+            change={(backup) => change({ ...node, backup })}
+            styles={styles}
+            disabled={disabled}
+            allowInherit={false}
+          />
+          <Button
+            disabled={disabled}
+            label={t("removeBackup")}
+            styles={styles}
+            onPress={() => change({ ...node, backup: undefined })}
+          />
+        </>
+      ) : (
+        <Button
+          disabled={disabled}
+          label={t("addBackup")}
+          styles={styles}
+          onPress={() => change({ ...node, backup: {} })}
+        />
+      )}
     </>
   );
 }

@@ -44,6 +44,33 @@ const condition = z.strictObject({
   equals: z.json(),
   requiredText: z.array(z.string().trim().min(1).max(240)).min(1).max(20).optional(),
 });
+const agentTargetFields = {
+  provider: z.string().trim().min(1).optional(),
+  profile: z.string().trim().min(1).optional(),
+  model: z.string().trim().min(1).optional(),
+  thinking: z.string().trim().min(1).optional(),
+};
+const agentTarget = z
+  .strictObject(agentTargetFields)
+  .refine((target) => !(target.provider && target.profile), {
+    message: "Select a provider or a profile.",
+  });
+export type AgentTarget = z.infer<typeof agentTarget>;
+// Runtime snapshots may record both the selected profile and its resolved
+// provider. Keep the input choice mutually exclusive without rejecting stored
+// execution records when a profile resolves to a provider.
+const runtimeAgentTarget = z.strictObject(agentTargetFields);
+
+const verificationEnvironment = z
+  .strictObject({
+    host: z.enum(["daemon", "isolated"]).optional(),
+    workdir: z.string().trim().min(1).optional(),
+    toolchain: z.string().trim().min(1).optional(),
+    compileSource: z.enum(["workspace", "host", "local"]).optional(),
+  })
+  .optional();
+export type VerificationEnvironment = z.infer<typeof verificationEnvironment>;
+
 const action = z.discriminatedUnion("kind", [
   fields
     .extend({ kind: z.literal("end"), cleanupSharedDirectory: z.boolean().optional() })
@@ -55,6 +82,7 @@ const action = z.discriminatedUnion("kind", [
       profile: z.string().trim().min(1).optional(),
       model: z.string().trim().min(1).optional(),
       thinking: z.string().trim().min(1).optional(),
+      backup: agentTarget.optional(),
       access: z.enum(["write", "read-only"]),
     })
     .strict(),
@@ -260,6 +288,7 @@ export const workflowDefinition = z
     version: z.literal(1),
     nodes: z.array(nodeSchema),
     autoOptimize: z.boolean().optional(),
+    environment: verificationEnvironment,
   })
   .superRefine(({ nodes }, context) => {
     const terminals = new Set(terminalTurns(nodes));
@@ -460,5 +489,38 @@ export const executionNode = z.object({
   error: z.string().optional(),
   failedAt: z.number().optional(),
   interrupted: z.literal(true).optional(),
+  backupAgentId: z.string().optional(),
+  activeTarget: z.enum(["primary", "backup"]).optional(),
+  activeConfig: runtimeAgentTarget.optional(),
+  switchReason: z.string().optional(),
+  switches: z
+    .array(
+      z.object({
+        at: z.number(),
+        reason: z.string().min(1),
+        role: z.enum(["primary", "backup"]),
+        agentId: z.string().optional(),
+        provider: z.string().optional(),
+        profile: z.string().optional(),
+        model: z.string().optional(),
+        thinking: z.string().optional(),
+      }),
+    )
+    .optional(),
+  reconcile: z
+    .object({
+      kind: z.enum(["turn", "approval", "commit", "push"]),
+      status: z.enum(["checking", "resolved", "unknown"]),
+      message: z.string().min(1),
+      at: z.number(),
+    })
+    .optional(),
+  close: z
+    .object({
+      status: z.enum(["closed", "failed", "unknown"]),
+      message: z.string().min(1).optional(),
+      at: z.number(),
+    })
+    .optional(),
 });
 export type ExecutionNode = z.infer<typeof executionNode>;

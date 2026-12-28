@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
@@ -30,6 +30,12 @@ import {
 import { parseDecision } from "../shared/approval.js";
 import { assertWorkflowWorker, resolveWorkflowTarget } from "./workflow-target.js";
 import { resolveWorkerTarget, workerConfig } from "./worker-config.js";
+import {
+  assertVerificationCleanupReceipt,
+  assertVerificationRegistration,
+  bindVerificationDirectories,
+} from "./verification.js";
+import { runWorkflowPreflight } from "./preflight.js";
 import { LiveSwarm } from "./swarm.js";
 import { PolicyStore } from "./policy-store.js";
 import { SwarmStore } from "./swarm-store.js";
@@ -64,6 +70,20 @@ import {
   TurnUnavailableError,
   untilAbort,
 } from "./execution.js";
+import {
+  deliverySelectionFromAnswer,
+  deliverySummary,
+  deriveDeliveryState,
+  mergeDeliveryHistory,
+  parseDeliverySelection,
+  type DeliverySelection,
+  type DeliveryState,
+} from "../shared/delivery.js";
+import type {
+  CleanupReceipt,
+  VerificationExecution,
+  VerificationReport,
+} from "../shared/verification.js";
 import {
   canPublishOriginalWorkflow,
   canRerunWorkflow,
@@ -551,6 +571,7 @@ export class Orchestration {
     return resolveWorkflowTarget(state.paseo, parent, target);
   }
 
+  // eslint-disable-next-line complexity
   private async resumeRestoredState(state: State, unresolved: boolean) {
     const { run, parent } = state;
     if (!unresolved && run.mode === "workflow" && run.status === "running") {
@@ -584,6 +605,10 @@ export class Orchestration {
         "The process was interrupted. Run the saved Python source again to start a new run.";
       await this.store.save(parent.id, run);
     }
+    if (run.mode === "workflow" && run.definition)
+      await this.reconcileDeliveryState(state).catch((error: unknown) => {
+        console.warn("Could not reconcile workflow delivery state", errorText(error));
+      });
     this.publish(state);
   }
 
@@ -1510,16 +1535,17 @@ ${JSON.stringify(evidence, null, 2)}`,
     }
   }
 
-  answer(
+  async answer(
     agentId: string,
     runId: string,
     node: string,
     answer: string,
     revisions?: Record<string, string>,
   ) {
-    const { structured } = this.get(agentId, runId);
-    if (!structured) throw new Error("This is not a structured workflow.");
-    return structured.answer(node, answer, revisions);
+    const state = this.get(agentId, runId);
+    if (!state.structured) throw new Error("This is not a structured workflow.");
+    await state.structured.answer(node, answer, revisions);
+    await this.reconcileDeliveryState(state);
   }
 
   private artifactState(agentId: string, runId?: string, allowOptimizer = false) {
@@ -2194,6 +2220,392 @@ ${JSON.stringify(evidence, null, 2)}`,
     };
   }
 
+  private async preflightWorkflow(state: State): Promise<NonNullable<Run["preflight"]>> {
+    const { target } = await this.verifyWorkflowTarget(state);
+    const definition = state.run.definition!;
+    return runWorkflowPreflight({
+      definition,
+      parent: state.run.target ? { ...state.parent, cwd: target.directory } : state.parent,
+      paseo: state.paseo,
+      cwd: target.directory,
+    });
+  }
+
+  private deliveryRequestEntry(run: Run) {
+    if (!run.definition) return undefined;
+    for (const step of run.execution ?? []) {
+      if (step.kind !== "approval" || step.status !== "done" || step.answer === undefined) continue;
+      const node = findWorkflowNode(run.definition.nodes, step.nodeId);
+      if (node?.kind === "approval" && (node.output === "request.json" || node.id === "request"))
+        return { step, node };
+    }
+    return undefined;
+  }
+
+  private deliveryAcceptance(run: Run) {
+    if (!run.definition) return undefined;
+    const candidates = run.execution ?? [];
+    for (const node of flattenDefinitionNodes(run.definition.nodes)) {
+      if (node.kind !== "approval") continue;
+      if (!(node.id === "accept" || node.id === "acceptance")) continue;
+      const step = candidates.find((item) => item.kind === "approval" && item.nodeId === node.id);
+      let status: "pending" | "approved" | "rejected" = "pending";
+      if (step?.decision === true) status = "approved";
+      else if (step?.decision === false) status = "rejected";
+      else if (step?.answer) {
+        try {
+          const parsed = JSON.parse(step.answer) as { approved?: boolean };
+          if (parsed.approved === true) status = "approved";
+          else if (parsed.approved === false) status = "rejected";
+        } catch {
+          status = "pending";
+        }
+      }
+      const answer = step?.answer;
+      return {
+        nodeKey: step?.key ?? node.id,
+        output: "acceptance.json",
+        status,
+        ...(answer ? { answerDigest: createHash("sha256").update(answer).digest("hex") } : {}),
+      };
+    }
+    return undefined;
+  }
+
+  private deliveryRecordFromRun(run: Run) {
+    return (run as Run & { deliveryRecord?: unknown }).deliveryRecord;
+  }
+
+  private async gitSnapshot(directory: string) {
+    try {
+      const head = (
+        await execCommand("git", ["rev-parse", "HEAD"], { cwd: directory })
+      ).stdout.trim();
+      const branch = (
+        await execCommand("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd: directory })
+      ).stdout.trim();
+      return {
+        ...(head ? { head } : {}),
+        ...(branch && branch !== "HEAD" ? { branch } : {}),
+      };
+    } catch {
+      return {};
+    }
+  }
+
+  // eslint-disable-next-line complexity
+  private async deliveryRemoteRef(
+    state: State,
+    route: DeliverySelection["route"],
+    selection: DeliverySelection | undefined,
+    record: unknown,
+    acceptanceStatus: string | undefined,
+  ): Promise<{ checked: boolean; value?: string; error?: string }> {
+    if (route !== "push" || acceptanceStatus !== "approved") return { checked: false };
+    const rec =
+      record && typeof record === "object" && !Array.isArray(record)
+        ? (record as Record<string, unknown>)
+        : undefined;
+    const stringField = (...keys: string[]) => {
+      for (const key of keys) {
+        const value = rec?.[key];
+        if (typeof value === "string" && value.trim()) return value.trim();
+      }
+      return undefined;
+    };
+    const pushed =
+      rec?.pushed === true ||
+      rec?.pushed === "true" ||
+      Boolean(stringField("remoteRef", "remote_ref", "pushedCommit"));
+    const pushStep = state.run.execution?.find(
+      (step) => step.kind === "agent-turn" && step.nodeId === "push_fork" && step.status === "done",
+    );
+    if (!pushed && !pushStep && state.run.status !== "done") return { checked: false };
+    const directory = state.run.target?.directory;
+    if (!directory) return { checked: false, error: "No workflow workspace is recorded." };
+    const remote = stringField("remote", "remoteName") ?? selection?.remote ?? "fork";
+    const branch = stringField("branch", "targetBranch") ?? selection?.branch ?? "main";
+    try {
+      const remoteUrl = await execCommand("git", ["remote", "get-url", remote], {
+        cwd: directory,
+        signal: state.abort.signal,
+      }).then(
+        ({ stdout }) => stdout.trim(),
+        () => "",
+      );
+      if (!remoteUrl)
+        return { checked: false, error: `Remote "${remote}" is not configured in this workspace.` };
+      const { stdout } = await execCommand("git", ["ls-remote", remote, "refs/heads/" + branch], {
+        cwd: directory,
+        signal: state.abort.signal,
+      });
+      const ref = stdout.trim().split(/\s+/)[0];
+      return { checked: true, ...(ref ? { value: ref } : {}) };
+    } catch (error) {
+      return { checked: true, error: errorText(error) };
+    }
+  }
+
+  private sameDeliveryFacts(left: DeliveryState, right: DeliveryState) {
+    const stable = (value: unknown): string => {
+      if (value === null || typeof value !== "object") return JSON.stringify(value);
+      if (Array.isArray(value)) return "[" + value.map(stable).join(",") + "]";
+      const record = value as Record<string, unknown>;
+      return (
+        "{" +
+        Object.keys(record)
+          .filter((key) => record[key] !== undefined)
+          .sort()
+          .map((key) => JSON.stringify(key) + ":" + stable(record[key]))
+          .join(",") +
+        "}"
+      );
+    };
+    const normalize = (delivery: DeliveryState) =>
+      stable({
+        ...delivery,
+        updatedAt: undefined,
+        operation: delivery.operation ? { ...delivery.operation, at: undefined } : undefined,
+      });
+    return normalize(left) === normalize(right);
+  }
+
+  // eslint-disable-next-line complexity
+  private async deliveryReconciliation(
+    state: State,
+    runDone: boolean,
+    baseSummary: string | undefined = state.run.summary,
+  ): Promise<{ delivery: DeliveryState; summary: string | undefined } | undefined> {
+    const { run } = state;
+    if (run.mode !== "workflow" || !run.definition) return;
+    const requestEntry = this.deliveryRequestEntry(run);
+    let selection: DeliverySelection | undefined;
+    if (requestEntry) {
+      selection = deliverySelectionFromAnswer(requestEntry.step.answer);
+      if (!selection) {
+        try {
+          const parsed = JSON.parse(requestEntry.step.answer!) as {
+            values?: Record<string, unknown>;
+          };
+          selection = parseDeliverySelection(
+            typeof parsed.values?.delivery === "string" ? parsed.values.delivery : undefined,
+          );
+        } catch {
+          selection = parseDeliverySelection(undefined);
+        }
+      }
+    }
+    const acceptance = this.deliveryAcceptance(run);
+    if (!selection && !acceptance && !this.deliveryRecordFromRun(run)) return;
+    const route = selection?.route ?? (acceptance ? "push" : "local");
+    const recordRaw = run.sharedDirectory
+      ? await this.store.read(run.id, "delivery.json").catch(() => undefined)
+      : this.deliveryRecordFromRun(run);
+    let record: unknown = recordRaw;
+    if (typeof recordRaw === "string") {
+      try {
+        record = JSON.parse(recordRaw);
+      } catch {
+        record = recordRaw;
+      }
+    }
+    const git = route === "local" ? {} : await this.gitSnapshot(run.target?.directory ?? "");
+    const remoteRef = await this.deliveryRemoteRef(
+      state,
+      route,
+      selection,
+      record,
+      acceptance?.status,
+    );
+    let next: DeliveryState | undefined = deriveDeliveryState({
+      selection,
+      acceptance,
+      deliveryRecord: record,
+      ...(git.head ? { head: git.head } : {}),
+      ...(git.branch ? { branch: git.branch } : {}),
+      remoteRef,
+      runDone,
+      now: Date.now(),
+    });
+    if (!next) return;
+    const previous = run.delivery;
+    if (
+      previous &&
+      ["pushed", "local-committed", "local-retained"].includes(previous.status) &&
+      next.status === "reconciliation-unknown"
+    ) {
+      const sameRemote =
+        previous.status === "pushed" &&
+        previous.target?.remoteRef &&
+        remoteRef.checked &&
+        remoteRef.value === previous.target.remoteRef;
+      const sameCommit =
+        previous.status !== "pushed" &&
+        (!git.head || !previous.target?.commit || git.head === previous.target.commit);
+      if (sameRemote || sameCommit) next = previous;
+    }
+    let merged = mergeDeliveryHistory(previous, next);
+    if (previous && this.sameDeliveryFacts(previous, merged)) merged = previous;
+    let summary = baseSummary;
+    if (runDone) {
+      const line = deliverySummary(merged);
+      summary = summary ? summary.replace(/^Delivery:.*$/gm, "").trimEnd() : "";
+      summary = summary ? summary + "\n" + line : line;
+    }
+    return { delivery: merged, summary };
+  }
+
+  private async reconcileDeliveryState(state: State) {
+    const { run } = state;
+    const statusAtStart = run.status;
+    const wasDone = statusAtStart === "done";
+    const reconciled = await this.deliveryReconciliation(state, wasDone, run.summary);
+    if (!reconciled) return;
+    await serialize(this.runUpdates, run.id, async () => {
+      const statusNow = run.status;
+      if ((statusNow === "done") !== wasDone) return;
+      if (
+        statusNow === "canceled" &&
+        statusAtStart !== "canceled" &&
+        reconciled.delivery.status !== "push-rejected"
+      )
+        return;
+      const { delivery: merged, summary } = reconciled;
+      if (
+        statusNow !== "done" &&
+        ["local-retained", "local-committed", "pushed"].includes(merged.status)
+      )
+        return;
+      if (JSON.stringify(run.delivery) === JSON.stringify(merged) && summary === run.summary)
+        return;
+      const expectedDelivery = JSON.stringify(run.delivery);
+      const expectedSummary = run.summary;
+      let stale = false;
+      const nextRun: Run = {
+        ...run,
+        delivery: merged,
+        ...(summary !== undefined ? { summary } : {}),
+      };
+      try {
+        await this.store.save(state.parent.id, nextRun, () => {
+          if (
+            run.status !== statusNow ||
+            (run.status === "done") !== wasDone ||
+            JSON.stringify(run.delivery) !== expectedDelivery ||
+            run.summary !== expectedSummary
+          ) {
+            stale = true;
+            throw new Error("Workflow state changed before delivery reconciliation was saved.");
+          }
+        });
+      } catch (error) {
+        if (stale) return;
+        throw error;
+      }
+      if (
+        run.status !== statusNow ||
+        (run.status === "done") !== wasDone ||
+        JSON.stringify(run.delivery) !== expectedDelivery ||
+        run.summary !== expectedSummary
+      )
+        return;
+      run.delivery = merged;
+      if (summary !== undefined) run.summary = summary;
+      this.publish(state);
+    });
+  }
+
+  private verificationRun(agentId: string, runId: string) {
+    const state = this.states.get(agentId);
+    if (state?.run.id === runId) return state;
+    throw new Error("This run is no longer current.");
+  }
+
+  async addVerification(agentId: string, runId: string, execution: VerificationExecution) {
+    const state = this.verificationRun(agentId, runId);
+    if (execution.runId !== runId)
+      throw new Error("The verification execution belongs to another run.");
+    return serialize(this.runUpdates, runId, async () => {
+      const current = state.run.verifications?.find(
+        (item) => item.executionId === execution.executionId,
+      );
+      if (current) {
+        const requested = await bindVerificationDirectories(execution);
+        assertVerificationRegistration(current, requested, requested.temporaryDirectoryIdentities);
+        this.publish(state);
+        return current;
+      }
+      const registered = await bindVerificationDirectories(execution);
+      const verifications = [...(state.run.verifications ?? []), registered];
+      const verificationContext = {
+        runId,
+        nodeId: registered.nodeId,
+        ...(registered.nodeKey ? { nodeKey: registered.nodeKey } : {}),
+        round: registered.round,
+        sourceVersion: registered.sourceVersion,
+        environment: registered.environment,
+      };
+      state.run.verifications = verifications;
+      state.run.verificationContext = verificationContext;
+      await this.store.save(state.parent.id, state.run);
+      this.publish(state);
+      return registered;
+    });
+  }
+
+  async recordVerificationReport(
+    agentId: string,
+    runId: string,
+    executionId: string,
+    report: VerificationReport,
+  ) {
+    const state = this.verificationRun(agentId, runId);
+    return serialize(this.runUpdates, runId, async () => {
+      const execution = state.run.verifications?.find((item) => item.executionId === executionId);
+      if (!execution) throw new Error(`Unknown verification execution ${executionId}.`);
+      if (report.executionId && report.executionId !== executionId)
+        throw new Error(`Report belongs to execution ${report.executionId}, not ${executionId}.`);
+      const updated: VerificationExecution = {
+        ...execution,
+        report: { ...report, executionId },
+        status: report.status ?? execution.status,
+        finishedAt: execution.finishedAt ?? Date.now(),
+      };
+      const verifications = state.run.verifications!.map((item) =>
+        item.executionId === executionId ? updated : item,
+      );
+      state.run.verifications = verifications;
+      await this.store.save(state.parent.id, state.run);
+      this.publish(state);
+      return updated;
+    });
+  }
+
+  async recordVerificationCleanup(
+    agentId: string,
+    runId: string,
+    executionId: string,
+    receipt: CleanupReceipt,
+  ) {
+    const state = this.verificationRun(agentId, runId);
+    return serialize(this.runUpdates, runId, async () => {
+      const execution = state.run.verifications?.find((item) => item.executionId === executionId);
+      if (!execution) throw new Error(`Unknown verification execution ${executionId}.`);
+      await assertVerificationCleanupReceipt(execution, receipt);
+      const updated: VerificationExecution = {
+        ...execution,
+        cleanups: [...(execution.cleanups ?? []), receipt],
+      };
+      const verifications = state.run.verifications!.map((item) =>
+        item.executionId === executionId ? updated : item,
+      );
+      state.run.verifications = verifications;
+      await this.store.save(state.parent.id, state.run);
+      this.publish(state);
+      return updated;
+    });
+  }
+
   private execution(state: State): Execution {
     const parent = state.paseo.agents.ref(state.parent.id);
     const optimizations = this.optimizations;
@@ -2208,6 +2620,13 @@ ${JSON.stringify(evidence, null, 2)}`,
             await assertWorkflowWorker(worker, target);
           }
         : undefined,
+      preflight: () => this.preflightWorkflow(state),
+      onNodeWaiting: (entry) => {
+        if (entry.kind === "approval")
+          void this.reconcileDeliveryState(state).catch((error) =>
+            console.warn("Could not reconcile workflow delivery state", errorText(error)),
+          );
+      },
       signal: state.abort.signal,
       get optimizationDirectory() {
         return state.run.autoOptimize ? state.optimizationContext?.directory : undefined;
@@ -2755,15 +3174,39 @@ ${JSON.stringify(evidence, null, 2)}`,
     }
   }
 
+  private async prepareDoneSummary(
+    state: State,
+    baseSummary: string,
+  ): Promise<{ summary: string; delivery?: DeliveryState }> {
+    try {
+      const reconciled = await this.deliveryReconciliation(state, true, baseSummary);
+      if (!reconciled) return { summary: baseSummary };
+      return { summary: reconciled.summary ?? baseSummary, delivery: reconciled.delivery };
+    } catch (error) {
+      if (state.abort.signal.aborted) throw error;
+      console.warn("Could not reconcile workflow delivery state", errorText(error));
+      return { summary: baseSummary };
+    }
+  }
+
   private async executeStructured(state: State): Promise<ExecutionNode | undefined> {
     const workflow = state.structured!;
     try {
       await workflow.execute();
       state.abort.signal.throwIfAborted();
-      const summary = state.run.members
+      const baseSummary = state.run.members
         .map((member) => member.id + ": " + (member.result?.summary ?? member.status))
         .join("\n");
-      await workflow.commitSuccess(summary, await this.pendingOptimizationFor(state));
+      const prepared = await this.prepareDoneSummary(state, baseSummary);
+      state.abort.signal.throwIfAborted();
+      const optimization = await this.pendingOptimizationFor(state);
+      state.abort.signal.throwIfAborted();
+      await serialize(this.runUpdates, state.run.id, () =>
+        workflow.commitSuccess(prepared.summary, optimization, prepared.delivery),
+      );
+      await this.reconcileDeliveryState(state).catch((error: unknown) => {
+        console.warn("Could not reconcile workflow delivery state", errorText(error));
+      });
     } catch (error) {
       if (state.abort.signal.aborted) return;
       if (error instanceof WorkflowRejected) {
@@ -3883,13 +4326,14 @@ ${JSON.stringify(evidence, null, 2)}`,
 export const workflowInstructions = [
   "For an editable canvas, submit definition={version:1,nodes:[...]}. Base fields for every node are kind, id (unique ASCII letters/digits/underscore/hyphen) and label.",
   "The shared directory is created automatically before all nodes. Do not add a directory node.",
-  'create-agent adds access ("write" or "read-only") and optional provider, profile, model, thinking. Pick provider or profile, and omit overrides you do not need.',
+  'create-agent adds access ("write" or "read-only") and optional provider, profile, model, thinking. Pick provider or profile, and omit overrides you do not need. Add an optional backup object with its own provider or profile, model and thinking to switch only after a primary provider outage or quota exhaustion is confirmed and the original attempt has stopped.',
   "agent-turn adds agent (the ID of an earlier create-agent node), prompt, and optional inputs and outputs arrays of relative artifact paths.",
   "Use approval for human decisions. Add question, inputs (relative review files), output (a distinct JSON path), and optional fields [{key,label,type,required?,options?}]. Types are text, number, boolean or choice (provide at least two distinct string options). Fields default to required. Never ask the user to format JSON or read files manually.",
   "An approval writes {approved:boolean,values:{...},comment?:string}. Rejection stops the run unless onReject is 'continue'. To handle a rejection in the workflow set onReject to 'continue' and branch on the output key approved. Use user-input with question, optional inputs and output for a plain text response. parallel adds branches (an array of ordered node arrays).",
   "condition adds condition={file,key?,equals}, whenTrue and otherwise (ordered node arrays).",
   'loop adds maxIterations (1 to 100 or "unlimited"), until={file,key?,equals}, body and onLimit (ordered node arrays). Unlimited loops need an unconditional Agent turn or input, and an empty onLimit.',
   "An optional end node can appear only once, last at the top level. Omit cleanupSharedDirectory unless the user explicitly requests permanent deletion of all shared files including review materials and outputs after success. Set it to true to opt in. Run records and project files remain.",
+  "An optional environment object selects verification expectations (host, workdir, toolchain, compileSource). Preflight checks all primary, backup and inherited Agent configurations on the actual host before any business Agent starts.",
   "Tell Agents to use the workflow artifact tools for declared handoffs and work in their Workspace for code changes.",
   "To edit existing work, first call workflow_get_draft and include the returned base object. Preserve node IDs and unaffected settings.",
   "Use script for free-form Python when requested or required.",

@@ -3,6 +3,7 @@ import { realpath } from "node:fs/promises";
 import { execCommand } from "@getpaseo/plugin/server";
 import type { PaseoAgent, PaseoAgentHandle, PaseoAgentRunResult } from "@getpaseo/client";
 import type { Member, Run } from "../shared/contracts.js";
+import type { ExecutionNode } from "../shared/workflow-definition.js";
 
 export type TurnUsage = NonNullable<NonNullable<PaseoAgentRunResult["final"]>["lastUsage"]>;
 export interface TurnResult {
@@ -55,6 +56,8 @@ export interface Execution {
   readonly optimizationDirectory?: string;
   optimizationContext?(query?: OptimizationContextQuery): string | undefined;
   verifyWorker?(worker: PaseoAgent): Promise<void>;
+  preflight?(): Promise<NonNullable<Run["preflight"]>>;
+  onNodeWaiting?(entry: ExecutionNode): void;
   publish(): void;
   ref(agentId: string): PaseoAgentHandle;
   create(title: string, config: WorkerConfig): Promise<PaseoAgentHandle>;
