@@ -168,6 +168,7 @@ export type PluginProcessRequest =
       appVersion: string;
       pluginDirectory: string;
       settingsDirectory?: string;
+      restrictedProbe?: boolean;
     }
   | {
       type: "provider.catalog_key";
@@ -211,6 +212,18 @@ export type PluginProcessRequest =
   | { type: "provider.close"; connectionId: string }
   | { type: "notification.result"; requestId: string; result: PluginNotificationSendResult }
   | { type: "notification.error"; requestId: string; error: string }
+  | {
+      type: "host.restricted_probe.response";
+      requestId: string;
+      result?: {
+        reply: string;
+        complete: boolean;
+        provider?: string;
+        model?: string | null;
+        thinkingOptionId?: string | null;
+      };
+      error?: string;
+    }
   | { type: "shutdown" }
   | { type: "paseo_frame"; data: string | Uint8Array; isBinary: boolean }
   | { type: "paseo_close" };
@@ -261,6 +274,14 @@ export type PluginProcessMessage =
   | { type: "provider.event"; connectionId: string; event: ProviderEvent }
   | { type: "provider.closed"; connectionId: string; error?: string }
   | { type: "notification.send"; requestId: string; input: unknown }
+  | {
+      type: "host.restricted_probe.request";
+      requestId: string;
+      agentId: string;
+      prompt: string;
+      timeoutMs?: number;
+    }
+  | { type: "host.restricted_probe.cancel"; requestId: string }
   | { type: "paseo_frame"; data: string | Uint8Array; isBinary: boolean }
   | { type: "paseo_close" };
 
@@ -398,6 +419,7 @@ export const PluginProcessRequestSchema: z.ZodType<PluginProcessRequest> = z.dis
         appVersion: z.string(),
         pluginDirectory: z.string(),
         settingsDirectory: z.string().optional(),
+        restrictedProbe: z.boolean().optional(),
       })
       .strict(),
     z
@@ -533,6 +555,23 @@ export const PluginProcessRequestSchema: z.ZodType<PluginProcessRequest> = z.dis
         error: z.string(),
       })
       .strict(),
+    z
+      .object({
+        type: z.literal("host.restricted_probe.response"),
+        requestId: z.string().min(1),
+        result: z
+          .object({
+            reply: z.string(),
+            complete: z.boolean(),
+            provider: z.string().optional(),
+            model: z.string().nullable().optional(),
+            thinkingOptionId: z.string().nullable().optional(),
+          })
+          .strict()
+          .optional(),
+        error: z.string().optional(),
+      })
+      .strict(),
     z.object({ type: z.literal("shutdown") }).strict(),
     z.object({ type: z.literal("paseo_frame"), ...frameFields }).strict(),
     z.object({ type: z.literal("paseo_close") }).strict(),
@@ -659,6 +698,21 @@ export const PluginProcessMessageSchema: z.ZodType<PluginProcessMessage> = z.dis
         type: z.literal("notification.send"),
         requestId: z.string().min(1),
         input: z.unknown(),
+      })
+      .strict(),
+    z
+      .object({
+        type: z.literal("host.restricted_probe.request"),
+        requestId: z.string().min(1),
+        agentId: z.string().min(1),
+        prompt: z.string().min(1),
+        timeoutMs: z.number().int().positive().optional(),
+      })
+      .strict(),
+    z
+      .object({
+        type: z.literal("host.restricted_probe.cancel"),
+        requestId: z.string().min(1),
       })
       .strict(),
     z.object({ type: z.literal("paseo_frame"), ...frameFields }).strict(),

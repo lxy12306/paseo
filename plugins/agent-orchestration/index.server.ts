@@ -19,6 +19,10 @@ import {
   requestWorkflowEdit,
   writeArtifact,
   inspect,
+  listRuns,
+  configureAutoApproval,
+  revokeAutoApproval,
+  retryDraftSnapshot,
   launch,
   observeRun,
   observeWorkspaceWorkflows,
@@ -41,6 +45,12 @@ import { Orchestration, workflowInstructions } from "./server/runner.js";
 import { canonicalWorkspace, piWorkspaceSandbox } from "./server/execution.js";
 import { workflowWorkerTools } from "./server/worker-config.js";
 import { artifactPath, workflowDefinition, workflowSource } from "./shared/workflow-definition.js";
+
+function runListEntries(runs: Awaited<ReturnType<Orchestration["listRuns"]>>) {
+  const entries = [];
+  for (const { run: _run, ...entry } of runs) entries.push(entry);
+  return entries;
+}
 
 export default function contribute(server: PluginServerContext) {
   const orchestration = new Orchestration(server.dataDirectory);
@@ -292,7 +302,7 @@ export default function contribute(server: PluginServerContext) {
       await orchestration.parentTurnEnded(
         agent.id,
         turnId,
-        outcome.kind === "failed" ? outcome.error.message : undefined,
+        outcome.kind === "failed" ? outcome.error : undefined,
       );
   });
   server.handle(listPolicies, async () => ({
@@ -317,10 +327,22 @@ export default function contribute(server: PluginServerContext) {
     await orchestration.launch(agentId, input, paseo);
     return {};
   });
-  server.handle(inspect, async ({ agentId }, { paseo }) => {
+  server.handle(inspect, async ({ agentId, runId }, { paseo }) => {
     await orchestration.restore(paseo);
-    return { run: orchestration.inspect(agentId) };
+    return { run: orchestration.inspect(agentId, runId) };
   });
+  server.handle(listRuns, async ({ agentId }) => ({
+    runs: (await orchestration.listRuns(agentId)).map(({ run: _run, ...entry }) => entry),
+  }));
+  server.handle(configureAutoApproval, async ({ agentId, runId, ...input }) =>
+    orchestration.configureAutoApproval(agentId, runId, input),
+  );
+  server.handle(revokeAutoApproval, async ({ agentId, runId }) =>
+    orchestration.revokeAutoApproval(agentId, runId),
+  );
+  server.handle(retryDraftSnapshot, async ({ agentId, runId }) =>
+    orchestration.retryDraftSnapshot(agentId, runId),
+  );
   server.handle(reviseWorkflow, async ({ agentId, runId, digest, script }) => {
     await orchestration.revise(agentId, runId, digest, script);
     return {};
@@ -408,22 +430,44 @@ export default function contribute(server: PluginServerContext) {
     orchestration.postAsUser(agentId, runId, message);
     return {};
   });
-  server.handle(observeRun, ({ agentId }, { push, signal, paseo }) => {
-    void orchestration.restore(paseo).catch((error) => {
+  server.handle(observeRun, async ({ agentId, runId, allRuns }, { push, signal, paseo }) => {
+    if (signal.aborted) return;
+    try {
+      await orchestration.restore(paseo);
+    } catch (error) {
       console.error("Could not restore workflow observations", error);
-    });
+    }
+    if (signal.aborted) return;
+    const lifetime = new AbortController();
+    const active = AbortSignal.any([signal, lifetime.signal]);
     orchestration.observe(
       agentId,
       (run) => {
-        void push({ run }).catch(() => {});
+        void orchestration
+          .listRuns(agentId)
+          .then(
+            (runs) => ({ run, runs: runListEntries(runs) }),
+            () => ({ run }),
+          )
+          .then((event) => (active.aborted ? undefined : push(event)))
+          .catch(() => {});
       },
-      signal,
+      active,
+      runId,
+      allRuns,
     );
+    return () => lifetime.abort();
   });
 
   server.handle(observeWorkspaceWorkflows, (_input, { push, paseo }) => {
-    const stop = orchestration.observeWorkspaceIndicators((workspaces) => {
-      void push({ workspaces }).catch(() => {});
+    const stop = orchestration.observeWorkspaceIndicators((indicators) => {
+      const workspaces: Record<string, "running" | "failed"> = Object.create(null);
+      const waiting: Record<string, "input" | "approval"> = Object.create(null);
+      for (const [id, indicator] of Object.entries(indicators)) {
+        if (indicator === "approval" || indicator === "input") waiting[id] = indicator;
+        else workspaces[id] = indicator;
+      }
+      void push({ workspaces, waiting }).catch(() => {});
     });
     void orchestration.restore(paseo).catch((error) => {
       console.error("Could not restore workflow indicators", error);

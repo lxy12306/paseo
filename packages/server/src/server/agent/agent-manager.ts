@@ -54,6 +54,8 @@ import {
   type AgentPermissionResponse,
   type AgentPermissionResult,
   type AgentPersistenceHandle,
+  type AgentRestrictedProbeRequest,
+  type AgentRestrictedProbeResult,
   type AgentProviderNotice,
   type AgentPromptInput,
   type AgentProvider,
@@ -2308,6 +2310,16 @@ export class AgentManager {
   getAgent(id: string): ManagedAgent | null {
     const agent = this.agents.get(id);
     return agent ? { ...agent } : null;
+  }
+
+  async restrictedProbe(
+    id: string,
+    request: Omit<AgentRestrictedProbeRequest, "signal">,
+    signal?: AbortSignal,
+  ): Promise<AgentRestrictedProbeResult | undefined> {
+    const session = this.agents.get(id)?.session;
+    if (!session?.restrictedProbe) return undefined;
+    return session.restrictedProbe({ ...request, ...(signal ? { signal } : {}) });
   }
 
   async waitForAgentClose(agentId: string): Promise<void> {

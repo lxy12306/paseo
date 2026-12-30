@@ -93,6 +93,7 @@ interface PluginServiceDependencies {
   runtime?: PluginRuntimePort;
   managedSources?: ManagedPluginSources;
   builtinPlugins?: BuiltinPluginLoader;
+  restrictedProbe?: NonNullable<ConstructorParameters<typeof PluginRuntime>[2]>["restrictedProbe"];
   onRequiredPluginFailure?: (failure: { pluginId: string; reason: string }) => void;
 }
 
@@ -173,6 +174,7 @@ export class PluginService {
             );
           });
         },
+        restrictedProbe: dependencies.restrictedProbe,
       });
     this.managedSources = dependencies.managedSources ?? null;
     this.builtinPlugins = dependencies.builtinPlugins ?? new BuiltinPluginLoader(undefined, []);

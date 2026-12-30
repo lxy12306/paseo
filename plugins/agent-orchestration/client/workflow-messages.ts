@@ -5,7 +5,10 @@ export const workflowMessages = defineTranslations({
   resources: {
     en: {
       orchestration: "Orchestration",
+      back: "Back",
       workflowRunningIndicator: "Workflow running",
+      workflowApprovalIndicator: "Workflow awaiting approval",
+      workflowInputIndicator: "Awaiting reply",
       workflowFailedIndicator: "Workflow failed",
       reviewTitle: "Workflow review",
       artifactTitle: "Workflow artifact",
@@ -102,7 +105,8 @@ export const workflowMessages = defineTranslations({
       summary: "Step summary",
       status: {
         planning: "Planning",
-        approval: "Ready to review",
+        approval: "Awaiting approval",
+        input: "Awaiting reply",
         blocked: "Blocked",
         running: "Running",
         done: "Completed",
@@ -316,7 +320,10 @@ export const workflowMessages = defineTranslations({
     },
     "zh-CN": {
       orchestration: "编排",
+      back: "返回",
       workflowRunningIndicator: "工作流运行中",
+      workflowApprovalIndicator: "工作流待审批",
+      workflowInputIndicator: "工作流待回复",
       workflowFailedIndicator: "工作流失败",
       reviewTitle: "工作流审批",
       artifactTitle: "工作流文件",
@@ -406,7 +413,8 @@ export const workflowMessages = defineTranslations({
       summary: "步骤摘要",
       status: {
         planning: "规划中",
-        approval: "待审查",
+        approval: "待审批",
+        input: "待回复",
         blocked: "已阻塞",
         running: "运行中",
         done: "已完成",

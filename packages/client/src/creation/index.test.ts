@@ -53,6 +53,13 @@ const agent: AgentSnapshotPayload = {
 function fixture(modern: boolean) {
   const requests: Array<{ kind: string; input: Record<string, unknown> }> = [];
   const legacy: Array<{ kind: string; input: unknown }> = [];
+  const observations: Array<{
+    kind: string;
+    idempotencyKey: string;
+    next: (snapshot: CreationSnapshot | null) => void;
+    error: (error: unknown) => void;
+  }> = [];
+  let unsubscribed = 0;
   let resolve!: (result: CreationResult) => void;
   const result = new Promise<CreationResult>((done) => {
     resolve = done;
@@ -64,7 +71,12 @@ function fixture(modern: boolean) {
       requests.push({ kind, input });
       return result;
     },
-    observe: () => () => {},
+    observe: (kind, idempotencyKey, next, error) => {
+      observations.push({ kind, idempotencyKey, next, error });
+      return () => {
+        unsubscribed += 1;
+      };
+    },
     legacyWorkspace: async (input) => {
       legacy.push({ kind: "workspace", input });
       return { requestId: "legacy-workspace", workspace, error: null, setupTerminalId: null };
@@ -83,7 +95,15 @@ function fixture(modern: boolean) {
       clientMessageId: "message-one",
     },
   };
-  return { client, requests, legacy, resolve, input };
+  return {
+    client,
+    requests,
+    legacy,
+    observations,
+    unsubscribed: () => unsubscribed,
+    resolve,
+    input,
+  };
 }
 
 test("duplicate client submissions join one complete intent and cumulative updates never regress", async () => {
@@ -221,4 +241,116 @@ test.each([
     input: { workspaceId: workspace.id, config: { cwd: "/project/worktree/src" } },
   });
   f.client.close();
+});
+
+test("R21 observes original creation without submitting on unknown or legacy host", async () => {
+  const legacyHost = fixture(false);
+  expect(legacyHost.client.observe("agent", "orchestration:run:worker:worker")).toBeUndefined();
+  expect(legacyHost.observations).toEqual([]);
+  expect(legacyHost.requests).toEqual([]);
+  expect(legacyHost.legacy).toEqual([]);
+  legacyHost.client.close();
+
+  const empty = fixture(true);
+  const missing = empty.client.observe("agent", "orchestration:run:worker:worker:g2");
+  expect(missing).toBeDefined();
+  expect(empty.observations[0]).toMatchObject({
+    kind: "agent",
+    idempotencyKey: "orchestration:run:worker:worker:g2",
+  });
+  empty.observations[0]!.next(null);
+  await expect(missing!.ready).resolves.toBeNull();
+  expect(missing!.snapshot()).toBeNull();
+  await missing!.release();
+  expect(empty.unsubscribed()).toBe(1);
+  expect(empty.requests).toEqual([]);
+  expect(empty.legacy).toEqual([]);
+  empty.client.close();
+
+  const unknown = fixture(true);
+  const outcomeUnknown = unknown.client.observe("agent", "orchestration:run:worker:worker");
+  const unknownSnapshot: CreationSnapshot = {
+    kind: "agent",
+    idempotencyKey: "orchestration:run:worker:worker",
+    revision: 1,
+    phase: "failed",
+    workspaceId: null,
+    agentId: null,
+    error: "agent_request_outcome_unknown",
+    errorCode: "agent_request_outcome_unknown",
+    failedStage: "agent",
+    outcomeUnknown: true,
+  };
+  unknown.observations[0]!.next(unknownSnapshot);
+  await expect(outcomeUnknown!.ready).resolves.toEqual(unknownSnapshot);
+  await outcomeUnknown!.release();
+  expect(unknown.requests).toEqual([]);
+  expect(unknown.legacy).toEqual([]);
+  unknown.client.close();
+
+  const observation = fixture(true);
+  const workspaceKey = "orchestration:run:worker:worker:workspace";
+  const live = observation.client.observe("workspace", workspaceKey);
+  expect(observation.observations[0]).toMatchObject({
+    kind: "workspace",
+    idempotencyKey: workspaceKey,
+  });
+  const seen: CreationSnapshot[] = [];
+  const unsubscribe = live!.subscribe((snapshot) => {
+    if (snapshot) seen.push(snapshot);
+  });
+  const accepted: CreationSnapshot = {
+    kind: "workspace",
+    idempotencyKey: workspaceKey,
+    revision: 1,
+    phase: "accepted",
+    workspaceId: null,
+    agentId: null,
+    error: null,
+  };
+  const completed: CreationSnapshot = {
+    ...accepted,
+    revision: 3,
+    phase: "completed",
+    workspaceId: workspace.id,
+    workspace,
+  };
+  observation.observations[0]!.next({ ...accepted, idempotencyKey: "another-key" });
+  observation.observations[0]!.next(accepted);
+  observation.observations[0]!.next(completed);
+  observation.observations[0]!.next({ ...completed, revision: 2, phase: "accepted" });
+  expect(seen.map((snapshot) => snapshot.revision)).toEqual([1, 3]);
+  expect(live!.snapshot()).toEqual(completed);
+  unsubscribe();
+  await live!.release();
+  await live!.release();
+  expect(observation.unsubscribed()).toBe(1);
+  observation.observations[0]!.next({ ...completed, revision: 4 });
+  expect(live!.snapshot()).toEqual(completed);
+  expect(observation.requests).toEqual([]);
+  expect(observation.legacy).toEqual([]);
+  observation.client.close();
+
+  const canceled = fixture(true);
+  const pending = canceled.client.observe("agent", "orchestration:run:worker:worker");
+  const canceledSeen: CreationSnapshot[] = [];
+  pending!.subscribe((snapshot) => {
+    if (snapshot) canceledSeen.push(snapshot);
+  });
+  await pending!.release();
+  canceled.observations[0]!.next({
+    kind: "agent",
+    idempotencyKey: "orchestration:run:worker:worker",
+    revision: 1,
+    phase: "accepted",
+    workspaceId: null,
+    agentId: agent.id,
+    error: null,
+  });
+  expect(canceledSeen).toEqual([]);
+  expect(canceled.unsubscribed()).toBe(1);
+  await expect(pending!.ready).resolves.toBeNull();
+  expect(canceled.requests).toEqual([]);
+  expect(canceled.legacy).toEqual([]);
+  canceled.client.close();
 });

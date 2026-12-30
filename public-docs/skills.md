@@ -13,6 +13,7 @@ Skills give your agents reusable instructions for delegation, handoffs, and revi
 | Skill              | Use it to                                                            |
 | ------------------ | -------------------------------------------------------------------- |
 | `/paseo`           | Look up how to manage agents, workspaces, schedules, and heartbeats. |
+| `/paseo-workflow`  | Draft, load, inspect or resume a Paseo workflow.                     |
 | `/paseo-handoff`   | Transfer a task and its context to another agent.                    |
 | `/paseo-committee` | Get two independent analyses of a difficult problem.                 |
 | `/paseo-advisor`   | Get a second opinion on your current work.                           |
@@ -29,6 +30,14 @@ Use the same settings card to update or uninstall skills. The host also refreshe
 The foundational reference used by the other skills. It teaches agents to check your [agent profiles and their notes](/docs/agent-profiles#guide-delegation-with-notes) before delegating, then apply the selected launch settings. If no profile fits, it directs them to discover available providers and models and tell you about the fallback.
 
 > /paseo show me how to create an agent in a workspace with worktree isolation
+
+## `/paseo-workflow`, Workflows
+
+Use the Orchestration plugin to prepare a draft for review, load a saved project workflow, or inspect an existing run. A progress check leaves the run unchanged. If a step lost its reply, the agent checks for completed work before suggesting a retry.
+
+> /paseo-workflow Draft a read-only review of the current changes. Leave it for me to approve.
+
+> /paseo-workflow Which step is waiting, and what does it need?
 
 ## `/paseo-handoff`, Task Handoff
 

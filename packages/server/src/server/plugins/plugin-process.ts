@@ -49,7 +49,12 @@ import {
   ProviderUpdateReportSchema,
   ProviderUpdateResultSchema,
 } from "@getpaseo/plugin/server/provider";
-import { createPaseoApi, type PaseoApi } from "@getpaseo/client";
+import {
+  createPaseoApi,
+  type PaseoApi,
+  type PaseoRestrictedProbeRequest,
+  type PaseoRestrictedProbeResult,
+} from "@getpaseo/client";
 import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import { createPluginDaemonTransportFactory } from "./daemon-transport.js";
 import { createPluginClientId } from "./plugin-session-identity.js";
@@ -154,6 +159,13 @@ export function createPluginWorker(options: {
     string,
     {
       resolve: (result: PluginNotificationSendResult) => void;
+      reject: (error: Error) => void;
+    }
+  >();
+  const restrictedProbeRequests = new Map<
+    string,
+    {
+      resolve: (result: PaseoRestrictedProbeResult) => void;
       reject: (error: Error) => void;
     }
   >();
@@ -598,7 +610,52 @@ export function createPluginWorker(options: {
       // loss is reported directly, so a 10 s ping would only wake both sides.
       livenessHeartbeat: false,
     });
-    paseo = createPaseoApi(daemonClient);
+    const restrictedProbe =
+      message.restrictedProbe === true
+        ? (agentId: string, request: PaseoRestrictedProbeRequest) =>
+            new Promise<PaseoRestrictedProbeResult>((resolve, reject) => {
+              const requestId = randomUUID();
+              let settled = false;
+              const clearPending = () => {
+                restrictedProbeRequests.delete(requestId);
+                request.signal?.removeEventListener("abort", onAbort);
+              };
+              const onAbort = () => {
+                if (settled) return;
+                settled = true;
+                clearPending();
+                send({ type: "host.restricted_probe.cancel", requestId });
+                reject(request.signal?.reason ?? new Error("Restricted probe canceled."));
+              };
+              if (request.signal?.aborted) {
+                onAbort();
+                return;
+              }
+              restrictedProbeRequests.set(requestId, {
+                resolve: (result) => {
+                  if (settled) return;
+                  settled = true;
+                  clearPending();
+                  resolve(result);
+                },
+                reject: (error) => {
+                  if (settled) return;
+                  settled = true;
+                  clearPending();
+                  reject(error);
+                },
+              });
+              request.signal?.addEventListener("abort", onAbort, { once: true });
+              send({
+                type: "host.restricted_probe.request",
+                requestId,
+                agentId,
+                prompt: request.prompt,
+                ...(request.timeoutMs !== undefined ? { timeoutMs: request.timeoutMs } : {}),
+              });
+            })
+        : undefined;
+    paseo = createPaseoApi(daemonClient, restrictedProbe ? { restrictedProbe } : undefined);
     await daemonClient.connect();
     settingsStore = message.settingsDirectory
       ? new PluginSettingsStore(message.settingsDirectory, (settingsId) =>
@@ -689,6 +746,9 @@ export function createPluginWorker(options: {
     for (const pending of notificationRequests.values())
       pending.reject(new Error("Plugin is stopping"));
     notificationRequests.clear();
+    for (const pending of restrictedProbeRequests.values())
+      pending.reject(new Error("Plugin is stopping"));
+    restrictedProbeRequests.clear();
     worktreeManager = null;
     const currentCleanup = cleanup;
     cleanup = null;
@@ -859,6 +919,15 @@ export function createPluginWorker(options: {
     return handleInstallationMessage(message);
   }
 
+  function handleRestrictedProbeResponse(message: PluginProcessRequest): boolean {
+    if (message.type !== "host.restricted_probe.response") return false;
+    const pending = restrictedProbeRequests.get(message.requestId);
+    if (!pending) return true;
+    if (message.result) pending.resolve(message.result);
+    else pending.reject(new Error(message.error ?? "Restricted probe is unavailable."));
+    return true;
+  }
+
   function handleNotificationMessage(
     message: PluginProcessRequest,
   ): message is Extract<
@@ -912,6 +981,7 @@ export function createPluginWorker(options: {
     return false;
   }
 
+  // eslint-disable-next-line complexity
   function handleMessage(rawMessage: unknown): void {
     const parsed = PluginProcessRequestSchema.safeParse(rawMessage);
     if (!parsed.success) {
@@ -949,6 +1019,7 @@ export function createPluginWorker(options: {
       void shutdown();
       return;
     }
+    if (handleRestrictedProbeResponse(message)) return;
     if (handleNotificationMessage(message)) return;
     if (stopping) {
       rejectWhileStopping(message);
@@ -975,7 +1046,8 @@ export function createPluginWorker(options: {
       return;
     }
     if (message.type === "invoke") invoke(message);
-    else handleSubscriptionMessage(message);
+    else if (message.type === "subscribe" || message.type === "unsubscribe")
+      handleSubscriptionMessage(message);
   }
 
   function invoke(message: Extract<PluginProcessRequest, { type: "invoke" }>): void {

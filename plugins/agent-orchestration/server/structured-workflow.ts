@@ -76,7 +76,7 @@ function rejected(node: WorkflowNode, entry: ExecutionNode) {
 export class StructuredWorkflow {
   // A null entry reserves the Agent through completion without accepting more tool calls.
   private readonly active = new Map<string, ExecutionNode | null>();
-  private readonly turnFailures = new Map<string, Map<string, string>>();
+  private readonly turnFailures = new Map<string, Map<string, AgentTurnFailure>>();
   private readonly wake = new Map<string, () => void>();
   private releaseRetry?: () => void;
   private readonly retryCommitted = new Promise<void>((resolve) => {
@@ -140,6 +140,10 @@ export class StructuredWorkflow {
     );
   }
 
+  serializeWrite(action: () => Promise<void>) {
+    return this.enqueueWrite(action);
+  }
+
   private entry(
     key: string,
     node:
@@ -159,7 +163,7 @@ export class StructuredWorkflow {
     return current;
   }
 
-  recordTurnFailure(agentId: string, turnId: string, error: string) {
+  recordTurnFailure(agentId: string, turnId: string, error: AgentTurnFailure) {
     this.turnFailures.get(agentId)?.set(turnId, error);
   }
 

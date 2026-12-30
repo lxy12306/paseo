@@ -133,6 +133,7 @@ export function reviewTitle(step: ExecutionNode, execution?: ExecutionNode[]) {
   return step.label + " · " + (peers.findIndex((entry) => entry.key === step.key) + 1);
 }
 
+// eslint-disable-next-line complexity
 export function WorkflowReview(props: Props) {
   const {
     params: { agentId, runId, node },
@@ -144,7 +145,7 @@ export function WorkflowReview(props: Props) {
   const workspace = useWorkspaceLayout(workspaceId);
   const { t } = useTranslation(reviewMessages);
   const [run, setRun] = useState<Run | null>();
-  const connection = useRunSubscription(agentId, setRun);
+  const connection = useRunSubscription(agentId, setRun, runId);
   const { live } = connection;
   const step = run?.id === runId ? run.execution?.find((entry) => entry.key === node) : undefined;
   const definition = step && run?.definition && findWorkflowNode(run.definition.nodes, step.nodeId);
@@ -158,9 +159,34 @@ export function WorkflowReview(props: Props) {
     run?.id === runId &&
     step &&
     (definition?.kind === "approval" || definition?.kind === "user-input");
+  const waiting = Boolean(current && step?.status === "waiting" && step.answer === undefined);
+  const confirmed = Boolean(live && current && step.status === "done" && step.answer !== undefined);
+  const target = JSON.stringify([workspaceId, agentId, runId, node, tab.id]);
+  const pendingTarget = useRef<string | null>(null);
   useEffect(() => {
     if (live && run !== undefined && !current) setModified(false);
   }, [live, run, current, setModified]);
+  useEffect(() => {
+    // Duplicate run snapshots must not cancel the frame or replace its focus snapshot.
+    if (waiting || pendingTarget.current !== target) {
+      pendingTarget.current = waiting ? target : null;
+      return;
+    }
+    if (!confirmed) return;
+    pendingTarget.current = null;
+    const snapshot = workspace.get();
+    if (!snapshot.tabs.some((entry) => entry.id === tab.id)) return;
+    setModified(false);
+    // Keep the receipt open if the user is reading it or returns before the frame.
+    if (snapshot.focusedTabId === tab.id) return;
+    const frame = requestAnimationFrame(() => {
+      const latest = workspace.get();
+      if (!latest.tabs.some((entry) => entry.id === tab.id)) return;
+      if (latest.focusedTabId === tab.id) return;
+      workspace.close(tab.id);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [confirmed, setModified, tab.id, target, waiting, workspace]);
   return (
     <View style={styles.page} testID="workflow-review">
       <View style={styles.nav}>

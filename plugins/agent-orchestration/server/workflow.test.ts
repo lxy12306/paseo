@@ -1,4 +1,7 @@
-import { randomUUID } from "node:crypto";
+import { evaluateAutoApproval, submitAutoApproval } from "./model-approval.js";
+import { workflowExample } from "./workflow-example.fixture.js";
+import { retryFailures } from "../../test/retry-failures.fixture.js";
+import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
@@ -23,7 +26,7 @@ import type { PaseoAgent, PaseoAgentHandle, PaseoApi } from "@getpaseo/client";
 import pino from "pino";
 import { execCommand, type AgentToolDefinition } from "@getpaseo/plugin/server";
 import contribute from "../index.server.js";
-import { afterEach, expect, test, vi } from "vitest";
+import { afterEach, expect, onTestFailed, test, vi } from "vitest";
 import {
   approve as approveRpc,
   answerInput,
@@ -48,6 +51,21 @@ import type { Execution } from "./execution.js";
 import { Orchestration } from "./runner.js";
 import { publishWorkflowVersion, readWorkflowVersion } from "./workflow-version.js";
 import { resolveWorkflowTarget } from "./workflow-target.js";
+import {
+  DraftSnapshotJournalStore,
+  draftSnapshotTarget,
+  publishApprovedSnapshot,
+  saveApprovedDraftSnapshot,
+} from "./draft-snapshot.js";
+import {
+  ACP_MODEL_CONFIG_ERROR,
+  ACP_PROBE_PROMPT,
+  AcpRecoveryController,
+  reconcileAcpRound,
+  validateAcpProbeResponse,
+  type AcpRecoveryEntry,
+  type AcpSessionAdapter,
+} from "./acp-recovery.js";
 import {
   OptimizationStore,
   buildPromptContext,
@@ -5907,7 +5925,7 @@ test.each(["resolved", "unknown", "execution failure"] as const)(
       const retry = outcome === "execution failure";
       expect(handle.startTurn).toHaveBeenCalledTimes(retry ? 2 : 1);
       expect(coordinator.startTurn).toHaveBeenCalledTimes(retry ? 1 : 0);
-      expect(handle.waitForFinish).toHaveBeenCalledTimes(2);
+      expect(handle.waitForFinish).toHaveBeenCalledTimes(1);
       if (!retry)
         expect(handle.waitForFinish.mock.calls.map(([, waitedTurn]) => waitedTurn)).toEqual([
           turnId,
@@ -9583,7 +9601,7 @@ test("the GPT last entry loads the versioned script and its portable lessons", a
     folder,
     alias + "/paseo-code-change-gpt.py",
   );
-  expect(entry).toBe("paseo-code-change-gpt-v4/paseo-code-change-gpt.py");
+  expect(entry).toBe("paseo-code-change-gpt-v5/paseo-code-change-gpt.py");
   const loaded = await readWorkflowVersion(path.join(folder, entry), script);
   expect(loaded?.manifest.lessons.map((item) => item.id)).toEqual(
     expect.arrayContaining([
@@ -9729,6 +9747,18 @@ test.each(["approve", "reject", "ordinary block"] as const)(
     }
   },
 );
+
+function gptVerificationContract(prompt: string) {
+  const contract = readFileSync(
+    new URL(
+      "../../../paseo-workflows/paseo-code-change-gpt-last/scripts/verification.md",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+  expect(prompt).toContain(createHash("sha256").update(contract).digest("hex"));
+  return contract;
+}
 
 async function gptWorkflowNodes() {
   const source = await readFile(
@@ -9926,7 +9956,7 @@ test("GPT workflow isolates browser and daemon state beginning with implementati
     const node = findWorkflowNode(template, id);
     if (node?.kind !== "agent-turn") throw new Error("Missing step " + id);
     for (const guard of ["mktemp -d", "TMPDIR", "E2E_PASEO_HOME", "--output", "归档或清理前"]) {
-      expect(node.prompt).toContain(guard);
+      expect(id === "verify" ? gptVerificationContract(node.prompt) : node.prompt).toContain(guard);
     }
   }
 });
@@ -10014,7 +10044,15 @@ test.each([
     if (work.kind !== "agent-turn") throw new Error("Missing worker");
     work.outputs = ["device-acceptance.json", "checks.json"];
     nodes.push(...route([gate]));
-    const report = { passed: true, coverage: completeCoverage, coverageEvidence, ...overrides };
+    const report = {
+      passed: true,
+      coverage: completeCoverage,
+      coverageEvidence,
+      assignmentVerified: true,
+      assignmentEvidence: "checked",
+      sweep: { proof: "originals" },
+      ...overrides,
+    };
     handle.waitForFinish.mockImplementationOnce(async (_, turnId) => {
       await runner.writeArtifact(
         handle.id,
@@ -10044,14 +10082,23 @@ test("GPT delivery rechecks the approved coverage before selecting a publisher",
   const [delivery] = before.whenTrue;
   expect(delivery?.id).toBe("coverage_before_delivery");
   if (delivery?.kind !== "condition") throw new Error("Missing delivery check");
-  expect(delivery.condition).toEqual(review.condition);
+  expect(delivery.condition).toEqual({
+    ...review.condition,
+    requiredText: review.condition.requiredText?.filter((key) => key !== "sweep.proof"),
+  });
+  expect(review.condition.requiredText).toContain("sweep.proof");
   expect(delivery.whenTrue[0]?.id).toBe("publish_choice");
   expect(delivery.otherwise).toEqual([]);
   expect(delivery.whenTrue[0]).toMatchObject({
     kind: "condition",
     whenTrue: [{ id: "accept", kind: "approval" }, { id: "publisher" }, { id: "push_fork" }],
   });
-  const report = { passed: true, coverage: completeCoverage, coverageEvidence };
+  const report = {
+    passed: true,
+    coverage: completeCoverage,
+    coverageEvidence,
+    assignmentEvidence: "confirmed",
+  };
   await expectWorkflowGate(before, { ...report, coverageEvidence: undefined }, false);
   await expectWorkflowGate(
     delivery,
@@ -10140,14 +10187,14 @@ test.each([
     expect(finish.body[0]).toBe(regression);
     expect(regression.body[0]).toMatchObject({
       id: "final_regression",
-      agent: "engineer",
+      agent: "tester",
       outputs: ["regression.json", "audit-history.json"],
     });
     expect(regression.until).toEqual(gate.condition);
     expect(delivery.condition).toEqual(gate.condition);
     expect(findWorkflowNode(regression.body, "reviews")).toBeUndefined();
     expect(findWorkflowNode(regression.body, "regression_repair")).toMatchObject({
-      agent: "engineer",
+      agent: "tester",
       outputs: expect.arrayContaining(["changes.json"]),
     });
     expect(findWorkflowNode(regression.body, "regression_approval")).toBeUndefined();
@@ -10157,7 +10204,8 @@ test.each([
       inputs: expect.arrayContaining(["regression.json", "scope.md", "request.json"]),
       outputs: ["scope.md"],
     });
-    await expectWorkflowGate(gate, { verdict }, passed);
+    await expectWorkflowGate(gate, { verdict }, false);
+    await expectWorkflowGate(gate, { verdict, inventory: { proof: "checked" } }, passed);
   },
 );
 
@@ -10173,18 +10221,25 @@ test("GPT stops on a blocked implementation before device review and waits for n
     return branch.map((node) => {
       if (node.kind === "condition")
         return { ...node, whenTrue: fixture(node.whenTrue), otherwise: fixture(node.otherwise) };
-      if (node.kind === "user-input") return node;
+      if (node.kind === "loop") return { ...node, body: fixture(node.body) };
+      if (node.kind === "user-input") return { ...node, inputs: ["gate.json"] };
       if (node.kind === "parallel") return { ...node, branches: node.branches.map(fixture) };
       if (node.kind !== "agent-turn") throw new Error("Unexpected step " + node.id);
       return {
         ...node,
         agent: "worker",
         inputs: node.id === "record_recovery" ? ["cycle-recovery.txt"] : [],
-        outputs: node.id === "implement" ? ["changes.json", "scope.md"] : node.outputs,
+        outputs: node.outputs,
       };
     });
   }
-  nodes.push({ ...cycle, body: fixture(cycle.body) });
+  const handoff = cycle.body[0];
+  if (handoff.kind !== "condition") throw new Error("Missing handoff");
+  const implement = findWorkflowNode(template, "implement")!;
+  nodes.push({
+    ...cycle,
+    body: fixture([implement, ...cycle.body.slice(1)]),
+  });
   handle.waitForFinish.mockImplementation(async (_, turnId) => {
     const step = inspect().execution!.at(-1)!;
     const node = findWorkflowNode(nodes, step.nodeId);
@@ -10192,6 +10247,7 @@ test("GPT stops on a blocked implementation before device review and waits for n
     calls.push(step.key);
     const report = {
       status: "blocked",
+      recovery: { stop: true, ready: false, state: "external" },
       blocker: "scope",
       passed: false,
       done: true,
@@ -10204,25 +10260,20 @@ test("GPT stops on a blocked implementation before device review and waits for n
   try {
     const id = await launch();
     await expect.poll(() => inspect().execution?.at(-1)?.status).toBe("waiting");
-    const key = "cycle:1/wait_cycle";
+    const key = "cycle:1/await_recovery:1/wait_cycle";
     expect((await store.load(id))?.run.execution?.at(-1)).toMatchObject({ key, status: "waiting" });
     expect(calls).toEqual(["cycle:1/implement", "cycle:1/verify", "cycle:1/resolve_blocker"]);
     const wait = findWorkflowNode(template, "wait_cycle");
     if (wait?.kind !== "user-input") throw new Error("Missing recovery input");
     const revisions: Record<string, string> = {};
-    for (const file of wait.inputs ?? [])
+    for (const file of ["gate.json"])
       revisions[file] = (await store.readVersioned(id, file)).revision;
     await runner.answer(parent.id, id, key, "Original cleanup receipt recovered", revisions);
-    // The supplied lead did not resolve the blocker. A second cycle must wait again.
+    // The supplied lead did not resolve the blocker. Keep waiting without running implementation again.
     await expect
       .poll(() => inspect().execution?.at(-1))
-      .toMatchObject({ key: "cycle:2/wait_cycle", status: "waiting" });
-    expect(calls.slice(3)).toEqual([
-      "cycle:1/record_recovery",
-      "cycle:2/implement",
-      "cycle:2/verify",
-      "cycle:2/resolve_blocker",
-    ]);
+      .toMatchObject({ key: "cycle:1/await_recovery:2/wait_cycle", status: "waiting" });
+    expect(calls.slice(3)).toEqual(["cycle:1/await_recovery:1/record_recovery"]);
     expect(await store.read(id, wait.output)).toBe("Original cleanup receipt recovered");
   } finally {
     await runner.dispose();
@@ -10273,6 +10324,7 @@ test.each(["failure", "blocked", "missing"] as const)(
           "regression.json",
           JSON.stringify({
             status: passed ? "passed" : failureStatus,
+            inventory: passed ? { proof: "checked" } : undefined,
             verdict,
           }),
           { turnId },
@@ -10350,7 +10402,9 @@ test.each(["simulation", "not_applicable", "failed", "missing"])(
     )
       throw new Error("Missing workflow checks");
     expect(verify.outputs).toContain(gate.condition.file);
-    expect(verify.prompt).toContain("node paseo-workflows/canvas-qa/simulate.mjs");
+    expect(gptVerificationContract(verify.prompt)).toContain(
+      "node paseo-workflows/canvas-qa/simulate.mjs",
+    );
     expect(findWorkflowNode(template, "device_accept")).toBeUndefined();
     expect(delivery.whenTrue[0]?.id).toBe("coverage_before_delivery");
     expect(gate.whenTrue[0]?.id).toBe("coverage_check");
@@ -16228,5 +16282,9910 @@ test("R17/R19 reconciles a lost push receipt from the remote and rejects a misma
     expect(await rejected.bareRef()).toBe("");
   } finally {
     await rejected.runner.dispose();
+  }
+});
+
+test("R20 auto approval evaluates a waiting node with the fake model and consumes the grant once", async () => {
+  const root = await directory();
+  const store = new WorkflowStore(root);
+  const parent = { id: randomUUID(), cwd: root } as PaseoAgent;
+  const requestItems = [
+    ...Array.from({ length: 4 }, (_, index) => ({
+      id: `browser-${index + 1}`,
+      kind: "operation" as const,
+      operation: "browser-test",
+      summary: `browser ${index + 1}`,
+      count: 1,
+    })),
+    ...Array.from({ length: 17 }, (_, index) => ({
+      id: `targeted-${index + 1}`,
+      kind: "operation" as const,
+      operation: "isolated-test",
+      summary: `targeted ${index + 1}`,
+      count: 1,
+    })),
+  ];
+  const run: Run = {
+    id: randomUUID(),
+    mode: "workflow",
+    request: "Approve synthetic browser and targeted verification",
+    status: "running",
+    startedAt: 1,
+    members: [],
+    posts: [],
+    args: {
+      autoApprovalRequest: {
+        id: "bunny-mixed-request",
+        runId: "filled-by-runner",
+        node: "filled-by-runner",
+        nodeInstance: "filled-by-runner",
+        materialVersion: "filled-by-runner",
+        createdAt: 1,
+        items: requestItems,
+      },
+    },
+    autoApproval: {
+      grant: {
+        enabled: true,
+        operations: ["browser-test", "isolated-test"],
+        files: [],
+        environments: ["isolated"],
+        maxUses: 1,
+        used: 0,
+        version: 1,
+        source: "user",
+        updatedAt: 1,
+      },
+      decisions: [],
+      pending: [],
+    },
+    definition: {
+      version: 1,
+      nodes: [
+        {
+          kind: "approval",
+          id: "approve",
+          label: "Approve verification",
+          question: "Run the authorized browser and targeted tests?",
+          output: "approval.json",
+        },
+      ],
+    },
+    execution: [],
+  };
+  run.script = workflowSource(run.definition!);
+  run.digest = scriptDigest(run.script);
+  await saveBoundWorkflow(store, parent, run);
+  const paseo = {
+    agents: { ref: () => ({ refresh: async () => ({ agent: parent }) }) },
+  } as unknown as PaseoApi;
+  const model = vi.fn(
+    async ({ request }: { request: { id: string; materialVersion: string } }) => ({
+      requestId: request.id,
+      materialVersion: request.materialVersion,
+      decision: "approve" as const,
+      itemIds: requestItems.map((item) => item.id),
+      rationale: "all requested items are inside the explicit grant",
+      model: "fake-judge",
+    }),
+  );
+  const runner = new Orchestration(root, { approvalModel: model });
+  try {
+    await runner.restore(paseo);
+    await vi.waitFor(() => expect(runner.inspect(parent.id)?.status).toBe("done"));
+    expect(model).toHaveBeenCalledTimes(1);
+    const finished = runner.inspect(parent.id)!;
+    expect(finished.autoApproval?.decisions[0]?.receipt?.itemIds).toEqual(
+      requestItems.map((item) => item.id),
+    );
+    expect(finished.autoApproval?.grant?.used).toBe(1);
+    expect(finished.autoApproval?.decisions).toHaveLength(1);
+    expect(finished.autoApproval?.decisions[0]).toMatchObject({
+      outcome: "auto-approved",
+      source: "model",
+      model: "fake-judge",
+    });
+    expect(finished.autoApproval?.decisions[0]?.receipt?.remainingUses).toBe(0);
+    expect(await store.read(run.id, "approval.json")).toContain('"approved":true');
+  } finally {
+    await runner.dispose();
+  }
+});
+
+test("R20 persisted auto approval recovers a lost response without double consumption", async () => {
+  const root = await directory();
+  const store = new WorkflowStore(root);
+  const parent = { id: randomUUID(), cwd: root } as PaseoAgent;
+  const items = [
+    {
+      id: "op-1",
+      kind: "operation" as const,
+      operation: "isolated-test",
+      summary: "targeted test",
+      count: 1,
+    },
+  ];
+  const definition = {
+    version: 1 as const,
+    nodes: [
+      {
+        kind: "approval" as const,
+        id: "approve",
+        label: "Approve",
+        question: "Run?",
+        output: "approval.json",
+      },
+    ],
+  };
+  const runId = randomUUID();
+  const script = workflowSource(definition);
+  const digest = scriptDigest(script);
+  const sharedDirectory = await store.createSharedDirectory(runId);
+  const materialVersion = createHash("sha256")
+    .update(JSON.stringify({ digest, materials: {}, sharedDirectory }))
+    .digest("hex");
+  const run: Run = {
+    id: runId,
+    mode: "workflow",
+    request: "Recover a persisted auto-approval decision",
+    status: "running",
+    startedAt: 1,
+    members: [],
+    posts: [],
+    script,
+    digest,
+    sharedDirectory,
+    args: {
+      autoApprovalRequest: {
+        id: "persisted-request",
+        runId: "filled-by-runner",
+        node: "filled-by-runner",
+        nodeInstance: "filled-by-runner",
+        materialVersion: "filled-by-runner",
+        createdAt: 1,
+        items,
+      },
+    },
+    autoApproval: {
+      grant: {
+        enabled: true,
+        operations: ["isolated-test"],
+        files: [],
+        environments: ["isolated"],
+        maxUses: 1,
+        used: 1,
+        version: 1,
+        source: "user",
+        updatedAt: 1,
+      },
+      decisions: [
+        {
+          id: "decision-1",
+          requestId: "persisted-request",
+          node: "approve",
+          nodeInstance: "approve:",
+          materialVersion,
+          decidedAt: 1,
+          source: "model",
+          grantVersion: 1,
+          model: "fake-judge",
+          rationale: "inside explicit grant",
+          approvedItemIds: ["op-1"],
+          manualItemIds: [],
+          outcome: "auto-approved",
+          receipt: {
+            consumedAt: 1,
+            grantVersion: 1,
+            remainingUses: 0,
+            itemIds: ["op-1"],
+          },
+        },
+      ],
+      pending: [],
+    },
+    definition,
+    execution: [
+      {
+        key: "shared-directory",
+        nodeId: "shared-directory",
+        label: "Create shared directory",
+        kind: "shared-directory",
+        status: "done",
+      },
+      {
+        key: "approve",
+        nodeId: "approve",
+        label: "Approve",
+        kind: "approval",
+        status: "waiting",
+        question: "Run?",
+      },
+    ],
+  };
+  await saveBoundWorkflow(store, parent, run);
+  const model = vi.fn(async () => {
+    throw new Error("The persisted decision must not be evaluated again.");
+  });
+  const paseo = {
+    agents: { ref: () => ({ refresh: async () => ({ agent: parent }) }) },
+  } as unknown as PaseoApi;
+  const runner = new Orchestration(root, { approvalModel: model as never });
+  try {
+    await runner.restore(paseo);
+    await vi.waitFor(() => expect(runner.inspect(parent.id)?.status).toBe("done"));
+    expect(model).not.toHaveBeenCalled();
+    const saved = await store.load(runId);
+    expect(saved?.run.autoApproval?.grant?.used).toBe(1);
+    expect(saved?.run.autoApproval?.decisions).toHaveLength(1);
+    expect(saved?.run.autoApproval?.decisions[0].receipt).toEqual(
+      run.autoApproval?.decisions[0].receipt,
+    );
+    const answer = saved?.run.execution?.find((step) => step.key === "approve")?.answer ?? "";
+    expect(answer).toContain('"approved":true');
+    expect(answer).toContain("inside explicit grant");
+    expect(await store.read(runId, "approval.json")).toContain("inside explicit grant");
+  } finally {
+    await runner.dispose();
+  }
+});
+
+test("R22 restores two waiting runs for one session and keeps answer targeting isolated", async () => {
+  const root = await directory();
+  const store = new WorkflowStore(root);
+  const parent = { id: randomUUID(), cwd: root } as PaseoAgent;
+  const makeRun = (request: string, startedAt: number): Run => {
+    const run: Run = {
+      id: randomUUID(),
+      mode: "workflow",
+      request,
+      status: "running",
+      startedAt,
+      members: [],
+      posts: [],
+      definition: {
+        version: 1,
+        nodes: [
+          {
+            kind: "approval",
+            id: "ask",
+            label: "Review " + request,
+            question: "Continue " + request + "?",
+            output: "answer.json",
+          },
+        ],
+      },
+      execution: [],
+    };
+    run.script = workflowSource(run.definition!);
+    run.digest = scriptDigest(run.script);
+    return run;
+  };
+  const first = makeRun("first run", 1);
+  const second = makeRun("second run", 2);
+  await saveBoundWorkflow(store, parent, first);
+  await saveBoundWorkflow(store, parent, second);
+  const paseo = {
+    agents: { ref: () => ({ refresh: async () => ({ agent: parent }) }) },
+  } as unknown as PaseoApi;
+  const runner = new Orchestration(root);
+  try {
+    await runner.restore(paseo);
+    await vi.waitFor(() => {
+      const runs = runner.inspect(parent.id);
+      expect(runs).not.toBeNull();
+    });
+    expect(runner.inspect(parent.id, first.id)?.id).toBe(first.id);
+    expect(runner.inspect(parent.id, second.id)?.id).toBe(second.id);
+    await vi.waitFor(() => {
+      expect(
+        runner.inspect(parent.id, first.id)?.execution?.find((step) => step.nodeId === "ask")
+          ?.status,
+      ).toBe("waiting");
+      expect(
+        runner.inspect(parent.id, second.id)?.execution?.find((step) => step.nodeId === "ask")
+          ?.status,
+      ).toBe("waiting");
+    });
+    const listed = await runner.listRuns(parent.id);
+    expect(listed.map((item) => item.runId).sort()).toEqual([first.id, second.id].sort());
+    expect(listed.every((item) => item.waitingForUser && item.pendingCount === 1)).toBe(true);
+    expect(listed.map((item) => item.waitingStatus)).toEqual(["approval", "approval"]);
+    await runner.answer(
+      parent.id,
+      first.id,
+      "ask",
+      JSON.stringify({ approved: true, values: {}, comment: "first only" }),
+    );
+    await vi.waitFor(() => expect(runner.inspect(parent.id, first.id)?.status).toBe("done"));
+    expect(runner.inspect(parent.id, second.id)?.status).toBe("running");
+    expect(
+      runner.inspect(parent.id, second.id)?.execution?.find((step) => step.nodeId === "ask")
+        ?.answer,
+    ).toBeUndefined();
+    await runner.answer(
+      parent.id,
+      second.id,
+      "ask",
+      JSON.stringify({ approved: true, values: {}, comment: "second only" }),
+    );
+    await vi.waitFor(() => expect(runner.inspect(parent.id, second.id)?.status).toBe("done"));
+    const firstSaved = await store.load(first.id);
+    const secondSaved = await store.load(second.id);
+    expect(firstSaved?.run.execution?.find((step) => step.nodeId === "ask")?.answer).toContain(
+      "first only",
+    );
+    expect(secondSaved?.run.execution?.find((step) => step.nodeId === "ask")?.answer).toContain(
+      "second only",
+    );
+    const reloaded = new Orchestration(root);
+    try {
+      await reloaded.restore(paseo);
+      const restorable = await reloaded.listRuns(parent.id);
+      expect(restorable.map((entry) => entry.runId).sort()).toEqual([first.id, second.id].sort());
+      expect(restorable.every((entry) => entry.status === "done")).toBe(true);
+      expect((await store.records()).filter((entry) => entry.owner === parent.id)).toHaveLength(2);
+    } finally {
+      await reloaded.dispose();
+    }
+    await runner.dispose();
+  } finally {
+    await runner.dispose();
+  }
+});
+
+test("R23 旧记录恢复保留获批原件", async () => {
+  const root = await directory();
+  const workspace = path.join(root, "workspace");
+  const dataRoot = path.join(root, "data");
+  await mkdir(workspace);
+  await mkdir(dataRoot);
+  const approvedSource = 'print("approved old format")\n';
+  const editedDraft = 'print("edited later")\n';
+  const runId = "run-old-format";
+  const saved = await saveApprovedDraftSnapshot({ workspace, runId, approvedSource });
+  const journalDirectory = path.join(dataRoot, "draft-snapshots");
+  await mkdir(journalDirectory);
+  // Older records predate retryCount, nextRetryAt and lastError.
+  await writeFile(
+    path.join(journalDirectory, `${runId}.json`),
+    JSON.stringify({
+      runId,
+      approvedDigest: saved.digest,
+      workspace: await realpath(workspace),
+      targetPath: saved.path,
+      snapshotSavedAt: 50,
+      status: "version",
+      updatedAt: 50,
+    }),
+  );
+  const journal = new DraftSnapshotJournalStore(dataRoot);
+  expect(await journal.load(runId)).toMatchObject({
+    snapshotSavedAt: 50,
+    retryCount: 0,
+    status: "version",
+  });
+  let publishes = 0;
+  const published = await publishApprovedSnapshot({
+    journal,
+    workspace,
+    runId,
+    approvedSource,
+    now: 100,
+    publishVersion: async () => {
+      publishes += 1;
+      return { version: 1, directory: path.join(workspace, "paseo-workflows", runId) };
+    },
+  });
+  expect(published.status).toBe("done");
+  expect(published.version?.version).toBe(1);
+  expect(published.journal.retryCount).toBe(0);
+  expect(published.journal.snapshotSavedAt).toBe(50);
+  expect(published.journal.approvedDigest).toBe(scriptDigest(approvedSource));
+  expect(publishes).toBe(1);
+  expect(await readFile(saved.path, "utf8")).toBe(approvedSource);
+  expect(await readFile(saved.path, "utf8")).not.toBe(editedDraft);
+  await expect(
+    saveApprovedDraftSnapshot({ workspace, runId, approvedSource: editedDraft }),
+  ).rejects.toThrow();
+  expect(await readFile(saved.path, "utf8")).toBe(approvedSource);
+  const repeated = await publishApprovedSnapshot({
+    journal: new DraftSnapshotJournalStore(dataRoot),
+    workspace,
+    runId,
+    approvedSource,
+    now: 120,
+    publishVersion: async () => {
+      publishes += 1;
+      return { version: 2, directory: path.join(workspace, "paseo-workflows", "duplicate") };
+    },
+  });
+  expect(repeated.status).toBe("done");
+  expect(repeated.version?.version).toBe(1);
+  expect(publishes).toBe(1);
+});
+
+test("R23 缺记录重试不覆盖同名原件", async () => {
+  const root = await directory();
+  const workspace = path.join(root, "workspace");
+  const dataRoot = path.join(root, "data");
+  await mkdir(workspace);
+  await mkdir(dataRoot);
+  const runId = "run-missing-record";
+  const approvedSource = 'print("approved replacement")\n';
+  const original = 'print("pre-existing original")\n';
+  const resolvedWorkspace = await realpath(workspace);
+  const targetDirectory = path.join(resolvedWorkspace, "paseo-workflows", runId);
+  await mkdir(targetDirectory, { recursive: true });
+  const target = path.join(targetDirectory, "workflow.py");
+  await writeFile(target, original, { mode: 0o600 });
+  const journal = new DraftSnapshotJournalStore(dataRoot);
+  expect(await journal.load(runId)).toBeUndefined();
+  let publishes = 0;
+  const failed = await publishApprovedSnapshot({
+    journal,
+    workspace,
+    runId,
+    approvedSource,
+    now: 100,
+    backoff: () => 10,
+    publishVersion: async () => {
+      publishes += 1;
+      return { version: 1, directory: path.join(resolvedWorkspace, "paseo-workflows", "v1") };
+    },
+  });
+  expect(failed.status).toBe("retry");
+  expect(failed.version).toBeUndefined();
+  expect(publishes).toBe(0);
+  expect(await readFile(target, "utf8")).toBe(original);
+  const persisted = await new DraftSnapshotJournalStore(dataRoot).load(runId);
+  expect(persisted?.status).toBe("pending");
+  expect(persisted?.snapshotSavedAt).toBeUndefined();
+  expect(persisted?.versionPublished).toBeUndefined();
+  expect(persisted?.lastError).toContain("保存并重试");
+  expect(
+    (await readdir(path.join(resolvedWorkspace, "paseo-workflows"))).filter((name) =>
+      /v\d+/.test(name),
+    ),
+  ).toEqual([]);
+  const retried = await publishApprovedSnapshot({
+    journal: new DraftSnapshotJournalStore(dataRoot),
+    workspace,
+    runId,
+    approvedSource,
+    now: 111,
+    backoff: () => 10,
+    publishVersion: async () => {
+      publishes += 1;
+      return { version: 1, directory: path.join(resolvedWorkspace, "paseo-workflows", "v1") };
+    },
+  });
+  expect(retried.status).toBe("retry");
+  expect(publishes).toBe(0);
+  expect(await readFile(target, "utf8")).toBe(original);
+});
+
+test("R23 时间戳零重启仍保持身份", async () => {
+  const root = await directory();
+  const workspace = path.join(root, "workspace");
+  const dataRoot = path.join(root, "data");
+  await mkdir(workspace);
+  await mkdir(dataRoot);
+  const runId = "run-zero-time";
+  const approvedSource = 'print("approved zero timestamp")\n';
+  const saved = await saveApprovedDraftSnapshot({ workspace, runId, approvedSource });
+  const journal = new DraftSnapshotJournalStore(dataRoot);
+  await journal.save({
+    runId,
+    approvedDigest: saved.digest,
+    workspace: await realpath(workspace),
+    targetPath: saved.path,
+    snapshotSavedAt: 0,
+    status: "version",
+    retryCount: 0,
+    updatedAt: 0,
+  });
+  let publishes = 0;
+  const failed = await publishApprovedSnapshot({
+    journal,
+    workspace,
+    runId,
+    approvedSource,
+    now: 500,
+    backoff: () => 20,
+    publishVersion: async () => {
+      publishes += 1;
+      throw new Error("disk busy");
+    },
+  });
+  expect(failed.status).toBe("retry");
+  expect(publishes).toBe(1);
+  expect(failed.journal.snapshotSavedAt).toBe(0);
+  expect(failed.journal.status).toBe("version");
+  expect(failed.journal.retryCount).toBe(1);
+  expect(await readFile(saved.path, "utf8")).toBe(approvedSource);
+  const persisted = await new DraftSnapshotJournalStore(dataRoot).load(runId);
+  expect(persisted?.snapshotSavedAt).toBe(0);
+  expect(persisted?.status).toBe("version");
+  const early = await publishApprovedSnapshot({
+    journal: new DraftSnapshotJournalStore(dataRoot),
+    workspace,
+    runId,
+    approvedSource,
+    now: 510,
+    publishVersion: async () => {
+      publishes += 1;
+      return { version: 1, directory: path.join(workspace, "paseo-workflows", runId) };
+    },
+  });
+  expect(early.status).toBe("retry");
+  expect(publishes).toBe(1);
+  const resumed = await publishApprovedSnapshot({
+    journal: new DraftSnapshotJournalStore(dataRoot),
+    workspace,
+    runId,
+    approvedSource,
+    now: 520,
+    publishVersion: async () => {
+      publishes += 1;
+      return {
+        version: 1,
+        directory: path.join(await realpath(workspace), "paseo-workflows", runId),
+      };
+    },
+  });
+  expect(resumed.status).toBe("done");
+  expect(resumed.version?.version).toBe(1);
+  expect(resumed.journal.snapshotSavedAt).toBe(0);
+  expect(resumed.journal.versionPublished?.version).toBe(1);
+  expect(publishes).toBe(2);
+  expect(await readFile(saved.path, "utf8")).toBe(approvedSource);
+  const repeated = await publishApprovedSnapshot({
+    journal: new DraftSnapshotJournalStore(dataRoot),
+    workspace,
+    runId,
+    approvedSource,
+    now: 530,
+    publishVersion: async () => {
+      publishes += 1;
+      return { version: 2, directory: path.join(workspace, "paseo-workflows", "duplicate") };
+    },
+  });
+  expect(repeated.status).toBe("done");
+  expect(repeated.version?.version).toBe(1);
+  expect(publishes).toBe(2);
+});
+
+test("R23 retryDraftSnapshot resumes an interrupted draft snapshot and publishes one version without re-execution", async () => {
+  const root = await directory();
+  const workspace = path.join(root, "workspace");
+  const dataRoot = path.join(root, "data");
+  await mkdir(workspace);
+  await mkdir(dataRoot);
+  const store = new WorkflowStore(dataRoot);
+  const optimizations = new OptimizationStore(dataRoot);
+  const script = 'print("approved snapshot")\n';
+  const digest = scriptDigest(script);
+  const workflowKey = await resolveWorkflowKey({ workspace, digest });
+  const parent = { id: randomUUID(), cwd: workspace } as PaseoAgent;
+  const runId = randomUUID();
+  const applied = await optimizations.applyProposal(
+    workflowKey,
+    { runId, workflowDigest: digest, now: 100 },
+    {
+      summary: "Keep verified lesson",
+      lessons: [
+        {
+          id: "lesson-1",
+          title: "Verified lesson",
+          guidance: "Reuse this evidence",
+          status: "verified",
+          evidence: "synthetic",
+        },
+      ],
+      scripts: [],
+    },
+  );
+  const run: Run = {
+    id: runId,
+    mode: "workflow",
+    request: "Draft optimization",
+    status: "done",
+    startedAt: 1,
+    members: [],
+    posts: [],
+    script,
+    digest,
+    autoOptimize: true,
+    optimization: {
+      status: "done",
+      workflowKey,
+      revision: applied.record.revision,
+      materialVersions: {},
+      snapshotError:
+        "保存获批工作流快照失败：simulated interruption。已保留复盘结果，请点击「保存并重试」。",
+      snapshotRetryable: true,
+      snapshotRetryCount: 1,
+      snapshotNextRetryAt: 1500,
+    },
+  };
+  run.target ??= (
+    await resolveWorkflowTarget({} as PaseoApi, { cwd: workspace, workspaceId: null })
+  ).target;
+  await store.save(parent.id, run);
+  // Simulate a previous process that wrote the approved snapshot then stopped before version publication.
+  const preSaved = await saveApprovedDraftSnapshot({
+    workspace,
+    runId,
+    approvedSource: script,
+    approvedDigest: digest,
+  });
+  const journal = new DraftSnapshotJournalStore(dataRoot);
+  await journal.save({
+    runId,
+    approvedDigest: digest,
+    workspace: await realpath(workspace),
+    targetPath: preSaved.path,
+    snapshotSavedAt: 50,
+    status: "version",
+    retryCount: 1,
+    updatedAt: 50,
+  });
+  const paseo = {
+    agents: { ref: () => ({ refresh: async () => ({ agent: parent }) }) },
+    workspaces: { ref: () => ({ refresh: async () => ({ workspaceDirectory: workspace }) }) },
+  } as unknown as PaseoApi;
+  let now = 1000;
+  const runner = new Orchestration(dataRoot, { now: () => now });
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const retry = vi.spyOn(runner, "retryDraftSnapshot");
+  try {
+    await runner.restore(paseo);
+    now = 1499;
+    await vi.advanceTimersByTimeAsync(499);
+    expect(retry).not.toHaveBeenCalled();
+    expect((await journal.load(runId))?.status).toBe("version");
+    now = 1500;
+    await vi.advanceTimersByTimeAsync(1);
+    expect(retry).toHaveBeenCalledTimes(1);
+    expect(retry).toHaveBeenCalledWith(parent.id, runId);
+    const manual = runner.retryDraftSnapshot(parent.id, runId);
+    const racing = expect(manual).rejects.toThrow("already saved");
+    const retried = await retry.mock.results[0].value;
+    await racing;
+    expect(retried.run.optimization?.snapshotError).toBeUndefined();
+    expect(retried.run.optimization?.sourceSnapshot?.path).toBe(preSaved.path);
+    expect(retried.run.optimization?.version?.version).toBe(1);
+    expect(await readFile(preSaved.path, "utf8")).toBe(script);
+    expect((await journal.load(runId))?.status).toBe("done");
+    const saved = await store.load(runId);
+    expect(saved?.run.status).toBe("done");
+    expect(saved?.run.execution ?? []).toEqual([]);
+    const versions = (await readdir(path.dirname(preSaved.path))).filter((name) =>
+      /v\d+/.test(name),
+    );
+    expect(versions.length).toBeLessThanOrEqual(1);
+    // Repeating the retry must not publish another version.
+    await expect(runner.retryDraftSnapshot(parent.id, runId)).rejects.toThrow("already saved");
+    const afterRepeat = (await readdir(path.dirname(preSaved.path))).filter((name) =>
+      /v\d+/.test(name),
+    );
+    expect(afterRepeat).toEqual(versions);
+  } finally {
+    retry.mockRestore();
+    vi.useRealTimers();
+    await runner.dispose();
+  }
+});
+
+test("R21 auto retry uses a local fake ACP channel to probe original config and resume the failed branch once", async () => {
+  const channel = {
+    reads: 0,
+    sets: [] as Array<{ model: string; thinking?: string }>,
+    prompts: [] as Array<{ prompt: string; tools: string }>,
+    failPrompts: 1,
+  };
+  const fixture = await retryFixture(undefined, async (root) => {
+    const adapter = {
+      readConfig: async () => {
+        channel.reads += 1;
+        return { alive: true, config: { model: "gemini", thinking: "high" } };
+      },
+      setConfig: async (config: { model: string; thinking?: string }) => {
+        channel.sets.push(config);
+      },
+      shortPrompt: async (request: { prompt: string; tools: string }) => {
+        channel.prompts.push({ prompt: request.prompt, tools: request.tools });
+        if (channel.failPrompts-- > 0) return { complete: true, reply: "models: [gemini]" };
+        return { complete: true, reply: "OK", model: "gemini", thinking: "high" };
+      },
+    };
+    return new Orchestration(root, { acpAdapter: async () => adapter });
+  });
+  const { runner, store, worker, handle, inspect, launch } = fixture;
+  Object.assign(worker, { model: "gemini", thinkingOptionId: "high" });
+  handle.startTurn.mockRejectedValueOnce(
+    new Error("Parallel branch failed: " + ACP_MODEL_CONFIG_ERROR),
+  );
+  handle.waitForFinish.mockImplementationOnce(async (_timeout: number, turnId: string) => {
+    await runner.writeArtifact(worker.id, "kept.md", "kept", { turnId });
+    await runner.writeArtifact(worker.id, "missing.md", "done", { turnId });
+    return { status: "idle", lastMessage: "Finished" };
+  });
+  try {
+    const id = await launch({ autoRetry: true, autoOptimize: false });
+    await expect.poll(() => inspect().status, { timeout: 8000 }).toBe("done");
+    expect(channel.reads).toBeGreaterThanOrEqual(2);
+    expect(channel.sets.length).toBeGreaterThanOrEqual(2);
+    expect(
+      channel.sets.every((config) => config.model === "gemini" && config.thinking === "high"),
+    ).toBe(true);
+    expect(channel.prompts.length).toBeGreaterThanOrEqual(2);
+    expect(channel.prompts.every((item) => item.tools === "disabled")).toBe(true);
+    expect(channel.prompts.every((item) => item.prompt === ACP_PROBE_PROMPT)).toBe(true);
+    expect(handle.waitForFinish).toHaveBeenCalledTimes(1);
+    const saved = await store.load(id);
+    const entries = saved?.run.acpRecovery?.entries ?? [];
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({ branch: "work", round: 1, attempt: 1 });
+    expect(entries[0]?.probe?.ok).toBe(true);
+    expect(entries[0]?.status).toMatch(/recovered|done/);
+    expect(saved?.run.status).toBe("done");
+  } finally {
+    await runner.dispose();
+  }
+});
+
+test("R20.1-W2 评估期间撤销后迟到结果不能恢复授权", async () => {
+  for (const update of ["revoke", "quota"] as const) {
+    const root = await directory();
+    const store = new WorkflowStore(root);
+    const parent = { id: randomUUID(), cwd: root } as PaseoAgent;
+    const items = [
+      {
+        id: "b1",
+        kind: "operation" as const,
+        operation: "browser-test",
+        summary: "browser 1",
+        count: 1,
+      },
+    ];
+    const run: Run = {
+      id: randomUUID(),
+      mode: "workflow",
+      request: "Race manual and model",
+      status: "running",
+      startedAt: 1,
+      members: [],
+      posts: [],
+      args: {
+        autoApprovalRequest: {
+          id: "race-request",
+          runId: "filled",
+          node: "filled",
+          nodeInstance: "filled",
+          materialVersion: "filled",
+          createdAt: 1,
+          items,
+        },
+      },
+      autoApproval: {
+        grant: {
+          enabled: true,
+          operations: ["browser-test"],
+          files: [],
+          environments: ["isolated"],
+          maxUses: 1,
+          used: 0,
+          version: 1,
+          source: "user",
+          updatedAt: 1,
+        },
+        decisions: [],
+        pending: [],
+      },
+      definition: {
+        version: 1,
+        nodes: [
+          {
+            kind: "approval",
+            id: "approve",
+            label: "Approve",
+            question: "Run?",
+            output: "approval.json",
+          },
+        ],
+      },
+      execution: [],
+    };
+    run.script = workflowSource(run.definition!);
+    run.digest = scriptDigest(run.script);
+    await saveBoundWorkflow(store, parent, run);
+    const paseo = {
+      agents: { ref: () => ({ refresh: async () => ({ agent: parent }) }) },
+    } as unknown as PaseoApi;
+    const gate = Promise.withResolvers<void>();
+    const modelStarted = Promise.withResolvers<void>();
+    const model = vi.fn(
+      async ({ request }: { request: { id: string; materialVersion: string } }) => {
+        modelStarted.resolve();
+        await gate.promise;
+        return {
+          requestId: request.id,
+          materialVersion: request.materialVersion,
+          decision: "approve" as const,
+          itemIds: ["b1"],
+          rationale: "approved by model",
+          model: "fake-judge",
+        };
+      },
+    );
+    const runner = new Orchestration(root, { approvalModel: model });
+    try {
+      await runner.restore(paseo);
+      await vi.waitFor(() => expect(model).toHaveBeenCalledTimes(1));
+      await vi.waitFor(() =>
+        expect(
+          runner.inspect(parent.id)?.execution?.find((step) => step.nodeId === "approve")?.status,
+        ).toBe("waiting"),
+      );
+      if (update === "revoke") {
+        await runner.revokeAutoApproval(parent.id, run.id);
+      } else {
+        await runner.configureAutoApproval(parent.id, run.id, {
+          enabled: true,
+          operations: ["browser-test"],
+          environments: ["isolated"],
+          files: [],
+          maxUses: 2,
+        });
+      }
+      gate.resolve();
+      await model.mock.results[0].value;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const saved = await store.load(run.id);
+      for (const state of [runner.inspect(parent.id), saved?.run]) {
+        if (update === "revoke") {
+          expect(state?.autoApproval?.grant).toMatchObject({ enabled: false, used: 0, version: 2 });
+        } else {
+          expect(state?.autoApproval?.grant).toMatchObject({
+            enabled: true,
+            maxUses: 2,
+            used: 0,
+            version: 2,
+          });
+        }
+        expect(state?.autoApproval?.decisions).toEqual([]);
+        expect(state?.execution?.find((step) => step.key === "approve")?.status).toBe("waiting");
+      }
+      expect(model).toHaveBeenCalledTimes(1);
+    } finally {
+      gate.resolve();
+      await runner.dispose();
+    }
+  }
+});
+
+test("R20 manual answer racing an in-flight model evaluation keeps the human decision and consumes no auto quota", async () => {
+  const root = await directory();
+  const store = new WorkflowStore(root);
+  const parent = { id: randomUUID(), cwd: root } as PaseoAgent;
+  const items = [
+    {
+      id: "b1",
+      kind: "operation" as const,
+      operation: "browser-test",
+      summary: "browser 1",
+      count: 1,
+    },
+  ];
+  const run: Run = {
+    id: randomUUID(),
+    mode: "workflow",
+    request: "Race manual and model",
+    status: "running",
+    startedAt: 1,
+    members: [],
+    posts: [],
+    args: {
+      autoApprovalRequest: {
+        id: "race-request",
+        runId: "filled",
+        node: "filled",
+        nodeInstance: "filled",
+        materialVersion: "filled",
+        createdAt: 1,
+        items,
+      },
+    },
+    autoApproval: {
+      grant: {
+        enabled: true,
+        operations: ["browser-test"],
+        files: [],
+        environments: ["isolated"],
+        maxUses: 1,
+        used: 0,
+        version: 1,
+        source: "user",
+        updatedAt: 1,
+      },
+      decisions: [],
+      pending: [],
+    },
+    definition: {
+      version: 1,
+      nodes: [
+        {
+          kind: "approval",
+          id: "approve",
+          label: "Approve",
+          question: "Run?",
+          output: "approval.json",
+        },
+      ],
+    },
+    execution: [],
+  };
+  run.script = workflowSource(run.definition!);
+  run.digest = scriptDigest(run.script);
+  await saveBoundWorkflow(store, parent, run);
+  const paseo = {
+    agents: { ref: () => ({ refresh: async () => ({ agent: parent }) }) },
+  } as unknown as PaseoApi;
+  const gate = Promise.withResolvers<{
+    requestId: string;
+    materialVersion: string;
+    decision: "approve";
+    itemIds: string[];
+    rationale: string;
+    model: string;
+  }>();
+  const modelStarted = Promise.withResolvers<void>();
+  const model = vi.fn(async ({ request }: { request: { id: string; materialVersion: string } }) => {
+    modelStarted.resolve();
+    await gate.promise;
+    return {
+      requestId: request.id,
+      materialVersion: request.materialVersion,
+      decision: "approve" as const,
+      itemIds: ["b1"],
+      rationale: "approved by model",
+      model: "fake-judge",
+    };
+  });
+  const runner = new Orchestration(root, { approvalModel: model });
+  try {
+    await runner.restore(paseo);
+    await vi.waitFor(() => expect(model).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() =>
+      expect(
+        runner.inspect(parent.id)?.execution?.find((step) => step.nodeId === "approve")?.status,
+      ).toBe("waiting"),
+    );
+    // User answers while the model call is still in flight.
+    await runner.answer(
+      parent.id,
+      run.id,
+      "approve",
+      JSON.stringify({ approved: true, values: {}, comment: "human decision first" }),
+    );
+    await vi.waitFor(() => expect(runner.inspect(parent.id)?.status).toBe("done"));
+    gate.resolve(undefined as never);
+    await vi.waitFor(() => expect(model).toHaveBeenCalledTimes(1));
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const saved = await store.load(run.id);
+    const answer = saved?.run.execution?.find((step) => step.nodeId === "approve")?.answer;
+    expect(saved?.run.autoApproval?.pending).toEqual([]);
+    expect(answer).toContain("human decision first");
+    expect(answer).not.toContain("模型自动审批");
+    expect(saved?.run.autoApproval?.grant?.used).toBe(0);
+    expect(saved?.run.autoApproval?.decisions.some((decision) => decision.receipt)).toBe(false);
+    const output = await store.read(run.id, "approval.json");
+    expect(output).toContain("human decision first");
+    expect(output).toBe(answer);
+    expect(model).toHaveBeenCalledTimes(1);
+  } finally {
+    await runner.dispose();
+  }
+});
+
+test("R21 cancelling during ACP probe backoff stops probes and retries without stale resurrection", async () => {
+  const channel = { reads: 0, prompts: 0 };
+  const fixture = await retryFixture(undefined, async (root) => {
+    const adapter = {
+      readConfig: async () => ({ alive: true, config: { model: "gemini", thinking: "high" } }),
+      setConfig: async () => undefined,
+      shortPrompt: async () => {
+        channel.prompts += 1;
+        return { complete: true, reply: "models: [gemini]" };
+      },
+    };
+    void channel.reads;
+    return new Orchestration(root, { acpAdapter: async () => adapter, random: () => 0 });
+  });
+  const { runner, store, parent, worker, handle, inspect, launch } = fixture;
+  Object.assign(worker, { model: "gemini", thinkingOptionId: "high" });
+  handle.startTurn.mockRejectedValueOnce(
+    new Error("Parallel branch failed: " + ACP_MODEL_CONFIG_ERROR),
+  );
+  try {
+    const id = await launch({ autoRetry: true, autoOptimize: false });
+    await expect.poll(() => channel.prompts, { timeout: 3000 }).toBeGreaterThanOrEqual(1);
+    const readsAtCancel = channel.prompts;
+    await runner.cancel(parent.id, id);
+    await expect(runner.cancel(parent.id, id)).resolves.toBeUndefined();
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    expect(channel.prompts).toBe(readsAtCancel);
+    expect(handle.startTurn).toHaveBeenCalledTimes(1);
+    expect(handle.waitForFinish).not.toHaveBeenCalled();
+    const current = inspect();
+    expect(current.status).toBe("canceled");
+    const entries = current.acpRecovery?.entries ?? [];
+    expect(entries).toHaveLength(1);
+    expect(entries[0]?.status).toBe("canceled");
+    expect(entries[0]?.nextRetryAt).toBeUndefined();
+    const saved = await store.load(id);
+    expect(saved?.run.status).toBe("canceled");
+    expect(saved?.run.acpRecovery?.entries[0]?.status).toBe("canceled");
+  } finally {
+    await runner.dispose();
+  }
+});
+
+test("R21 ordinary non-ACP failure does not create ACP recovery and keeps manual retry semantics", async () => {
+  const fixture = await retryFixture(
+    undefined,
+    async (root) =>
+      new Orchestration(root, {
+        acpAdapter: async () => {
+          throw new Error("ACP adapter must not be called for ordinary failures");
+        },
+      }),
+  );
+  const { runner, parent, handle, inspect, launch } = fixture;
+  handle.startTurn.mockRejectedValueOnce(new Error("Provider rejected malformed business request"));
+  handle.waitForFinish.mockImplementationOnce(async (_timeout: number, turnId: string) => {
+    await runner.writeArtifact(fixture.worker.id, "kept.md", "kept", { turnId });
+    await runner.writeArtifact(fixture.worker.id, "missing.md", "done", { turnId });
+    return { status: "idle", lastMessage: "Finished" };
+  });
+  try {
+    const id = await launch({ autoRetry: false, autoOptimize: false });
+    await expect.poll(() => inspect().status, { timeout: 5000 }).toBe("failed");
+    const failed = inspect();
+    expect(failed.error).toContain("malformed business request");
+    expect(failed.acpRecovery?.entries ?? []).toHaveLength(0);
+    expect(handle.waitForFinish).not.toHaveBeenCalled();
+    await runner.cancel(parent.id, id);
+    expect(inspect().status).toBe("failed");
+    expect(inspect().error).toContain("malformed business request");
+    await runner.retryWithAi(parent.id, id, { skipDiagnosis: true });
+    await expect.poll(() => inspect().status, { timeout: 5000 }).toBe("done");
+    expect(handle.waitForFinish).toHaveBeenCalledTimes(1);
+    expect(inspect().acpRecovery?.entries ?? []).toHaveLength(0);
+  } finally {
+    await runner.dispose();
+  }
+});
+
+test("R21 cancelling one backoff run leaves another waiting session run unaffected and advancing once", async () => {
+  const channel = { prompts: 0 };
+  const fixture = await retryFixture(undefined, async (root) => {
+    const adapter = {
+      readConfig: async () => ({ alive: true, config: { model: "gemini", thinking: "high" } }),
+      setConfig: async () => undefined,
+      shortPrompt: async () => {
+        channel.prompts += 1;
+        return { complete: true, reply: "models: [gemini]" };
+      },
+    };
+    return new Orchestration(root, { acpAdapter: async () => adapter, random: () => 0 });
+  });
+  const { runner, store, parent, worker, handle, launch } = fixture;
+  Object.assign(worker, { model: "gemini", thinkingOptionId: "high" });
+  const otherId = randomUUID();
+  const other: Run = {
+    id: otherId,
+    mode: "workflow",
+    request: "Other waiting run",
+    status: "running",
+    startedAt: 1,
+    members: [],
+    posts: [],
+    definition: {
+      version: 1,
+      nodes: [
+        {
+          kind: "approval",
+          id: "ask",
+          label: "Ask",
+          question: "Continue other run?",
+          output: "answer.json",
+        },
+      ],
+    },
+    execution: [
+      {
+        key: "ask",
+        nodeId: "ask",
+        label: "Ask",
+        kind: "approval",
+        status: "waiting",
+        question: "Continue other run?",
+      },
+    ],
+  };
+  other.script = workflowSource(other.definition!);
+  other.digest = scriptDigest(other.script);
+  await saveBoundWorkflow(store, parent, other);
+  handle.startTurn.mockRejectedValueOnce(
+    new Error("Parallel branch failed: " + ACP_MODEL_CONFIG_ERROR),
+  );
+  try {
+    const id = await launch({ autoRetry: true, autoOptimize: false });
+    await expect.poll(() => channel.prompts, { timeout: 3000 }).toBeGreaterThanOrEqual(1);
+    await vi.waitFor(() =>
+      expect(
+        runner.inspect(parent.id, otherId)?.execution?.find((step) => step.nodeId === "ask")
+          ?.status,
+      ).toBe("waiting"),
+    );
+    const promptsAtCancel = channel.prompts;
+    await runner.cancel(parent.id, id);
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    expect(channel.prompts).toBe(promptsAtCancel);
+    expect(runner.inspect(parent.id, id)?.status).toBe("canceled");
+    expect(runner.inspect(parent.id, id)?.acpRecovery?.entries[0]?.status).toBe("canceled");
+    expect(runner.inspect(parent.id, otherId)?.status).toBe("running");
+    const savedOther = await store.load(otherId);
+    expect(savedOther?.run.status).toBe("running");
+    expect(savedOther?.run.execution?.find((step) => step.nodeId === "ask")?.status).toBe(
+      "waiting",
+    );
+    expect(savedOther?.run.acpRecovery).toBeUndefined();
+    await runner.answer(
+      parent.id,
+      otherId,
+      "ask",
+      JSON.stringify({ approved: true, values: {}, comment: "only other run" }),
+    );
+    await expect
+      .poll(() => runner.inspect(parent.id, otherId)?.status, { timeout: 5000 })
+      .toBe("done");
+    await expect(
+      runner.answer(
+        parent.id,
+        otherId,
+        "ask",
+        JSON.stringify({ approved: true, values: {}, comment: "duplicate" }),
+      ),
+    ).rejects.toThrow();
+    expect((await store.load(otherId))?.run.status).toBe("done");
+    expect(
+      (await store.load(otherId))?.run.execution?.find((step) => step.nodeId === "ask")?.answer,
+    ).toContain("only other run");
+  } finally {
+    await runner.dispose();
+  }
+});
+interface AcpParallelFixtureOptions {
+  maxRounds: number;
+  fail: Set<string>;
+  autoRetry: boolean;
+  now: () => number;
+  adapter: (entry: AcpRecoveryEntry) => Promise<AcpSessionAdapter | undefined>;
+  beforeFail?: (name: string, round: number) => Promise<void>;
+  onWrite?: (name: string, round: number) => void;
+}
+
+async function acpParallelFixture(options: AcpParallelFixtureOptions) {
+  const root = await directory();
+  const store = new WorkflowStore(root);
+  const parent = {
+    id: randomUUID(),
+    cwd: root,
+    provider: "codex",
+    status: "idle",
+  } as PaseoAgent;
+  let runId = "";
+  const logs = { start: [] as string[], writes: [] as string[] };
+  const turns = new Map<string, { key: string; round: number; name: string }>();
+  const failures = new Set<string>();
+  const waitForFinish = async (name: string, turnId: string) => {
+    const info = turns.get(turnId)!;
+    if (name === "A") {
+      await store.write(runId, "a.md", `A round ${info.round} ${turnId}`);
+    } else {
+      await store.write(runId, "b.md", `B round ${info.round} ${turnId}`);
+      await store.write(runId, "stop.txt", info.round >= options.maxRounds ? "yes" : "no");
+    }
+    logs.writes.push(`${name}:${info.key}`);
+    options.onWrite?.(name, info.round);
+    return { status: "idle", lastMessage: `${name} round ${info.round} done` };
+  };
+  const makeWorker = (name: string, model: string) => {
+    const agent = {
+      id: randomUUID(),
+      cwd: root,
+      provider: "codex",
+      model,
+      thinkingOptionId: "high",
+      status: "idle",
+      options: { sandbox_mode: "read-only", approval_policy: "never" },
+      labels: {},
+    } as unknown as PaseoAgent;
+    const handle = {
+      id: agent.id,
+      refresh: async () => ({ agent }),
+      startTurn: vi.fn(async (prompt: string) => {
+        const match = /node (loop:(\d+)\/review-[ab])\./.exec(prompt);
+        const key = match?.[1] ?? "unknown";
+        const round = Number(match?.[2] ?? 0);
+        logs.start.push(`${name}:${key}`);
+        const failKey = `${name}:${round}`;
+        if (options.fail.has(failKey) && !failures.has(failKey)) {
+          failures.add(failKey);
+          await options.beforeFail?.(name, round);
+          throw new Error("Parallel branch failed: " + ACP_MODEL_CONFIG_ERROR);
+        }
+        const turnId = randomUUID();
+        turns.set(turnId, { key, round, name });
+        return turnId;
+      }),
+      timeline: { refetch: async () => ({ entries: [] }) },
+      waitForFinish: vi.fn(async (_timeout: number, turnId: string) => waitForFinish(name, turnId)),
+      closeSession: vi.fn(async () => {}),
+    };
+    return { agent, handle };
+  };
+  const first = makeWorker("A", "claude-sonnet");
+  const second = makeWorker("B", "gemini");
+  const workers = new Map<string, typeof first.handle>([
+    [first.agent.id, first.handle],
+    [second.agent.id, second.handle],
+  ]);
+  const paseo = {
+    agents: {
+      create: vi.fn(async (request: { title: string }) =>
+        request.title.includes("Agent A") ? first.handle : second.handle,
+      ),
+      ref: (id: string) => workers.get(id) ?? { refresh: async () => ({ agent: parent }) },
+      list: vi.fn(async () => ({ entries: [], pageInfo: { nextCursor: null } })),
+    },
+    providers: {
+      listModels: async () => ({ models: [{ id: "claude-sonnet" }, { id: "gemini" }] }),
+    },
+  } as unknown as PaseoApi;
+  const nodes: WorkflowDefinition["nodes"] = [
+    { kind: "create-agent", id: "agent-a", label: "Agent A", access: "read-only" },
+    { kind: "create-agent", id: "agent-b", label: "Agent B", access: "read-only" },
+    {
+      kind: "loop",
+      id: "loop",
+      label: "Loop",
+      maxIterations: options.maxRounds,
+      until: { file: "stop.txt", equals: "yes" },
+      body: [
+        {
+          kind: "parallel",
+          id: "reviews",
+          label: "Reviews",
+          branches: [
+            [
+              {
+                kind: "agent-turn",
+                id: "review-a",
+                label: "Review A",
+                agent: "agent-a",
+                prompt: "Review A",
+                outputs: ["a.md"],
+              },
+            ],
+            [
+              {
+                kind: "agent-turn",
+                id: "review-b",
+                label: "Review B",
+                agent: "agent-b",
+                prompt: "Review B",
+                outputs: ["b.md", "stop.txt"],
+              },
+            ],
+          ],
+        },
+      ],
+      onLimit: [],
+    },
+  ];
+  const script = workflowSource({ version: 1, nodes });
+  const runner = new Orchestration(root, {
+    now: options.now,
+    random: () => 0,
+    acpAdapter: options.adapter,
+  });
+  await runner.launch(
+    parent.id,
+    { mode: "workflow", request: "Parallel ACP recovery", script, forceReview: true },
+    paseo,
+  );
+  const review = runner.inspect(parent.id)!;
+  runId = review.id;
+  await runner.approve(parent.id, runId, review.digest!, {
+    autoRetry: options.autoRetry,
+    autoOptimize: false,
+  });
+  return {
+    root,
+    store,
+    parent,
+    runner,
+    paseo,
+    logs,
+    first,
+    second,
+    runId,
+    inspect: () => runner.inspect(parent.id, runId)!,
+  };
+}
+
+async function driveAcpFixture(
+  fixture: Awaited<ReturnType<typeof acpParallelFixture>>,
+  now: { value: number },
+  predicate: (run: Run) => boolean,
+  timeout = 12000,
+) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    const current = fixture.inspect();
+    if (predicate(current)) return current;
+    for (const entry of current.acpRecovery?.entries ?? []) {
+      if (entry.status === "waiting" && entry.nextRetryAt !== undefined)
+        now.value = Math.max(now.value + 1, entry.nextRetryAt);
+    }
+    await delay(40);
+  }
+  throw new Error("Timed out waiting for ACP recovery state");
+}
+
+test("R21 parallel parent recovery isolates child round and attempt", async () => {
+  const now = { value: 1000 };
+  const logs = {
+    reads: [] as Array<{ branch: string; model: string }>,
+    sets: [] as Array<{ branch: string; model: string; thinking?: string }>,
+    prompts: [] as Array<{
+      branch: string;
+      model: string;
+      thinking?: string;
+      tools: string;
+      prompt: string;
+    }>,
+  };
+  const fixture = await acpParallelFixture({
+    maxRounds: 10,
+    fail: new Set(["A:9", "B:10"]),
+    autoRetry: true,
+    now: () => now.value,
+    adapter: async (entry) => ({
+      readConfig: async () => {
+        logs.reads.push({ branch: entry.branch, model: entry.model });
+        return { alive: true, config: { model: entry.model, thinking: entry.thinking } };
+      },
+      setConfig: async (config) => {
+        logs.sets.push({ branch: entry.branch, ...config });
+      },
+      shortPrompt: async (request) => {
+        logs.prompts.push({
+          branch: entry.branch,
+          model: request.model,
+          thinking: request.thinking,
+          tools: request.tools,
+          prompt: request.prompt,
+        });
+        return {
+          complete: true,
+          reply: "OK",
+          model: request.model,
+          thinking: request.thinking,
+        };
+      },
+    }),
+  });
+  try {
+    const final = await driveAcpFixture(fixture, now, (run) => run.status === "done");
+    const entries = final.acpRecovery?.entries ?? [];
+    expect(entries).toHaveLength(2);
+    expect(entries).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          branch: "loop:9/review-a",
+          round: 9,
+          attempt: 1,
+          model: "claude-sonnet",
+          status: "recovered",
+          probe: expect.objectContaining({ ok: true }),
+        }),
+        expect.objectContaining({
+          branch: "loop:10/review-b",
+          round: 10,
+          attempt: 1,
+          model: "gemini",
+          status: "recovered",
+          probe: expect.objectContaining({ ok: true }),
+        }),
+      ]),
+    );
+    expect(new Set(entries.map((entry) => entry.id)).size).toBe(2);
+    expect(entries.every((entry) => !entry.nodeKey.includes("reviews"))).toBe(true);
+    expect(logs.reads).toHaveLength(2);
+    expect(logs.sets).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          branch: "loop:9/review-a",
+          model: "claude-sonnet",
+          thinking: "high",
+        }),
+        expect.objectContaining({ branch: "loop:10/review-b", model: "gemini", thinking: "high" }),
+      ]),
+    );
+    expect(logs.prompts).toHaveLength(2);
+    expect(
+      logs.prompts.every((item) => item.tools === "disabled" && item.prompt === ACP_PROBE_PROMPT),
+    ).toBe(true);
+    const step = (key: string) => final.execution?.find((entry) => entry.key === key);
+    expect(step("loop:9/review-a")).toMatchObject({ status: "done", attempt: 2 });
+    expect(step("loop:9/review-b")).toMatchObject({ status: "done", attempt: 1 });
+    expect(step("loop:10/review-a")).toMatchObject({ status: "done", attempt: 1 });
+    expect(step("loop:10/review-b")).toMatchObject({ status: "done", attempt: 2 });
+    const starts = (value: string) => fixture.logs.start.filter((item) => item === value).length;
+    expect(starts("A:loop:9/review-a")).toBe(2);
+    expect(starts("B:loop:10/review-b")).toBe(2);
+    expect(starts("A:loop:8/review-a")).toBe(1);
+    expect(starts("B:loop:9/review-b")).toBe(1);
+    expect(starts("A:loop:10/review-a")).toBe(1);
+  } finally {
+    await fixture.runner.dispose();
+  }
+
+  const dedupe = new AcpRecoveryController({
+    now: () => 0,
+    adapter: async () => undefined,
+  });
+  const first = dedupe.register({
+    runId: "rounds",
+    nodeKey: "loop:10/review-a",
+    branch: "loop:10/review-a",
+    round: 10,
+    attempt: 2,
+    model: "claude-sonnet",
+    cause: "model-configuration",
+  });
+  expect(first.created).toBe(true);
+  expect(
+    dedupe.register({
+      runId: "rounds",
+      nodeKey: "loop:10/review-a",
+      branch: "loop:10/review-a",
+      round: 10,
+      attempt: 2,
+      model: "claude-sonnet",
+      cause: "model-configuration",
+    }).created,
+  ).toBe(false);
+  expect(
+    dedupe.register({
+      runId: "rounds",
+      nodeKey: "loop:10/review-b",
+      branch: "loop:10/review-b",
+      round: 10,
+      attempt: 1,
+      model: "gemini",
+      cause: "model-configuration",
+    }).created,
+  ).toBe(true);
+  expect(dedupe.snapshot().entries).toHaveLength(2);
+  expect(new Set(dedupe.snapshot().entries.map((entry) => entry.id)).size).toBe(2);
+  dedupe.cancel();
+
+  let reconcileNow = 0;
+  const reconcileLogs = { calls: [] as string[], reads: 0, prompts: 0 };
+  const sequence = [
+    {
+      receipt: "completed" as const,
+      artifactVersionMatches: false,
+      sameSession: true,
+      hasResult: true,
+    },
+    {
+      receipt: "completed" as const,
+      artifactVersionMatches: true,
+      sameSession: true,
+      hasResult: true,
+    },
+  ];
+  const reuse = new AcpRecoveryController({
+    now: () => reconcileNow,
+    random: () => 0,
+    adapter: async () => ({
+      reconcileRound: async (entry) => {
+        reconcileLogs.calls.push(entry.id);
+        return (
+          sequence.shift() ?? {
+            receipt: "completed" as const,
+            artifactVersionMatches: true,
+            sameSession: true,
+            hasResult: true,
+          }
+        );
+      },
+      readConfig: async () => {
+        reconcileLogs.reads += 1;
+        return { alive: true };
+      },
+      setConfig: async () => undefined,
+      shortPrompt: async () => {
+        reconcileLogs.prompts += 1;
+        return { complete: true, reply: "OK" };
+      },
+    }),
+  });
+  const reuseEntry = reuse.register({
+    runId: "reuse",
+    nodeKey: "loop:9/review-a",
+    branch: "loop:9/review-a",
+    round: 9,
+    attempt: 1,
+    model: "claude-sonnet",
+    cause: "model-configuration",
+  });
+  reconcileNow = reuseEntry.entry.nextRetryAt!;
+  reuse.start();
+  await delay(5);
+  expect(reconcileLogs.calls).toHaveLength(1);
+  expect(reuse.snapshot().entries[0]).toMatchObject({ status: "waiting" });
+  expect(reconcileLogs.reads).toBe(0);
+  reconcileNow = reuse.snapshot().entries[0]!.nextRetryAt!;
+  reuse.start();
+  await delay(5);
+  expect(reconcileLogs.calls).toHaveLength(2);
+  expect(reuse.snapshot().entries[0]).toMatchObject({ status: "done", reusedResult: true });
+  expect(reconcileLogs.reads).toBe(0);
+  expect(reconcileLogs.prompts).toBe(0);
+  const calls = reconcileLogs.calls.length;
+  reconcileNow += 1000;
+  reuse.start();
+  await delay(5);
+  expect(reconcileLogs.calls).toHaveLength(calls);
+  reuse.cancel();
+});
+
+test("R21 accepted child with lost receipt only queries until resolved", async () => {
+  const now = { value: 500 };
+  const bDone = Promise.withResolvers<void>();
+  const adapterLogs = {
+    reconcile: [] as string[],
+    reads: 0,
+    sets: 0,
+    prompts: 0,
+  };
+  let reconcileStep = 0;
+  const fixture = await acpParallelFixture({
+    maxRounds: 1,
+    fail: new Set(["A:1"]),
+    autoRetry: true,
+    now: () => now.value,
+    beforeFail: async (name, round) => {
+      if (name === "A" && round === 1) await bDone.promise;
+    },
+    onWrite: (name, round) => {
+      if (name === "B" && round === 1) void delay(50).then(() => bDone.resolve());
+    },
+    adapter: async (entry) => ({
+      reconcileRound: async () => {
+        adapterLogs.reconcile.push(entry.branch);
+        reconcileStep += 1;
+        if (reconcileStep === 1)
+          return {
+            receipt: "unknown" as const,
+            artifactVersionMatches: false,
+            sameSession: true,
+            hasResult: false,
+          };
+        if (reconcileStep === 2)
+          return {
+            receipt: "running" as const,
+            artifactVersionMatches: true,
+            sameSession: true,
+            hasResult: false,
+          };
+        return {
+          receipt: "completed" as const,
+          artifactVersionMatches: true,
+          sameSession: true,
+          hasResult: true,
+        };
+      },
+      readConfig: async () => {
+        adapterLogs.reads += 1;
+        return { alive: true };
+      },
+      setConfig: async () => {
+        adapterLogs.sets += 1;
+      },
+      shortPrompt: async () => {
+        adapterLogs.prompts += 1;
+        return { complete: true, reply: "OK" };
+      },
+    }),
+  });
+  try {
+    const waiting = await driveAcpFixture(
+      fixture,
+      now,
+      (run) => run.acpRecovery?.entries.some((entry) => entry.status === "waiting") === true,
+      5000,
+    );
+    const otherBefore = waiting.execution?.find((step) => step.key === "loop:1/review-b");
+    expect(otherBefore).toMatchObject({ status: "done", attempt: 1 });
+    await driveAcpFixture(fixture, now, () => adapterLogs.reconcile.length >= 1, 5000);
+    expect(adapterLogs.reconcile).toHaveLength(1);
+    expect(fixture.inspect().acpRecovery?.entries[0]).toMatchObject({
+      branch: "loop:1/review-a",
+      status: "waiting",
+      lastError: "unknown-receipt-query-only",
+    });
+    expect(adapterLogs.reads + adapterLogs.sets + adapterLogs.prompts).toBe(0);
+    expect(fixture.first.handle.startTurn).toHaveBeenCalledTimes(1);
+    await driveAcpFixture(fixture, now, () => adapterLogs.reconcile.length >= 2, 5000);
+    expect(fixture.inspect().acpRecovery?.entries[0]).toMatchObject({
+      status: "waiting",
+      lastError: "still-running",
+    });
+    expect(adapterLogs.reads + adapterLogs.sets + adapterLogs.prompts).toBe(0);
+    expect(fixture.first.handle.startTurn).toHaveBeenCalledTimes(1);
+    const reused = await driveAcpFixture(
+      fixture,
+      now,
+      (run) => run.acpRecovery?.entries[0]?.status === "done",
+      5000,
+    );
+    expect(adapterLogs.reconcile).toHaveLength(3);
+    expect(reused.acpRecovery?.entries[0]).toMatchObject({
+      status: "done",
+      reusedResult: true,
+    });
+    expect(reused.acpRecovery?.entries[0]?.previousSessionId).toBeUndefined();
+    expect(reused.acpRecovery?.entries[0]?.rebuiltSessionId).toBeUndefined();
+    expect(adapterLogs.reads + adapterLogs.sets + adapterLogs.prompts).toBe(0);
+    expect(fixture.first.handle.startTurn).toHaveBeenCalledTimes(1);
+    expect(fixture.second.handle.startTurn).toHaveBeenCalledTimes(1);
+    expect(reused.execution?.find((step) => step.key === "loop:1/review-b")).toMatchObject({
+      status: "done",
+      attempt: 1,
+      result: otherBefore?.result,
+    });
+    expect(await fixture.store.read(fixture.runId, "b.md")).toContain("B round 1");
+    now.value += 1000;
+    await delay(120);
+    expect(adapterLogs.reconcile).toHaveLength(3);
+    expect(fixture.first.handle.startTurn).toHaveBeenCalledTimes(1);
+  } finally {
+    await fixture.runner.dispose();
+  }
+});
+
+test("R21 disabled auto retry preserves parent error behavior", async () => {
+  const now = { value: 700 };
+  let adapterCalls = 0;
+  const fixture = await acpParallelFixture({
+    maxRounds: 1,
+    fail: new Set(["A:1"]),
+    autoRetry: false,
+    now: () => now.value,
+    adapter: async () => {
+      adapterCalls += 1;
+      return undefined;
+    },
+  });
+  try {
+    const failed = await driveAcpFixture(fixture, now, (run) => run.status === "failed", 5000);
+    expect(failed.error).toContain(ACP_MODEL_CONFIG_ERROR);
+    expect(failed.acpRecovery?.entries ?? []).toEqual([]);
+    expect(adapterCalls).toBe(0);
+    expect(fixture.first.handle.startTurn).toHaveBeenCalledTimes(1);
+    await delay(300);
+    expect(fixture.inspect().status).toBe("failed");
+    expect(fixture.first.handle.startTurn).toHaveBeenCalledTimes(1);
+    expect(fixture.inspect().acpRecovery?.entries ?? []).toEqual([]);
+  } finally {
+    await fixture.runner.dispose();
+  }
+});
+async function r22GrowingFixture() {
+  const root = await directory();
+  const store = new WorkflowStore(root);
+  const parent = { id: randomUUID(), cwd: root } as PaseoAgent;
+  const makeRun = async (labelMarker: string, startedAt: number) => {
+    const id = randomUUID();
+    const sharedDirectory = await store.createSharedDirectory(id);
+    const definition = {
+      version: 1 as const,
+      nodes: [
+        {
+          kind: "approval" as const,
+          id: "ask",
+          label: "Same review",
+          question: "Continue?",
+          output: "answer.json",
+        },
+      ],
+    };
+    const run: Run = {
+      id,
+      mode: "workflow",
+      request: `Run ${marker}`,
+      status: "running",
+      startedAt,
+      members: [],
+      posts: [],
+      sharedDirectory,
+      definition,
+      execution: [
+        {
+          key: "ask",
+          nodeId: "ask",
+          label: "Same review",
+          kind: "approval",
+          status: "waiting",
+          question: "Continue?",
+        },
+      ],
+    };
+    run.script = workflowSource(definition);
+    run.digest = scriptDigest(run.script);
+    await saveBoundWorkflow(store, parent, run);
+    await store.write(id, "note.txt", `${marker} artifact`);
+    return run;
+  };
+  const first = await makeRun("A", 1);
+  const paseo = {
+    agents: { ref: () => ({ refresh: async () => ({ agent: parent }) }) },
+  } as unknown as PaseoApi;
+  const runner = new Orchestration(root);
+  await runner.restore(paseo);
+  await vi.waitFor(
+    () =>
+      expect(
+        runner
+          .inspect(parent.id, first.id)
+          ?.execution?.some((step) => step.key === "shared-directory" && step.status === "done"),
+      ).toBe(true),
+    { timeout: 5_000 },
+  );
+  const addSecond = async (active: Orchestration = runner) => {
+    const second = await makeRun("B", 2);
+    const internal = active as unknown as {
+      states: Map<string, unknown>;
+      restoring?: Promise<void>;
+    };
+    internal.states.delete(parent.id);
+    internal.restoring = undefined;
+    await active.restore(paseo);
+    await vi.waitFor(
+      () =>
+        expect(
+          active
+            .inspect(parent.id, second.id)
+            ?.execution?.some((step) => step.key === "shared-directory" && step.status === "done"),
+        ).toBe(true),
+      { timeout: 5_000 },
+    );
+    return second;
+  };
+  return { root, store, parent, runner, first, paseo, addSecond };
+}
+
+async function r22PairFixture(options?: { secondDone?: boolean }) {
+  const root = await directory();
+  const store = new WorkflowStore(root);
+  const parent = { id: randomUUID(), cwd: root } as PaseoAgent;
+  const makeRun = async (labelMarker: string, startedAt: number, done: boolean) => {
+    const id = randomUUID();
+    const sharedDirectory = await store.createSharedDirectory(id);
+    const definition = {
+      version: 1 as const,
+      nodes: [
+        {
+          kind: "approval" as const,
+          id: "ask",
+          label: "Same review",
+          question: "Continue?",
+          output: "answer.json",
+        },
+      ],
+    };
+    const run: Run = {
+      id,
+      mode: "workflow",
+      request: `Run ${labelMarker}`,
+      status: done ? "done" : "running",
+      startedAt,
+      members: [],
+      posts: [],
+      sharedDirectory,
+      definition,
+      execution: [
+        {
+          key: "ask",
+          nodeId: "ask",
+          label: "Same review",
+          kind: "approval",
+          status: done ? "done" : "waiting",
+          question: "Continue?",
+          ...(done
+            ? { answer: JSON.stringify({ approved: true, values: {}, comment: "B done" }) }
+            : {}),
+        },
+      ],
+    };
+    run.script = workflowSource(definition);
+    run.digest = scriptDigest(run.script);
+    await saveBoundWorkflow(store, parent, run);
+    await store.write(id, "note.txt", `${labelMarker} artifact`);
+    if (done) await store.write(id, "answer.json", "B done");
+    return run;
+  };
+  const first = await makeRun("A", 1, false);
+  const second = await makeRun("B", 2, options?.secondDone ?? false);
+  const paseo = {
+    agents: { ref: () => ({ refresh: async () => ({ agent: parent }) }) },
+  } as unknown as PaseoApi;
+  const runner = new Orchestration(root);
+  await runner.restore(paseo);
+  await vi.waitFor(() => {
+    for (const run of [first, second]) {
+      if (run.status === "done") continue;
+      expect(
+        runner
+          .inspect(parent.id, run.id)
+          ?.execution?.some((step) => step.key === "shared-directory" && step.status === "done"),
+      ).toBe(true);
+    }
+  });
+  return { root, store, parent, runner, first, second, paseo };
+}
+
+async function r22FailedPairFixture() {
+  const root = await directory();
+  const store = new WorkflowStore(root);
+  const parent = {
+    id: randomUUID(),
+    cwd: root,
+    provider: "codex",
+    status: "idle",
+  } as PaseoAgent;
+  const worker = {
+    id: randomUUID(),
+    cwd: root,
+    provider: "codex",
+    status: "idle",
+    options: { sandbox_mode: "read-only", approval_policy: "never" },
+  };
+  const turns = new Map<string, string>();
+  let activeRunId = "";
+  const handle = {
+    id: worker.id,
+    refresh: async () => ({ agent: worker }),
+    startTurn: vi.fn(async () => {
+      const id = randomUUID();
+      turns.set(id, activeRunId);
+      return id;
+    }),
+    timeline: { refetch: async () => ({ entries: [] }) },
+    waitForFinish: vi.fn(async (_timeout: number, turnId: string) => {
+      await store.write(turns.get(turnId)!, "out.md", "retried");
+      return { status: "idle", lastMessage: "Retried" };
+    }),
+    closeSession: vi.fn(async () => {}),
+  };
+  const paseo = {
+    agents: {
+      ref: (id: string) =>
+        id === worker.id ? handle : { refresh: async () => ({ agent: parent }) },
+    },
+    providers: { listModels: async () => ({ models: [{ id: "test" }] }) },
+  } as unknown as PaseoApi;
+  const definition = {
+    version: 1 as const,
+    nodes: [
+      {
+        kind: "create-agent" as const,
+        id: "worker",
+        label: "Worker",
+        access: "read-only" as const,
+      },
+      {
+        kind: "agent-turn" as const,
+        id: "work",
+        label: "Work",
+        agent: "worker",
+        prompt: "Run work",
+        outputs: ["out.md"],
+      },
+    ],
+  };
+  const makeFailed = async (failureMarker: string, startedAt: number) => {
+    const run: Run = {
+      id: randomUUID(),
+      mode: "workflow",
+      request: `Failed ${failureMarker}`,
+      status: "failed",
+      startedAt,
+      members: [
+        {
+          id: "Worker",
+          agentId: worker.id,
+          provider: "codex",
+          directory: root,
+          phase: -1,
+          status: "failed",
+        },
+      ],
+      posts: [],
+      definition,
+      execution: [
+        {
+          key: "worker",
+          nodeId: "worker",
+          label: "Worker",
+          kind: "create-agent",
+          status: "done",
+          agentId: worker.id,
+        },
+        {
+          key: "work",
+          nodeId: "work",
+          label: "Work",
+          kind: "agent-turn",
+          status: "failed",
+          error: "Original failure",
+          attempt: 1,
+          agentId: worker.id,
+          activeConfig: { provider: "codex", model: "test" },
+        },
+      ],
+    };
+    run.script = workflowSource(definition);
+    run.digest = scriptDigest(run.script);
+    await saveBoundWorkflow(store, parent, run);
+    return run;
+  };
+  const first = await makeFailed("A", 2);
+  const secondId = randomUUID();
+  const approvalDefinition = {
+    version: 1 as const,
+    nodes: [
+      {
+        kind: "approval" as const,
+        id: "work",
+        label: "Work",
+        question: "Continue?",
+        output: "answer.json",
+      },
+    ],
+  };
+  const second: Run = {
+    id: secondId,
+    mode: "workflow",
+    request: "Waiting B",
+    status: "running",
+    startedAt: 1,
+    members: [],
+    posts: [],
+    sharedDirectory: await store.createSharedDirectory(secondId),
+    definition: approvalDefinition,
+    execution: [
+      {
+        key: "work",
+        nodeId: "work",
+        label: "Work",
+        kind: "approval",
+        status: "waiting",
+        question: "Continue?",
+      },
+    ],
+  };
+  second.script = workflowSource(approvalDefinition);
+  second.digest = scriptDigest(second.script);
+  await saveBoundWorkflow(store, parent, second);
+  const runner = new Orchestration(root);
+  await runner.restore(paseo);
+  return {
+    root,
+    store,
+    parent,
+    runner,
+    first,
+    second,
+    handle,
+    setActive: (id: string) => {
+      activeRunId = id;
+    },
+  };
+}
+
+function r22Core(run: Run | undefined) {
+  return run
+    ? {
+        id: run.id,
+        status: run.status,
+        request: run.request,
+        execution: run.execution,
+        error: run.error,
+        digest: run.digest,
+      }
+    : undefined;
+}
+
+test("routes worker and optimizer artifacts to the non-current live run", async () => {
+  const fixture = await retryFixture();
+  const { runner, store, parent, handle, paseo, inspect } = fixture;
+  const pendingTurn = Promise.withResolvers<{ status: string; lastMessage: string }>();
+  let runIdA = "";
+  let runIdB = "";
+  try {
+    fixture.nodes.splice(0, fixture.nodes.length, {
+      kind: "parallel",
+      id: "both",
+      label: "Both",
+      branches: [
+        [
+          { kind: "create-agent", id: "worker", label: "Worker", access: "read-only" },
+          {
+            kind: "agent-turn",
+            id: "work",
+            label: "Work",
+            agent: "worker",
+            prompt: "Write same.txt",
+            outputs: ["same.txt"],
+          },
+        ],
+        [
+          {
+            kind: "approval",
+            id: "gate",
+            label: "Gate",
+            question: "Proceed?",
+            output: "gate.json",
+          },
+        ],
+      ],
+    });
+    handle.waitForFinish.mockImplementation(async (_timeout: number, turnId: string) => {
+      void turnId;
+      return pendingTurn.promise;
+    });
+    const scriptA = workflowSource({ version: 1, nodes: fixture.nodes });
+    await runner.launch(
+      parent.id,
+      { mode: "workflow", request: "Run A", script: scriptA, forceReview: true },
+      paseo,
+    );
+    const reviewA = inspect();
+    runIdA = reviewA.id;
+    await runner.approve(parent.id, runIdA, reviewA.digest, { autoOptimize: false });
+    await expect
+      .poll(() => {
+        const run = runner.inspect(parent.id, runIdA);
+        return Boolean(
+          run?.execution?.find((step) => step.key === "work")?.turnId &&
+          run.execution.some((step) => step.key === "gate" && step.status === "waiting"),
+        );
+      })
+      .toBe(true);
+    const turnId = runner
+      .inspect(parent.id, runIdA)!
+      .execution!.find((step) => step.key === "work")!.turnId!;
+    const scriptB = workflowSource({
+      version: 1,
+      nodes: [
+        {
+          kind: "approval",
+          id: "gate",
+          label: "Gate",
+          question: "Proceed?",
+          output: "gate.json",
+        },
+      ],
+    });
+    await runner.launch(
+      parent.id,
+      { mode: "workflow", request: "Run B", script: scriptB, forceReview: true },
+      paseo,
+    );
+    const reviewB = runner.inspect(parent.id)!;
+    runIdB = reviewB.id;
+    await runner.approve(parent.id, runIdB, reviewB.digest, { autoOptimize: false });
+    await expect
+      .poll(() =>
+        runner
+          .inspect(parent.id, runIdB)
+          ?.execution?.some((step) => step.key === "gate" && step.status === "waiting"),
+      )
+      .toBe(true);
+    expect(runner.inspect(parent.id)?.id).toBe(runIdB);
+    await store.write(runIdA, "same.txt", "A sentinel");
+    await store.write(runIdB, "same.txt", "B sentinel");
+
+    await expect(runner.readArtifact(handle.id, "same.txt")).resolves.toBe("A sentinel");
+    await runner.writeArtifact(handle.id, "same.txt", "A written", { turnId });
+    expect(await store.read(runIdA, "same.txt")).toBe("A written");
+    expect(await store.read(runIdB, "same.txt")).toBe("B sentinel");
+    await expect(
+      runner.writeArtifact(handle.id, "same.txt", "wrong turn", { turnId: "stale-turn" }),
+    ).rejects.toThrow();
+    expect(await store.read(runIdA, "same.txt")).toBe("A written");
+    expect(await store.read(runIdB, "same.txt")).toBe("B sentinel");
+    expect(() => runner.readArtifact(parent.id, "same.txt")).toThrow(
+      /Multiple workflow runs are pending/,
+    );
+    await expect(runner.readVersionedArtifact(parent.id, "same.txt")).rejects.toThrow(
+      /Multiple workflow runs are pending/,
+    );
+    expect(() => runner.readArtifact("unknown-parent", "same.txt")).toThrow(
+      /No shared directory is available for this run/,
+    );
+
+    const optimizerId = randomUUID();
+    const optimizerRunId = randomUUID();
+    const optimizerShared = await store.createSharedDirectory(optimizerRunId);
+    await store.write(optimizerRunId, "same.txt", "Optimizer sentinel");
+    const optimizerRun: Run = {
+      id: optimizerRunId,
+      mode: "workflow",
+      request: "Optimize A",
+      status: "done",
+      startedAt: 3,
+      members: [],
+      posts: [],
+      sharedDirectory: optimizerShared,
+      optimization: {
+        status: "running",
+        workflowKey: "fixture",
+        agentId: optimizerId,
+      },
+    };
+    const internal = runner as unknown as {
+      runStates: Map<string, unknown>;
+    };
+    internal.runStates.set(optimizerRunId, {
+      run: optimizerRun,
+      parent,
+      paseo,
+      abort: new AbortController(),
+      active: new Map(),
+      isolated: new Set(),
+    });
+    expect(await runner.readArtifact(optimizerId, "same.txt")).toBe("Optimizer sentinel");
+    expect(await store.read(runIdB, "same.txt")).toBe("B sentinel");
+    await expect(
+      runner.writeArtifact(optimizerId, "same.txt", "optimizer write", { runId: optimizerRunId }),
+    ).rejects.toThrow();
+    await expect(
+      runner.writeArtifact(optimizerId, "same.txt", "optimizer write", { turnId }),
+    ).rejects.toThrow(/No shared directory is available for this run/);
+    expect(await store.read(optimizerRunId, "same.txt")).toBe("Optimizer sentinel");
+    internal.runStates.delete(optimizerRunId);
+
+    await runner.cancel(parent.id, runIdA);
+    expect(() => runner.readArtifact(handle.id, "same.txt")).toThrow(
+      /No shared directory is available for this run/,
+    );
+    await expect(runner.readArtifact(parent.id, "same.txt")).resolves.toBe("B sentinel");
+    expect(await store.read(runIdB, "same.txt")).toBe("B sentinel");
+  } finally {
+    pendingTurn.resolve({ status: "idle", lastMessage: "Finished" });
+    await runner.dispose();
+  }
+});
+
+test("protects a non-current active run from shared directory removal", async () => {
+  const root = await directory();
+  const store = new WorkflowStore(root);
+  const parent = { id: randomUUID(), cwd: root } as PaseoAgent;
+  const otherParent = { ...parent, id: randomUUID() };
+  const paseo = {
+    agents: {
+      ref: (id: string) => ({
+        refresh: async () => ({ agent: id === otherParent.id ? otherParent : parent }),
+      }),
+    },
+  } as unknown as PaseoApi;
+  const remove = vi.spyOn(WorkflowStore.prototype, "deleteSharedDirectory");
+  const runner = new Orchestration(root, { now: () => 1000, random: () => 0 });
+  const internal = runner as unknown as {
+    states: Map<string, unknown>;
+    runStates: Map<string, unknown>;
+  };
+  const install = (run: Run, owner = parent) => {
+    const state = {
+      run,
+      parent: owner,
+      paseo,
+      abort: new AbortController(),
+      active: new Map(),
+      isolated: new Set(),
+    };
+    internal.runStates.set(run.id, state);
+    return state;
+  };
+  const definition = {
+    version: 1 as const,
+    nodes: [
+      {
+        kind: "approval" as const,
+        id: "gate",
+        label: "Gate",
+        question: "Proceed?",
+        output: "gate.json",
+      },
+    ],
+  };
+  const runIdB = randomUUID();
+  const runB: Run = {
+    id: runIdB,
+    mode: "workflow",
+    request: "Current B",
+    status: "running",
+    startedAt: 2,
+    members: [],
+    posts: [],
+    sharedDirectory: await store.createSharedDirectory(runIdB),
+    definition,
+    execution: [
+      {
+        key: "gate",
+        nodeId: "gate",
+        kind: "approval",
+        label: "Gate",
+        status: "waiting",
+        question: "Proceed?",
+      },
+    ],
+  };
+  try {
+    internal.states.set(parent.id, install(runB));
+    await store.write(runIdB, "same.txt", "B sentinel");
+    const optimizerId = randomUUID();
+
+    const optimizingId = randomUUID();
+    const optimizingShared = await store.createSharedDirectory(optimizingId);
+    const staleSnapshot: Run = {
+      id: optimizingId,
+      mode: "workflow",
+      request: "Optimizing A",
+      status: "done",
+      startedAt: 1,
+      members: [],
+      posts: [],
+      sharedDirectory: optimizingShared,
+      definition,
+      execution: [],
+    };
+    await store.save(parent.id, staleSnapshot);
+    const optimizingLive: Run = {
+      ...staleSnapshot,
+      optimization: {
+        status: "running",
+        workflowKey: "fixture",
+        agentId: optimizerId,
+      },
+    };
+    install(optimizingLive);
+    await expect(runner.deleteSharedDirectory(parent.id, optimizingId)).rejects.toThrow(
+      /optimization/,
+    );
+    await expect(runner.deleteSharedDirectory(otherParent.id, optimizingId)).rejects.toThrow(
+      /unavailable in this conversation/,
+    );
+    await expect(runner.deleteSharedDirectory(parent.id, randomUUID())).rejects.toThrow();
+    expect(remove).not.toHaveBeenCalled();
+
+    const jobId = randomUUID();
+    const jobShared = await store.createSharedDirectory(jobId);
+    const jobSnapshot: Run = {
+      id: jobId,
+      mode: "workflow",
+      request: "Pending job A",
+      status: "done",
+      startedAt: 3,
+      members: [],
+      posts: [],
+      sharedDirectory: jobShared,
+      definition,
+      execution: [],
+    };
+    await store.save(parent.id, jobSnapshot);
+    const job = Promise.withResolvers<void>();
+    const jobState = install(jobSnapshot) as { run: Run; job?: Promise<void> };
+    jobState.job = job.promise;
+    const deleting = runner.deleteSharedDirectory(parent.id, jobId);
+    await new Promise<void>((resolve) => setTimeout(resolve, 10));
+    expect(remove).not.toHaveBeenCalled();
+    jobState.run.status = "running";
+    job.resolve();
+    await expect(deleting).rejects.toThrow(/after the workflow completes/);
+    expect(remove).not.toHaveBeenCalled();
+
+    const legalId = randomUUID();
+    const legalShared = await store.createSharedDirectory(legalId);
+    const legalRun: Run = {
+      id: legalId,
+      mode: "workflow",
+      request: "Completed A",
+      status: "done",
+      startedAt: 4,
+      members: [],
+      posts: [],
+      sharedDirectory: legalShared,
+      definition,
+      execution: [],
+    };
+    await store.save(parent.id, legalRun);
+    const legalState = install(legalRun) as { run: Run; job?: Promise<void> };
+    legalState.job = Promise.resolve();
+    await runner.deleteSharedDirectory(parent.id, legalId);
+    expect(remove).toHaveBeenCalledExactlyOnceWith(legalId, "manual");
+    expect(await store.sharedDirectoryStatus(legalId)).toBe("missing");
+
+    const historyId = randomUUID();
+    const historyShared = await store.createSharedDirectory(historyId);
+    const historyRun: Run = {
+      id: historyId,
+      mode: "workflow",
+      request: "History only",
+      status: "done",
+      startedAt: 0,
+      members: [],
+      posts: [],
+      sharedDirectory: historyShared,
+      definition,
+      execution: [],
+    };
+    await store.save(parent.id, historyRun);
+    await expect(runner.deleteSharedDirectory(otherParent.id, historyId)).rejects.toThrow();
+    await runner.deleteSharedDirectory(parent.id, historyId);
+    expect(await store.sharedDirectoryStatus(historyId)).toBe("missing");
+    expect((await store.load(historyId))?.run.startedAt).toBe(0);
+
+    // Legacy runs predate the identity record written by createSharedDirectory.
+    const legacyId = randomUUID();
+    const shared = path.join(await realpath(root), "runs", legacyId, "shared");
+    await mkdir(shared, { recursive: true });
+    await store.save(parent.id, { ...historyRun, id: legacyId, sharedDirectory: shared });
+    const note = path.join(shared, "note.txt");
+    await writeFile(note, "original");
+    const preview = await runner.artifacts(parent.id, legacyId);
+    expect(preview.legacyRemoval?.path).toBe(shared);
+    const stale = preview.legacyRemoval!.confirmation;
+    await writeFile(note, "updated contents");
+    await expect(runner.deleteSharedDirectory(parent.id, legacyId, stale)).rejects.toThrow(
+      /reviewed directory changed/,
+    );
+    expect(await readFile(note, "utf8")).toBe("updated contents");
+    const refreshed = await runner.artifacts(parent.id, legacyId);
+    const confirmation = refreshed.legacyRemoval!.confirmation;
+    expect(confirmation).not.toBe(stale);
+    await runner.deleteSharedDirectory(parent.id, legacyId, confirmation);
+    expect(remove).toHaveBeenLastCalledWith(legacyId, { owner: parent.id, confirmation });
+    expect(await store.sharedDirectoryStatus(legacyId)).toBe("missing");
+    expect(await store.sharedDirectoryStatus(optimizingId)).toBe("available");
+    expect(await store.sharedDirectoryStatus(jobId)).toBe("available");
+    expect(await store.read(runIdB, "same.txt")).toBe("B sentinel");
+  } finally {
+    remove.mockRestore();
+    await runner.dispose();
+  }
+});
+
+// eslint-disable-next-line complexity
+test("R22 explicit runId isolates same-name operations", async () => {
+  const fixture = await r22PairFixture();
+  const { runner, parent, store, first, second } = fixture;
+  const eventsA: Array<Run | null> = [];
+  const eventsB: Array<Run | null> = [];
+  const controller = new AbortController();
+  try {
+    runner.observe(
+      parent.id,
+      (run) => eventsA.push(run && structuredClone(run)),
+      controller.signal,
+      first.id,
+    );
+    runner.observe(
+      parent.id,
+      (run) => eventsB.push(run && structuredClone(run)),
+      controller.signal,
+      second.id,
+    );
+    expect(eventsA.at(-1)?.id).toBe(first.id);
+    expect(eventsB.at(-1)?.id).toBe(second.id);
+    const bSnapshot = JSON.stringify(r22Core((await store.load(second.id))?.run));
+    const aFile = await runner.readVersionedArtifact(parent.id, "note.txt", first.id);
+    const bFile = await runner.readVersionedArtifact(parent.id, "note.txt", second.id);
+    expect(aFile.contents).toBe("A artifact");
+    expect(bFile.contents).toBe("B artifact");
+    await runner.writeVersionedArtifact(parent.id, "note.txt", "A only", first.id, aFile.revision);
+    expect((await runner.readVersionedArtifact(parent.id, "note.txt", first.id)).contents).toBe(
+      "A only",
+    );
+    expect((await runner.readVersionedArtifact(parent.id, "note.txt", second.id)).contents).toBe(
+      "B artifact",
+    );
+    expect(JSON.stringify(r22Core((await store.load(second.id))?.run))).toBe(bSnapshot);
+    await expect(
+      runner.readVersionedArtifact(parent.id, "note.txt", "missing-run"),
+    ).rejects.toThrow();
+    await expect(
+      runner.answer(
+        parent.id,
+        "missing-run",
+        "ask",
+        JSON.stringify({ approved: true, values: {} }),
+      ),
+    ).rejects.toThrow();
+    expect((await store.load(second.id))!.run.execution?.[0]?.answer).toBeUndefined();
+    const eventsBAfterReject = eventsB.length;
+    await runner.answer(
+      parent.id,
+      first.id,
+      "ask",
+      JSON.stringify({ approved: true, values: {}, comment: "A approved" }),
+    );
+    await vi.waitFor(() => expect(runner.inspect(parent.id, first.id)?.status).toBe("done"));
+    expect(runner.inspect(parent.id, second.id)?.status).toBe("running");
+    expect(JSON.stringify(r22Core((await store.load(second.id))?.run))).toBe(bSnapshot);
+    expect(await store.read(first.id, "answer.json")).toContain("A approved");
+    await expect(store.read(second.id, "answer.json")).rejects.toThrow();
+    expect(eventsA.at(-1)).toMatchObject({ id: first.id, status: "done" });
+    expect(eventsB).toHaveLength(eventsBAfterReject);
+    expect(eventsA.every((event) => event === null || event.id === first.id)).toBe(true);
+    expect(eventsB.every((event) => event === null || event.id === second.id)).toBe(true);
+    const aDoneSnapshot = JSON.stringify(r22Core((await store.load(first.id))?.run));
+    const bBeforeCancel = JSON.stringify(r22Core((await store.load(second.id))?.run));
+    await expect(runner.cancel(parent.id, "missing-run")).rejects.toThrow();
+    await runner.cancel(parent.id, second.id);
+    expect((await store.load(second.id))!.run.status).toBe("canceled");
+    expect(JSON.stringify(r22Core((await store.load(first.id))?.run))).toBe(aDoneSnapshot);
+    expect((await store.load(second.id))!.run.execution?.[0]?.answer).toBeUndefined();
+    expect(bBeforeCancel).not.toBe(JSON.stringify(r22Core((await store.load(second.id))?.run)));
+  } finally {
+    controller.abort();
+    await runner.dispose();
+  }
+
+  const failed = await r22FailedPairFixture();
+  try {
+    await vi.waitFor(() =>
+      expect(
+        failed.runner
+          .inspect(failed.parent.id, failed.second.id)
+          ?.execution?.some((step) => step.key === "shared-directory" && step.status === "done"),
+      ).toBe(true),
+    );
+    const bSnapshot = JSON.stringify(r22Core((await failed.store.load(failed.second.id))?.run));
+    await expect(failed.runner.retryWithAi(failed.parent.id, "missing-run")).rejects.toThrow();
+    failed.setActive(failed.first.id);
+    await failed.runner.retryWithAi(failed.parent.id, failed.first.id, { skipDiagnosis: true });
+    await vi.waitFor(() =>
+      expect(failed.runner.inspect(failed.parent.id, failed.first.id)?.status).toBe("done"),
+    );
+    const retried = await failed.store.load(failed.first.id);
+    expect(retried?.run.execution?.find((step) => step.key === "work")).toMatchObject({
+      status: "done",
+      attempt: 2,
+    });
+    expect(failed.handle.startTurn).toHaveBeenCalledTimes(1);
+    expect(failed.handle.waitForFinish).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(r22Core((await failed.store.load(failed.second.id))?.run))).toBe(
+      bSnapshot,
+    );
+    expect(failed.runner.inspect(failed.parent.id, failed.second.id)?.status).toBe("running");
+    expect(
+      failed.runner
+        .inspect(failed.parent.id, failed.second.id)
+        ?.execution?.find((step) => step.key === "work"),
+    ).toMatchObject({ status: "waiting" });
+  } finally {
+    await failed.runner.dispose();
+  }
+});
+
+test("R22 legacy operation resolves one eligible run", async () => {
+  const fixture = await r22PairFixture({ secondDone: true });
+  const { runner, parent, store, first, second } = fixture;
+  const events: Array<Run | null> = [];
+  const controller = new AbortController();
+  try {
+    const bSnapshot = JSON.stringify(r22Core((await store.load(second.id))?.run));
+    runner.observe(parent.id, (run) => events.push(run && structuredClone(run)), controller.signal);
+    expect(events.length).toBe(1);
+    expect(events[0]?.id).toBe(first.id);
+    const legacyFile = await runner.readVersionedArtifact(parent.id, "note.txt", undefined);
+    expect(legacyFile.contents).toBe("A artifact");
+    await runner.writeVersionedArtifact(
+      parent.id,
+      "note.txt",
+      "A legacy",
+      undefined,
+      legacyFile.revision,
+    );
+    expect((await runner.readVersionedArtifact(parent.id, "note.txt", undefined)).contents).toBe(
+      "A legacy",
+    );
+    await runner.answer(
+      parent.id,
+      undefined,
+      "ask",
+      JSON.stringify({ approved: true, values: {}, comment: "legacy A" }),
+    );
+    await vi.waitFor(() => expect(runner.inspect(parent.id, first.id)?.status).toBe("done"));
+    expect(await store.read(first.id, "answer.json")).toContain("legacy A");
+    expect(JSON.stringify(r22Core((await store.load(second.id))?.run))).toBe(bSnapshot);
+    expect(events.every((run) => run?.id === first.id)).toBe(true);
+    expect(events.at(-1)).toMatchObject({ id: first.id, status: "done" });
+  } finally {
+    controller.abort();
+    await runner.dispose();
+  }
+});
+
+test("R22 ambiguous legacy operation mutates neither run", async () => {
+  const fixture = await r22PairFixture();
+  const { runner, parent, store, first, second } = fixture;
+  const controller = new AbortController();
+  try {
+    const aSnapshot = JSON.stringify(r22Core((await store.load(first.id))?.run));
+    const bSnapshot = JSON.stringify(r22Core((await store.load(second.id))?.run));
+    const aFile = await store.readVersioned(first.id, "note.txt");
+    const bFile = await store.readVersioned(second.id, "note.txt");
+    let observed = 0;
+    expect(() =>
+      runner.observe(
+        parent.id,
+        () => {
+          observed += 1;
+        },
+        controller.signal,
+      ),
+    ).toThrow(/Multiple workflow runs are pending/);
+    await expect(
+      runner.answer(
+        parent.id,
+        undefined,
+        "ask",
+        JSON.stringify({ approved: true, values: {}, comment: "must reject" }),
+      ),
+    ).rejects.toThrow(/Multiple workflow runs are pending/);
+    await expect(runner.cancel(parent.id, undefined)).rejects.toThrow(
+      /Multiple workflow runs are pending/,
+    );
+    await expect(runner.retryWithAi(parent.id, undefined, { skipDiagnosis: true })).rejects.toThrow(
+      /Multiple workflow runs are pending/,
+    );
+    await expect(runner.readVersionedArtifact(parent.id, "note.txt", undefined)).rejects.toThrow(
+      /Multiple workflow runs are pending/,
+    );
+    await expect(
+      runner.writeVersionedArtifact(parent.id, "note.txt", "wrong", undefined, aFile.revision),
+    ).rejects.toThrow(/Multiple workflow runs are pending/);
+    await expect(runner.artifacts(parent.id, undefined)).rejects.toThrow(
+      /Multiple workflow runs are pending/,
+    );
+    expect(JSON.stringify(r22Core((await store.load(first.id))?.run))).toBe(aSnapshot);
+    expect(JSON.stringify(r22Core((await store.load(second.id))?.run))).toBe(bSnapshot);
+    expect(await store.readVersioned(first.id, "note.txt")).toEqual(aFile);
+    expect(await store.readVersioned(second.id, "note.txt")).toEqual(bFile);
+    expect(observed).toBe(0);
+    const broadcast: string[] = [];
+    runner.observe(
+      parent.id,
+      (run) => {
+        if (run) broadcast.push(run.id);
+      },
+      controller.signal,
+      undefined,
+      true,
+    );
+    broadcast.length = 0;
+    for (const run of [first, second]) {
+      await runner.answer(
+        parent.id,
+        run.id,
+        "ask",
+        JSON.stringify({ approved: true, values: {}, comment: run.id }),
+      );
+      await vi.waitFor(() => expect(broadcast).toContain(run.id));
+      expect(observed).toBe(0);
+    }
+  } finally {
+    controller.abort();
+    await runner.dispose();
+  }
+});
+
+test("R22 delayed request never retargets the selected run", async () => {
+  const fixture = await r22PairFixture();
+  const { runner, parent, store, first, second } = fixture;
+  const eventsA: Array<Run | null> = [];
+  const eventsB: Array<Run | null> = [];
+  const controller = new AbortController();
+  try {
+    expect(runner.inspect(parent.id)?.id).toBe(second.id);
+    runner.observe(
+      parent.id,
+      (run) => eventsA.push(run && structuredClone(run)),
+      controller.signal,
+      first.id,
+    );
+    runner.observe(
+      parent.id,
+      (run) => eventsB.push(run && structuredClone(run)),
+      controller.signal,
+      second.id,
+    );
+    expect(eventsB).toHaveLength(1);
+    expect(eventsA).toHaveLength(1);
+    const bSnapshot = JSON.stringify(r22Core((await store.load(second.id))?.run));
+    const gate = Promise.withResolvers<void>();
+    const delayed = gate.promise.then(() =>
+      runner.answer(
+        parent.id,
+        first.id,
+        "ask",
+        JSON.stringify({ approved: true, values: {}, comment: "delayed A" }),
+      ),
+    );
+    gate.resolve();
+    await delayed;
+    await vi.waitFor(() => expect(runner.inspect(parent.id, first.id)?.status).toBe("done"));
+    expect(runner.inspect(parent.id)?.id).toBe(second.id);
+    expect(runner.inspect(parent.id, second.id)?.status).toBe("running");
+    expect(JSON.stringify(r22Core((await store.load(second.id))?.run))).toBe(bSnapshot);
+    expect(await store.read(first.id, "answer.json")).toContain("delayed A");
+    await expect(store.read(second.id, "answer.json")).rejects.toThrow();
+    expect(eventsB).toHaveLength(1);
+    expect(eventsA.at(-1)).toMatchObject({ id: first.id, status: "done" });
+    const aDone = JSON.stringify(r22Core((await store.load(first.id))?.run));
+    await expect(
+      runner.answer(
+        parent.id,
+        first.id,
+        "ask",
+        JSON.stringify({ approved: false, values: {}, comment: "stale" }),
+      ),
+    ).rejects.toThrow();
+    expect(JSON.stringify(r22Core((await store.load(first.id))?.run))).toBe(aDone);
+    expect(JSON.stringify(r22Core((await store.load(second.id))?.run))).toBe(bSnapshot);
+    await runner.cancel(parent.id, second.id);
+    const bCanceled = JSON.stringify(r22Core((await store.load(second.id))?.run));
+    await expect(
+      runner.answer(
+        parent.id,
+        second.id,
+        "ask",
+        JSON.stringify({ approved: true, values: {}, comment: "expired B" }),
+      ),
+    ).rejects.toThrow();
+    expect(JSON.stringify(r22Core((await store.load(second.id))?.run))).toBe(bCanceled);
+    expect(JSON.stringify(r22Core((await store.load(first.id))?.run))).toBe(aDone);
+  } finally {
+    controller.abort();
+    await runner.dispose();
+  }
+});
+async function acpContinuationFixture(options: {
+  adapter: (entry: AcpRecoveryEntry) => Promise<AcpSessionAdapter | undefined>;
+  aWritesBeforeFail?: boolean;
+}) {
+  const root = await directory();
+  const store = new WorkflowStore(root);
+  const parent = {
+    id: randomUUID(),
+    cwd: root,
+    provider: "codex",
+    status: "idle",
+  } as PaseoAgent;
+  let runId = "";
+  const logs = {
+    start: [] as string[],
+    writes: [] as string[],
+    creates: [] as Array<{
+      title: string;
+      member?: string;
+      provider?: string;
+      model?: string;
+      thinking?: string;
+      cwd?: string;
+      rebuild: boolean;
+    }>,
+    rebuildStarts: [] as string[],
+  };
+  const turns = new Map<string, { name: string; key: string; prompt: string }>();
+  const bSettled = Promise.withResolvers<void>();
+  const makeWorker = (name: string, model: string) => {
+    const agent = {
+      id: randomUUID(),
+      cwd: root,
+      provider: "codex",
+      model,
+      thinkingOptionId: "high",
+      status: "idle",
+      options: { sandbox_mode: "read-only", approval_policy: "never" },
+      labels: {},
+      archivedAt: undefined as number | undefined,
+    };
+    const handle = {
+      id: agent.id,
+      refresh: async () => ({ agent }),
+      startTurn: vi.fn(async (prompt: string) => {
+        const key = /node (review-[abc])\./.exec(prompt)?.[1] ?? "unknown";
+        logs.start.push(`${name}:${key}`);
+        if (name === "A") {
+          const attempts = logs.start.filter((item) => item === "A:review-a").length;
+          if (attempts === 1) {
+            if (options.aWritesBeforeFail !== false)
+              await store.write(runId, "a.md", "Accepted A artifact");
+            await bSettled.promise;
+            throw new Error("Parallel branch failed: " + ACP_MODEL_CONFIG_ERROR);
+          }
+        }
+        const turnId = randomUUID();
+        turns.set(turnId, { name, key, prompt });
+        return turnId;
+      }),
+      timeline: { refetch: async () => ({ entries: [] }) },
+      waitForFinish: vi.fn(async (_timeout: number, turnId: string) => {
+        const info = turns.get(turnId)!;
+        if (info.name === "A") {
+          await store.write(runId, "a.md", "Retried A artifact");
+          logs.writes.push("A");
+        } else if (info.name === "B") {
+          await store.write(runId, "b.md", "Confirmed B artifact");
+          logs.writes.push("B");
+          void (async () => {
+            for (;;) {
+              const saved = await store.load(runId);
+              const step = saved?.run.execution?.find((item) => item.key === "review-b");
+              if (step?.status === "done") {
+                bSettled.resolve();
+                return;
+              }
+              await delay(10);
+            }
+          })();
+        } else if (info.name === "C") {
+          await store.write(runId, "c.md", "C result");
+          logs.writes.push("C");
+        }
+        return { status: "idle", lastMessage: `${info.name} result` };
+      }),
+      closeSession: vi.fn(async () => {}),
+    };
+    return { agent, handle };
+  };
+  const first = makeWorker("A", "claude-sonnet");
+  const second = makeWorker("B", "gemini");
+  const third = makeWorker("C", "codex-test");
+  const workers = new Map<string, typeof first.handle>([
+    [first.agent.id, first.handle],
+    [second.agent.id, second.handle],
+    [third.agent.id, third.handle],
+  ]);
+  const create = vi.fn(
+    async (request: {
+      title: string;
+      labels?: Record<string, string>;
+      config?: { provider?: string; thinkingOptionId?: string };
+      cwd?: string;
+    }) => {
+      const member = request.labels?.["agent-orchestration/member"];
+      if (member === "agent-a") return first.handle;
+      if (member === "agent-b") return second.handle;
+      if (member === "agent-c") return third.handle;
+      const providerModel = request.config?.provider ?? "codex/claude-sonnet";
+      const slash = providerModel.indexOf("/");
+      const provider = slash === -1 ? "codex" : providerModel.slice(0, slash);
+      const model = slash === -1 ? providerModel : providerModel.slice(slash + 1);
+      const rebuilt = makeWorker("R", model);
+      Object.assign(rebuilt.agent, {
+        provider,
+        model,
+        thinkingOptionId: request.config?.thinkingOptionId ?? "high",
+        cwd: request.cwd ?? root,
+      });
+      const originalStart = rebuilt.handle.startTurn;
+      rebuilt.handle.startTurn = vi.fn(async (prompt: string) => {
+        const key = /node (review-[abc])\./.exec(prompt)?.[1] ?? "unknown";
+        logs.rebuildStarts.push(`R:${key}`);
+        return originalStart(prompt);
+      });
+      const originalFinish = rebuilt.handle.waitForFinish;
+      rebuilt.handle.waitForFinish = vi.fn(async (_timeout: number, turnId: string) => {
+        const info = turns.get(turnId)!;
+        if (info.name === "R") {
+          await store.write(runId, info.key === "review-a" ? "a.md" : "c.md", "Rebuilt A artifact");
+          logs.writes.push("R");
+          return { status: "idle", lastMessage: "Rebuilt A result" };
+        }
+        return originalFinish(_timeout, turnId);
+      });
+      rebuilt.handle.refresh = async () => ({ agent: rebuilt.agent });
+      workers.set(rebuilt.agent.id, rebuilt.handle);
+      logs.creates.push({
+        title: request.title,
+        member,
+        provider,
+        model,
+        thinking: request.config?.thinkingOptionId,
+        cwd: request.cwd,
+        rebuild: true,
+      });
+      return rebuilt.handle;
+    },
+  );
+  const paseo = {
+    agents: {
+      create,
+      ref: (id: string) => workers.get(id) ?? { refresh: async () => ({ agent: parent }) },
+      list: vi.fn(async () => ({ entries: [], pageInfo: { nextCursor: null } })),
+    },
+    providers: {
+      listModels: async () => ({
+        models: [
+          { id: "claude-sonnet", thinkingOptions: [{ id: "high" }] },
+          { id: "gemini", thinkingOptions: [{ id: "high" }] },
+          { id: "codex-test", thinkingOptions: [{ id: "high" }] },
+        ],
+      }),
+    },
+  } as unknown as PaseoApi;
+  const definition: WorkflowDefinition = {
+    version: 1,
+    nodes: [
+      { kind: "create-agent", id: "agent-a", label: "Agent A", access: "read-only" },
+      { kind: "create-agent", id: "agent-b", label: "Agent B", access: "read-only" },
+      { kind: "create-agent", id: "agent-c", label: "Agent C", access: "read-only" },
+      {
+        kind: "approval",
+        id: "gate",
+        label: "Gate",
+        question: "Proceed?",
+        output: "approval.json",
+      },
+      {
+        kind: "parallel",
+        id: "reviews",
+        label: "Reviews",
+        branches: [
+          [
+            {
+              kind: "agent-turn",
+              id: "review-a",
+              label: "Review A",
+              agent: "agent-a",
+              prompt: "Review A",
+              outputs: ["a.md"],
+            },
+          ],
+          [
+            {
+              kind: "agent-turn",
+              id: "review-b",
+              label: "Review B",
+              agent: "agent-b",
+              prompt: "Review B",
+              outputs: ["b.md"],
+            },
+          ],
+        ],
+      },
+      {
+        kind: "agent-turn",
+        id: "review-c",
+        label: "Review C",
+        agent: "agent-c",
+        prompt: "Merge A and B",
+        inputs: ["a.md", "b.md"],
+        outputs: ["c.md"],
+      },
+    ],
+  };
+  const script = workflowSource(definition);
+  const now = { value: 1000 };
+  const runner = new Orchestration(root, {
+    now: () => now.value,
+    random: () => 0,
+    acpAdapter: options.adapter,
+  });
+  await runner.launch(
+    parent.id,
+    { mode: "workflow", request: "Continuation", script, forceReview: true },
+    paseo,
+  );
+  const review = runner.inspect(parent.id)!;
+  runId = review.id;
+  await runner.approve(parent.id, runId, review.digest!, {
+    autoRetry: true,
+    autoOptimize: false,
+  });
+  await vi.waitFor(() =>
+    expect(
+      runner.inspect(parent.id, runId)?.execution?.find((step) => step.key === "gate")?.status,
+    ).toBe("waiting"),
+  );
+  await runner.answer(
+    parent.id,
+    runId,
+    "gate",
+    JSON.stringify({ approved: true, values: {}, comment: "keep approval" }),
+  );
+  return {
+    root,
+    store,
+    parent,
+    runner,
+    paseo,
+    logs,
+    first,
+    second,
+    third,
+    workers,
+    create,
+    runId,
+    now,
+    inspect: () => runner.inspect(parent.id, runId)!,
+  };
+}
+
+async function driveAcpContinuation(
+  fixture: { inspect: () => Run },
+  now: { value: number },
+  predicate: (run: Run) => boolean,
+  timeout = 12000,
+) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    const current = fixture.inspect();
+    if (predicate(current)) return current;
+    for (const entry of current.acpRecovery?.entries ?? []) {
+      if (entry.status === "waiting" && entry.nextRetryAt !== undefined)
+        now.value = Math.max(now.value + 1, entry.nextRetryAt);
+    }
+    await delay(40);
+  }
+  throw new Error("Timed out waiting for ACP continuation state");
+}
+
+test("R21 reused parallel result resumes failed workflow and runs successor once", async () => {
+  const adapterLogs = { reconcile: 0, reads: 0, prompts: 0 };
+  const fixture = await acpContinuationFixture({
+    adapter: async () => ({
+      reconcileRound: async () => {
+        adapterLogs.reconcile += 1;
+        return {
+          receipt: "completed",
+          artifactVersionMatches: true,
+          sameSession: true,
+          hasResult: true,
+          result: "Accepted A result",
+        };
+      },
+      readConfig: async () => {
+        adapterLogs.reads += 1;
+        return { alive: true };
+      },
+      setConfig: async () => undefined,
+      shortPrompt: async () => {
+        adapterLogs.prompts += 1;
+        return { complete: true, reply: "OK" };
+      },
+    }),
+  });
+  try {
+    const waiting = await driveAcpContinuation(
+      fixture,
+      fixture.now,
+      (run) =>
+        run.status === "failed" &&
+        run.acpRecovery?.entries.some((entry) => entry.status === "waiting") === true,
+      5000,
+    );
+    const before = (await fixture.store.load(fixture.runId))!.run;
+    const aFile = await fixture.store.readVersioned(fixture.runId, "a.md");
+    const bFile = await fixture.store.readVersioned(fixture.runId, "b.md");
+    expect(waiting.execution?.find((step) => step.key === "gate")?.answer).toContain(
+      "keep approval",
+    );
+    expect(before.execution?.find((step) => step.key === "review-b")).toMatchObject({
+      status: "done",
+      result: "B result",
+    });
+    const final = await driveAcpContinuation(fixture, fixture.now, (run) => run.status === "done");
+    expect(final.status).toBe("done");
+    expect(final.execution?.find((step) => step.key === "review-a")).toMatchObject({
+      status: "done",
+      attempt: 1,
+      result: "Accepted A result",
+    });
+    expect(final.execution?.find((step) => step.key === "review-b")).toMatchObject({
+      status: "done",
+      attempt: 1,
+      result: "B result",
+    });
+    expect(final.execution?.find((step) => step.key === "review-c")).toMatchObject({
+      status: "done",
+      attempt: 1,
+      result: "C result",
+    });
+    expect(final.execution?.find((step) => step.key === "gate")?.answer).toContain("keep approval");
+    expect(final.target?.directory).toBe(before.target?.directory);
+    expect(await fixture.store.readVersioned(fixture.runId, "a.md")).toEqual(aFile);
+    expect(await fixture.store.readVersioned(fixture.runId, "b.md")).toEqual(bFile);
+    expect((await fixture.store.readVersioned(fixture.runId, "c.md")).contents).toBe("C result");
+    expect(final.acpRecovery?.entries).toHaveLength(1);
+    expect(final.acpRecovery?.entries[0]).toMatchObject({
+      status: "done",
+      reusedResult: true,
+      sessionId: fixture.first.agent.id,
+    });
+    expect(fixture.logs.start.filter((item) => item === "A:review-a")).toHaveLength(1);
+    expect(fixture.logs.start.filter((item) => item === "B:review-b")).toHaveLength(1);
+    expect(fixture.logs.start.filter((item) => item === "C:review-c")).toHaveLength(1);
+    expect(fixture.logs.rebuildStarts).toHaveLength(0);
+    expect(fixture.logs.creates).toHaveLength(0);
+    expect(adapterLogs).toEqual({ reconcile: 1, reads: 0, prompts: 0 });
+    expect(fixture.third.handle.startTurn).toHaveBeenCalledWith(
+      expect.stringContaining("Inputs: a.md, b.md"),
+      expect.anything(),
+    );
+    const state = (fixture.runner as unknown as { runStates: Map<string, unknown> }).runStates.get(
+      fixture.runId,
+    );
+    const entry = final.acpRecovery!.entries[0]!;
+    const duplicate = (
+      fixture.runner as unknown as {
+        resumeAcpAcceptedResult: (state: unknown, entry: unknown, result?: string) => Promise<void>;
+      }
+    ).resumeAcpAcceptedResult.bind(fixture.runner);
+    await duplicate(state, entry, "Accepted A result");
+    await duplicate(state, entry, "Accepted A result");
+    await delay(120);
+    expect(fixture.inspect().status).toBe("done");
+    expect(fixture.logs.start.filter((item) => item === "C:review-c")).toHaveLength(1);
+    expect(fixture.logs.writes.filter((item) => item === "C")).toHaveLength(1);
+  } finally {
+    await fixture.runner.dispose();
+  }
+});
+
+test("R21 rebuilds only the confirmed invalid parallel session and preserves context", async () => {
+  let receipt:
+    | { sessionId: string; messageId: string; digest: string; archivedAt?: number }
+    | undefined;
+  let verifiedSession: string | undefined;
+  const adapterLogs = {
+    reconcile: 0,
+    reads: 0,
+    sets: 0,
+    prompts: 0,
+    configs: [] as Array<{ model: string; thinking?: string }>,
+  };
+  const fixture = await acpContinuationFixture({
+    aWritesBeforeFail: false,
+    adapter: async (entry) => ({
+      reconcileRound: async (attempt) => {
+        adapterLogs.reconcile += 1;
+        const evidence = await queryRound(attempt);
+        await recordWorkflowCheckpoint("R21-query-" + adapterLogs.reconcile, {
+          attempt,
+          receipt,
+          evidence,
+          decision: reconcileAcpRound(evidence),
+        });
+        return evidence;
+      },
+      readConfig: async () => {
+        adapterLogs.reads += 1;
+        return { alive: true, config: { model: entry.model, thinking: entry.thinking } };
+      },
+      setConfig: async (config) => {
+        adapterLogs.sets += 1;
+        adapterLogs.configs.push(config);
+      },
+      shortPrompt: async () => {
+        adapterLogs.prompts += 1;
+        return { complete: true, reply: "OK", model: entry.model, thinking: entry.thinking };
+      },
+    }),
+  });
+  function matchesAttempt(saved: Run, attempt: AcpRecoveryEntry) {
+    const step = saved.execution?.find((item) => item.key === "review-a");
+    return (
+      !!receipt &&
+      !!step &&
+      saved.id === attempt.runId &&
+      saved.digest === receipt.digest &&
+      step.messageId === receipt.messageId &&
+      step.agentId === attempt.sessionId &&
+      step.key === attempt.nodeKey &&
+      step.key === attempt.branch &&
+      (step.iteration ?? 1) === attempt.round &&
+      step.attempt === attempt.attempt &&
+      !step.turnId &&
+      !step.result
+    );
+  }
+  async function queryRound(
+    attempt: AcpRecoveryEntry,
+  ): Promise<Parameters<typeof reconcileAcpRound>[0]> {
+    const saved = (await fixture.store.load(fixture.runId))!.run;
+    const sameSession = (receipt?.sessionId ?? fixture.first.handle.id) === attempt.sessionId;
+    const outputVersion = await fixture.store.outputVersion(fixture.runId, "a.md");
+    const matched = matchesAttempt(saved, attempt) && outputVersion === undefined;
+    const invalid = sameSession
+      ? verifiedSession === attempt.sessionId && fixture.first.agent.archivedAt !== undefined
+      : receipt?.archivedAt !== undefined;
+    return {
+      receipt: matched ? "missing" : "unknown",
+      sameSession,
+      hasResult: outputVersion !== undefined,
+      artifactVersionMatches: false,
+      sessionInvalid: matched && invalid,
+    };
+  }
+  async function waitingFor(reason: string) {
+    await driveAcpContinuation(
+      fixture,
+      fixture.now,
+      (run) => {
+        const current = run.acpRecovery?.entries[0];
+        return current?.status === "waiting" && current.lastError === reason;
+      },
+      5000,
+    );
+    await fixture.runner["runUpdates"].get(fixture.runId);
+    const saved = (await fixture.store.load(fixture.runId))!.run;
+    expect(saved.acpRecovery?.entries[0]).toMatchObject({
+      status: "waiting",
+      lastError: reason,
+      sessionId: fixture.first.agent.id,
+    });
+    await recordWorkflowCheckpoint("R21-" + reason, {
+      entry: saved.acpRecovery?.entries[0],
+      logs: fixture.logs,
+    });
+    return saved;
+  }
+  async function confirmMissingTurn(unknown: Run, oldSession: string) {
+    const failed = unknown.execution?.find((step) => step.key === "review-a");
+    if (!failed?.messageId || !unknown.script || !unknown.digest)
+      throw new Error("Missing original admission identity");
+    const digest = scriptDigest(unknown.script);
+    expect(digest).toBe(unknown.digest);
+    const messageId = failed.messageId;
+    expect(fixture.first.handle.startTurn).toHaveBeenCalledWith(expect.any(String), { messageId });
+    // A negative answer from a different retired session cannot authorize a rebuild.
+    receipt = { sessionId: randomUUID(), archivedAt: fixture.now.value, messageId, digest };
+    const foreign = await waitingFor("missing-receipt-session-unknown");
+    expect(fixture.logs.creates).toHaveLength(0);
+    expect(fixture.logs.rebuildStarts).toHaveLength(0);
+    expect(adapterLogs.reads + adapterLogs.sets + adapterLogs.prompts).toBe(0);
+    const original = foreign.acpRecovery!.entries[0];
+    expect(original).toMatchObject({
+      runId: fixture.runId,
+      nodeKey: "review-a",
+      branch: "review-a",
+      round: failed.iteration ?? 1,
+      attempt: failed.attempt,
+      sessionId: oldSession,
+    });
+    // A's synthetic admission failed before allocating a turn. Check its own
+    // journal and the persisted message before issuing a same-session receipt.
+    const handle = fixture.first.handle;
+    expect(handle.startTurn.mock.settledResults).toMatchObject([{ type: "rejected" }]);
+    expect((await handle.timeline.refetch()).entries).toEqual([]);
+    expect(handle.waitForFinish).not.toHaveBeenCalled();
+    expect(await fixture.store.outputVersion(fixture.runId, "a.md")).toBeUndefined();
+    receipt = { sessionId: handle.id, messageId, digest };
+    return { original, digest, handle };
+  }
+  async function settleWorkerCalls() {
+    const pending: Promise<unknown>[] = [];
+    for (const worker of fixture.workers.values()) {
+      for (const call of worker.startTurn.mock.results) pending.push(call.value);
+      for (const call of worker.waitForFinish.mock.results) pending.push(call.value);
+    }
+    await Promise.allSettled(pending);
+  }
+  try {
+    await driveAcpContinuation(
+      fixture,
+      fixture.now,
+      (run) =>
+        run.status === "failed" &&
+        run.acpRecovery?.entries.some((entry) => entry.status === "waiting") === true,
+      5000,
+    );
+    const oldSession = fixture.first.agent.id;
+    const bFile = await fixture.store.readVersioned(fixture.runId, "b.md");
+    const workspace = fixture.inspect().target?.directory;
+    const gate = fixture.inspect().execution?.find((step) => step.key === "gate")?.answer;
+    const unknown = await waitingFor("unknown-receipt-query-only");
+    expect(fixture.inspect().status).toBe("failed");
+    expect(fixture.inspect().acpRecovery?.entries[0]).toMatchObject({
+      status: "waiting",
+      lastError: "unknown-receipt-query-only",
+      sessionId: oldSession,
+    });
+    expect(fixture.logs.creates).toHaveLength(0);
+    expect(fixture.logs.rebuildStarts).toHaveLength(0);
+    expect(fixture.logs.start.filter((item) => item === "A:review-a")).toHaveLength(1);
+    expect(adapterLogs.reads + adapterLogs.sets + adapterLogs.prompts).toBe(0);
+    await expect(fixture.store.read(fixture.runId, "a.md")).rejects.toThrow();
+    const { original, digest, handle } = await confirmMissingTurn(unknown, oldSession);
+
+    // Exercise the original fake channel while it is still alive, separately
+    // from the recovery adapter whose probe calls must remain zero.
+    const configured: string[] = [];
+    Object.assign(handle, {
+      workflowProbe: "no-tools-with-abort",
+      queryWorkflowRound: queryRound,
+      setModel: async (model: string) => {
+        fixture.first.agent.model = model;
+        configured.push(model);
+      },
+      setOptions: async ({ thinkingOptionId }: { thinkingOptionId: string }) => {
+        fixture.first.agent.thinkingOptionId = thinkingOptionId;
+        configured.push(thinkingOptionId);
+      },
+      run: async (prompt: string, options: { tools: string; signal: AbortSignal }) => {
+        options.signal.throwIfAborted();
+        expect(options.tools).toBe("disabled");
+        expect(prompt).toBe(ACP_PROBE_PROMPT);
+        expect(configured).toEqual([original.model, original.thinking]);
+        const reply = /^Reply with (\w+) and nothing else\./.exec(prompt)?.[1];
+        return {
+          status: reply && !fixture.first.agent.archivedAt ? "idle" : "failed",
+          lastMessage: reply,
+        };
+      },
+    });
+    const channel = await fixture.runner["defaultAcpAdapter"](original);
+    if (!channel?.reconcileRound) throw new Error("Missing original round query");
+    const acceptance = await channel.reconcileRound(original);
+    expect(acceptance).toMatchObject({
+      receipt: "missing",
+      sameSession: true,
+      hasResult: false,
+      sessionInvalid: false,
+    });
+    const config = { model: original.model, thinking: original.thinking };
+    expect(await channel.readConfig()).toEqual({ sessionId: oldSession, alive: true, config });
+    await channel.setConfig(config);
+    const response = await channel.shortPrompt({
+      ...config,
+      prompt: ACP_PROBE_PROMPT,
+      tools: "disabled",
+      signal: new AbortController().signal,
+    });
+    const observed = await channel.readConfig();
+    expect(observed).toEqual({ sessionId: oldSession, alive: true, config });
+    expect(response.reply).toBe("OK");
+    expect(validateAcpProbeResponse({ ...observed.config, ...response }, config)).toEqual({
+      ok: true,
+    });
+    await recordWorkflowCheckpoint("R21-original-probe", {
+      original,
+      receipt,
+      acceptance,
+      configured,
+      observed,
+      response,
+    });
+    verifiedSession = observed.sessionId;
+    fixture.first.agent.archivedAt = 123;
+    expect(await channel.readConfig()).toMatchObject({ sessionId: oldSession, alive: false });
+    const final = await driveAcpContinuation(
+      fixture,
+      fixture.now,
+      (run) => run.status === "done",
+      12000,
+    );
+    expect(fixture.logs.creates).toHaveLength(1);
+    expect(fixture.logs.creates[0]).toMatchObject({
+      provider: "codex",
+      model: "claude-sonnet",
+      thinking: "high",
+      cwd: workspace,
+      rebuild: true,
+    });
+    const entry = final.acpRecovery?.entries[0];
+    expect(entry).toMatchObject({
+      status: "recovered",
+      model: "claude-sonnet",
+      thinking: "high",
+      previousSessionId: oldSession,
+    });
+    expect(entry?.rebuiltSessionId).toBeDefined();
+    expect(entry?.rebuiltSessionId).not.toBe(oldSession);
+    expect(entry?.sessionId).toBe(entry?.rebuiltSessionId);
+    expect(final.execution?.find((step) => step.key === "gate")?.answer).toBe(gate);
+    expect(final.execution?.find((step) => step.key === "review-a")).toMatchObject({
+      status: "done",
+      agentId: entry?.rebuiltSessionId,
+      result: "Rebuilt A result",
+    });
+    expect(final.execution?.find((step) => step.key === "review-b")).toMatchObject({
+      status: "done",
+      attempt: 1,
+      result: "B result",
+    });
+    expect(final.execution?.find((step) => step.key === "review-c")).toMatchObject({
+      status: "done",
+      attempt: 1,
+      result: "C result",
+    });
+    expect(final.target?.directory).toBe(workspace);
+    expect(await fixture.store.readVersioned(fixture.runId, "b.md")).toEqual(bFile);
+    expect((await fixture.store.readVersioned(fixture.runId, "a.md")).contents).toBe(
+      "Rebuilt A artifact",
+    );
+    expect(fixture.logs.start.filter((item) => item === "A:review-a")).toHaveLength(1);
+    expect(fixture.logs.rebuildStarts).toEqual(["R:review-a"]);
+    expect(fixture.logs.start.filter((item) => item === "B:review-b")).toHaveLength(1);
+    expect(fixture.logs.start.filter((item) => item === "C:review-c")).toHaveLength(1);
+    expect(adapterLogs.reads + adapterLogs.sets + adapterLogs.prompts).toBe(0);
+    expect(adapterLogs.reconcile).toBe(3);
+    await vi.waitFor(async () =>
+      expect((await fixture.store.load(fixture.runId))?.run.status).toBe("done"),
+    );
+    await recordWorkflowCheckpoint("R21-rebuilt", {
+      entry,
+      logs: fixture.logs,
+      adapterLogs,
+      digest,
+    });
+  } finally {
+    await fixture.runner.dispose();
+    await fixture.runner["runUpdates"].get(fixture.runId);
+    await settleWorkerCalls();
+  }
+});
+
+test("R21 resumes a valid original session without rebuilding", async () => {
+  const adapterLogs = {
+    reconcile: 0,
+    reads: 0,
+    sets: 0,
+    prompts: 0,
+    configs: [] as Array<{ model: string; thinking?: string }>,
+    promptsSeen: [] as Array<{ model: string; thinking?: string; tools: string; prompt: string }>,
+  };
+  const fixture = await acpContinuationFixture({
+    aWritesBeforeFail: false,
+    adapter: async (entry) => ({
+      reconcileRound: async () => {
+        adapterLogs.reconcile += 1;
+        return {
+          receipt: "missing",
+          artifactVersionMatches: true,
+          sameSession: true,
+          hasResult: false,
+        };
+      },
+      readConfig: async () => {
+        adapterLogs.reads += 1;
+        return { alive: true, config: { model: entry.model, thinking: entry.thinking } };
+      },
+      setConfig: async (config) => {
+        adapterLogs.sets += 1;
+        adapterLogs.configs.push(config);
+      },
+      shortPrompt: async (request) => {
+        adapterLogs.prompts += 1;
+        adapterLogs.promptsSeen.push({
+          model: request.model,
+          thinking: request.thinking,
+          tools: request.tools,
+          prompt: request.prompt,
+        });
+        return {
+          complete: true,
+          reply: "OK",
+          model: request.model,
+          thinking: request.thinking,
+        };
+      },
+    }),
+  });
+  try {
+    const final = await driveAcpContinuation(
+      fixture,
+      fixture.now,
+      (run) => run.status === "done",
+      12000,
+    );
+    const oldSession = fixture.first.agent.id;
+    expect(fixture.logs.creates).toHaveLength(0);
+    expect(fixture.logs.rebuildStarts).toHaveLength(0);
+    expect(adapterLogs.reconcile).toBe(1);
+    expect(adapterLogs.reads).toBe(1);
+    expect(adapterLogs.sets).toBe(1);
+    expect(adapterLogs.prompts).toBe(1);
+    expect(adapterLogs.configs).toEqual([{ model: "claude-sonnet", thinking: "high" }]);
+    expect(adapterLogs.promptsSeen).toEqual([
+      {
+        model: "claude-sonnet",
+        thinking: "high",
+        tools: "disabled",
+        prompt: ACP_PROBE_PROMPT,
+      },
+    ]);
+    expect(final.acpRecovery?.entries[0]).toMatchObject({
+      status: "recovered",
+      sessionId: oldSession,
+      model: "claude-sonnet",
+      thinking: "high",
+      probe: expect.objectContaining({ ok: true }),
+    });
+    expect(final.acpRecovery?.entries[0]?.previousSessionId).toBeUndefined();
+    expect(final.acpRecovery?.entries[0]?.rebuiltSessionId).toBeUndefined();
+    expect(final.execution?.find((step) => step.key === "review-a")).toMatchObject({
+      status: "done",
+      attempt: 2,
+      agentId: oldSession,
+      result: "A result",
+    });
+    expect(final.execution?.find((step) => step.key === "review-b")).toMatchObject({
+      status: "done",
+      attempt: 1,
+    });
+    expect(final.execution?.find((step) => step.key === "review-c")).toMatchObject({
+      status: "done",
+      attempt: 1,
+    });
+    expect(fixture.logs.start.filter((item) => item === "A:review-a")).toHaveLength(2);
+    expect(fixture.logs.start.filter((item) => item === "B:review-b")).toHaveLength(1);
+    expect(fixture.logs.start.filter((item) => item === "C:review-c")).toHaveLength(1);
+    expect((await fixture.store.readVersioned(fixture.runId, "a.md")).contents).toBe(
+      "Retried A artifact",
+    );
+    expect(final.execution?.find((step) => step.key === "gate")?.answer).toContain("keep approval");
+  } finally {
+    await fixture.runner.dispose();
+  }
+});
+interface RpcContractShape {
+  name: string;
+  input: { parse(value: unknown): unknown };
+  output?: { parse(value: unknown): unknown };
+  event?: { parse(value: unknown): unknown };
+}
+type RegisteredHandler = (input: unknown, context: unknown) => unknown;
+
+async function openR22RpcHarness(
+  fixture: Awaited<ReturnType<typeof r22PairFixture>>,
+  options?: {
+    failAfterRestore?: boolean;
+    restoreGate?: {
+      started: PromiseWithResolvers<void>;
+      release: PromiseWithResolvers<void>;
+    };
+  },
+) {
+  await fixture.runner.dispose();
+  const handlers = new Map<string, { contract: RpcContractShape; handler: RegisteredHandler }>();
+  const originalRestore = Orchestration.prototype.restore;
+  const restore = vi.spyOn(Orchestration.prototype, "restore");
+  if (options?.failAfterRestore || options?.restoreGate) {
+    const gate = options.restoreGate;
+    restore.mockImplementation(async function (this: Orchestration, paseo: PaseoApi) {
+      gate?.started.resolve();
+      if (gate) await gate.release.promise;
+      await originalRestore.call(this, paseo);
+      if (options.failAfterRestore) throw new Error("synthetic restore failure");
+    });
+  }
+  const disposeHarness = contribute({
+    dataDirectory: fixture.root,
+    onReady: vi.fn(),
+    addHook: vi.fn(),
+    notifications: { send: vi.fn() },
+    handle: vi.fn((contract: RpcContractShape, handler: RegisteredHandler) => {
+      handlers.set(contract.name, { contract, handler });
+    }),
+    registerProvider: vi.fn(),
+    registerUsageSource: vi.fn(),
+    registerSettings: vi.fn(),
+    registerWorktreeManager: vi.fn(),
+    registerTunnelProvider: vi.fn(),
+    on: vi.fn(),
+    before: vi.fn(),
+  } as never);
+  async function callRpc(contract: RpcContractShape, raw: unknown) {
+    const entry = handlers.get(contract.name);
+    if (!entry) throw new Error(`RPC handler not registered: ${contract.name}`);
+    const parsed = contract.input.parse(raw);
+    const output = await entry.handler(parsed, { paseo: fixture.paseo });
+    const schema = contract.output;
+    if (!schema) throw new Error(`Missing RPC output schema: ${contract.name}`);
+    return schema.parse(output);
+  }
+  async function subscribeRpc(contract: RpcContractShape, raw: unknown, preCanceled = false) {
+    const entry = handlers.get(contract.name);
+    if (!entry) throw new Error(`Subscription handler not registered: ${contract.name}`);
+    const parsed = contract.input.parse(raw);
+    const controller = new AbortController();
+    const events: unknown[] = [];
+    if (preCanceled) controller.abort();
+    const ready = Promise.resolve(
+      entry.handler(parsed, {
+        paseo: fixture.paseo,
+        signal: controller.signal,
+        push: async (event: unknown) => {
+          if (contract.event) events.push(contract.event.parse(event));
+          else events.push(event);
+        },
+      }),
+    ).then((unsubscribe) => {
+      if (typeof unsubscribe !== "function") controller.abort();
+      else if (controller.signal.aborted) unsubscribe();
+      else controller.signal.addEventListener("abort", () => unsubscribe(), { once: true });
+      return undefined;
+    });
+    // Attach the host rejection listener before handing back the cancellation handle.
+    void ready.catch(() => controller.abort());
+    return {
+      events,
+      ready,
+      close: () => controller.abort(),
+      runner: () => {
+        const instance = restore.mock.contexts.at(-1);
+        if (!(instance instanceof Orchestration)) throw new Error("Plugin runner was not captured");
+        return instance;
+      },
+    };
+  }
+  return {
+    callRpc,
+    subscribeRpc,
+    runner: () => {
+      const instance = restore.mock.contexts.at(-1);
+      if (!(instance instanceof Orchestration)) throw new Error("Plugin runner was not captured");
+      return instance;
+    },
+    dispose: async () => {
+      await disposeHarness();
+      restore.mockRestore();
+    },
+  };
+}
+
+function r22RunCore(run: Run | undefined) {
+  return run
+    ? {
+        id: run.id,
+        status: run.status,
+        request: run.request,
+        execution: run.execution,
+        error: run.error,
+      }
+    : undefined;
+}
+
+test("R22 legacy RPC mutation resolves exactly one eligible run", async () => {
+  const fixture = await r22PairFixture({ secondDone: true });
+  const rpc = await openR22RpcHarness(fixture);
+  const observerA = await rpc.subscribeRpc(observeRun, {
+    agentId: fixture.parent.id,
+    runId: fixture.first.id,
+  });
+  const observerB = await rpc.subscribeRpc(observeRun, {
+    agentId: fixture.parent.id,
+    runId: fixture.second.id,
+  });
+  try {
+    await rpc.callRpc(inspectRpc, { agentId: fixture.parent.id, runId: fixture.first.id });
+    await vi.waitFor(() => expect(observerA.events.length).toBeGreaterThan(0));
+    await vi.waitFor(() => expect(observerB.events.length).toBeGreaterThan(0));
+    observerA.events.length = 0;
+    observerB.events.length = 0;
+    const bSnapshot = JSON.stringify(
+      r22RunCore((await fixture.store.load(fixture.second.id))?.run),
+    );
+    const bFile = await fixture.store.readVersioned(fixture.second.id, "note.txt");
+    const legacyPayload = {
+      agentId: fixture.parent.id,
+      node: "ask",
+      answer: JSON.stringify({ approved: true, values: {}, comment: "legacy RPC A" }),
+    };
+    expect(Object.hasOwn(legacyPayload, "runId")).toBe(false);
+    const mutationResult = await rpc.callRpc(answerInput, legacyPayload);
+    expect(mutationResult).toEqual({});
+    await vi.waitFor(() =>
+      expect(fixture.store.load(fixture.first.id)).resolves.toMatchObject({
+        run: { status: "done" },
+      }),
+    );
+    const savedA = await fixture.store.load(fixture.first.id);
+    expect(savedA?.run.execution?.[0]?.answer).toContain("legacy RPC A");
+    expect(savedA?.run.status).toBe("done");
+    expect(await fixture.store.read(fixture.first.id, "answer.json")).toContain("legacy RPC A");
+    expect(JSON.stringify(r22RunCore((await fixture.store.load(fixture.second.id))?.run))).toBe(
+      bSnapshot,
+    );
+    expect(await fixture.store.readVersioned(fixture.second.id, "note.txt")).toEqual(bFile);
+    await vi.waitFor(() =>
+      expect(
+        observerA.events.some(
+          (event) =>
+            (event as { run?: Run }).run?.id === fixture.first.id &&
+            (event as { run?: Run }).run?.status === "done",
+        ),
+      ).toBe(true),
+    );
+    expect(observerB.events).toEqual([]);
+  } finally {
+    observerA.close();
+    observerB.close();
+    await rpc.dispose();
+  }
+});
+
+test("R22 legacy RPC mutation rejects ambiguous runs without effects", async () => {
+  const fixture = await r22PairFixture();
+  const rpc = await openR22RpcHarness(fixture);
+  const observerA = await rpc.subscribeRpc(observeRun, {
+    agentId: fixture.parent.id,
+    runId: fixture.first.id,
+  });
+  const observerB = await rpc.subscribeRpc(observeRun, {
+    agentId: fixture.parent.id,
+    runId: fixture.second.id,
+  });
+  try {
+    await rpc.callRpc(inspectRpc, { agentId: fixture.parent.id, runId: fixture.second.id });
+    await vi.waitFor(() => expect(observerA.events.length).toBeGreaterThan(0));
+    await vi.waitFor(() => expect(observerB.events.length).toBeGreaterThan(0));
+    observerA.events.length = 0;
+    observerB.events.length = 0;
+    const aSnapshot = JSON.stringify(r22RunCore((await fixture.store.load(fixture.first.id))?.run));
+    const bSnapshot = JSON.stringify(
+      r22RunCore((await fixture.store.load(fixture.second.id))?.run),
+    );
+    const aFile = await fixture.store.readVersioned(fixture.first.id, "note.txt");
+    const bFile = await fixture.store.readVersioned(fixture.second.id, "note.txt");
+    await expect(
+      rpc.callRpc(answerInput, {
+        agentId: fixture.parent.id,
+        node: "ask",
+        answer: JSON.stringify({ approved: true, values: {}, comment: "must reject" }),
+      }),
+    ).rejects.toThrow(/Multiple workflow runs are pending/);
+    expect(JSON.stringify(r22RunCore((await fixture.store.load(fixture.first.id))?.run))).toBe(
+      aSnapshot,
+    );
+    expect(JSON.stringify(r22RunCore((await fixture.store.load(fixture.second.id))?.run))).toBe(
+      bSnapshot,
+    );
+    expect(await fixture.store.readVersioned(fixture.first.id, "note.txt")).toEqual(aFile);
+    expect(await fixture.store.readVersioned(fixture.second.id, "note.txt")).toEqual(bFile);
+    await expect(fixture.store.read(fixture.first.id, "answer.json")).rejects.toThrow();
+    await expect(fixture.store.read(fixture.second.id, "answer.json")).rejects.toThrow();
+    expect(observerA.events).toEqual([]);
+    expect(observerB.events).toEqual([]);
+  } finally {
+    observerA.close();
+    observerB.close();
+    await rpc.dispose();
+  }
+});
+
+test("R22 legacy RPC inspect preserves unique targeting", async () => {
+  const fixture = await r22PairFixture({ secondDone: true });
+  const rpc = await openR22RpcHarness(fixture);
+  try {
+    const aSnapshot = JSON.stringify(r22RunCore((await fixture.store.load(fixture.first.id))?.run));
+    const bSnapshot = JSON.stringify(
+      r22RunCore((await fixture.store.load(fixture.second.id))?.run),
+    );
+    const legacyPayload = { agentId: fixture.parent.id };
+    expect(Object.hasOwn(legacyPayload, "runId")).toBe(false);
+    const inspectResult = (await rpc.callRpc(inspectRpc, legacyPayload)) as {
+      run: Run | null;
+    };
+    expect(Object.keys(inspectResult)).toEqual(["run"]);
+    expect(inspectResult.run?.id).toBe(fixture.first.id);
+    expect(inspectResult.run?.status).toBe("running");
+    expect(inspectResult.run?.request).toBe("Run A");
+    expect(inspectResult.run?.id).not.toBe(fixture.second.id);
+    expect(JSON.stringify(r22RunCore((await fixture.store.load(fixture.first.id))?.run))).toBe(
+      aSnapshot,
+    );
+    expect(JSON.stringify(r22RunCore((await fixture.store.load(fixture.second.id))?.run))).toBe(
+      bSnapshot,
+    );
+  } finally {
+    await rpc.dispose();
+  }
+});
+
+test("R22 legacy RPC observe isolates the resolved run", async () => {
+  const fixture = await r22PairFixture({ secondDone: true });
+  const rpc = await openR22RpcHarness(fixture);
+  const legacyPayload = { agentId: fixture.parent.id };
+  expect(Object.hasOwn(legacyPayload, "runId")).toBe(false);
+  const subscription = await rpc.subscribeRpc(observeRun, legacyPayload);
+  try {
+    await rpc.callRpc(inspectRpc, { agentId: fixture.parent.id, runId: fixture.first.id });
+    await vi.waitFor(() => expect(subscription.events.length).toBeGreaterThan(0));
+    expect(
+      subscription.events.every((event) => (event as { run?: Run }).run?.id === fixture.first.id),
+    ).toBe(true);
+    subscription.events.length = 0;
+    await rpc.callRpc(answerInput, {
+      agentId: fixture.parent.id,
+      runId: fixture.first.id,
+      node: "ask",
+      answer: JSON.stringify({ approved: true, values: {}, comment: "A update" }),
+    });
+    await vi.waitFor(() =>
+      expect(
+        subscription.events.some(
+          (event) =>
+            (event as { run?: Run }).run?.id === fixture.first.id &&
+            (event as { run?: Run }).run?.status === "done",
+        ),
+      ).toBe(true),
+    );
+    const beforeB = subscription.events.length;
+    const runner = rpc.runner();
+    const stateB = (runner as unknown as { runStates: Map<string, { run: Run }> }).runStates.get(
+      fixture.second.id,
+    );
+    expect(stateB).toBeTruthy();
+    (runner as unknown as { notify: (owner: string, run: Run) => void }).notify(fixture.parent.id, {
+      ...stateB!.run,
+      request: "B update",
+    });
+    await delay(80);
+    expect(subscription.events).toHaveLength(beforeB);
+    subscription.close();
+    const afterClose = subscription.events.length;
+    const stateA = (runner as unknown as { runStates: Map<string, { run: Run }> }).runStates.get(
+      fixture.first.id,
+    );
+    (runner as unknown as { notify: (owner: string, run: Run) => void }).notify(fixture.parent.id, {
+      ...stateA!.run,
+      request: "A after close",
+    });
+    await delay(80);
+    expect(subscription.events).toHaveLength(afterClose);
+  } finally {
+    subscription.close();
+    await rpc.dispose();
+  }
+});
+
+test("R22 allRuns observes a second run without retargeting existing subscriptions", async () => {
+  const fixture = await r22GrowingFixture();
+  const rpc = await openR22RpcHarness(fixture);
+  const legacyPayload = { agentId: fixture.parent.id };
+  expect(Object.hasOwn(legacyPayload, "runId")).toBe(false);
+  const allRuns = await rpc.subscribeRpc(observeRun, {
+    agentId: fixture.parent.id,
+    allRuns: true,
+  });
+  const legacy = await rpc.subscribeRpc(observeRun, legacyPayload);
+  const explicitA = await rpc.subscribeRpc(observeRun, {
+    agentId: fixture.parent.id,
+    runId: fixture.first.id,
+  });
+  let explicitB: Awaited<ReturnType<typeof rpc.subscribeRpc>> | undefined;
+  try {
+    await vi.waitFor(() => expect(allRuns.events.length).toBeGreaterThan(0));
+    await vi.waitFor(() => expect(legacy.events.length).toBeGreaterThan(0));
+    await vi.waitFor(() => expect(explicitA.events.length).toBeGreaterThan(0));
+    expect(
+      allRuns.events.every((event) => (event as { run?: Run }).run?.id === fixture.first.id),
+    ).toBe(true);
+    const initialRuns = (allRuns.events.at(-1) as { runs?: Array<{ runId: string }> } | undefined)
+      ?.runs;
+    expect(initialRuns?.map((entry) => entry.runId)).toEqual([fixture.first.id]);
+    allRuns.events.length = 0;
+    legacy.events.length = 0;
+    explicitA.events.length = 0;
+    const second = await fixture.addSecond(rpc.runner());
+    await vi.waitFor(() =>
+      expect(allRuns.events.some((event) => (event as { run?: Run }).run?.id === second.id)).toBe(
+        true,
+      ),
+    );
+    const secondEvent = allRuns.events.find(
+      (event) => (event as { run?: Run }).run?.id === second.id,
+    ) as { run?: Run; runs?: Array<{ runId: string }> } | undefined;
+    expect(secondEvent?.run?.id).toBe(second.id);
+    expect(secondEvent?.runs?.map((entry) => entry.runId).sort()).toEqual(
+      [fixture.first.id, second.id].sort(),
+    );
+    expect(
+      legacy.events.every((event) => (event as { run?: Run }).run?.id === fixture.first.id),
+    ).toBe(true);
+    expect(
+      explicitA.events.every((event) => (event as { run?: Run }).run?.id === fixture.first.id),
+    ).toBe(true);
+    expect(legacy.events.some((event) => (event as { run?: Run }).run?.id === second.id)).toBe(
+      false,
+    );
+    expect(explicitA.events.some((event) => (event as { run?: Run }).run?.id === second.id)).toBe(
+      false,
+    );
+    explicitB = await rpc.subscribeRpc(observeRun, {
+      agentId: fixture.parent.id,
+      runId: second.id,
+    });
+    await vi.waitFor(() => expect(explicitB!.events.length).toBeGreaterThan(0));
+    expect(explicitB.events.every((event) => (event as { run?: Run }).run?.id === second.id)).toBe(
+      true,
+    );
+    allRuns.events.length = 0;
+    legacy.events.length = 0;
+    explicitA.events.length = 0;
+    explicitB.events.length = 0;
+    const aSnapshot = JSON.stringify(r22Core((await fixture.store.load(fixture.first.id))?.run));
+    const bSnapshot = JSON.stringify(r22Core((await fixture.store.load(second.id))?.run));
+    await expect(
+      rpc.callRpc(answerInput, {
+        agentId: fixture.parent.id,
+        node: "ask",
+        answer: JSON.stringify({ approved: true, values: {}, comment: "ambiguous must reject" }),
+      }),
+    ).rejects.toThrow(/Multiple workflow runs are pending/);
+    expect(JSON.stringify(r22Core((await fixture.store.load(fixture.first.id))?.run))).toBe(
+      aSnapshot,
+    );
+    expect(JSON.stringify(r22Core((await fixture.store.load(second.id))?.run))).toBe(bSnapshot);
+    await rpc.callRpc(answerInput, {
+      agentId: fixture.parent.id,
+      runId: fixture.first.id,
+      node: "ask",
+      answer: JSON.stringify({ approved: true, values: {}, comment: "A selected answer" }),
+    });
+    await vi.waitFor(() =>
+      expect(fixture.store.load(fixture.first.id)).resolves.toMatchObject({
+        run: { status: "done" },
+      }),
+    );
+    await vi.waitFor(() =>
+      expect(
+        allRuns.events.some(
+          (event) =>
+            (event as { run?: Run }).run?.id === fixture.first.id &&
+            (event as { run?: Run }).run?.status === "done",
+        ),
+      ).toBe(true),
+    );
+    await vi.waitFor(() =>
+      expect(
+        legacy.events.some(
+          (event) =>
+            (event as { run?: Run }).run?.id === fixture.first.id &&
+            (event as { run?: Run }).run?.status === "done",
+        ),
+      ).toBe(true),
+    );
+    expect(
+      explicitA.events.some(
+        (event) =>
+          (event as { run?: Run }).run?.id === fixture.first.id &&
+          (event as { run?: Run }).run?.status === "done",
+      ),
+    ).toBe(true);
+    expect(
+      explicitB!.events.some((event) => (event as { run?: Run }).run?.id === fixture.first.id),
+    ).toBe(false);
+    const legacyBeforeB = legacy.events.length;
+    const explicitABeforeB = explicitA.events.length;
+    await rpc.callRpc(answerInput, {
+      agentId: fixture.parent.id,
+      runId: second.id,
+      node: "ask",
+      answer: JSON.stringify({ approved: true, values: {}, comment: "B selected answer" }),
+    });
+    await vi.waitFor(() =>
+      expect(fixture.store.load(second.id)).resolves.toMatchObject({
+        run: { status: "done" },
+      }),
+    );
+    await vi.waitFor(() =>
+      expect(
+        explicitB!.events.some(
+          (event) =>
+            (event as { run?: Run }).run?.id === second.id &&
+            (event as { run?: Run }).run?.status === "done",
+        ),
+      ).toBe(true),
+    );
+    await vi.waitFor(() =>
+      expect(
+        allRuns.events.some(
+          (event) =>
+            (event as { run?: Run }).run?.id === second.id &&
+            (event as { run?: Run }).run?.status === "done",
+        ),
+      ).toBe(true),
+    );
+    await delay(80);
+    expect(legacy.events.some((event) => (event as { run?: Run }).run?.id === second.id)).toBe(
+      false,
+    );
+    expect(legacy.events.slice(legacyBeforeB)).toHaveLength(0);
+    expect(explicitA.events.some((event) => (event as { run?: Run }).run?.id === second.id)).toBe(
+      false,
+    );
+    expect(explicitA.events.slice(explicitABeforeB)).toHaveLength(0);
+    const runner = rpc.runner();
+    const watcherCount = () => {
+      const watchers = (runner as unknown as { watchers: Map<string, Set<unknown>> }).watchers;
+      let count = 0;
+      for (const listeners of watchers.values()) count += listeners.size;
+      return count;
+    };
+    expect(watcherCount()).toBeGreaterThan(0);
+    allRuns.close();
+    legacy.close();
+    explicitA.close();
+    explicitB.close();
+    await vi.waitFor(() => expect(watcherCount()).toBe(0));
+  } finally {
+    allRuns.close();
+    legacy.close();
+    explicitA.close();
+    explicitB?.close();
+    await rpc.dispose();
+  }
+});
+
+test("R22 explicit RPC runId never falls back to another run", async () => {
+  const fixture = await r22PairFixture();
+  const rpc = await openR22RpcHarness(fixture);
+  try {
+    await rpc.callRpc(inspectRpc, { agentId: fixture.parent.id, runId: fixture.second.id });
+    expect(rpc.runner().inspect(fixture.parent.id)?.id).toBe(fixture.second.id);
+    const bSnapshot = JSON.stringify(
+      r22RunCore((await fixture.store.load(fixture.second.id))?.run),
+    );
+    const explicitA = {
+      agentId: fixture.parent.id,
+      runId: fixture.first.id,
+      node: "ask",
+      answer: JSON.stringify({ approved: true, values: {}, comment: "explicit non-primary" }),
+    };
+    await expect(rpc.callRpc(answerInput, explicitA)).resolves.toEqual({});
+    await vi.waitFor(() =>
+      expect(fixture.store.load(fixture.first.id)).resolves.toMatchObject({
+        run: { status: "done" },
+      }),
+    );
+    expect((await fixture.store.load(fixture.first.id))?.run.execution?.[0]?.answer).toContain(
+      "explicit non-primary",
+    );
+    expect(JSON.stringify(r22RunCore((await fixture.store.load(fixture.second.id))?.run))).toBe(
+      bSnapshot,
+    );
+    await expect(
+      rpc.callRpc(answerInput, { ...explicitA, runId: "expired-run-id" }),
+    ).rejects.toThrow();
+    expect(JSON.stringify(r22RunCore((await fixture.store.load(fixture.second.id))?.run))).toBe(
+      bSnapshot,
+    );
+    await expect(
+      rpc.callRpc(answerInput, {
+        ...explicitA,
+        answer: JSON.stringify({ approved: false, values: {}, comment: "stale A" }),
+      }),
+    ).rejects.toThrow();
+    expect((await fixture.store.load(fixture.first.id))?.run.execution?.[0]?.answer).toContain(
+      "explicit non-primary",
+    );
+    expect(JSON.stringify(r22RunCore((await fixture.store.load(fixture.second.id))?.run))).toBe(
+      bSnapshot,
+    );
+  } finally {
+    await rpc.dispose();
+  }
+});
+test("R22 ambiguous observation after restore leaves the RPC host alive", async () => {
+  for (const failAfterRestore of [false, true]) {
+    const fixture = await r22PairFixture();
+    const rpc = await openR22RpcHarness(fixture, { failAfterRestore });
+    const agentId = fixture.parent.id;
+    const ids = [fixture.first.id, fixture.second.id];
+    const readRuns = () => Promise.all(ids.map(async (id) => (await fixture.store.load(id))?.run));
+    const subscriptions: Awaited<ReturnType<typeof rpc.subscribeRpc>>[] = [];
+    try {
+      const canceled = await rpc.subscribeRpc(observeRun, { agentId }, true);
+      await canceled.ready;
+      expect(canceled.events).toEqual([]);
+      const before = await readRuns();
+      const legacy = await rpc.subscribeRpc(observeRun, { agentId });
+      await expect(legacy.ready).rejects.toThrow("Multiple workflow runs are pending");
+      const watchers = (rpc.runner() as unknown as { watchers: Map<string, Set<unknown>> })
+        .watchers;
+      expect(watchers.size).toBe(0);
+      expect(legacy.events).toEqual([]);
+      expect(await readRuns()).toEqual(before);
+      for (const runId of ids) {
+        const sub = await rpc.subscribeRpc(observeRun, { agentId, runId });
+        subscriptions.push(sub);
+        await sub.ready;
+        await vi.waitFor(() => expect(sub.events.length).toBeGreaterThan(0));
+        expect(sub.events.every((event) => (event as { run: Run }).run.id === runId)).toBe(true);
+      }
+      const all = await rpc.subscribeRpc(observeRun, { agentId, allRuns: true });
+      subscriptions.push(all);
+      await all.ready;
+      await vi.waitFor(() => expect(all.events.length).toBeGreaterThan(0));
+      expect(watchers.size).toBe(3);
+      expect(legacy.events).toEqual([]);
+      for (const sub of subscriptions) sub.close();
+      expect(watchers.size).toBe(0);
+    } finally {
+      for (const sub of subscriptions) sub.close();
+      await rpc.dispose();
+    }
+  }
+});
+
+test("R22 cancelled legacy RPC observe stays closed when restore completes", async () => {
+  const fixture = await r22PairFixture();
+  const restoreGate = {
+    started: Promise.withResolvers<void>(),
+    release: Promise.withResolvers<void>(),
+  };
+  const rpc = await openR22RpcHarness(fixture, { restoreGate });
+  const legacySubscription = await rpc.subscribeRpc(observeRun, { agentId: fixture.parent.id });
+  let explicitB: Awaited<ReturnType<typeof rpc.subscribeRpc>> | undefined;
+  try {
+    await restoreGate.started.promise;
+    const runner = rpc.runner();
+    const watcherCount = () => {
+      const watchers = (runner as unknown as { watchers: Map<string, Set<unknown>> }).watchers;
+      let count = 0;
+      for (const listeners of watchers.values()) count += listeners.size;
+      return count;
+    };
+    expect(watcherCount()).toBe(0);
+    expect(legacySubscription.events).toEqual([]);
+    legacySubscription.close();
+    explicitB = await rpc.subscribeRpc(observeRun, {
+      agentId: fixture.parent.id,
+      runId: fixture.second.id,
+    });
+    restoreGate.release.resolve();
+    await vi.waitFor(() => expect(explicitB!.events.length).toBeGreaterThan(0));
+    expect(
+      explicitB.events.every((event) => (event as { run?: Run }).run?.id === fixture.second.id),
+    ).toBe(true);
+    expect(legacySubscription.events).toEqual([]);
+    expect(watcherCount()).toBe(1);
+    explicitB.events.length = 0;
+    await rpc.callRpc(answerInput, {
+      agentId: fixture.parent.id,
+      runId: fixture.first.id,
+      node: "ask",
+      answer: JSON.stringify({ approved: true, values: {}, comment: "A only" }),
+    });
+    await vi.waitFor(() =>
+      expect(fixture.store.load(fixture.first.id)).resolves.toMatchObject({
+        run: { status: "done" },
+      }),
+    );
+    await delay(80);
+    expect(explicitB.events).toEqual([]);
+    expect(legacySubscription.events).toEqual([]);
+    await rpc.callRpc(answerInput, {
+      agentId: fixture.parent.id,
+      runId: fixture.second.id,
+      node: "ask",
+      answer: JSON.stringify({ approved: true, values: {}, comment: "B only" }),
+    });
+    await vi.waitFor(() =>
+      expect(
+        explicitB!.events.some(
+          (event) =>
+            (event as { run?: Run }).run?.id === fixture.second.id &&
+            (event as { run?: Run }).run?.status === "done",
+        ),
+      ).toBe(true),
+    );
+    expect(
+      explicitB.events.every((event) => (event as { run?: Run }).run?.id === fixture.second.id),
+    ).toBe(true);
+    expect(
+      explicitB.events.filter(
+        (event) =>
+          (event as { run?: Run }).run?.id === fixture.second.id &&
+          (event as { run?: Run }).run?.status === "done",
+      ),
+    ).toHaveLength(1);
+    expect(legacySubscription.events).toEqual([]);
+    const beforeClose = explicitB.events.length;
+    explicitB.close();
+    await vi.waitFor(() => expect(watcherCount()).toBe(0));
+    const stateA = (runner as unknown as { runStates: Map<string, { run: Run }> }).runStates.get(
+      fixture.first.id,
+    );
+    (runner as unknown as { notify: (owner: string, run: Run) => void }).notify(fixture.parent.id, {
+      ...stateA!.run,
+      request: "After all closed",
+    });
+    await delay(80);
+    expect(explicitB.events).toHaveLength(beforeClose);
+    expect(legacySubscription.events).toEqual([]);
+  } finally {
+    legacySubscription.close();
+    explicitB?.close();
+    await rpc.dispose();
+  }
+});
+
+test("R26.3 诊断资源耗尽仅重试诊断且可停止", async () => {
+  const { runner, coordinator, handle, create, worker, parent, launch, inspect, store } =
+    await retryFixture();
+  const actual =
+    await vi.importActual<typeof import("node:timers/promises")>("node:timers/promises");
+  let now = 1_000_000;
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+  const events: string[] = [];
+  interface Backoff {
+    milliseconds: number;
+    startedAt: number;
+    dueAt: number;
+    signal: AbortSignal;
+    recoveryId: string | undefined;
+    status: "pending" | "resolved" | "aborted";
+    resolve: () => void;
+    abort: () => void;
+  }
+  const backoffs: Backoff[] = [];
+  const timers = vi.mocked(delay).mockImplementation((milliseconds, value, options) => {
+    const signal = options?.signal;
+    if (!signal || !milliseconds) return actual.setTimeout(milliseconds, value, options);
+    const wait = Promise.withResolvers<typeof value>();
+    const entry: Backoff = {
+      milliseconds,
+      startedAt: now,
+      dueAt: now + milliseconds,
+      signal,
+      recoveryId: inspect()?.recovery?.id,
+      status: "pending",
+      resolve: () => wait.resolve(value),
+      abort: () => {},
+    };
+    const abort = () => {
+      if (entry.status !== "pending") return;
+      entry.status = "aborted";
+      signal.removeEventListener("abort", abort);
+      events.push(`backoff-aborted:${milliseconds}`);
+      wait.reject(signal.reason);
+    };
+    entry.abort = abort;
+    signal.addEventListener("abort", abort, { once: true });
+    events.push(`backoff-start:${milliseconds}:${entry.recoveryId}`);
+    backoffs.push(entry);
+    return wait.promise.finally(() => signal.removeEventListener("abort", abort));
+  });
+  const advance = (milliseconds: number) => {
+    now += milliseconds;
+    clock.mockReturnValue(now);
+    for (const entry of backoffs) {
+      if (entry.status !== "pending" || entry.dueAt > now) continue;
+      entry.status = "resolved";
+      entry.signal.removeEventListener("abort", entry.abort);
+      events.push(`backoff-resolved:${entry.milliseconds}`);
+      entry.resolve();
+    }
+  };
+  const originalStartDiagnosis = coordinator.startTurn.getMockImplementation()!;
+  coordinator.startTurn.mockImplementation(async (prompt: string) => {
+    const id = /"id":"([^"]+)"/.exec(prompt)?.[1] ?? "";
+    events.push(`diagnosis:${id}`);
+    return originalStartDiagnosis(prompt);
+  });
+  const originalCloseSession = coordinator.closeSession.getMockImplementation()!;
+  coordinator.closeSession.mockImplementation(async () => {
+    events.push("close-start");
+    await originalCloseSession();
+    events.push("close-complete");
+  });
+  coordinator.waitForFinish.mockRejectedValue(
+    new Error("RetriableError: [resource_exhausted] Error"),
+  );
+  const evidence = () => {
+    const current = inspect();
+    return JSON.stringify({
+      status: current?.status,
+      error: current?.error,
+      recovery: current?.recovery,
+      backoffs: backoffs.map(({ milliseconds, recoveryId, status, signal }) => ({
+        milliseconds,
+        recoveryId,
+        status,
+        aborted: signal.aborted,
+      })),
+      diagnoses: coordinator.startTurn.mock.calls.length,
+      workers: handle.startTurn.mock.calls.length,
+      closes: coordinator.closeSession.mock.calls.length,
+      events,
+    });
+  };
+  try {
+    const runId = await launch({ autoRetry: true, autoOptimize: false });
+    await expect
+      .poll(() => backoffs.length >= 1 || inspect()?.recovery?.status === "failed", {
+        timeout: 4000,
+      })
+      .toBe(true);
+    expect(backoffs.length, evidence()).toBe(1);
+    expect(create, evidence()).toHaveBeenCalledTimes(1);
+    expect(handle.startTurn, evidence()).toHaveBeenCalledTimes(1);
+    expect(worker.id, evidence()).toBe(handle.id);
+    expect(handle.startTurn.mock.calls[0][1].messageId, evidence()).toEqual(expect.any(String));
+    const firstBackoff = backoffs[0];
+    const firstRecoveryId = firstBackoff.recoveryId;
+    expect(firstBackoff.milliseconds, evidence()).toBe(500);
+    expect(firstBackoff.startedAt, evidence()).toBe(Date.now());
+    expect(firstBackoff.status, evidence()).toBe("pending");
+    expect(firstBackoff.signal.aborted, evidence()).toBe(false);
+    expect(firstRecoveryId, evidence()).toEqual(expect.any(String));
+    expect(inspect().recovery, evidence()).toMatchObject({
+      id: firstRecoveryId,
+      status: "diagnosing",
+      nextRetryAt: firstBackoff.dueAt,
+    });
+    expect(inspect().recovery?.diagnosisTurnId, evidence()).toBeUndefined();
+    expect(inspect().recovery?.diagnosisAdmissionPending, evidence()).toBeUndefined();
+    expect(coordinator.startTurn, evidence()).not.toHaveBeenCalled();
+    advance(499);
+    expect(coordinator.startTurn, evidence()).not.toHaveBeenCalled();
+    advance(1);
+    await expect
+      .poll(
+        () =>
+          coordinator.startTurn.mock.calls.length >= 1 || inspect()?.recovery?.status === "failed",
+        {
+          timeout: 4000,
+        },
+      )
+      .toBe(true);
+    expect(coordinator.startTurn, evidence()).toHaveBeenCalledTimes(1);
+    expect(firstBackoff.status, evidence()).toBe("resolved");
+    const firstPrompt = coordinator.startTurn.mock.calls[0][0];
+    const firstDiagnosisId = /"id":"([^"]+)"/.exec(firstPrompt)?.[1];
+    expect(firstDiagnosisId, evidence()).toEqual(expect.any(String));
+    expect(firstDiagnosisId, evidence()).toBe(firstRecoveryId);
+    await expect
+      .poll(() => events.includes("close-complete") || inspect()?.recovery?.status === "failed", {
+        timeout: 4000,
+      })
+      .toBe(true);
+    expect(coordinator.waitForFinish, evidence()).toHaveBeenCalledExactlyOnceWith(
+      90_000,
+      "diagnosis-turn",
+    );
+    expect(coordinator.closeSession, evidence()).toHaveBeenCalledExactlyOnceWith("diagnosis-turn");
+    expect(events, evidence()).toContain("close-complete");
+    await expect
+      .poll(() => backoffs.length >= 2 || inspect()?.recovery?.status === "failed", {
+        timeout: 4000,
+      })
+      .toBe(true);
+    expect(backoffs.length, evidence()).toBe(2);
+    const secondRun = structuredClone(inspect());
+    const secondBackoff = backoffs[1];
+    const secondRecoveryId = secondBackoff.recoveryId;
+    expect(secondBackoff.milliseconds, evidence()).toBe(1000);
+    expect(secondBackoff.status, evidence()).toBe("pending");
+    expect(secondBackoff.signal.aborted, evidence()).toBe(false);
+    expect(secondRecoveryId, evidence()).toEqual(expect.any(String));
+    expect(secondRecoveryId, evidence()).not.toBe(firstRecoveryId);
+    expect(secondRun.recovery, evidence()).toMatchObject({
+      id: secondRecoveryId,
+      status: "diagnosing",
+      nextRetryAt: secondBackoff.dueAt,
+    });
+    expect(secondRun.recovery?.diagnosisTurnId, evidence()).toBeUndefined();
+    expect(secondRun.recovery?.diagnosisAdmissionPending, evidence()).toBeUndefined();
+    expect(secondBackoff.dueAt, evidence()).toBe(Date.now() + 1000);
+    expect(secondRun.recovery?.nextRetryAt, evidence()).toBe(secondBackoff.dueAt);
+    const firstCloseComplete = events.indexOf("close-complete");
+    const secondBackoffStart = events.findIndex((event) => event.startsWith("backoff-start:1000:"));
+    expect(firstCloseComplete, evidence()).toBeGreaterThan(-1);
+    expect(secondBackoffStart, evidence()).toBeGreaterThan(firstCloseComplete);
+    expect(handle.startTurn, evidence()).toHaveBeenCalledTimes(1);
+    expect(create, evidence()).toHaveBeenCalledTimes(1);
+    advance(999);
+    expect(coordinator.startTurn, evidence()).toHaveBeenCalledTimes(1);
+    expect(handle.startTurn, evidence()).toHaveBeenCalledTimes(1);
+    advance(1);
+    await expect
+      .poll(
+        () =>
+          coordinator.startTurn.mock.calls.length >= 2 || inspect()?.recovery?.status === "failed",
+        {
+          timeout: 4000,
+        },
+      )
+      .toBe(true);
+    expect(coordinator.startTurn, evidence()).toHaveBeenCalledTimes(2);
+    expect(secondBackoff.status, evidence()).toBe("resolved");
+    await expect
+      .poll(() => backoffs.length >= 3 || inspect()?.recovery?.status === "failed", {
+        timeout: 4000,
+      })
+      .toBe(true);
+    expect(backoffs.length, evidence()).toBe(3);
+    const diagnosisIds = coordinator.startTurn.mock.calls.map(
+      ([prompt]) => /"id":"([^"]+)"/.exec(prompt)?.[1],
+    );
+    expect(diagnosisIds, evidence()).toHaveLength(2);
+    expect(
+      diagnosisIds.every((id) => typeof id === "string" && id.length > 0),
+      evidence(),
+    ).toBe(true);
+    expect(new Set(diagnosisIds).size, evidence()).toBe(2);
+    expect(diagnosisIds[0], evidence()).toBe(firstRecoveryId);
+    expect(diagnosisIds[1], evidence()).toBe(secondRecoveryId);
+    expect(coordinator.waitForFinish, evidence()).toHaveBeenCalledTimes(2);
+    expect(coordinator.waitForFinish, evidence()).toHaveBeenNthCalledWith(
+      2,
+      90_000,
+      "diagnosis-turn",
+    );
+    expect(coordinator.closeSession, evidence()).toHaveBeenCalledTimes(2);
+    expect(coordinator.closeSession, evidence()).toHaveBeenNthCalledWith(2, "diagnosis-turn");
+    const closes = events.reduce<number[]>((indices, event, index) => {
+      if (event === "close-complete") indices.push(index);
+      return indices;
+    }, []);
+    expect(closes, evidence()).toHaveLength(2);
+    const secondDiagnosisEvent = events.indexOf(`diagnosis:${secondRecoveryId}`);
+    expect(secondDiagnosisEvent, evidence()).toBeGreaterThan(closes[0]);
+    expect(closes[1], evidence()).toBeGreaterThan(secondDiagnosisEvent);
+    const thirdBackoffStart = events.findIndex((event) => event.startsWith("backoff-start:2000:"));
+    expect(thirdBackoffStart, evidence()).toBeGreaterThan(closes[1]);
+    const thirdRun = structuredClone(inspect());
+    const thirdBackoff = backoffs[2];
+    const thirdRecoveryId = thirdBackoff.recoveryId;
+    expect(thirdBackoff.milliseconds, evidence()).toBe(2000);
+    expect(thirdBackoff.status, evidence()).toBe("pending");
+    expect(thirdBackoff.signal.aborted, evidence()).toBe(false);
+    expect(thirdRecoveryId, evidence()).toEqual(expect.any(String));
+    expect(new Set([firstRecoveryId, secondRecoveryId, thirdRecoveryId]).size, evidence()).toBe(3);
+    expect(thirdRun.recovery, evidence()).toMatchObject({
+      id: thirdRecoveryId,
+      status: "diagnosing",
+      nextRetryAt: thirdBackoff.dueAt,
+    });
+    expect((await store.load(runId))?.run.recovery).toMatchObject({
+      id: thirdRecoveryId,
+      latestError: "RetriableError: [resource_exhausted] Error",
+      nextRetryAt: thirdBackoff.dueAt,
+    });
+    expect(thirdRun.recovery?.diagnosisTurnId, evidence()).toBeUndefined();
+    expect(thirdRun.recovery?.diagnosisAdmissionPending, evidence()).toBeUndefined();
+    expect(thirdBackoff.dueAt, evidence()).toBe(Date.now() + 2000);
+    expect(thirdRun.recovery?.nextRetryAt, evidence()).toBe(thirdBackoff.dueAt);
+    expect(handle.startTurn, evidence()).toHaveBeenCalledTimes(1);
+    expect(create, evidence()).toHaveBeenCalledTimes(1);
+    await runner.cancel(parent.id, runId);
+    expect(inspect().status, evidence()).toBe("canceled");
+    expect(thirdBackoff.signal.aborted, evidence()).toBe(true);
+    expect(thirdBackoff.status, evidence()).toBe("aborted");
+    expect(inspect().recovery?.nextRetryAt, evidence()).toBeUndefined();
+    expect(events, evidence()).toContain("backoff-aborted:2000");
+    advance(2001);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(backoffs.length, evidence()).toBe(3);
+    expect(coordinator.startTurn, evidence()).toHaveBeenCalledTimes(2);
+    expect(handle.startTurn, evidence()).toHaveBeenCalledTimes(1);
+    expect(create, evidence()).toHaveBeenCalledTimes(1);
+    expect(inspect().status, evidence()).toBe("canceled");
+  } finally {
+    try {
+      await runner.dispose();
+    } finally {
+      for (const entry of backoffs) {
+        entry.signal.removeEventListener("abort", entry.abort);
+      }
+      timers.mockRestore();
+      clock.mockRestore();
+    }
+  }
+});
+
+// eslint-disable-next-line complexity
+test("R21.1 创建阶段裸错与带前缀的 ACP 模型配置失败按尝试登记", async () => {
+  // eslint-disable-next-line complexity
+  const runInput = async (label: string, message: string) => {
+    const realSetTimeout = globalThis.setTimeout;
+    let now = 1_000_000;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    interface TimerEntry {
+      due: number;
+      callback: () => void;
+      handle: object;
+    }
+    const timers = new Map<number, TimerEntry>();
+    const handlesToIds = new Map<object, number>();
+    let nextTimerId = 0;
+    const timeoutSpy = vi
+      .spyOn(globalThis, "setTimeout")
+      .mockImplementation((callback, milliseconds, ...args) => {
+        const id = ++nextTimerId;
+        const handle = {
+          unref() {
+            return this;
+          },
+          ref() {
+            return this;
+          },
+        };
+        timers.set(id, {
+          due: now + Math.max(0, Number(milliseconds ?? 0)),
+          callback: () => {
+            if (typeof callback === "function") callback(...args);
+          },
+          handle,
+        });
+        handlesToIds.set(handle, id);
+        return handle as unknown as ReturnType<typeof setTimeout>;
+      });
+    const clearTimeoutSpy = vi.spyOn(globalThis, "clearTimeout").mockImplementation((handle) => {
+      if (typeof handle !== "object" || handle === null) return;
+      const id = handlesToIds.get(handle);
+      if (id === undefined) return;
+      timers.delete(id);
+      handlesToIds.delete(handle);
+    });
+    const advanceTo = (target: number) => {
+      now = Math.max(now, target);
+      for (;;) {
+        const due = [...timers.entries()]
+          .filter(([, timer]) => timer.due <= now)
+          .sort((left, right) => left[1].due - right[1].due)[0];
+        if (!due) break;
+        const [id, timer] = due;
+        timers.delete(id);
+        handlesToIds.delete(timer.handle);
+        timer.callback();
+      }
+    };
+    const waitUntil = async (predicate: () => boolean | Promise<boolean>, attempts = 600) => {
+      for (let attempt = 0; attempt < attempts; attempt++) {
+        if (await predicate()) return true;
+        await new Promise<void>((resolve) => realSetTimeout(resolve, 10));
+      }
+      return false;
+    };
+    const events: string[] = [];
+    const createCalls: Array<{
+      member: string;
+      idempotencyKey: string;
+      config: unknown;
+      outcome: "created" | "rejected";
+      error?: string;
+    }> = [];
+    const startCalls: Array<{ role: "A" | "B"; member: string; key: string; round: number }> = [];
+    const turns = new Map<
+      string,
+      { role: "A" | "B"; member: string; key: string; round: number; queries: number }
+    >();
+    const channel = { reads: 0, sets: 0, prompts: 0 };
+    const reconcileCalls: Array<{
+      branch: string;
+      nodeKey: string;
+      round: number;
+      attempt: number;
+      receipt: string;
+      artifactVersionMatches: boolean;
+    }> = [];
+    let reconcileStep = 0;
+    const adapter = {
+      reconcileRound: async (entry: AcpRecoveryEntry) => {
+        const step = reconcileStep++;
+        if (step === 0) {
+          reconcileCalls.push({
+            branch: entry.branch,
+            nodeKey: entry.nodeKey,
+            round: entry.round,
+            attempt: entry.attempt,
+            receipt: "unknown",
+            artifactVersionMatches: false,
+          });
+          return {
+            receipt: "unknown" as const,
+            artifactVersionMatches: false,
+            sameSession: true,
+            hasResult: false,
+          };
+        }
+        if (step === 1) {
+          reconcileCalls.push({
+            branch: entry.branch,
+            nodeKey: entry.nodeKey,
+            round: entry.round,
+            attempt: entry.attempt,
+            receipt: "running",
+            artifactVersionMatches: true,
+          });
+          return {
+            receipt: "running" as const,
+            artifactVersionMatches: true,
+            sameSession: true,
+            hasResult: false,
+          };
+        }
+        reconcileCalls.push({
+          branch: entry.branch,
+          nodeKey: entry.nodeKey,
+          round: entry.round,
+          attempt: entry.attempt,
+          receipt: "completed",
+          artifactVersionMatches: false,
+        });
+        return {
+          receipt: "completed" as const,
+          artifactVersionMatches: false,
+          sameSession: true,
+          hasResult: true,
+          result: "stale round 9 report",
+        };
+      },
+      readConfig: async () => {
+        channel.reads += 1;
+        return { alive: true, config: { model: "gemini", thinking: "high" } };
+      },
+      setConfig: async () => {
+        channel.sets += 1;
+      },
+      shortPrompt: async () => {
+        channel.prompts += 1;
+        return { complete: true, reply: "OK", model: "gemini", thinking: "high" };
+      },
+    };
+    const releaseCreate10 = Promise.withResolvers<void>();
+    let runner: Orchestration | undefined;
+    try {
+      const fixture = await retryFixture(
+        undefined,
+        async (root) =>
+          new Orchestration(root, {
+            now: () => Date.now(),
+            random: () => 0,
+            acpAdapter: async () => adapter,
+          }),
+      );
+      runner = fixture.runner;
+      const root = fixture.root;
+      let runId = "";
+      const makeHandle = (
+        role: "A" | "B",
+        model: string,
+        thinking: string | undefined,
+        member: string,
+      ) => {
+        const agent = {
+          id: randomUUID(),
+          cwd: root,
+          provider: "codex",
+          model,
+          ...(thinking ? { thinkingOptionId: thinking } : {}),
+          status: "idle",
+          options: { sandbox_mode: "read-only", approval_policy: "never" },
+          labels: {},
+        } as unknown as PaseoAgent;
+        const handle = {
+          id: agent.id,
+          refresh: async () => ({ agent }),
+          startTurn: vi.fn(async (prompt: string) => {
+            const match = /node loop:(\d+)\/(review-[ab])\./.exec(prompt);
+            if (!match) throw new Error("Missing review node in synthetic prompt");
+            const round = Number(match[1]);
+            const key = `loop:${round}/${match[2]}`;
+            const turnId = randomUUID();
+            turns.set(turnId, { role, member, key, round, queries: 0 });
+            startCalls.push({ role, member, key, round });
+            events.push(`start:${member}:${key}`);
+            return turnId;
+          }),
+          timeline: { refetch: async () => ({ entries: [] }) },
+          waitForFinish: vi.fn(async (_timeout: number, turnId: string) => {
+            const info = turns.get(turnId);
+            if (!info) throw new Error("Unknown synthetic turn: " + turnId);
+            info.queries += 1;
+            if (role === "A") {
+              if (info.round === 9 && info.queries === 1) {
+                events.push(`network-drop:${info.key}`);
+                throw new Error("network disconnected");
+              }
+              await fixture.store.write(runId, "a.md", `A round ${info.round} ${turnId}`);
+              events.push(`write:a.md:${info.key}`);
+              return { status: "idle", lastMessage: `A round ${info.round} done` };
+            }
+            await fixture.store.write(runId, "b.md", `B round ${info.round} ${turnId}`);
+            await fixture.store.write(runId, "stop.txt", info.round >= 10 ? "yes" : "no");
+            events.push(`write:b.md:${info.key}`);
+            return { status: "idle", lastMessage: `B round ${info.round} done` };
+          }),
+          closeSession: vi.fn(async () => {}),
+        };
+        fixture.workers.set(handle.id, handle as unknown as typeof fixture.handle);
+        return handle;
+      };
+      const createSpy = vi.fn(
+        async (request: {
+          idempotencyKey?: string;
+          config?: unknown;
+          labels?: Record<string, string>;
+        }) => {
+          const member = request.labels?.["agent-orchestration/member"] ?? "";
+          const idempotencyKey = request.idempotencyKey ?? "";
+          const record: {
+            member: string;
+            idempotencyKey: string;
+            config: unknown;
+            outcome: "created" | "rejected";
+            error?: string;
+          } = { member, idempotencyKey, config: request.config, outcome: "created" };
+          createCalls.push(record);
+          events.push(`create:${member}`);
+          if (member === "agent-a" && idempotencyKey === `orchestration:${runId}:worker:agent-a`) {
+            return makeHandle("A", "test", undefined, member);
+          }
+          const match = /^loop:(\d+)\/create-b$/.exec(member);
+          if (match && idempotencyKey === `orchestration:${runId}:worker:${member}`) {
+            const round = Number(match[1]);
+            if (round === 10) {
+              await releaseCreate10.promise;
+              record.outcome = "rejected";
+              record.error = message;
+              events.push(`reject-create:${member}`);
+              throw new Error(message);
+            }
+            return makeHandle("B", "gemini", "high", member);
+          }
+          record.outcome = "rejected";
+          record.error = "Unexpected create " + member;
+          throw new Error("Unexpected Agent create request: " + member + " " + idempotencyKey);
+        },
+      );
+      Object.assign(fixture.paseo.providers, {
+        listModels: vi.fn(async () => ({
+          models: [{ id: "test" }, { id: "gemini", thinkingOptions: [{ id: "high" }] }],
+        })),
+      });
+      Object.assign(fixture.paseo.agents, { create: createSpy });
+      fixture.nodes.splice(
+        0,
+        fixture.nodes.length,
+        { kind: "create-agent", id: "agent-a", label: "Agent A", access: "read-only" },
+        {
+          kind: "loop",
+          id: "loop",
+          label: "Loop",
+          maxIterations: 10,
+          until: { file: "stop.txt", equals: "yes" },
+          body: [
+            {
+              kind: "parallel",
+              id: "reviews",
+              label: "Reviews",
+              branches: [
+                [
+                  {
+                    kind: "agent-turn",
+                    id: "review-a",
+                    label: "Review A",
+                    agent: "agent-a",
+                    prompt: "Review A",
+                    outputs: ["a.md"],
+                  },
+                ],
+                [
+                  {
+                    kind: "create-agent",
+                    id: "create-b",
+                    label: "Agent B",
+                    access: "read-only",
+                    model: "gemini",
+                    thinking: "high",
+                  },
+                  {
+                    kind: "agent-turn",
+                    id: "review-b",
+                    label: "Review B",
+                    agent: "create-b",
+                    prompt: "Review B",
+                    outputs: ["b.md", "stop.txt"],
+                  },
+                ],
+              ],
+            },
+          ],
+          onLimit: [],
+        },
+      );
+      const script = workflowSource({ version: 1, nodes: fixture.nodes });
+      await fixture.runner.launch(
+        fixture.parent.id,
+        { mode: "workflow", request: `Parallel ACP create ${label}`, script, forceReview: true },
+        fixture.paseo,
+      );
+      const review = fixture.inspect();
+      if (!review) throw new Error("Workflow review was not created.");
+      const reviewStatus = review.status;
+      const approvalDigest = review.digest;
+      runId = review.id;
+      const preApprovalCreates = createCalls.length;
+      const preApprovalStarts = startCalls.length;
+      await fixture.runner.approve(fixture.parent.id, runId, review.digest, {
+        autoRetry: true,
+        autoOptimize: false,
+      });
+      await waitUntil(() => {
+        const current = fixture.inspect();
+        const step = current?.execution?.find((entry) => entry.key === "loop:10/review-a");
+        return (
+          step?.status === "done" || current?.status === "failed" || current?.status === "canceled"
+        );
+      }, 800);
+      const reachedRound10A =
+        fixture.inspect()?.execution?.find((entry) => entry.key === "loop:10/review-a")?.status ===
+        "done";
+      releaseCreate10.resolve();
+      const terminal = await waitUntil(async () => {
+        const live = fixture.inspect();
+        const saved = (await fixture.store.load(runId))?.run;
+        return (
+          live?.status === "failed" &&
+          saved?.status === "failed" &&
+          live?.execution?.some(
+            (step) => step.key === "loop:10/create-b" && step.status === "failed",
+          ) === true &&
+          saved?.execution?.some(
+            (step) => step.key === "loop:10/create-b" && step.status === "failed",
+          ) === true
+        );
+      }, 800);
+      const live = structuredClone(fixture.inspect());
+      const saved = structuredClone((await fixture.store.load(runId))?.run ?? null);
+      const stopText = await fixture.store.read(runId, "stop.txt").catch(() => "");
+      const readyTurns = [...turns.values()];
+      const round9Turn = readyTurns.find((turn) => turn.key === "loop:9/review-a");
+      const isTarget = (entry: {
+        runId?: string;
+        nodeKey?: string;
+        branch?: string;
+        round?: number;
+        attempt?: number;
+      }) =>
+        entry.runId === runId &&
+        entry.nodeKey === "loop:10/create-b" &&
+        entry.branch === "loop:10/create-b" &&
+        entry.round === 10 &&
+        entry.attempt === 1;
+      const targetEntry = (candidate: Run | null) =>
+        (candidate?.acpRecovery?.entries ?? []).find(isTarget);
+      let reconcileReached = false;
+      const reconcileResults: Array<{
+        receipt: string;
+        persisted: boolean;
+        lastError?: string;
+        nextRetryAt?: number;
+      }> = [];
+      if (targetEntry(live)) {
+        reconcileReached = true;
+        for (let index = 0; index < 3; index++) {
+          const entry = targetEntry(fixture.inspect());
+          const nextRetryAt = entry?.nextRetryAt;
+          if (entry?.status !== "waiting" || typeof nextRetryAt !== "number") {
+            reconcileResults.push({
+              receipt: reconcileCalls[index]?.receipt ?? "missing",
+              persisted: false,
+            });
+            break;
+          }
+          advanceTo(nextRetryAt);
+          const expected = [
+            "unknown-receipt-query-only",
+            "still-running",
+            "completed-artifact-version-mismatch",
+          ][index];
+          const persisted = await waitUntil(async () => {
+            if (reconcileCalls.length < index + 1) return false;
+            const savedNow = (await fixture.store.load(runId))?.run;
+            const savedEntry = targetEntry(savedNow ?? null);
+            return savedEntry?.status === "waiting" && savedEntry.lastError === expected;
+          }, 500);
+          const savedNow = (await fixture.store.load(runId))?.run ?? null;
+          const savedEntry = targetEntry(savedNow);
+          reconcileResults.push({
+            receipt: reconcileCalls[index]?.receipt ?? "missing",
+            persisted,
+            lastError: savedEntry?.lastError,
+            nextRetryAt: savedEntry?.nextRetryAt,
+          });
+        }
+      }
+      const createsAfterReconcile = createCalls.length;
+      const startsAfterReconcile = startCalls.length;
+      await new Promise<void>((resolve) => realSetTimeout(resolve, 20));
+      const liveAfter = structuredClone(fixture.inspect());
+      const savedAfter = structuredClone((await fixture.store.load(runId))?.run ?? null);
+      return {
+        label,
+        message,
+        preApprovalCreates,
+        preApprovalStarts,
+        reviewStatus,
+        approvalDigest,
+        runId,
+        reachedRound10A,
+        terminal,
+        live,
+        saved,
+        createCalls,
+        startCalls,
+        round9Queries: round9Turn?.queries ?? 0,
+        stopText,
+        reconcileCalls,
+        channel,
+        reconcileReached,
+        reconcileResults,
+        createsAfterReconcile,
+        startsAfterReconcile,
+        liveAfter,
+        savedAfter,
+        observations: [
+          live.acpRecovery?.entries?.length ?? 0,
+          saved?.acpRecovery?.entries?.length ?? 0,
+          liveAfter.acpRecovery?.entries?.length ?? 0,
+          savedAfter?.acpRecovery?.entries?.length ?? 0,
+        ],
+      };
+    } finally {
+      releaseCreate10.resolve();
+      try {
+        await runner?.dispose();
+      } finally {
+        timers.clear();
+        handlesToIds.clear();
+        timeoutSpy.mockRestore();
+        clearTimeoutSpy.mockRestore();
+        clock.mockRestore();
+      }
+    }
+  };
+  const results = [
+    await runInput("bare", "ACP session does not expose model configuration"),
+    await runInput("prefixed", ACP_MODEL_CONFIG_ERROR),
+  ];
+  const summarize = () =>
+    JSON.stringify(
+      results.map((sample) => {
+        const final = sample.savedAfter ?? sample.saved;
+        return {
+          label: sample.label,
+          message: sample.message,
+          preApprovalCreates: sample.preApprovalCreates,
+          preApprovalStarts: sample.preApprovalStarts,
+          reachedRound10A: sample.reachedRound10A,
+          terminal: sample.terminal,
+          status: final?.status,
+          savedStatus: sample.saved?.status,
+          error: final?.error,
+          failed: final?.execution
+            ?.filter((step) => step.status === "failed")
+            .map((step) => ({ key: step.key, kind: step.kind, error: step.error })),
+          entries: final?.acpRecovery?.entries ?? [],
+          entriesTerminal: sample.saved?.acpRecovery?.entries ?? [],
+          creates: sample.createCalls.map(({ member, idempotencyKey, outcome, error }) => ({
+            member,
+            idempotencyKey,
+            outcome,
+            error,
+          })),
+          starts: sample.startCalls.length,
+          round9Queries: sample.round9Queries,
+          stopText: sample.stopText,
+          reconcileCalls: sample.reconcileCalls,
+          reconcileReached: sample.reconcileReached,
+          reconcileResults: sample.reconcileResults,
+          channel: sample.channel,
+          createsAfterReconcile: sample.createsAfterReconcile,
+          startsAfterReconcile: sample.startsAfterReconcile,
+          observations: sample.observations,
+        };
+      }),
+    );
+  for (const sample of results) {
+    const evidence = () => summarize();
+    expect(sample.reviewStatus, evidence()).toBe("approval");
+    expect(sample.preApprovalCreates, evidence()).toBe(0);
+    expect(sample.preApprovalStarts, evidence()).toBe(0);
+    expect(sample.reachedRound10A, evidence()).toBe(true);
+    expect(sample.terminal, evidence()).toBe(true);
+    expect(sample.saved, evidence()).not.toBeNull();
+    const saved = sample.saved!;
+    expect(saved.status, evidence()).toBe("failed");
+    expect(sample.live.status, evidence()).toBe("failed");
+    expect(saved.digest, evidence()).toBe(sample.approvalDigest);
+    expect(saved.autoRetry, evidence()).toBe("enabled");
+    expect(findWorkflowNode(saved.definition!.nodes, "create-b"), evidence()).toMatchObject({
+      kind: "create-agent",
+      access: "read-only",
+      model: "gemini",
+      thinking: "high",
+    });
+    for (let round = 1; round <= 9; round++) {
+      expect(
+        saved.execution?.find((step) => step.key === `loop:${round}/review-a`),
+        evidence(),
+      ).toMatchObject({ status: "done", attempt: 1, result: `A round ${round} done` });
+      expect(
+        saved.execution?.find((step) => step.key === `loop:${round}/review-b`),
+        evidence(),
+      ).toMatchObject({ status: "done", attempt: 1, result: `B round ${round} done` });
+    }
+    expect(
+      saved.execution?.find((step) => step.key === "loop:10/review-a"),
+      evidence(),
+    ).toMatchObject({ status: "done", attempt: 1, result: "A round 10 done" });
+    expect(
+      saved.execution?.some((step) => step.key === "loop:10/review-b"),
+      evidence(),
+    ).toBe(false);
+    expect(sample.round9Queries, evidence()).toBe(2);
+    expect(
+      sample.startCalls.filter((call) => call.key === "loop:9/review-a"),
+      evidence(),
+    ).toHaveLength(1);
+    expect(
+      sample.startCalls.filter((call) => call.key === "loop:10/review-a"),
+      evidence(),
+    ).toHaveLength(1);
+    const createsByMember = (member: string) =>
+      sample.createCalls.filter((call) => call.member === member);
+    expect(createsByMember("agent-a"), evidence()).toHaveLength(1);
+    expect(createsByMember("agent-a")[0]?.outcome, evidence()).toBe("created");
+    for (let round = 1; round <= 9; round++) {
+      const created = createsByMember(`loop:${round}/create-b`);
+      expect(created, evidence()).toHaveLength(1);
+      expect(created[0]?.outcome, evidence()).toBe("created");
+    }
+    const failedCreate = createsByMember("loop:10/create-b");
+    expect(failedCreate, evidence()).toHaveLength(1);
+    expect(failedCreate[0], evidence()).toMatchObject({
+      member: "loop:10/create-b",
+      idempotencyKey: `orchestration:${sample.runId}:worker:loop:10/create-b`,
+      outcome: "rejected",
+      error: sample.message,
+    });
+    expect(failedCreate[0]?.config, evidence()).toMatchObject({
+      provider: "codex/gemini",
+      thinkingOptionId: "high",
+      options: { sandbox_mode: "read-only", approval_policy: "never" },
+    });
+    expect(
+      saved.execution?.find((step) => step.key === "loop:10/create-b"),
+      evidence(),
+    ).toMatchObject({ kind: "create-agent", status: "failed", error: sample.message });
+    const parallelStep = saved.execution?.find((step) => step.key === "loop:10/reviews");
+    expect(parallelStep, evidence()).toMatchObject({ kind: "parallel", status: "failed" });
+    expect(parallelStep?.error, evidence()).toContain(sample.message);
+    const loopStep = saved.execution?.find((step) => step.key === "loop");
+    expect(loopStep, evidence()).toMatchObject({ kind: "loop", status: "failed" });
+    expect(loopStep?.error, evidence()).toContain(sample.message);
+    expect(saved.error, evidence()).toContain(sample.message);
+    expect(sample.stopText, evidence()).toBe("no");
+    const isTarget = (entry: {
+      runId?: string;
+      nodeKey?: string;
+      branch?: string;
+      round?: number;
+      attempt?: number;
+    }) =>
+      entry.runId === sample.runId &&
+      entry.nodeKey === "loop:10/create-b" &&
+      entry.branch === "loop:10/create-b" &&
+      entry.round === 10 &&
+      entry.attempt === 1;
+    const entriesLive = sample.live.acpRecovery?.entries ?? [];
+    const entriesSaved = saved.acpRecovery?.entries ?? [];
+    expect(entriesLive.filter(isTarget), evidence()).toHaveLength(1);
+    expect(entriesSaved.filter(isTarget), evidence()).toHaveLength(1);
+    expect(entriesLive, evidence()).toHaveLength(1);
+    expect(entriesSaved, evidence()).toHaveLength(1);
+    expect(
+      entriesSaved.map((entry) => entry.branch),
+      evidence(),
+    ).toEqual(["loop:10/create-b"]);
+    const entry = entriesSaved.find(isTarget);
+    expect(entry, evidence()).toMatchObject({
+      runId: sample.runId,
+      nodeKey: "loop:10/create-b",
+      branch: "loop:10/create-b",
+      round: 10,
+      attempt: 1,
+      model: "gemini",
+      thinking: "high",
+      cause: "model-configuration",
+      status: "waiting",
+    });
+    expect(entry?.sessionId, evidence()).toBeUndefined();
+    expect(entry?.provider, evidence()).toBe("codex");
+    expect(typeof entry?.nextRetryAt, evidence()).toBe("number");
+    expect(sample.reconcileReached, evidence()).toBe(true);
+    expect(sample.reconcileCalls, evidence()).toHaveLength(3);
+    expect(
+      sample.reconcileCalls.map((call) => call.receipt),
+      evidence(),
+    ).toEqual(["unknown", "running", "completed"]);
+    expect(
+      sample.reconcileCalls.every(
+        (call) =>
+          call.branch === "loop:10/create-b" &&
+          call.nodeKey === "loop:10/create-b" &&
+          call.round === 10 &&
+          call.attempt === 1,
+      ),
+      evidence(),
+    ).toBe(true);
+    expect(sample.reconcileResults, evidence()).toHaveLength(3);
+    expect(
+      sample.reconcileResults.every((item) => item.persisted),
+      evidence(),
+    ).toBe(true);
+    expect(
+      sample.reconcileResults.map((item) => item.lastError),
+      evidence(),
+    ).toEqual([
+      "unknown-receipt-query-only",
+      "still-running",
+      "completed-artifact-version-mismatch",
+    ]);
+    expect(sample.channel, evidence()).toEqual({ reads: 0, sets: 0, prompts: 0 });
+    expect(sample.createsAfterReconcile, evidence()).toBe(sample.createCalls.length);
+    expect(sample.startsAfterReconcile, evidence()).toBe(sample.startCalls.length);
+    expect(sample.observations, evidence()).toEqual([1, 1, 1, 1]);
+    const after = sample.savedAfter;
+    expect(after, evidence()).not.toBeNull();
+    const afterRun = after!;
+    expect(afterRun.status, evidence()).toBe("failed");
+    expect(sample.liveAfter.status, evidence()).toBe("failed");
+    expect(afterRun.digest, evidence()).toBe(sample.approvalDigest);
+    expect(afterRun.autoRetry, evidence()).toBe("enabled");
+    expect(findWorkflowNode(afterRun.definition!.nodes, "create-b"), evidence()).toMatchObject({
+      kind: "create-agent",
+      access: "read-only",
+      model: "gemini",
+      thinking: "high",
+    });
+    const afterEntries = afterRun.acpRecovery?.entries ?? [];
+    expect(afterEntries.filter(isTarget), evidence()).toHaveLength(1);
+    expect(afterEntries, evidence()).toHaveLength(1);
+    const afterEntry = afterEntries.find(isTarget);
+    expect(afterEntry, evidence()).toMatchObject({
+      status: "waiting",
+      lastError: "completed-artifact-version-mismatch",
+      model: "gemini",
+      thinking: "high",
+      cause: "model-configuration",
+      round: 10,
+      attempt: 1,
+    });
+    expect(afterEntry?.reusedResult, evidence()).toBeUndefined();
+    expect(afterEntry?.previousSessionId, evidence()).toBeUndefined();
+    expect(afterEntry?.rebuiltSessionId, evidence()).toBeUndefined();
+    expect(
+      afterRun.execution?.find((step) => step.key === "loop:9/review-a"),
+      evidence(),
+    ).toMatchObject({ status: "done", attempt: 1, result: "A round 9 done" });
+    expect(
+      afterRun.execution?.find((step) => step.key === "loop:10/review-a"),
+      evidence(),
+    ).toMatchObject({ status: "done", attempt: 1, result: "A round 10 done" });
+    expect(
+      afterRun.execution?.some((step) => step.key === "loop:10/review-b"),
+      evidence(),
+    ).toBe(false);
+  }
+});
+
+test("R26.2-W2 诊断失败同表只重试临时故障且不重复派工", { timeout: 60000 }, async () => {
+  const wait = vi.mocked(delay);
+  try {
+    for (const { error, policy } of retryFailures) {
+      const { runner, coordinator, handle, launch, inspect } = await retryFixture();
+      const failure = Object.assign(new Error(error.message), error);
+      coordinator.waitForFinish
+        .mockRejectedValueOnce(failure)
+        .mockRejectedValueOnce(new Error("permission denied"));
+      wait.mockResolvedValue(undefined);
+      try {
+        await launch({ autoRetry: true, autoOptimize: false });
+        await expect.poll(() => inspect().recovery?.status).toBe("failed");
+        expect(coordinator.startTurn, error.message).toHaveBeenCalledTimes(
+          policy === "stop" ? 1 : 2,
+        );
+        expect(handle.startTurn).toHaveBeenCalledTimes(1);
+        expect(inspect().recovery?.error).toBe(
+          policy === "stop" ? error.message : "permission denied",
+        );
+      } finally {
+        await runner.dispose();
+      }
+    }
+  } finally {
+    wait.mockRestore();
+  }
+});
+
+test("R25.2-W2 草稿冲突重读保留用户修改且审批前不派工", async () => {
+  const { runner, create, handle, parent, paseo } = await retryFixture();
+  const { task, definition } = workflowExample();
+  const script = workflowSource(definition);
+  try {
+    await runner.submitAgentWorkflow(parent.id, { task, script }, paseo);
+    const { base } = runner.workflowDraft(parent.id);
+    definition.nodes[0].label = "Edited by user";
+    await runner.revise(parent.id, base.runId, base.digest, workflowSource(definition));
+    await expect(
+      runner.submitAgentWorkflow(parent.id, { task, script, base }, paseo),
+    ).rejects.toThrow("workflow_get_draft");
+    const latest = runner.workflowDraft(parent.id);
+    const edited = structuredClone(latest.definition!);
+    edited.nodes[1].label = "Review again";
+    await runner.submitAgentWorkflow(
+      parent.id,
+      { task, script: workflowSource(edited), base: latest.base },
+      paseo,
+    );
+    const draft = runner.workflowDraft(parent.id);
+    expect(draft.definition?.nodes[0]).toMatchObject({
+      id: "reviewer",
+      label: "Edited by user",
+      access: "read-only",
+    });
+    expect(draft.definition?.nodes[1]).toMatchObject({
+      id: "review",
+      label: "Review again",
+      agent: "reviewer",
+      outputs: ["review.md"],
+    });
+    expect(draft.status).toBe("approval");
+    expect(create).not.toHaveBeenCalled();
+    expect(handle.startTurn).not.toHaveBeenCalled();
+  } finally {
+    await runner.dispose();
+  }
+});
+
+test("R25.3-W1 查询与交接只允许当前尝试的声明文件", async () => {
+  const { runner, parent, handle, launch, store, create } = await retryFixture();
+  const reply = Promise.withResolvers<{ status: string; lastMessage: string }>();
+  handle.startTurn.mockResolvedValue("current");
+  handle.waitForFinish.mockReturnValue(reply.promise);
+  try {
+    const id = await launch({ autoRetry: false });
+    await vi.waitFor(() => expect(handle.waitForFinish).toHaveBeenCalledTimes(1));
+    expect(runner.workflowDraft(parent.id).base.runId).toBe(id);
+    expect(runner.inspect(parent.id)?.id).toBe(id);
+    await expect(
+      runner.writeArtifact(handle.id, "kept.md", "stale", { turnId: "old" }),
+    ).rejects.toThrow();
+    await expect(store.read(id, "kept.md")).rejects.toThrow();
+    await runner.writeArtifact(handle.id, "kept.md", "confirmed", { turnId: "current" });
+    await runner.writeArtifact(handle.id, "missing.md", "ready", { turnId: "current" });
+    reply.resolve({ status: "idle", lastMessage: "Finished" });
+    await vi.waitFor(() => expect(runner.inspect(parent.id)?.status).toBe("done"));
+    expect(await store.read(id, "kept.md")).toBe("confirmed");
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(handle.startTurn).toHaveBeenCalledTimes(1);
+  } finally {
+    reply.resolve({ status: "idle", lastMessage: "Finished" });
+    await runner.dispose();
+  }
+});
+
+test("R26.2-W3 确认失败时旧事件与嵌套永久错误均阻止重派", async () => {
+  for (const failure of [
+    "429 insufficient_quota",
+    {
+      message: "RetriableError: [unavailable]",
+      cause: { code: "UND_ERR_SOCKET", cause: { message: "permission denied" } },
+    },
+  ]) {
+    const { runner, handle, launch, coordinator, inspect } = await retryFixture();
+    handle.waitForFinish.mockImplementation(async (_, turnId) => {
+      await runner.parentTurnEnded(handle.id, turnId, failure);
+      return {
+        status: "error",
+        lastMessage: null,
+        error: typeof failure === "string" ? failure : failure.message,
+      };
+    });
+    try {
+      await launch({ autoRetry: true });
+      await vi.waitFor(() => expect(inspect().status).toBe("failed"));
+      expect(inspect().recovery).toBeUndefined();
+      expect(handle.startTurn).toHaveBeenCalledTimes(1);
+      expect(coordinator.startTurn).not.toHaveBeenCalled();
+    } finally {
+      await runner.dispose();
+    }
+  }
+});
+
+test("R26.3-W2 已完成工作和待审批分支重连后不重放，未知回执只查原轮", async () => {
+  const { runner, parent, store, paseo, root, nodes, handle, create, launch, coordinator } =
+    await retryFixture();
+  nodes.push(approvalStep);
+  handle.waitForFinish.mockImplementation(async (_, turnId) => {
+    await runner.writeArtifact(handle.id, "kept.md", "confirmed", { turnId });
+    await runner.writeArtifact(handle.id, "missing.md", "complete", { turnId });
+    return { status: "idle", lastMessage: "Finished" };
+  });
+  const resumed = new Orchestration(root);
+  try {
+    const id = await launch({ autoRetry: true });
+    await vi.waitFor(async () =>
+      expect(
+        (await store.load(id))?.run.execution?.find((step) => step.key === "ask")?.status,
+      ).toBe("waiting"),
+    );
+    await runner.dispose();
+    await resumed.restore(paseo);
+    await vi.waitFor(() =>
+      expect(
+        resumed.inspect(parent.id)?.execution?.find((step) => step.key === "ask")?.status,
+      ).toBe("waiting"),
+    );
+    expect(await store.read(id, "kept.md")).toBe("confirmed");
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(handle.startTurn).toHaveBeenCalledTimes(1);
+    expect(coordinator.startTurn).not.toHaveBeenCalled();
+    await expect(store.read(id, "answer.json")).rejects.toThrow();
+  } finally {
+    await runner.dispose();
+    await resumed.dispose();
+  }
+  const unknown = await retryFixture();
+  unknown.handle.waitForFinish.mockRejectedValue(new Error("network disconnected"));
+  try {
+    const id = await unknown.launch({ autoRetry: true });
+    await vi.waitFor(async () => expect((await unknown.store.load(id))?.run.status).toBe("failed"));
+    expect(
+      unknown.inspect().execution?.find((step) => step.key === "work")?.reconcile?.status,
+    ).toBe("unknown");
+    expect(unknown.handle.startTurn).toHaveBeenCalledTimes(1);
+    expect(unknown.handle.waitForFinish).toHaveBeenCalledTimes(2);
+    expect(unknown.coordinator.startTurn).not.toHaveBeenCalled();
+  } finally {
+    await unknown.runner.dispose();
+  }
+});
+
+test("R26.4-W2 本地错误与配额冲突不重试诊断，超时中取消不派工", async () => {
+  const wait = vi.mocked(delay);
+  wait.mockResolvedValue(undefined);
+  try {
+    for (const message of [
+      "git fetch: unexpected EOF",
+      "SyntaxError: Unexpected end of JSON input",
+      "429 insufficient_quota",
+    ]) {
+      const { runner, launch, coordinator, handle, inspect } = await retryFixture();
+      coordinator.waitForFinish.mockRejectedValueOnce(new Error(message));
+      try {
+        await launch({ autoRetry: true });
+        await vi.waitFor(() => expect(inspect().recovery?.status).toBe("failed"));
+        expect(coordinator.startTurn).toHaveBeenCalledTimes(1);
+        expect(handle.startTurn).toHaveBeenCalledTimes(1);
+      } finally {
+        await runner.dispose();
+      }
+    }
+    const { runner, launch, coordinator, handle, parent, inspect } = await retryFixture();
+    const pending = Promise.withResolvers<never>();
+    coordinator.waitForFinish.mockReturnValueOnce(pending.promise);
+    try {
+      const id = await launch({ autoRetry: true });
+      await vi.waitFor(() => expect(coordinator.waitForFinish).toHaveBeenCalledTimes(1));
+      await runner.cancel(parent.id, id);
+      pending.reject(new Error("socket timeout"));
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(inspect().status).toBe("canceled");
+      expect(coordinator.startTurn).toHaveBeenCalledTimes(1);
+      expect(handle.startTurn).toHaveBeenCalledTimes(1);
+    } finally {
+      await runner.dispose();
+    }
+  } finally {
+    wait.mockRestore();
+  }
+});
+
+test("R20.2-W2 混合申请保留第四项未知回执且依赖它时整批等待", async () => {
+  const items = Array.from({ length: 21 }, (_, i) => ({
+    id: i < 4 ? "browser-" + (i + 1) : "targeted-" + (i - 3),
+    kind: i === 3 ? ("choice" as const) : ("operation" as const),
+    operation: i < 4 ? "browser-test" : "isolated-test",
+    summary: i === 3 ? "Exit receipt unknown" : "Synthetic check",
+    count: 1,
+  }));
+  const request = {
+    id: "mixed",
+    runId: randomUUID(),
+    node: "approve",
+    nodeInstance: "approve:1",
+    materialVersion: "v1",
+    createdAt: 1,
+    items,
+  };
+  const state = {
+    grant: {
+      enabled: true,
+      operations: ["browser-test", "isolated-test"],
+      files: [],
+      environments: ["isolated"],
+      maxUses: 1,
+      used: 0,
+      version: 1,
+      source: "user" as const,
+      updatedAt: 1,
+    },
+    decisions: [],
+    pending: [],
+  };
+  const model = vi.fn(async ({ authorizedItemIds }: { authorizedItemIds: string[] }) => ({
+    requestId: request.id,
+    materialVersion: "v1",
+    decision: "approve" as const,
+    itemIds: authorizedItemIds,
+    rationale: "Within grant",
+    model: "fake",
+  }));
+  const options = { state, request, model, signal: new AbortController().signal, now: 2 };
+  const split = await evaluateAutoApproval(options);
+  expect(split.decision?.approvedItemIds).toHaveLength(20);
+  expect(split.decision?.manualItemIds).toEqual(["browser-4"]);
+  expect(split.decision?.receipt).toBeUndefined();
+  expect(split.state.grant?.used).toBe(0);
+  const dependent = structuredClone(items);
+  Object.assign(dependent[4], { dependsOn: ["browser-4"] });
+  const held = await evaluateAutoApproval({
+    ...options,
+    request: { ...request, items: dependent },
+  });
+  expect(held.decision).toBeUndefined();
+  expect(held.state.pending[0].items).toHaveLength(21);
+  expect(model).toHaveBeenCalledTimes(1);
+  const forged = await evaluateAutoApproval({
+    ...options,
+    model: async () => ({
+      requestId: request.id,
+      materialVersion: request.materialVersion,
+      decision: "approve",
+      itemIds: items.map((item) => item.id),
+      rationale: "Approve all",
+      model: "fake",
+    }),
+  });
+  expect(forged.decision).toMatchObject({
+    outcome: "invalid",
+    approvedItemIds: [],
+    manualItemIds: items.map((item) => item.id),
+  });
+  expect(forged.state.grant?.used).toBe(0);
+  const stale = submitAutoApproval(split.state, {
+    requestId: request.id,
+    nodeInstance: request.nodeInstance,
+    materialVersion: "v2",
+    now: 3,
+  });
+  expect(stale.approved).toBe(false);
+  expect(stale.state.grant?.used).toBe(0);
+  expect(stale.state.decisions[0].receipt).toBeUndefined();
+});
+
+test("R20 mixed grant resolves only independent items with a matching receipt", async () => {
+  const runId = randomUUID();
+  const operationId = "browser-4";
+  const executionId = randomUUID();
+  const receipt = {
+    runId,
+    operationId,
+    executionId,
+    materialVersion: "v1",
+    ended: true,
+    exitCode: 0,
+  };
+  const cases = [
+    ["complete", receipt],
+    ["wrong execution", { ...receipt, executionId: randomUUID() }],
+    ["wrong operation", { ...receipt, operationId: "browser-3" }],
+    ["wrong run", { ...receipt, runId: randomUUID() }],
+    ["stale", { ...receipt, materialVersion: "v0" }],
+    ["unknown", { ...receipt, ended: false, exitCode: null }],
+    ["missing", { ...receipt, exitCode: null }],
+    ["dependent", { ...receipt, ended: false, exitCode: null }],
+    ["exhausted", { ...receipt, exitCode: null }],
+  ] as const;
+  for (const [variant, record] of cases) {
+    const items = Array.from({ length: 21 }, (_, i) => ({
+      id: i < 4 ? "browser-" + (i + 1) : "targeted-" + (i - 3),
+      kind: "operation" as const,
+      operation: i < 4 ? "browser-test" : "isolated-test",
+      environment: "isolated",
+      count: 1,
+      summary: "Synthetic check",
+      ...(i === 4 && variant === "dependent" ? { dependsOn: [operationId] } : {}),
+    }));
+    const request = {
+      id: "mixed",
+      runId,
+      node: "approve",
+      nodeInstance: "approve:1",
+      materialVersion: "v1",
+      createdAt: 1,
+      items,
+    };
+    const grant = {
+      enabled: true,
+      source: "user" as const,
+      operations: ["browser-test", "isolated-test"],
+      files: [],
+      environments: ["isolated"],
+      used: variant === "exhausted" ? 1 : 0,
+      maxUses: 1,
+      version: 1,
+      updatedAt: 1,
+    };
+    const root = await directory();
+    const store = new WorkflowStore(root);
+    const parent = { id: randomUUID(), cwd: root } as PaseoAgent;
+    const environment = {
+      host: "isolated",
+      cwd: root,
+      toolchain: "fake",
+      compileSource: "fixture",
+    };
+    const definition: WorkflowDefinition = {
+      version: 1,
+      nodes: [
+        {
+          kind: "approval",
+          id: "approve",
+          label: "Verify",
+          question: "Confirm checks?",
+          output: "approval.json",
+        },
+      ],
+    };
+    const script = workflowSource(definition);
+    const run: Run = {
+      id: runId,
+      mode: "workflow",
+      request: "Repeat one check",
+      status: "running",
+      startedAt: 1,
+      members: [],
+      posts: [],
+      args: { autoApprovalRequest: request },
+      definition,
+      script,
+      digest: scriptDigest(script),
+      execution: [],
+      autoApproval: { grant, decisions: [], pending: [] },
+      verificationContext: {
+        runId,
+        nodeId: operationId,
+        nodeKey: operationId,
+        sourceVersion: "v1",
+        round: 1,
+        environment,
+      },
+      verifications: [
+        {
+          executionId: record.executionId,
+          runId: record.runId,
+          nodeId: record.operationId,
+          nodeKey: record.operationId,
+          sourceVersion: record.materialVersion,
+          round: 1,
+          environment,
+          startedAt: 1,
+          status: record.ended ? "passed" : "unknown",
+          finishedAt: record.ended ? 2 : undefined,
+          report:
+            record.exitCode === 0
+              ? { executionId, path: "synthetic.json", status: "passed" }
+              : undefined,
+        },
+      ],
+    };
+    await saveBoundWorkflow(store, parent, run);
+    const model = vi.fn(
+      async ({
+        request: current,
+        authorizedItemIds,
+      }: {
+        request: { id: string; materialVersion: string };
+        authorizedItemIds: string[];
+      }) => ({
+        requestId: current.id,
+        materialVersion: current.materialVersion,
+        decision: "approve" as const,
+        itemIds: authorizedItemIds,
+        rationale: "bounded",
+        model: "fake",
+      }),
+    );
+    const create = vi.fn();
+    const paseo = {
+      agents: { create, ref: () => ({ refresh: async () => ({ agent: parent }) }) },
+    } as unknown as PaseoApi;
+    const runner = new Orchestration(root, { approvalModel: model });
+    try {
+      await runner.restore(paseo);
+      await vi.waitFor(() => {
+        const current = runner.inspect(parent.id)?.autoApproval;
+        expect((current?.pending.length ?? 0) + (current?.decisions.length ?? 0)).toBeGreaterThan(
+          0,
+        );
+      });
+      const state = runner.inspect(parent.id)!.autoApproval!;
+      const decision = state.decisions[0];
+      const allowed = decision?.approvedItemIds ?? [];
+      console.info(
+        "R20 mixed",
+        JSON.stringify({
+          variant,
+          record,
+          allowed,
+          manual: decision?.manualItemIds,
+          receipt: decision?.receipt,
+        }),
+      );
+      expect(create).not.toHaveBeenCalled();
+      expect((await store.load(runId))?.run.verifications).toEqual(run.verifications);
+      if (variant === "dependent" || variant === "exhausted") {
+        expect.soft(allowed, variant).toEqual([]);
+        expect.soft(model, variant).not.toHaveBeenCalled();
+      } else {
+        expect
+          .soft(allowed, variant)
+          .toEqual(
+            items
+              .filter((item) => item.id !== operationId || variant === "missing")
+              .map((item) => item.id),
+          );
+        if (variant !== "missing" && variant !== "complete")
+          expect.soft(decision?.manualItemIds, variant).toContain(operationId);
+        if (variant === "complete")
+          expect.soft(decision?.manualItemIds, variant).not.toContain(operationId);
+      }
+      const checkPending = () => {
+        const current = runner.inspect(parent.id);
+        expect.soft(state.grant?.used, variant).toBe(grant.used);
+        expect
+          .soft(current?.execution?.find((step) => step.nodeId === "approve")?.status, variant)
+          .toBe("waiting");
+        expect.soft(decision?.receipt, variant).toBeUndefined();
+      };
+      if (!["missing", "complete"].includes(variant)) checkPending();
+    } finally {
+      await runner.dispose();
+    }
+  }
+});
+
+async function recordWorkflowCheckpoint(label: string, data: object) {
+  const json = JSON.stringify(data);
+  if (process.env.PASEO_WORKFLOW_EXECUTION_ID && process.env.TMPDIR) {
+    const checkpointDir = await mkdtemp(path.join(tmpdir(), "workflow-checkpoint-"));
+    const file = path.join(checkpointDir, label + ".json");
+    writeFileSync(file, json, { flag: "wx" });
+    expect(readFileSync(file, "utf8")).toBe(json);
+    console.info(label, file, json);
+  } else console.info(label, json);
+}
+
+test("R20 changed material before consumption preserves quota and pending state", async () => {
+  const root = await directory();
+  const store = new WorkflowStore(root);
+  const parent = { id: randomUUID(), cwd: root } as PaseoAgent;
+  const requestItems = [
+    ...Array.from({ length: 4 }, (_, index) => ({
+      id: `browser-${index + 1}`,
+      kind: "operation" as const,
+      operation: "browser-test",
+      summary: `browser ${index + 1}`,
+      count: 1,
+    })),
+    ...Array.from({ length: 17 }, (_, index) => ({
+      id: `targeted-${index + 1}`,
+      kind: "operation" as const,
+      operation: "isolated-test",
+      summary: `targeted ${index + 1}`,
+      count: 1,
+    })),
+  ];
+  const run: Run = {
+    id: randomUUID(),
+    mode: "workflow",
+    request: "Approve synthetic browser and targeted verification",
+    status: "running",
+    startedAt: 1,
+    members: [],
+    posts: [],
+    args: {
+      autoApprovalRequest: {
+        id: "bunny-mixed-request",
+        runId: "filled-by-runner",
+        node: "filled-by-runner",
+        nodeInstance: "filled-by-runner",
+        materialVersion: "filled-by-runner",
+        createdAt: 1,
+        items: requestItems,
+      },
+    },
+    autoApproval: {
+      grant: {
+        enabled: true,
+        operations: ["browser-test", "isolated-test"],
+        files: [],
+        environments: ["isolated"],
+        maxUses: 1,
+        used: 0,
+        version: 1,
+        source: "user",
+        updatedAt: 1,
+      },
+      decisions: [],
+      pending: [],
+    },
+    definition: {
+      version: 1,
+      nodes: [
+        {
+          kind: "approval",
+          id: "approve",
+          label: "Approve verification",
+          question: "Run the authorized browser and targeted tests?",
+          output: "approval.json",
+        },
+      ],
+    },
+    execution: [],
+  };
+  run.script = workflowSource(run.definition!);
+  run.digest = scriptDigest(run.script);
+  await saveBoundWorkflow(store, parent, run);
+  const paseo = {
+    agents: { ref: () => ({ refresh: async () => ({ agent: parent }) }) },
+  } as unknown as PaseoApi;
+
+  const model = vi.fn(
+    async ({ request }: { request: { id: string; materialVersion: string } }) => ({
+      requestId: request.id,
+      materialVersion: request.materialVersion,
+      decision: "approve" as const,
+      itemIds: requestItems.map((item) => item.id),
+      rationale: "reviewed",
+      model: "fake",
+    }),
+  );
+  const save = WorkflowStore.prototype.save;
+  let changed = false;
+  const values = (current?: Run) => ({
+    grant: current?.autoApproval?.grant,
+    decisions: current?.autoApproval?.decisions,
+    pending: current?.autoApproval?.pending.map(({ id, materialVersion }) => ({
+      id,
+      materialVersion,
+    })),
+    material: current?.optimization?.materialVersions,
+    status: current?.execution?.find((step) => step.nodeId === "approve")?.status,
+  });
+  const capture = async (stage: string, current?: Run) =>
+    recordWorkflowCheckpoint("R20-" + stage, {
+      memory: values(current),
+      disk: values((await store.load(run.id))?.run),
+    });
+  const checkpoint = vi
+    .spyOn(WorkflowStore.prototype, "save")
+    .mockImplementation(async function (this: WorkflowStore, owner, current, assertCurrent) {
+      const decision = current.autoApproval?.decisions[0];
+      const firstSave = !changed;
+      if (
+        current.id === run.id &&
+        decision?.outcome === "auto-approved" &&
+        !decision.receipt &&
+        !changed
+      ) {
+        changed = true;
+        current.optimization = {
+          status: "done",
+          workflowKey: "synthetic",
+          materialVersions: { "review.txt": "f".repeat(64) },
+        };
+      }
+      const savedRun = await save.call(this, owner, current, assertCurrent);
+      if (firstSave && changed && current.id === run.id && decision)
+        await capture("first-save", current);
+      return savedRun;
+    });
+  const runner = new Orchestration(root, { approvalModel: model });
+  try {
+    await runner.restore(paseo);
+    await vi.waitFor(async () =>
+      expect((await store.load(run.id))?.run.optimization?.materialVersions?.["review.txt"]).toBe(
+        "f".repeat(64),
+      ),
+    );
+    expect(model).toHaveBeenCalledTimes(1);
+    await capture("before-revoke", runner.inspect(parent.id, run.id) ?? undefined);
+    const prior = (await store.load(run.id))!.run.autoApproval!;
+    await runner.revokeAutoApproval(parent.id, run.id);
+    await capture("after-revoke", runner.inspect(parent.id, run.id) ?? undefined);
+    const revoked = (await store.load(run.id))!.run.autoApproval!;
+    expect.soft(revoked.decisions).toEqual(prior.decisions);
+    expect.soft(revoked.grant?.enabled).toBe(false);
+    expect.soft(revoked.grant?.version).toBe(prior.grant!.version + 1);
+    expect(runner.inspect(parent.id)?.autoApproval?.grant?.used).toBe(0);
+  } finally {
+    checkpoint.mockRestore();
+    await runner.dispose();
+  }
+  const restored = new Orchestration(root, { approvalModel: model });
+  try {
+    await restored.restore(paseo);
+    await capture("restored", restored.inspect(parent.id, run.id) ?? undefined);
+    const saved = (await store.load(run.id))!.run;
+    expect(saved.autoApproval?.decisions).toHaveLength(1);
+    expect(saved.autoApproval?.decisions[0].receipt).toBeUndefined();
+    expect(saved.autoApproval?.grant?.used).toBe(0);
+    expect(saved.execution?.find((step) => step.nodeId === "approve")?.status).toBe("waiting");
+    await expect(store.read(run.id, "approval.json")).rejects.toThrow();
+    expect(model).toHaveBeenCalledTimes(1);
+  } finally {
+    await restored.dispose();
+  }
+});
+
+test("R21 default probe disables tools propagates abort and checks original acceptance", async () => {
+  for (const [receipt, sameSession, action] of [
+    ["missing", false, "query"],
+    ["unknown", true, "query"],
+    ["running", true, "track"],
+    ["missing", true, "dispatch"],
+    ["completed", true, "reuse"],
+  ] as const) {
+    expect(
+      reconcileAcpRound({
+        receipt,
+        sameSession,
+        sessionInvalid: receipt === "missing" && sameSession,
+        hasResult: receipt === "completed",
+        artifactVersionMatches: true,
+      }).action,
+    ).toBe(action);
+  }
+  const { runner, worker, handle, launch, parent, inspect } = await retryFixture(
+    undefined,
+    async (root) => new Orchestration(root, { random: () => 0 }),
+  );
+  const sequence: string[] = [];
+  const reply = Promise.withResolvers<{ status: string; lastMessage: string }>();
+  const probe = vi.fn(
+    async (
+      _prompt: string,
+      _options: { tools?: string; signal?: AbortSignal; timeoutMs?: number },
+    ) => {
+      sequence.push("prompt");
+      return reply.promise;
+    },
+  );
+  const read = handle.refresh;
+  Object.assign(worker, { model: "gemini", thinkingOptionId: "high" });
+  Object.assign(handle, {
+    refresh: async () => {
+      sequence.push("read");
+      return read();
+    },
+    setModel: async (model: string) => {
+      sequence.push("model:" + model);
+    },
+    setOptions: async (options: { thinkingOptionId: string }) => {
+      sequence.push("thinking:" + options.thinkingOptionId);
+    },
+    run: probe,
+  });
+  handle.startTurn.mockRejectedValueOnce(new Error(ACP_MODEL_CONFIG_ERROR));
+  try {
+    const id = await launch({ autoRetry: true, autoOptimize: false });
+    await vi.waitFor(() => expect(inspect().acpRecovery?.entries[0]?.nextRetryAt).toBeDefined());
+    expect(probe).not.toHaveBeenCalled();
+    const entry = inspect().acpRecovery!.entries[0]!;
+    const adapterFor = (attempt: AcpRecoveryEntry) => runner["defaultAcpAdapter"](attempt);
+    await expect(adapterFor(entry)).rejects.toThrow(/unsupported/i);
+    await expect(adapterFor({ ...entry, sessionId: undefined })).resolves.toBeUndefined();
+    expect(probe).not.toHaveBeenCalled();
+    const missing = {
+      receipt: "missing" as const,
+      sameSession: true,
+      hasResult: false,
+      artifactVersionMatches: true,
+    };
+    const query = vi.fn(
+      async (attempt: AcpRecoveryEntry): Promise<Parameters<typeof reconcileAcpRound>[0]> => {
+        expect(attempt).toMatchObject({
+          runId: id,
+          sessionId: worker.id,
+          nodeKey: entry.nodeKey,
+          round: entry.round,
+          attempt: entry.attempt,
+        });
+        return missing;
+      },
+    );
+    Object.assign(handle, { workflowProbe: "no-tools-with-abort", queryWorkflowRound: query });
+    await expect(adapterFor({ ...entry, attempt: entry.attempt + 1 })).resolves.toBeUndefined();
+    await expect(adapterFor({ ...entry, round: entry.round + 1 })).resolves.toBeUndefined();
+    const adapter = await adapterFor(entry);
+    expect(adapter?.reconcileRound).toBeDefined();
+    for (const [receipt, sameSession, matches, invalid, action] of [
+      ["unknown", true, true, false, "query"],
+      ["running", true, true, false, "track"],
+      ["completed", true, true, false, "reuse"],
+      ["completed", true, false, false, "query"],
+      ["missing", false, true, true, "query"],
+      ["missing", true, true, true, "dispatch"],
+    ] as const) {
+      query.mockResolvedValueOnce({
+        receipt,
+        sameSession,
+        artifactVersionMatches: matches,
+        sessionInvalid: invalid,
+        hasResult: receipt === "completed",
+        result: receipt === "completed" ? "original" : undefined,
+      });
+      const roundEvidence = await adapter!.reconcileRound!(entry);
+      expect(reconcileAcpRound(roundEvidence!).action).toBe(action);
+      if (action === "query") expect(roundEvidence?.sessionInvalid).not.toBe(true);
+    }
+    expect(probe).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(probe).toHaveBeenCalledTimes(1), { timeout: 3000 });
+    expect(query).toHaveBeenCalledTimes(7);
+    const [prompt, options] = probe.mock.calls[0];
+    expect(sequence.slice(-4)).toEqual(["read", "model:gemini", "thinking:high", "prompt"]);
+    expect(prompt).toBe(ACP_PROBE_PROMPT);
+    expect(options.timeoutMs).toBe(60_000);
+    expect.soft(options.tools).toBe("disabled");
+    expect.soft(options.signal?.aborted).toBe(false);
+    await runner.cancel(parent.id, id);
+    expect.soft(options.signal?.aborted).toBe(true);
+    reply.resolve({ status: "idle", lastMessage: "OK" });
+    await probe.mock.results[0].value;
+    expect(handle.startTurn).toHaveBeenCalledTimes(1);
+    expect(inspect().status).toBe("canceled");
+  } finally {
+    reply.resolve({ status: "idle", lastMessage: "OK" });
+    await runner.dispose();
+  }
+});
+
+test("uses restrictedProbe on the original ACP handle without workflowProbe", async () => {
+  const fixture = await startCreationRecovery({
+    accepted: true,
+    exposeWorker: true,
+    parallelSibling: true,
+    emitSnapshot: "failed",
+    probeShape: "restricted",
+    firstError: "ACP session does not expose model configuration",
+  });
+  try {
+    const failed = fixture.inspect();
+    expect(failed.status).toBe("failed");
+    const entry = failed.acpRecovery?.entries[0];
+    expect(entry?.nodeKey).toBe("worker");
+    expect(fixture.logs.queries).toEqual([]);
+    const finished = await driveCreationRecovery(
+      fixture,
+      () => fixture.inspect().status === "done",
+    );
+    expect(finished).toBe(true);
+    const final = fixture.inspect();
+    expect(final.status).toBe("done");
+    expect(final.acpRecovery?.entries).toHaveLength(1);
+    expect(final.acpRecovery?.entries[0]?.probe?.ok).toBe(true);
+    expect(fixture.logs.acceptedWorkerCreates).toBe(1);
+    expect(fixture.logs.extraCreateKeys).toEqual([]);
+    expect(fixture.logs.queries).toEqual([]);
+    expect(fixture.logs.probes).toHaveLength(1);
+    expect(fixture.logs.probes[0]).toMatchObject({
+      prompt: ACP_PROBE_PROMPT,
+      tools: "disabled",
+      model: "gemini",
+      thinking: "high",
+      signalAborted: false,
+    });
+    expect(fixture.logs.starts.filter((start) => start.agent === "worker")).toHaveLength(1);
+    expect(fixture.logs.starts.filter((start) => start.agent === "sibling")).toHaveLength(1);
+    expect(await fixture.store.read(fixture.runId, "result.md")).toContain("worked worker");
+    expect(await fixture.store.read(fixture.runId, "other.md")).toContain("sibling done");
+  } finally {
+    await fixture.dispose();
+  }
+
+  const clock = installFakeClockTimers(1000);
+  const turnFixture = await retryFixture(
+    undefined,
+    async (root) => new Orchestration(root, { now: () => clock.state.now, random: () => 0 }),
+  );
+  try {
+    const { runner, worker, handle, inspect, launch } = turnFixture;
+    Object.assign(worker, { model: "gemini", thinkingOptionId: "high" });
+    Object.assign(handle, {
+      setModel: vi.fn(async (model: string) => {
+        worker.model = model;
+      }),
+      setOptions: vi.fn(async ({ thinkingOptionId }: { thinkingOptionId: string }) => {
+        worker.thinkingOptionId = thinkingOptionId;
+      }),
+      restrictedProbe: vi.fn(async () => ({
+        reply: "OK",
+        complete: true,
+        provider: worker.provider,
+        model: worker.model,
+        thinkingOptionId: worker.thinkingOptionId,
+      })),
+    });
+    handle.startTurn.mockRejectedValueOnce(
+      new Error("Parallel branch failed: " + ACP_MODEL_CONFIG_ERROR),
+    );
+    await launch({ autoRetry: true, autoOptimize: false });
+    const waitForEntry = () =>
+      waitRealUntil(
+        () => Boolean(inspect().acpRecovery?.entries[0]?.nextRetryAt !== undefined),
+        clock.realSetTimeout,
+        300,
+        10,
+      );
+    expect(await waitForEntry()).toBe(true);
+    const entry = inspect().acpRecovery!.entries[0]!;
+    const adapter = await runner["defaultAcpAdapter"](entry);
+    expect(adapter).toBeTruthy();
+    const round = await adapter!.reconcileRound!(entry);
+    expect(round).toMatchObject({ receipt: "unknown", sameSession: false });
+    expect(reconcileAcpRound(round!).action).toBe("query");
+    clock.advanceTo(Math.max(clock.state.now + 1, entry.nextRetryAt!));
+    expect(
+      await waitRealUntil(
+        () => inspect().acpRecovery?.entries[0]?.lastError === "unknown-receipt-query-only",
+        clock.realSetTimeout,
+        300,
+        10,
+      ),
+    ).toBe(true);
+    expect(handle.restrictedProbe).not.toHaveBeenCalled();
+    expect(handle.startTurn).toHaveBeenCalledTimes(1);
+    expect(turnFixture.create).toHaveBeenCalledTimes(1);
+    await expect(
+      runner["defaultAcpAdapter"]({ ...entry, sessionId: "different-session" }),
+    ).resolves.toBeUndefined();
+
+    const legacyRun = vi.fn(async () => ({ status: "idle", lastMessage: "OK" }));
+    Object.assign(handle, {
+      workflowProbe: "no-tools-with-abort",
+      run: legacyRun,
+      queryWorkflowRound: vi.fn(async () => ({
+        receipt: "missing",
+        sameSession: true,
+        hasResult: false,
+        artifactVersionMatches: true,
+      })),
+    });
+    delete (handle as unknown as Record<string, unknown>).restrictedProbe;
+    const legacy = await runner["defaultAcpAdapter"](entry);
+    expect(legacy).toBeTruthy();
+    expect(reconcileAcpRound((await legacy!.reconcileRound!(entry))!).action).toBe("dispatch");
+    const { signal } = new AbortController();
+    await expect(
+      legacy!.shortPrompt({
+        model: entry.model,
+        prompt: ACP_PROBE_PROMPT,
+        tools: "disabled",
+        signal,
+      }),
+    ).resolves.toEqual({ reply: "OK", complete: true });
+    expect(legacyRun).toHaveBeenCalledExactlyOnceWith(ACP_PROBE_PROMPT, {
+      timeoutMs: 60_000,
+      tools: "disabled",
+      signal,
+    });
+    expect(handle.startTurn).toHaveBeenCalledTimes(1);
+    expect(turnFixture.create).toHaveBeenCalledTimes(1);
+    await runner.cancel(turnFixture.parent.id, inspect().id);
+    clock.advance(60000);
+    await new Promise<void>((resolve) => clock.realSetTimeout(resolve, 20));
+    expect(inspect().status).toBe("canceled");
+  } finally {
+    clock.restore();
+    await turnFixture.runner.dispose();
+  }
+});
+
+test("keeps ACP recovery manual when the matching handle lacks both probes", async () => {
+  const clock = installFakeClockTimers(1000);
+  const fixture = await retryFixture(
+    undefined,
+    async (root) => new Orchestration(root, { now: () => clock.state.now, random: () => 0 }),
+  );
+  const { handle, inspect, launch, create } = fixture;
+  try {
+    handle.startTurn.mockRejectedValueOnce(
+      new Error("Parallel branch failed: " + ACP_MODEL_CONFIG_ERROR),
+    );
+    await launch({ autoRetry: true, autoOptimize: false });
+    expect(
+      await waitRealUntil(
+        () => Boolean(inspect().acpRecovery?.entries[0]?.nextRetryAt !== undefined),
+        clock.realSetTimeout,
+        300,
+        10,
+      ),
+    ).toBe(true);
+    const entry = inspect().acpRecovery!.entries[0]!;
+    clock.advanceTo(Math.max(clock.state.now + 1, entry.nextRetryAt!));
+    expect(
+      await waitRealUntil(
+        () => inspect().acpRecovery?.entries[0]?.status === "manual",
+        clock.realSetTimeout,
+        300,
+        10,
+      ),
+    ).toBe(true);
+    const manual = inspect().acpRecovery!.entries[0]!;
+    expect(manual.status).toBe("manual");
+    expect(manual.nextRetryAt).toBeUndefined();
+    expect(manual.lastError).toMatch(/unsupported/i);
+    expect(manual.cause).toBe("incompatible");
+    const starts = handle.startTurn.mock.calls.length;
+    const creates = create.mock.calls.length;
+    for (let index = 0; index < 3; index += 1) {
+      clock.advance(60000);
+      await new Promise<void>((resolve) => clock.realSetTimeout(resolve, 20));
+    }
+    expect(inspect().acpRecovery?.entries[0]?.status).toBe("manual");
+    expect(inspect().acpRecovery?.entries[0]?.nextRetryAt).toBeUndefined();
+    expect(handle.startTurn).toHaveBeenCalledTimes(starts);
+    expect(create).toHaveBeenCalledTimes(creates);
+    expect(handle.restrictedProbe).toBeUndefined();
+  } finally {
+    clock.restore();
+    await fixture.runner.dispose();
+  }
+
+  const transient = await startCreationRecovery({
+    accepted: true,
+    exposeWorker: true,
+    emitSnapshot: "failed",
+    probeShape: "restricted",
+    probeError: "temporary outage during probe",
+    firstError: "ACP session does not expose model configuration",
+  });
+  try {
+    const initial = transient.inspect().acpRecovery!.entries[0]!;
+    transient.clock.advanceTo(Math.max(transient.clock.state.now + 1, initial.nextRetryAt!));
+    expect(
+      await waitRealUntil(
+        () =>
+          transient.inspect().acpRecovery?.entries[0]?.lastError ===
+          "temporary outage during probe",
+        transient.clock.realSetTimeout,
+        300,
+        10,
+      ),
+    ).toBe(true);
+    const waiting = transient.inspect().acpRecovery!.entries[0]!;
+    expect(waiting.status).toBe("waiting");
+    expect(waiting.failures).toBe(1);
+    expect(waiting.nextRetryAt).toBeGreaterThan(transient.clock.state.now);
+    const probesAfterFirst = transient.logs.probes.length;
+    transient.clock.advanceTo(Math.max(transient.clock.state.now + 1, waiting.nextRetryAt!));
+    expect(
+      await waitRealUntil(
+        () => transient.logs.probes.length > probesAfterFirst,
+        transient.clock.realSetTimeout,
+        300,
+        10,
+      ),
+    ).toBe(true);
+    await transient.runner.cancel(transient.parent.id, transient.runId);
+    expect(transient.inspect().acpRecovery?.entries[0]?.status).toBe("canceled");
+    const probesAtCancel = transient.logs.probes.length;
+    transient.clock.advance(60000);
+    await new Promise<void>((resolve) => transient.clock.realSetTimeout(resolve, 20));
+    expect(transient.logs.probes).toHaveLength(probesAtCancel);
+  } finally {
+    await transient.dispose();
+  }
+});
+
+test("R23 first write failure schedules only the missing snapshot once", async () => {
+  const root = await directory();
+  const workspace = path.join(root, "workspace");
+  const dataRoot = path.join(root, "data");
+  await mkdir(workspace);
+  await mkdir(dataRoot);
+  const store = new WorkflowStore(dataRoot);
+  const optimizations = new OptimizationStore(dataRoot);
+  const script = 'print("approved snapshot")\n';
+  const digest = scriptDigest(script);
+  const workflowKey = await resolveWorkflowKey({ workspace, digest });
+  const parent = { id: randomUUID(), cwd: workspace } as PaseoAgent;
+  const runId = randomUUID();
+  const applied = await optimizations.applyProposal(
+    workflowKey,
+    { runId, workflowDigest: digest, now: 100 },
+    {
+      summary: "Keep verified lesson",
+      lessons: [
+        {
+          id: "lesson-1",
+          title: "Verified lesson",
+          guidance: "Reuse this evidence",
+          status: "verified",
+          evidence: "synthetic",
+        },
+      ],
+      scripts: [],
+    },
+  );
+  const run: Run = {
+    id: runId,
+    mode: "workflow",
+    request: "Draft optimization",
+    status: "done",
+    startedAt: 1,
+    members: [],
+    posts: [],
+    script,
+    digest,
+    autoOptimize: true,
+    optimization: {
+      status: "done",
+      workflowKey,
+      revision: applied.record.revision,
+      materialVersions: {},
+    },
+  };
+  run.target ??= (
+    await resolveWorkflowTarget({} as PaseoApi, { cwd: workspace, workspaceId: null })
+  ).target;
+  await store.save(parent.id, run);
+
+  const create = vi.fn();
+  const paseo = {
+    agents: { create, ref: () => ({ refresh: async () => ({ agent: parent }) }) },
+    workspaces: { ref: () => ({ refresh: async () => ({ workspaceDirectory: workspace }) }) },
+  } as unknown as PaseoApi;
+  let now = 1000;
+  const original = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+  const target = await draftSnapshotTarget({ workspace, runId });
+  const name = path.basename(target.target);
+  const operations: { file: string; phase: string; result: string }[] = [];
+  let writes = 0;
+  const fault = vi.mocked(writeFile).mockImplementation(async (file, content, options) => {
+    if (content !== script) return original.writeFile(file, content, options);
+    const location = String(file);
+    const folder = await realpath(path.dirname(location));
+    const basename = path.basename(location);
+    const snapshot =
+      folder === target.directory &&
+      basename.startsWith("." + name + ".") &&
+      /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\.tmp$/.test(basename.slice(name.length + 2));
+    const publishing =
+      path.dirname(folder) === target.directory &&
+      path.basename(folder).startsWith(".workflow-version-") &&
+      basename === name;
+    let phase = "unknown";
+    if (snapshot) phase = "snapshot";
+    else if (publishing) phase = "publish";
+    const event = { file: path.join(folder, basename), phase, result: "pending" };
+    operations.push(event);
+    if (snapshot) {
+      writes++;
+      if (writes === 1) {
+        event.result = "EIO";
+        throw Object.assign(new Error("transient draft write"), { code: "EIO" });
+      }
+    }
+    try {
+      await original.writeFile(file, content, options);
+      event.result = "saved";
+    } catch (error) {
+      event.result = String(error);
+      throw error;
+    }
+  });
+  const first = new Orchestration(dataRoot, { now: () => now });
+  const restored = new Orchestration(dataRoot, { now: () => now });
+  const retry = vi.spyOn(restored, "retryDraftSnapshot");
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    await first.restore(paseo);
+    await expect(first.retryDraftSnapshot(parent.id, runId)).rejects.toThrow(
+      "transient draft write",
+    );
+    expect(writes).toBe(1);
+    const interrupted = (await store.load(runId))!.run;
+    expect(interrupted.optimization).toMatchObject({
+      snapshotRetryCount: 1,
+      snapshotNextRetryAt: 1500,
+      snapshotRetryable: true,
+      revision: applied.record.revision,
+    });
+    expect(interrupted.script).toBe(script);
+    await first.dispose();
+    await restored.restore(paseo);
+    now = 1499;
+    await vi.advanceTimersByTimeAsync(499);
+    expect(retry).not.toHaveBeenCalled();
+    now = 1500;
+    await vi.advanceTimersByTimeAsync(1);
+    expect(retry).toHaveBeenCalledTimes(1);
+    const manual = expect(restored.retryDraftSnapshot(parent.id, runId)).rejects.toThrow(
+      "already saved",
+    );
+    await retry.mock.results[0].value;
+    await manual;
+    const saved = (await store.load(runId))!.run;
+    expect(saved.optimization?.version?.version).toBe(1);
+    expect(await readFile(saved.optimization!.sourceSnapshot!.path, "utf8")).toBe(script);
+    expect(saved.optimization?.snapshotError).toBeUndefined();
+    expect(saved.execution ?? []).toEqual([]);
+    expect(create).not.toHaveBeenCalled();
+    expect(writes).toBe(2);
+    expect(operations.map(({ phase, result: outcome }) => [phase, outcome])).toEqual([
+      ["snapshot", "EIO"],
+      ["snapshot", "saved"],
+      ["publish", "saved"],
+    ]);
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(retry).toHaveBeenCalledTimes(2);
+  } finally {
+    fault.mockRestore();
+    retry.mockRestore();
+    vi.useRealTimers();
+    await first.dispose();
+    await restored.dispose();
+    await recordWorkflowCheckpoint("R23-writes", { target, operations });
+  }
+});
+
+test("R25 unavailable workflow tools leave a read-only recovery plan", async () => {
+  const { workflowWorkerTools } = await import("./worker-config.js");
+  const source = await readFile(
+    path.resolve(import.meta.dirname, "../../../skills/paseo-workflow/SKILL.md"),
+    "utf8",
+  );
+  const recovery = source
+    .split("## Inspect and recover")[1]
+    .split("## Draft an editable workflow")[0];
+  const assigned = source.split("## Assigned node")[1];
+  expect(recovery).toContain("say what remains unverified");
+  expect(recovery).toContain("pause an");
+  expect(assigned).toContain("Do not start a nested workflow");
+  const { runner, parent, create, handle } = await retryFixture();
+  try {
+    for (const absent of Object.values(workflowWorkerTools)) {
+      const available = new Set(
+        Object.values(workflowWorkerTools).filter((name) => name !== absent),
+      );
+      const plan = {
+        missing: Object.values(workflowWorkerTools).filter((name) => !available.has(name)),
+        fallback: recovery.match(/If no interface is\s+available,[^.]+\./)?.[0],
+        boundary: assigned.match(/Publish each required metadata file\s+with [^.]+\./)?.[0],
+      };
+      expect(plan.missing).toEqual([absent]);
+      expect(assigned).toContain(absent);
+      expect(plan.fallback).toContain("proposed draft or next action");
+      expect(plan.boundary).toContain("exact relative path");
+      expect(runner.inspect(parent.id)).toBeNull();
+      expect(create).not.toHaveBeenCalled();
+      expect(handle.startTurn).not.toHaveBeenCalled();
+    }
+  } finally {
+    await runner.dispose();
+  }
+});
+
+test(
+  "R26 worker and diagnosis keep ordinary 429 and 503 budgets independent",
+  { timeout: 60000 },
+  async () => {
+    const expected = [500, 1000, 2000, 4000, 8000, 16000, 32000, 60000, 60000];
+    const failures = retryFailures.filter(
+      (row) => row.policy === "provider" || row.error.message === "429 insufficient_quota",
+    );
+    expect(failures.map((row) => row.error.message)).toEqual([
+      "HTTP 429",
+      "HTTP 503",
+      "429 insufficient_quota",
+    ]);
+    const actual =
+      await vi.importActual<typeof import("node:timers/promises")>("node:timers/promises");
+    for (const { error, policy } of failures) {
+      for (const target of ["worker", "diagnosis"]) {
+        const { runner, coordinator, handle, launch, inspect, parent, create } =
+          await retryFixture();
+        const waits: number[] = [];
+        let now = 1000000;
+        const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+        const wait = vi.mocked(delay).mockImplementation((ms, value, options) => {
+          const signal = options?.signal;
+          if (!signal || !ms) return actual.setTimeout(ms, value, options);
+          waits.push(ms);
+          if (waits.length >= expected.length) {
+            return new Promise<typeof value>((_, reject) => {
+              signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+            });
+          }
+          now += ms;
+          return Promise.resolve(value);
+        });
+        if (target === "diagnosis")
+          coordinator.waitForFinish.mockRejectedValue(new Error(error.message));
+        else
+          handle.waitForFinish.mockImplementation(async (_, turnId) => {
+            await runner.parentTurnEnded(handle.id, turnId, error.message);
+            return { status: "error", lastMessage: null, error: error.message };
+          });
+        try {
+          const id = await launch({ autoRetry: true, autoOptimize: false });
+          if (policy === "stop") {
+            await vi.waitFor(() => expect(inspect().status).toBe("failed"));
+            expect(handle.startTurn).toHaveBeenCalledTimes(1);
+            expect(coordinator.startTurn).toHaveBeenCalledTimes(target === "worker" ? 0 : 1);
+            expect(waits).toEqual(target === "worker" ? [] : [500]);
+          } else {
+            await vi.waitFor(() => expect(waits.length).toBe(expected.length), { timeout: 5000 });
+            expect(waits).toEqual(expected);
+            expect(coordinator.startTurn).toHaveBeenCalledTimes(expected.length - 1);
+            expect(handle.startTurn).toHaveBeenCalledTimes(
+              target === "worker" ? expected.length : 1,
+            );
+            await runner.cancel(parent.id, id);
+            expect(inspect().status).toBe("canceled");
+            expect(waits).toEqual(expected);
+          }
+          expect(create).toHaveBeenCalledTimes(1);
+        } finally {
+          console.info(
+            "R26 backoffs",
+            JSON.stringify({
+              target,
+              message: error.message,
+              waits,
+              worker: handle.startTurn.mock.calls.length,
+              diagnosis: coordinator.startTurn.mock.calls.length,
+            }),
+          );
+          await runner.dispose();
+          wait.mockRestore();
+          clock.mockRestore();
+        }
+      }
+    }
+  },
+);
+
+function boundedWait<T>(promise: Promise<T>, label: string, ms = 5000) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error("Timed out waiting for " + label)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+async function autoApprovalFixture(kind: "approval" | "user-input" = "approval"): Promise<{
+  root: string;
+  store: WorkflowStore;
+  parent: PaseoAgent;
+  run: Run;
+  paseo: PaseoApi;
+  items: Array<{
+    id: string;
+    kind: "operation";
+    operation: string;
+    summary: string;
+    count: number;
+  }>;
+}> {
+  const root = await directory();
+  const store = new WorkflowStore(root);
+  const parent = { id: randomUUID(), cwd: root } as PaseoAgent;
+  const items = [
+    {
+      id: "op-1",
+      kind: "operation" as const,
+      operation: "isolated-test",
+      summary: "targeted test",
+      count: 1,
+    },
+  ];
+  const nodes: WorkflowDefinition["nodes"] =
+    kind === "approval"
+      ? [
+          {
+            kind: "approval",
+            id: "approve",
+            label: "Approve",
+            question: "Run?",
+            output: "approval.json",
+          },
+        ]
+      : [
+          {
+            kind: "user-input",
+            id: "approve",
+            label: "Ask",
+            question: "Continue?",
+            output: "approval.json",
+          },
+        ];
+  const definition: WorkflowDefinition = { version: 1, nodes };
+  const run: Run = {
+    id: randomUUID(),
+    mode: "workflow",
+    request: "Automatic approval fixture",
+    status: "running",
+    startedAt: 1,
+    members: [],
+    posts: [],
+    args: {
+      autoApprovalRequest: {
+        id: "synthetic-request",
+        runId: "filled",
+        node: "filled",
+        nodeInstance: "filled",
+        materialVersion: "filled",
+        createdAt: 1,
+        items,
+      },
+    },
+    autoApproval: {
+      grant: {
+        enabled: true,
+        operations: ["isolated-test"],
+        files: [],
+        environments: ["isolated"],
+        maxUses: 1,
+        used: 0,
+        version: 1,
+        source: "user",
+        updatedAt: 1,
+      },
+      decisions: [],
+      pending: [],
+    },
+    definition,
+    execution: [],
+  };
+  run.script = workflowSource(definition);
+  run.digest = scriptDigest(run.script);
+  await saveBoundWorkflow(store, parent, run);
+  const paseo = {
+    agents: { ref: () => ({ refresh: async () => ({ agent: parent }) }) },
+  } as unknown as PaseoApi;
+  return { root, store, parent, run, paseo, items };
+}
+
+function autoApprovalModel(itemIds: string[], rationale: string) {
+  return vi.fn(async ({ request }: { request: { id: string; materialVersion: string } }) => ({
+    requestId: request.id,
+    materialVersion: request.materialVersion,
+    decision: "approve" as const,
+    itemIds,
+    rationale,
+    model: "fake-judge",
+  }));
+}
+
+// eslint-disable-next-line complexity
+test("manual answer during automatic approval save", async () => {
+  for (const kind of ["approval", "user-input"] as const) {
+    const { root, store, parent, run, paseo, items } = await autoApprovalFixture(kind);
+    const saveStarted = Promise.withResolvers<void>();
+    const releaseSave = Promise.withResolvers<void>();
+    let held = false;
+    const originalSave = WorkflowStore.prototype.save;
+    const saveSpy = vi
+      .spyOn(WorkflowStore.prototype, "save")
+      .mockImplementation(async function (this: WorkflowStore, owner, snapshot, assertCurrent) {
+        const receipts = (snapshot.autoApproval?.decisions ?? []).filter(
+          (decision) => decision.receipt !== undefined,
+        );
+        if (!held && receipts.length > 0 && snapshot.autoApproval?.grant?.used === 1) {
+          held = true;
+          saveStarted.resolve();
+          await releaseSave.promise;
+        }
+        return originalSave.call(this, owner, snapshot, assertCurrent);
+      });
+    const model = autoApprovalModel(
+      items.map((item) => item.id),
+      "auto winner",
+    );
+    const runner = new Orchestration(root, { approvalModel: model });
+    try {
+      await runner.restore(paseo);
+      await boundedWait(saveStarted.promise, "automatic receipt save", 5000);
+      expect(held).toBe(true);
+      const manual =
+        kind === "approval"
+          ? runner.answer(
+              parent.id,
+              run.id,
+              "approve",
+              JSON.stringify({
+                approved: true,
+                values: {},
+                comment: "human during save",
+              }),
+            )
+          : runner.rejectInput(parent.id, run.id, "approve");
+      let settled = false;
+      const manualResult = Promise.allSettled([manual]).then(([outcome]) => {
+        settled = true;
+        return outcome;
+      });
+      await delay(30);
+      expect(held).toBe(true);
+      expect(settled).toBe(false);
+      releaseSave.resolve();
+      const outcome = await boundedWait(manualResult, "manual result", 5000);
+      expect(outcome.status).toBe("fulfilled");
+      await vi.waitFor(
+        () =>
+          expect(["done", "canceled", "failed"]).toContain(
+            runner.inspect(parent.id, run.id)?.status,
+          ),
+        { timeout: 5000, interval: 10 },
+      );
+      const final = runner.inspect(parent.id, run.id)!;
+      const saved = (await store.load(run.id))!.run;
+      const step = final.execution?.find((entry) => entry.key === "approve");
+      const savedStep = saved.execution?.find((entry) => entry.key === "approve");
+      expect(step?.answer).toBe(savedStep?.answer);
+      const answer = savedStep?.answer ?? "";
+      const used = saved.autoApproval?.grant?.used ?? 0;
+      const receipts = (saved.autoApproval?.decisions ?? []).filter(
+        (decision) => decision.receipt !== undefined,
+      );
+      const humanWon =
+        kind === "approval" ? answer.includes("human during save") : saved.status === "canceled";
+      if (humanWon) {
+        expect(used).toBe(0);
+        expect(receipts).toHaveLength(0);
+        expect(final.autoApproval?.grant?.used ?? 0).toBe(0);
+        if (kind === "approval") {
+          expect(await store.read(run.id, "approval.json")).toBe(answer);
+          expect(answer).not.toContain("模型自动审批");
+        }
+      } else {
+        expect(used).toBe(1);
+        expect(receipts).toHaveLength(1);
+        expect(answer).toContain("模型自动审批");
+        expect(answer).not.toContain("human during save");
+        expect(await store.read(run.id, "approval.json")).toBe(answer);
+      }
+      expect(final.status).toBe(saved.status);
+      expect(final.autoApproval?.grant?.used ?? 0).toBe(used);
+      expect(saved.autoApproval?.pending).toEqual([]);
+    } finally {
+      releaseSave.resolve();
+      saveSpy.mockRestore();
+      await boundedWait(runner.dispose(), "runner dispose", 5000);
+    }
+  }
+});
+
+test("automatic approval persistence failure leaves no phantom receipt", async () => {
+  const scenarios = [
+    { label: "decision-before-write", afterWrite: false },
+    { label: "receipt-before-write", afterWrite: false },
+    { label: "receipt-response-lost", afterWrite: true },
+  ] as const;
+  for (const scenario of scenarios) {
+    const { root, store, parent, run, paseo, items } = await autoApprovalFixture("approval");
+    const matches = (snapshot: Run) => {
+      const decisions = snapshot.autoApproval?.decisions ?? [];
+      return scenario.label === "decision-before-write"
+        ? decisions.some((decision) => decision.receipt === undefined) &&
+            !decisions.some((decision) => decision.receipt !== undefined)
+        : decisions.some((decision) => decision.receipt !== undefined);
+    };
+    let injected = false;
+    const originalSave = WorkflowStore.prototype.save;
+    const saveSpy = vi
+      .spyOn(WorkflowStore.prototype, "save")
+      .mockImplementation(async function (this: WorkflowStore, owner, snapshot, assertCurrent) {
+        if (!injected && matches(snapshot)) {
+          injected = true;
+          if (scenario.afterWrite) {
+            await originalSave.call(this, owner, snapshot, assertCurrent);
+            throw new Error("Injected response loss after durable save");
+          }
+          throw new Error("Injected save failure before durable write");
+        }
+        return originalSave.call(this, owner, snapshot, assertCurrent);
+      });
+    const model = autoApprovalModel(
+      items.map((item) => item.id),
+      "persisted decision for " + scenario.label,
+    );
+    const runner = new Orchestration(root, { approvalModel: model });
+    const autoSnapshot = (value: Run | null | undefined) => ({
+      enabled: value?.autoApproval?.grant?.enabled ?? false,
+      used: value?.autoApproval?.grant?.used ?? 0,
+      receipts: (value?.autoApproval?.decisions ?? []).filter(
+        (decision) => decision.receipt !== undefined,
+      ).length,
+      decisions: (value?.autoApproval?.decisions ?? []).map((decision) => ({
+        outcome: decision.outcome,
+        hasReceipt: decision.receipt !== undefined,
+      })),
+      pending: value?.autoApproval?.pending ?? [],
+    });
+    try {
+      await runner.restore(paseo);
+      await boundedWait(
+        new Promise<void>((resolve, reject) => {
+          const check = () => {
+            if (injected) resolve();
+            else if (Date.now() > deadline) reject(new Error("Injection did not trigger"));
+            else setTimeout(check, 10);
+          };
+          const deadline = Date.now() + 5000;
+          check();
+        }),
+        "injected persistence failure",
+        6000,
+      );
+      await delay(30);
+      const memory = runner.inspect(parent.id, run.id)!;
+      const disk = (await store.load(run.id))!.run;
+      const expectedUsed = scenario.afterWrite ? 1 : 0;
+      const expectedReceipts = scenario.afterWrite ? 1 : 0;
+      expect(autoSnapshot(memory)).toEqual(autoSnapshot(disk));
+      expect(autoSnapshot(disk).used).toBe(expectedUsed);
+      expect(autoSnapshot(disk).receipts).toBe(expectedReceipts);
+      if (scenario.label === "decision-before-write") {
+        expect(disk.autoApproval?.decisions ?? []).toEqual([]);
+      }
+      const internal = runner as unknown as {
+        states: Map<string, { structured?: { checkpoint(): Promise<void> } }>;
+      };
+      const state = internal.states.get(parent.id);
+      expect(state?.structured).toBeTruthy();
+      await state!.structured!.checkpoint();
+      const afterCheckpoint = (await store.load(run.id))!.run;
+      const afterMemory = runner.inspect(parent.id, run.id)!;
+      expect(autoSnapshot(afterCheckpoint)).toEqual(autoSnapshot(afterMemory));
+      expect(autoSnapshot(afterCheckpoint).used).toBe(expectedUsed);
+      expect(autoSnapshot(afterCheckpoint).receipts).toBe(expectedReceipts);
+      await runner.dispose();
+      saveSpy.mockRestore();
+      const retryModel = autoApprovalModel(
+        items.map((item) => item.id),
+        "retried decision for " + scenario.label,
+      );
+      const restored = new Orchestration(root, { approvalModel: retryModel });
+      try {
+        await restored.restore(paseo);
+        await boundedWait(
+          new Promise<void>((resolve, reject) => {
+            const deadlineAt = Date.now() + 5000;
+            const check = () => {
+              const status = restored.inspect(parent.id, run.id)?.status;
+              if (status === "done") resolve();
+              else if (Date.now() > deadlineAt)
+                reject(new Error("Retry did not finish: " + status));
+              else setTimeout(check, 10);
+            };
+            check();
+          }),
+          "legal retry after persistence failure",
+          6000,
+        );
+        const final = restored.inspect(parent.id, run.id)!;
+        const finalDisk = (await store.load(run.id))!.run;
+        expect(autoSnapshot(final)).toEqual(autoSnapshot(finalDisk));
+        expect(finalDisk.autoApproval?.grant?.used).toBe(1);
+        expect(
+          (finalDisk.autoApproval?.decisions ?? []).filter(
+            (decision) => decision.receipt !== undefined,
+          ),
+        ).toHaveLength(1);
+        expect(finalDisk.autoApproval?.decisions).toHaveLength(1);
+        expect(await store.read(run.id, "approval.json")).toContain("模型自动审批");
+        if (scenario.afterWrite) expect(retryModel).not.toHaveBeenCalled();
+      } finally {
+        await restored.dispose();
+      }
+    } finally {
+      saveSpy.mockRestore();
+      await runner.dispose().catch(() => undefined);
+    }
+  }
+});
+
+// eslint-disable-next-line complexity
+test("automatic approval resumes between durable save and answer", async () => {
+  for (const variant of ["unchanged", "revoked", "material", "manual"] as const) {
+    const { root, store, parent, run, paseo, items } = await autoApprovalFixture("approval");
+    const model = autoApprovalModel(
+      items.map((item) => item.id),
+      "durable auto decision",
+    );
+    const runner = new Orchestration(root, { approvalModel: model });
+    let interrupted = false;
+    const originalAnswer = StructuredWorkflow.prototype.answer;
+    const answerSpy = vi
+      .spyOn(StructuredWorkflow.prototype, "answer")
+      .mockImplementation(async function (
+        this: StructuredWorkflow,
+        key: string,
+        value: string,
+        revisions?: Record<string, string>,
+      ) {
+        if (!interrupted && value.includes("模型自动审批")) {
+          interrupted = true;
+          const durable = (await store.load(run.id))?.run;
+          expect(durable?.autoApproval?.grant?.used).toBe(1);
+          expect(
+            (durable?.autoApproval?.decisions ?? []).filter(
+              (decision) => decision.receipt !== undefined,
+            ),
+          ).toHaveLength(1);
+          expect(
+            durable?.execution?.find((entry) => entry.key === "approve")?.answer,
+          ).toBeUndefined();
+          throw new Error("simulated interruption before durable answer");
+        }
+        return originalAnswer.call(this, key, value, revisions);
+      });
+    let runnerDisposed = false;
+    let restored: Orchestration | undefined;
+    let oldReceiptVersion: string | undefined;
+    let retryModel: ReturnType<typeof vi.fn> | undefined;
+    try {
+      await runner.restore(paseo);
+      await boundedWait(
+        new Promise<void>((resolve, reject) => {
+          const deadline = Date.now() + 5000;
+          const check = () => {
+            if (interrupted) resolve();
+            else if (Date.now() > deadline) reject(new Error("Durable save was not reached"));
+            else setTimeout(check, 10);
+          };
+          check();
+        }),
+        "durable consumption before answer",
+        6000,
+      );
+      await delay(30);
+      answerSpy.mockRestore();
+      const durable = (await store.load(run.id))!.run;
+      oldReceiptVersion = durable.autoApproval?.decisions.find(
+        (decision) => decision.receipt !== undefined,
+      )?.materialVersion;
+      expect(oldReceiptVersion).toBeDefined();
+      if (variant === "revoked") {
+        await runner.revokeAutoApproval(parent.id, run.id);
+      } else if (variant === "manual") {
+        await runner.answer(
+          parent.id,
+          run.id,
+          "approve",
+          JSON.stringify({
+            approved: false,
+            values: {},
+            comment: "human handled before restore",
+          }),
+        );
+        await boundedWait(
+          new Promise<void>((resolve, reject) => {
+            const deadline = Date.now() + 5000;
+            const check = () => {
+              const status = runner.inspect(parent.id, run.id)?.status;
+              if (status && ["done", "canceled"].includes(status)) resolve();
+              else if (Date.now() > deadline) reject(new Error("Manual answer did not settle"));
+              else setTimeout(check, 10);
+            };
+            check();
+          }),
+          "manual answer before restore",
+          6000,
+        );
+      }
+      await runner.dispose();
+      runnerDisposed = true;
+      if (variant === "material") {
+        const mutable = (await store.load(run.id))!.run;
+        mutable.optimization = {
+          status: "done",
+          workflowKey: "fixture-material-change",
+          materialVersions: { "material.txt": "version-2" },
+        };
+        await store.save(parent.id, mutable);
+      }
+      const restoreModel =
+        variant === "material"
+          ? vi.fn(async ({ request }: { request: { id: string; materialVersion: string } }) => ({
+              requestId: request.id,
+              materialVersion: request.materialVersion,
+              decision: "manual" as const,
+              itemIds: [],
+              rationale: "new material requires a fresh human decision",
+              model: "fake-judge",
+            }))
+          : vi.fn(async () => {
+              throw new Error("The recovered decision must not be evaluated again.");
+            });
+      retryModel = restoreModel;
+      restored = new Orchestration(root, { approvalModel: restoreModel as never });
+      await restored.restore(paseo);
+      if (variant === "unchanged") {
+        await boundedWait(
+          new Promise<void>((resolve, reject) => {
+            const deadline = Date.now() + 5000;
+            const check = () => {
+              const status = restored!.inspect(parent.id, run.id)?.status;
+              if (status === "done") resolve();
+              else if (Date.now() > deadline) reject(new Error("Resume did not finish"));
+              else setTimeout(check, 10);
+            };
+            check();
+          }),
+          "restore after durable save",
+          6000,
+        );
+        expect(retryModel).not.toHaveBeenCalled();
+        const final = restored.inspect(parent.id, run.id)!;
+        const saved = (await store.load(run.id))!.run;
+        expect(saved.autoApproval?.grant?.used).toBe(1);
+        expect(
+          (saved.autoApproval?.decisions ?? []).filter(
+            (decision) => decision.receipt !== undefined,
+          ),
+        ).toHaveLength(1);
+        expect(saved.autoApproval?.decisions).toHaveLength(1);
+        const answer = saved.execution?.find((entry) => entry.key === "approve")?.answer ?? "";
+        expect(answer).toContain("durable auto decision");
+        expect(await store.read(run.id, "approval.json")).toBe(answer);
+        expect(final.status).toBe("done");
+        expect(final.execution?.find((entry) => entry.key === "approve")?.answer).toBe(answer);
+      } else if (variant === "revoked") {
+        await delay(80);
+        expect(retryModel).not.toHaveBeenCalled();
+        const final = restored.inspect(parent.id, run.id)!;
+        const saved = (await store.load(run.id))!.run;
+        expect(final.status).toBe("running");
+        expect(saved.status).toBe("running");
+        expect(saved.execution?.find((entry) => entry.key === "approve")?.status).toBe("waiting");
+        expect(saved.execution?.find((entry) => entry.key === "approve")?.answer).toBeUndefined();
+        expect(saved.autoApproval?.grant).toMatchObject({ enabled: false, used: 0 });
+        expect(saved.autoApproval?.decisions ?? []).toEqual([]);
+        expect(saved.autoApproval?.revocations).toHaveLength(1);
+        expect(saved.autoApproval?.revocations?.[0]).toMatchObject({
+          reason: "revoked-before-answer",
+          refundedUses: 1,
+          decision: {
+            source: "model",
+            model: "fake-judge",
+            rationale: "durable auto decision",
+            grantVersion: 1,
+            materialVersion: oldReceiptVersion,
+            receipt: { grantVersion: 1, itemIds: ["op-1"] },
+          },
+        });
+        await expect(store.read(run.id, "approval.json")).rejects.toThrow();
+        await restored.revokeAutoApproval(parent.id, run.id);
+        const repeated = (await store.load(run.id))!.run;
+        expect(repeated.autoApproval?.grant?.used).toBe(0);
+        expect(repeated.autoApproval?.decisions ?? []).toEqual([]);
+        expect(repeated.autoApproval?.revocations).toHaveLength(1);
+      } else if (variant === "material") {
+        await delay(80);
+        expect(retryModel.mock.calls.length).toBeLessThanOrEqual(1);
+        for (const call of retryModel.mock.calls) {
+          expect(
+            (call[0] as { request: { materialVersion: string } }).request.materialVersion,
+          ).not.toBe(oldReceiptVersion);
+        }
+        const final = restored.inspect(parent.id, run.id)!;
+        const saved = (await store.load(run.id))!.run;
+        expect(final.status).toBe("running");
+        expect(saved.status).toBe("running");
+        expect(saved.execution?.find((entry) => entry.key === "approve")?.status).toBe("waiting");
+        expect(saved.execution?.find((entry) => entry.key === "approve")?.answer).toBeUndefined();
+        expect(
+          (saved.autoApproval?.decisions ?? []).filter(
+            (decision) => decision.receipt !== undefined,
+          ),
+        ).toHaveLength(1);
+        expect(
+          (saved.autoApproval?.decisions ?? []).find((decision) => decision.receipt !== undefined)
+            ?.materialVersion,
+        ).toBe(oldReceiptVersion);
+        await expect(store.read(run.id, "approval.json")).rejects.toThrow();
+      } else {
+        await delay(80);
+        expect(retryModel).not.toHaveBeenCalled();
+        const final = restored.inspect(parent.id, run.id)!;
+        const saved = (await store.load(run.id))!.run;
+        const savedAnswer = saved.execution?.find((entry) => entry.key === "approve")?.answer ?? "";
+        expect(savedAnswer).toContain("human handled before restore");
+        expect(savedAnswer).not.toContain("模型自动审批");
+        expect(await store.read(run.id, "approval.json")).toBe(savedAnswer);
+        expect(final.execution?.find((entry) => entry.key === "approve")?.answer).toBe(savedAnswer);
+        expect(saved.autoApproval?.grant?.used).toBe(1);
+        expect(
+          (saved.autoApproval?.decisions ?? []).filter(
+            (decision) => decision.receipt !== undefined,
+          ),
+        ).toHaveLength(1);
+      }
+    } finally {
+      answerSpy.mockRestore();
+      if (restored) await restored.dispose().catch(() => undefined);
+      if (!runnerDisposed) await runner.dispose().catch(() => undefined);
+    }
+  }
+
+  const seedDecision = async (options: { answered?: boolean } = {}) => {
+    const fixture = await autoApprovalFixture("approval");
+    const { store, parent, run } = fixture;
+    const materialVersion = createHash("sha256")
+      .update(
+        JSON.stringify({
+          digest: run.digest,
+          materials: {},
+          sharedDirectory: null,
+        }),
+      )
+      .digest("hex");
+    run.status = "failed";
+    run.error = "stopped";
+    run.execution = [
+      {
+        key: "approve",
+        nodeId: "approve",
+        label: "Approve",
+        kind: "approval",
+        status: options.answered ? "done" : "waiting",
+        question: "Run?",
+        ...(options.answered
+          ? {
+              answer: JSON.stringify({ approved: true, values: {}, comment: "human done" }),
+              decision: true,
+            }
+          : {}),
+      },
+    ];
+    run.autoApproval = {
+      grant: {
+        enabled: true,
+        operations: ["isolated-test"],
+        files: [],
+        environments: ["isolated"],
+        maxUses: 1,
+        used: 1,
+        version: 1,
+        source: "user",
+        updatedAt: 1,
+      },
+      decisions: [
+        {
+          id: "saved-decision",
+          requestId: `${run.id}:approve:`,
+          node: "approve",
+          nodeInstance: "approve:",
+          materialVersion,
+          decidedAt: 1,
+          source: "model",
+          grantVersion: 1,
+          model: "fake-judge",
+          rationale: "durable auto decision",
+          approvedItemIds: ["op-1"],
+          manualItemIds: [],
+          outcome: "auto-approved",
+          receipt: {
+            consumedAt: 1,
+            grantVersion: 1,
+            remainingUses: 0,
+            itemIds: ["op-1"],
+          },
+        },
+      ],
+      pending: [],
+    };
+    await saveBoundWorkflow(store, parent, run);
+    return { ...fixture, materialVersion };
+  };
+
+  {
+    const fixture = await seedDecision({ answered: true });
+    const runner = new Orchestration(fixture.root);
+    try {
+      await runner.restore(fixture.paseo);
+      await runner.revokeAutoApproval(fixture.parent.id, fixture.run.id);
+      const saved = (await fixture.store.load(fixture.run.id))!.run;
+      expect(saved.autoApproval?.grant).toMatchObject({ enabled: false, used: 1 });
+      expect(saved.autoApproval?.decisions).toHaveLength(1);
+      expect(saved.autoApproval?.decisions[0]?.receipt).toBeDefined();
+      expect(saved.autoApproval?.revocations ?? []).toEqual([]);
+    } finally {
+      await runner.dispose();
+    }
+  }
+
+  {
+    const fixture = await autoApprovalFixture("approval");
+    const old = (await fixture.store.load(fixture.run.id))!.run;
+    delete (old.autoApproval as { revocations?: unknown }).revocations;
+    old.status = "failed";
+    old.error = "stopped";
+    old.execution = [];
+    await fixture.store.save(fixture.parent.id, old);
+    const loaded = (await fixture.store.load(fixture.run.id))!.run;
+    expect(loaded.autoApproval?.revocations).toBeUndefined();
+    const runner = new Orchestration(fixture.root, { now: () => 0 });
+    try {
+      await runner.restore(fixture.paseo);
+      await runner.revokeAutoApproval(fixture.parent.id, fixture.run.id);
+      const saved = (await fixture.store.load(fixture.run.id))!.run;
+      expect(saved.autoApproval?.grant).toMatchObject({
+        enabled: false,
+        used: 0,
+        revokedAt: 0,
+      });
+      expect(saved.autoApproval?.revocations).toBeUndefined();
+    } finally {
+      await runner.dispose();
+    }
+  }
+
+  {
+    const fixture = await seedDecision();
+    const runner = new Orchestration(fixture.root, { now: () => 0 });
+    try {
+      await runner.restore(fixture.paseo);
+      await runner.revokeAutoApproval(fixture.parent.id, fixture.run.id);
+      const final = runner.inspect(fixture.parent.id, fixture.run.id)!;
+      const saved = (await fixture.store.load(fixture.run.id))!.run;
+      expect(saved.autoApproval?.grant).toMatchObject({
+        enabled: false,
+        used: 0,
+        revokedAt: 0,
+      });
+      expect(saved.autoApproval?.decisions ?? []).toEqual([]);
+      expect(saved.autoApproval?.revocations).toHaveLength(1);
+      expect(saved.autoApproval?.revocations?.[0]?.revokedAt).toBe(0);
+      expect(saved.autoApproval?.revocations?.[0]?.decision.receipt).toEqual(
+        fixture.run.autoApproval?.decisions[0]?.receipt,
+      );
+      expect(final.autoApproval?.revocations?.[0]?.revokedAt).toBe(0);
+      await expect(fixture.store.read(fixture.run.id, "approval.json")).rejects.toThrow();
+    } finally {
+      await runner.dispose();
+    }
+  }
+
+  {
+    const fixture = await seedDecision();
+    const runner = new Orchestration(fixture.root);
+    const originalSave = WorkflowStore.prototype.save;
+    try {
+      await runner.restore(fixture.paseo);
+      let revocationWrites = 0;
+      const save = vi
+        .spyOn(WorkflowStore.prototype, "save")
+        .mockImplementation(async function (this: WorkflowStore, owner, snapshot, assertCurrent) {
+          const isRevocation =
+            owner === fixture.parent.id &&
+            snapshot.id === fixture.run.id &&
+            snapshot.autoApproval?.grant?.enabled === false &&
+            snapshot.autoApproval.revocations?.some(
+              (entry) => entry.decision.id === "saved-decision",
+            );
+          if (!isRevocation) return originalSave.call(this, owner, snapshot, assertCurrent);
+          revocationWrites += 1;
+          if (revocationWrites === 1) throw new Error("revocation write failed");
+          await originalSave.call(this, owner, snapshot, assertCurrent);
+          if (revocationWrites === 2) throw new Error("revocation response lost");
+        });
+      try {
+        await expect(runner.revokeAutoApproval(fixture.parent.id, fixture.run.id)).rejects.toThrow(
+          "revocation write failed",
+        );
+        expect(revocationWrites).toBe(1);
+        const memory = runner.inspect(fixture.parent.id, fixture.run.id)!;
+        const disk = (await fixture.store.load(fixture.run.id))!.run;
+        expect(memory.autoApproval?.grant?.used).toBe(1);
+        expect(disk.autoApproval?.grant?.used).toBe(1);
+        expect(memory.autoApproval?.decisions).toHaveLength(1);
+        expect(disk.autoApproval?.decisions).toHaveLength(1);
+        expect(memory.autoApproval?.revocations ?? []).toEqual([]);
+        expect(disk.autoApproval?.revocations ?? []).toEqual([]);
+        await expect(runner.revokeAutoApproval(fixture.parent.id, fixture.run.id)).rejects.toThrow(
+          "revocation response lost",
+        );
+        expect(revocationWrites).toBe(2);
+      } finally {
+        save.mockRestore();
+      }
+      const finalMemory = runner.inspect(fixture.parent.id, fixture.run.id)!;
+      const finalDisk = (await fixture.store.load(fixture.run.id))!.run;
+      expect(finalMemory.autoApproval?.grant).toMatchObject({ enabled: false, used: 0 });
+      expect(finalDisk.autoApproval?.grant).toMatchObject({ enabled: false, used: 0 });
+      expect(finalDisk.autoApproval?.decisions ?? []).toEqual([]);
+      expect(finalDisk.autoApproval?.revocations).toHaveLength(1);
+      expect(finalMemory.autoApproval?.revocations).toHaveLength(1);
+      await runner.dispose();
+      const reopened = new Orchestration(fixture.root);
+      try {
+        await reopened.restore(fixture.paseo);
+        await reopened.revokeAutoApproval(fixture.parent.id, fixture.run.id);
+        const saved = (await fixture.store.load(fixture.run.id))!.run;
+        expect(saved.autoApproval?.grant?.used).toBe(0);
+        expect(saved.autoApproval?.decisions ?? []).toEqual([]);
+        expect(saved.autoApproval?.revocations).toHaveLength(1);
+        await expect(fixture.store.read(fixture.run.id, "approval.json")).rejects.toThrow();
+      } finally {
+        await reopened.dispose();
+      }
+    } finally {
+      await runner.dispose().catch(() => undefined);
+    }
+  }
+});
+
+async function configureApprovalFixture(options: { structured: boolean; onlyAnswered?: boolean }) {
+  const root = await directory();
+  const store = new WorkflowStore(root);
+  const parent = { id: randomUUID(), cwd: root } as PaseoAgent;
+  const items = [
+    {
+      id: "op-1",
+      kind: "operation" as const,
+      operation: "isolated-test",
+      summary: "targeted test",
+      count: 1,
+    },
+  ];
+  const definition: WorkflowDefinition = {
+    version: 1,
+    nodes: [
+      {
+        kind: "approval",
+        id: "answered",
+        label: "Answered",
+        question: "Answered?",
+        output: "answered.json",
+      },
+      {
+        kind: "approval",
+        id: "precharged",
+        label: "Precharged",
+        question: "Precharged?",
+        output: "precharged.json",
+      },
+      {
+        kind: "approval",
+        id: "unpaid",
+        label: "Unpaid",
+        question: "Unpaid?",
+        output: "unpaid.json",
+      },
+    ],
+  };
+  const runId = randomUUID();
+  const run: Run = {
+    id: runId,
+    mode: "workflow",
+    request: "Configure synthetic approval grant",
+    status: "failed",
+    error: "stopped",
+    startedAt: 1,
+    members: [],
+    posts: [],
+    args: {
+      autoApprovalRequest: {
+        id: "configure-request",
+        runId: "filled",
+        node: "filled",
+        nodeInstance: "filled",
+        materialVersion: "filled",
+        createdAt: 1,
+        items,
+      },
+    },
+    ...(options.structured ? { definition } : { script: "pass\n", digest: scriptDigest("pass\n") }),
+    execution: [
+      {
+        key: "answered",
+        nodeId: "answered",
+        label: "Answered",
+        kind: "approval",
+        status: "done",
+        question: "Answered?",
+        answer: JSON.stringify({
+          approved: true,
+          values: {},
+          comment: "模型自动审批：durable auto decision",
+        }),
+        decision: true,
+      },
+      {
+        key: "precharged",
+        nodeId: "precharged",
+        label: "Precharged",
+        kind: "approval",
+        status: "waiting",
+        question: "Precharged?",
+      },
+      {
+        key: "unpaid",
+        nodeId: "unpaid",
+        label: "Unpaid",
+        kind: "approval",
+        status: "waiting",
+        question: "Unpaid?",
+      },
+    ],
+  };
+  if (options.structured) {
+    run.script = workflowSource(definition);
+    run.digest = scriptDigest(run.script);
+  }
+  const materialVersion = createHash("sha256")
+    .update(JSON.stringify({ digest: run.digest, materials: {}, sharedDirectory: null }))
+    .digest("hex");
+  const requestFor = (node: string) => ({
+    id: `request-${node}`,
+    runId,
+    node,
+    nodeInstance: `${node}:`,
+    materialVersion,
+    createdAt: 1,
+    items,
+  });
+  const decision = (node: string, receipt: boolean, rationale: string) => ({
+    id: `decision-${node}`,
+    requestId: `request-${node}`,
+    node,
+    nodeInstance: `${node}:`,
+    materialVersion,
+    decidedAt: 1,
+    source: "model" as const,
+    grantVersion: 1,
+    model: "fake-judge",
+    rationale,
+    approvedItemIds: ["op-1"],
+    manualItemIds: [],
+    outcome: "auto-approved" as const,
+    ...(receipt
+      ? {
+          receipt: {
+            consumedAt: 2,
+            grantVersion: 1,
+            remainingUses: 0,
+            itemIds: ["op-1"],
+          },
+        }
+      : {}),
+  });
+  run.autoApproval = {
+    grant: {
+      enabled: true,
+      operations: ["isolated-test"],
+      files: [],
+      environments: ["isolated"],
+      maxUses: 4,
+      used: options.onlyAnswered ? 1 : 2,
+      version: 1,
+      source: "user",
+      updatedAt: 1,
+    },
+    decisions: options.onlyAnswered
+      ? [decision("answered", true, "durable auto decision")]
+      : [
+          decision("answered", true, "durable auto decision"),
+          decision("precharged", true, "precharged before configure"),
+          decision("unpaid", false, "not charged yet"),
+        ],
+    pending: options.onlyAnswered ? [] : [requestFor("precharged"), requestFor("unpaid")],
+  };
+  await saveBoundWorkflow(store, parent, run);
+  const paseo = {
+    agents: { ref: () => ({ refresh: async () => ({ agent: parent }) }) },
+  } as unknown as PaseoApi;
+  return { root, store, parent, run, paseo, items, materialVersion, requestFor };
+}
+
+function approvalFundsSnapshot(run: Run | NonNullable<Run["autoApproval"]> | null | undefined) {
+  const state = run && "decisions" in run ? run : run?.autoApproval;
+  return {
+    grant: state?.grant,
+    decisions: state?.decisions,
+    pending: state?.pending,
+    revocations: state?.revocations,
+  };
+}
+
+// eslint-disable-next-line complexity
+test("重新调整授权保留已提交回执并一次退回旧预扣", async () => {
+  const fixture = await configureApprovalFixture({ structured: true });
+  const runner = new Orchestration(fixture.root, { now: () => 100 });
+  const published: Run[] = [];
+  const observer = new AbortController();
+  runner.observe(
+    fixture.parent.id,
+    (run) => {
+      if (run) published.push(run);
+    },
+    observer.signal,
+    fixture.run.id,
+  );
+  try {
+    await runner.restore(fixture.paseo);
+    const before = (await fixture.store.load(fixture.run.id))!.run;
+    expect(before.autoApproval?.revocations).toBeUndefined();
+    expect(before.autoApproval?.decisions).toHaveLength(3);
+    await runner.configureAutoApproval(fixture.parent.id, fixture.run.id, {
+      enabled: true,
+      operations: ["new-scope"],
+      files: [],
+      environments: ["isolated"],
+      maxUses: 6,
+    });
+    const saved = (await fixture.store.load(fixture.run.id))!.run;
+    for (const state of [runner.inspect(fixture.parent.id, fixture.run.id)!, saved]) {
+      expect(state.autoApproval?.grant).toMatchObject({
+        enabled: true,
+        operations: ["new-scope"],
+        maxUses: 6,
+        used: 1,
+        version: 2,
+      });
+      expect(state.autoApproval?.pending).toEqual([]);
+      expect(state.autoApproval?.decisions).toHaveLength(1);
+      expect(state.autoApproval?.decisions?.[0]).toMatchObject({
+        id: "decision-answered",
+        requestId: "request-answered",
+        node: "answered",
+        nodeInstance: "answered:",
+        source: "model",
+        model: "fake-judge",
+        rationale: "durable auto decision",
+        grantVersion: 1,
+        receipt: { consumedAt: 2, grantVersion: 1, itemIds: ["op-1"] },
+      });
+      expect(state.autoApproval?.revocations).toHaveLength(2);
+      expect(
+        state.autoApproval?.revocations?.find(
+          (entry) => entry.decision.id === "decision-precharged",
+        ),
+      ).toMatchObject({ reason: "revoked-before-answer", refundedUses: 1, revokedAt: 100 });
+      expect(
+        state.autoApproval?.revocations?.find((entry) => entry.decision.id === "decision-unpaid"),
+      ).toMatchObject({ reason: "revoked-before-answer", refundedUses: 0, revokedAt: 100 });
+    }
+    const model = vi.fn(
+      async ({ request }: { request: { id: string; materialVersion: string } }) => ({
+        requestId: request.id,
+        materialVersion: request.materialVersion,
+        decision: "approve" as const,
+        itemIds: ["new-1"],
+        rationale: "new boundary",
+        model: "fake-judge",
+      }),
+    );
+    const oldBoundary = await evaluateAutoApproval({
+      state: saved.autoApproval!,
+      request: {
+        id: "old-scope",
+        runId: fixture.run.id,
+        node: "probe",
+        nodeInstance: "probe:",
+        materialVersion: fixture.materialVersion,
+        createdAt: 1,
+        items: fixture.items,
+      },
+      model,
+      signal: new AbortController().signal,
+      now: 101,
+    });
+    expect(oldBoundary.decision).toBeUndefined();
+    expect(model).not.toHaveBeenCalled();
+    const newItems = [
+      {
+        id: "new-1",
+        kind: "operation" as const,
+        operation: "new-scope",
+        summary: "routine new work",
+        count: 1,
+      },
+    ];
+    const newBoundary = await evaluateAutoApproval({
+      state: saved.autoApproval!,
+      request: {
+        id: "new-scope",
+        runId: fixture.run.id,
+        node: "probe-new",
+        nodeInstance: "probe-new:",
+        materialVersion: fixture.materialVersion,
+        createdAt: 1,
+        items: newItems,
+      },
+      model,
+      signal: new AbortController().signal,
+      now: 102,
+    });
+    expect(model).toHaveBeenCalledTimes(1);
+    expect(newBoundary.decision).toMatchObject({
+      outcome: "auto-approved",
+      source: "model",
+      grantVersion: 2,
+      approvedItemIds: ["new-1"],
+    });
+    await runner.configureAutoApproval(fixture.parent.id, fixture.run.id, {
+      enabled: true,
+      operations: ["new-scope"],
+      files: [],
+      environments: ["isolated"],
+      maxUses: 7,
+    });
+    const repeated = (await fixture.store.load(fixture.run.id))!.run;
+    for (const state of [runner.inspect(fixture.parent.id, fixture.run.id)!, repeated]) {
+      expect(state.autoApproval?.grant).toMatchObject({
+        enabled: true,
+        operations: ["new-scope"],
+        maxUses: 7,
+        used: 1,
+        version: 3,
+      });
+      expect(state.autoApproval?.decisions).toHaveLength(1);
+      expect(state.autoApproval?.revocations).toHaveLength(2);
+    }
+    const late = submitAutoApproval(repeated.autoApproval!, {
+      requestId: "request-precharged",
+      nodeInstance: "precharged:",
+      materialVersion: fixture.materialVersion,
+      now: 103,
+    });
+    expect(late.approved).toBe(false);
+    expect(late.state).toEqual(repeated.autoApproval);
+    expect(published.some((run) => run.autoApproval?.grant?.version === 3)).toBe(true);
+  } finally {
+    observer.abort();
+    await boundedWait(runner.dispose(), "configure runner dispose", 5000);
+  }
+  const reopened = new Orchestration(fixture.root);
+  try {
+    await reopened.restore(fixture.paseo);
+    const memory = reopened.inspect(fixture.parent.id, fixture.run.id)!;
+    const disk = (await fixture.store.load(fixture.run.id))!.run;
+    expect(approvalFundsSnapshot(memory)).toEqual(approvalFundsSnapshot(disk));
+    expect(memory.autoApproval?.grant).toMatchObject({
+      enabled: true,
+      operations: ["new-scope"],
+      maxUses: 7,
+      used: 1,
+      version: 3,
+    });
+    expect(memory.autoApproval?.decisions).toHaveLength(1);
+    expect(memory.autoApproval?.revocations).toHaveLength(2);
+  } finally {
+    await reopened.dispose();
+  }
+  const legacy = await configureApprovalFixture({ structured: false, onlyAnswered: true });
+  const legacyRunner = new Orchestration(legacy.root, { now: () => 104 });
+  try {
+    await legacyRunner.restore(legacy.paseo);
+    await legacyRunner.configureAutoApproval(legacy.parent.id, legacy.run.id, {
+      enabled: true,
+      operations: ["isolated-test"],
+      files: [],
+      environments: ["isolated"],
+      maxUses: 5,
+    });
+    const saved = (await legacy.store.load(legacy.run.id))!.run;
+    expect(saved.autoApproval?.grant).toMatchObject({ used: 1, version: 2, maxUses: 5 });
+    expect(saved.autoApproval?.decisions).toHaveLength(1);
+    expect(saved.autoApproval?.revocations).toBeUndefined();
+  } finally {
+    await legacyRunner.dispose();
+  }
+});
+
+// eslint-disable-next-line complexity
+test("重新关闭授权保留已提交回执并一次退回旧预扣", async () => {
+  const fixture = await configureApprovalFixture({ structured: true });
+  const runner = new Orchestration(fixture.root, { now: () => 200 });
+  try {
+    await runner.restore(fixture.paseo);
+    await runner.configureAutoApproval(fixture.parent.id, fixture.run.id, {
+      enabled: false,
+      operations: ["isolated-test"],
+      files: [],
+      environments: ["isolated"],
+      maxUses: 4,
+    });
+    const saved = (await fixture.store.load(fixture.run.id))!.run;
+    for (const state of [runner.inspect(fixture.parent.id, fixture.run.id)!, saved]) {
+      expect(state.autoApproval?.grant).toMatchObject({
+        enabled: false,
+        revokedAt: 200,
+        used: 1,
+        version: 2,
+      });
+      expect(state.autoApproval?.pending).toEqual([]);
+      expect(state.autoApproval?.decisions).toHaveLength(1);
+      expect(state.autoApproval?.decisions?.[0]).toMatchObject({
+        id: "decision-answered",
+        source: "model",
+        model: "fake-judge",
+        rationale: "durable auto decision",
+        grantVersion: 1,
+        receipt: { consumedAt: 2, grantVersion: 1, itemIds: ["op-1"] },
+      });
+      expect(state.autoApproval?.revocations).toHaveLength(2);
+      expect(
+        state.autoApproval?.revocations?.find(
+          (entry) => entry.decision.id === "decision-precharged",
+        ),
+      ).toMatchObject({ refundedUses: 1 });
+      expect(
+        state.autoApproval?.revocations?.find((entry) => entry.decision.id === "decision-unpaid"),
+      ).toMatchObject({ refundedUses: 0 });
+    }
+    await runner.configureAutoApproval(fixture.parent.id, fixture.run.id, {
+      enabled: false,
+      operations: ["isolated-test"],
+      files: [],
+      environments: ["isolated"],
+      maxUses: 4,
+    });
+    const repeated = (await fixture.store.load(fixture.run.id))!.run;
+    for (const state of [runner.inspect(fixture.parent.id, fixture.run.id)!, repeated]) {
+      expect(state.autoApproval?.grant).toMatchObject({
+        enabled: false,
+        used: 1,
+        version: 3,
+      });
+      expect(state.autoApproval?.decisions).toHaveLength(1);
+      expect(state.autoApproval?.revocations).toHaveLength(2);
+    }
+    const late = submitAutoApproval(repeated.autoApproval!, {
+      requestId: "request-precharged",
+      nodeInstance: "precharged:",
+      materialVersion: fixture.materialVersion,
+      now: 201,
+    });
+    expect(late.approved).toBe(false);
+    expect(late.state).toEqual(repeated.autoApproval);
+  } finally {
+    await boundedWait(runner.dispose(), "disable runner dispose", 5000);
+  }
+  const reopened = new Orchestration(fixture.root);
+  try {
+    await reopened.restore(fixture.paseo);
+    let memory = reopened.inspect(fixture.parent.id, fixture.run.id)!;
+    const disk = (await fixture.store.load(fixture.run.id))!.run;
+    expect(approvalFundsSnapshot(memory)).toEqual(approvalFundsSnapshot(disk));
+    expect(memory.autoApproval?.grant).toMatchObject({
+      enabled: false,
+      revokedAt: 200,
+      used: 1,
+      version: 3,
+    });
+    expect(memory.autoApproval?.decisions).toHaveLength(1);
+    expect(memory.autoApproval?.revocations).toHaveLength(2);
+    const model = vi.fn(async () => {
+      throw new Error("A disabled grant must not call the approval model.");
+    });
+    const request = { ...fixture.requestFor("precharged"), id: "request-reopened" };
+    const evaluated = await evaluateAutoApproval({
+      state: memory.autoApproval!,
+      request,
+      model,
+      signal: new AbortController().signal,
+      now: 202,
+    });
+    expect(model).not.toHaveBeenCalled();
+    expect(evaluated.decision).toBeUndefined();
+    // A disabled grant still queues the new request for a human. Keep all
+    // prior decisions, revocations and usage in the expected snapshot.
+    memory = {
+      ...memory,
+      autoApproval: {
+        ...memory.autoApproval!,
+        pending: [...memory.autoApproval!.pending, request],
+      },
+    };
+    expect(approvalFundsSnapshot(evaluated.state)).toEqual(approvalFundsSnapshot(memory));
+  } finally {
+    await reopened.dispose();
+  }
+  const legacy = await configureApprovalFixture({ structured: false, onlyAnswered: true });
+  const legacyRunner = new Orchestration(legacy.root, { now: () => 203 });
+  try {
+    await legacyRunner.restore(legacy.paseo);
+    await legacyRunner.configureAutoApproval(legacy.parent.id, legacy.run.id, {
+      enabled: false,
+      operations: ["isolated-test"],
+      files: [],
+      environments: ["isolated"],
+      maxUses: 4,
+    });
+    const saved = (await legacy.store.load(legacy.run.id))!.run;
+    expect(saved.autoApproval?.grant).toMatchObject({
+      enabled: false,
+      revokedAt: 203,
+      used: 1,
+      version: 2,
+    });
+    expect(saved.autoApproval?.decisions).toHaveLength(1);
+    expect(saved.autoApproval?.revocations).toBeUndefined();
+  } finally {
+    await legacyRunner.dispose();
+  }
+});
+
+// eslint-disable-next-line complexity
+async function verifyConfigurePersistenceFailure(
+  structured: boolean,
+  scenario: "before-write" | "after-write",
+) {
+  const fixture = await configureApprovalFixture({ structured });
+  const runner = new Orchestration(fixture.root, { now: () => 300 });
+  const published: Run[] = [];
+  const observer = new AbortController();
+  runner.observe(
+    fixture.parent.id,
+    (run) => {
+      if (run) published.push(run);
+    },
+    observer.signal,
+    fixture.run.id,
+  );
+  const originalSave = WorkflowStore.prototype.save;
+  let injected = 0;
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const saveSpy = vi.spyOn(WorkflowStore.prototype, "save").mockImplementation(async function (
+    this: WorkflowStore,
+    owner: string,
+    snapshotRun: Run,
+    assertCurrent?: () => void,
+  ) {
+    if (
+      injected === 0 &&
+      owner === fixture.parent.id &&
+      snapshotRun.id === fixture.run.id &&
+      snapshotRun.autoApproval?.grant?.version === 2
+    ) {
+      injected += 1;
+      entered.resolve();
+      await release.promise;
+      if (scenario === "after-write") {
+        await originalSave.call(this, owner, snapshotRun, assertCurrent);
+        throw new Error("Injected configure response loss");
+      }
+      throw new Error("Injected configure save failure");
+    }
+    return originalSave.call(this, owner, snapshotRun, assertCurrent);
+  });
+  const configure = () =>
+    runner.configureAutoApproval(fixture.parent.id, fixture.run.id, {
+      enabled: true,
+      operations: ["new-scope"],
+      files: [],
+      environments: ["isolated"],
+      maxUses: 6,
+    });
+  try {
+    await runner.restore(fixture.paseo);
+    const initialMemory = approvalFundsSnapshot(runner.inspect(fixture.parent.id, fixture.run.id));
+    const initialDisk = approvalFundsSnapshot((await fixture.store.load(fixture.run.id))?.run);
+    const publishedBefore = published.length;
+    const request = configure();
+    let settled = false;
+    void request.then(
+      () => {
+        settled = true;
+        return true;
+      },
+      () => {
+        settled = true;
+        return true;
+      },
+    );
+    try {
+      await boundedWait(entered.promise, "configure save injection", 5000);
+      await delay(30);
+      expect(injected).toBe(1);
+      expect(settled).toBe(false);
+      expect(approvalFundsSnapshot(runner.inspect(fixture.parent.id, fixture.run.id))).toEqual(
+        initialMemory,
+      );
+      expect(approvalFundsSnapshot((await fixture.store.load(fixture.run.id))?.run)).toEqual(
+        initialDisk,
+      );
+      expect(
+        published.slice(publishedBefore).some((run) => run.autoApproval?.grant?.version === 2),
+      ).toBe(false);
+    } finally {
+      release.resolve();
+    }
+    await expect(request).rejects.toThrow(
+      scenario === "after-write"
+        ? "Injected configure response loss"
+        : "Injected configure save failure",
+    );
+    expect(injected).toBe(1);
+    const afterMemory = runner.inspect(fixture.parent.id, fixture.run.id)!;
+    const afterDisk = (await fixture.store.load(fixture.run.id))!.run;
+    expect(approvalFundsSnapshot(afterMemory)).toEqual(approvalFundsSnapshot(afterDisk));
+    if (scenario === "after-write") {
+      expect(afterDisk.autoApproval?.grant).toMatchObject({
+        enabled: true,
+        operations: ["new-scope"],
+        maxUses: 6,
+        used: 1,
+        version: 2,
+      });
+      expect(afterDisk.autoApproval?.decisions).toHaveLength(1);
+      expect(afterDisk.autoApproval?.revocations).toHaveLength(2);
+    } else {
+      expect(afterMemory.autoApproval).toEqual(initialMemory);
+      expect(afterDisk.autoApproval).toEqual(initialDisk);
+    }
+    if (structured) {
+      const internal = runner as unknown as {
+        runStates: Map<string, { structured?: StructuredWorkflow }>;
+      };
+      const state = internal.runStates.get(fixture.run.id);
+      expect(state?.structured).toBeTruthy();
+      await state!.structured!.checkpoint();
+    }
+    const checkpointMemory = approvalFundsSnapshot(
+      runner.inspect(fixture.parent.id, fixture.run.id),
+    );
+    const checkpointDisk = approvalFundsSnapshot((await fixture.store.load(fixture.run.id))?.run);
+    expect(checkpointMemory).toEqual(approvalFundsSnapshot(afterDisk));
+    expect(checkpointDisk).toEqual(approvalFundsSnapshot(afterDisk));
+    await Promise.all([configure(), runner.revokeAutoApproval(fixture.parent.id, fixture.run.id)]);
+    const finalMemory = runner.inspect(fixture.parent.id, fixture.run.id)!;
+    const finalDisk = (await fixture.store.load(fixture.run.id))!.run;
+    expect(approvalFundsSnapshot(finalMemory)).toEqual(approvalFundsSnapshot(finalDisk));
+    expect(finalDisk.autoApproval?.grant).toMatchObject({ enabled: false, used: 1 });
+    expect(finalDisk.autoApproval?.decisions).toHaveLength(1);
+    expect(finalDisk.autoApproval?.revocations).toHaveLength(2);
+    expect(finalDisk.autoApproval?.pending).toEqual([]);
+  } finally {
+    release.resolve();
+    observer.abort();
+    saveSpy.mockRestore();
+    await boundedWait(runner.dispose(), "configure failure dispose", 5000);
+  }
+  const reopened = new Orchestration(fixture.root);
+  try {
+    await reopened.restore(fixture.paseo);
+    const memory = reopened.inspect(fixture.parent.id, fixture.run.id)!;
+    const disk = (await fixture.store.load(fixture.run.id))!.run;
+    expect(approvalFundsSnapshot(memory)).toEqual(approvalFundsSnapshot(disk));
+    expect(memory.autoApproval?.grant).toMatchObject({ enabled: false, used: 1 });
+    expect(memory.autoApproval?.decisions).toHaveLength(1);
+    expect(memory.autoApproval?.revocations).toHaveLength(2);
+  } finally {
+    await reopened.dispose();
+  }
+  return scenario;
+}
+
+test("configure 在 save 失败后遵从可恢复的持久授权", async () => {
+  const completed: string[] = [];
+  for (const scenario of ["before-write", "after-write"] as const)
+    completed.push(await verifyConfigurePersistenceFailure(false, scenario));
+  expect(completed).toEqual(["before-write", "after-write"]);
+});
+
+test("configure 在 checkpoint 失败后遵从可恢复的持久授权", async () => {
+  const completed: string[] = [];
+  for (const scenario of ["before-write", "after-write"] as const)
+    completed.push(await verifyConfigurePersistenceFailure(true, scenario));
+  expect(completed).toEqual(["before-write", "after-write"]);
+});
+
+async function approvalCheckpointFixture(options: {
+  nodes: WorkflowDefinition["nodes"];
+  execution?: ExecutionNode[];
+  autoApproval: (materialVersion: string) => NonNullable<Run["autoApproval"]>;
+  args?: (runId: string, materialVersion: string) => Run["args"];
+}) {
+  const root = await directory();
+  const store = new WorkflowStore(root);
+  const parent = {
+    id: randomUUID(),
+    cwd: root,
+    provider: "codex",
+    status: "idle",
+  } as PaseoAgent;
+  const definition: WorkflowDefinition = { version: 1, nodes: options.nodes };
+  const script = workflowSource(definition);
+  const digest = scriptDigest(script);
+  const runId = randomUUID();
+  // Restoring a running workflow creates this directory before evaluating approvals.
+  const sharedDirectory = await store.createSharedDirectory(runId);
+  const materialVersion = createHash("sha256")
+    .update(JSON.stringify({ digest, materials: {}, sharedDirectory }))
+    .digest("hex");
+  const run: Run = {
+    id: runId,
+    sharedDirectory,
+    mode: "workflow",
+    request: "R20.3 approval checkpoint race",
+    status: "running",
+    startedAt: 1,
+    members: [],
+    posts: [],
+    definition,
+    ...(options.args ? { args: options.args(runId, materialVersion) } : {}),
+    autoApproval: options.autoApproval(materialVersion),
+    execution: options.execution ?? [],
+    script,
+    digest,
+  };
+  await saveBoundWorkflow(store, parent, run);
+  const workerId = randomUUID();
+  const worker = {
+    id: workerId,
+    cwd: root,
+    provider: "codex",
+    status: "idle",
+    options: { sandbox_mode: "read-only", approval_policy: "never" },
+  } as PaseoAgent;
+  const handle = {
+    id: workerId,
+    refresh: async () => ({ agent: worker }),
+    startTurn: vi.fn(async () => randomUUID()),
+    timeline: { refetch: async (): Promise<{ entries: unknown[] }> => ({ entries: [] }) },
+    waitForFinish: vi.fn(async () => ({ status: "idle", lastMessage: "Finished" })),
+    closeSession: vi.fn(async () => {}),
+  } as unknown as PaseoAgentHandle;
+  const createGate = Promise.withResolvers<PaseoAgentHandle>();
+  const createStarted = Promise.withResolvers<void>();
+  const create = vi.fn(async () => {
+    createStarted.resolve();
+    return createGate.promise;
+  });
+  const agents = new Map<string, PaseoAgentHandle>([[workerId, handle]]);
+  const paseo = {
+    agents: {
+      create,
+      list: vi.fn(async () => ({ entries: [], pageInfo: { nextCursor: null } })),
+      ref: (id: string) =>
+        id === parent.id
+          ? { refresh: async () => ({ agent: parent }) }
+          : (agents.get(id) ?? { refresh: async () => ({ agent: parent }) }),
+    },
+    providers: { listModels: async () => ({ models: [{ id: "test" }] }) },
+  } as unknown as PaseoApi;
+  return {
+    root,
+    store,
+    parent,
+    run,
+    runId,
+    materialVersion,
+    paseo,
+    worker,
+    workerId,
+    handle,
+    createGate,
+    createStarted,
+    create,
+  };
+}
+
+function runStateFor(runner: Orchestration, runId: string) {
+  return (
+    runner as unknown as {
+      runStates: Map<string, { run: Run; structured?: StructuredWorkflow }>;
+    }
+  ).runStates.get(runId);
+}
+
+function installApprovalCheckpointRace(options: {
+  runner: Orchestration;
+  parentId: string;
+  runId: string;
+  siblingAgentId: string;
+  matchTarget: (snapshot: Run) => boolean;
+}) {
+  const events: string[] = [];
+  const snapshots: { event: string; approval: Run["autoApproval"] }[] = [];
+  function record(event: string, snapshot: Run) {
+    events.push(event);
+    snapshots.push({ event, approval: structuredClone(snapshot.autoApproval) });
+  }
+  onTestFailed(() => {
+    console.error("Approval checkpoint trace", JSON.stringify({ events, snapshots }));
+  });
+  const targetEntered = Promise.withResolvers<void>();
+  const releaseTargetGate = Promise.withResolvers<void>();
+  const siblingCheckpointEnqueued = Promise.withResolvers<void>();
+  const siblingSaveEntered = Promise.withResolvers<void>();
+  const siblingSaveCompleted = Promise.withResolvers<void>();
+  const siblingBranchSaved = Promise.withResolvers<void>();
+  const observer = new AbortController();
+  const originalSave = WorkflowStore.prototype.save;
+  const originalLoad = WorkflowStore.prototype.load;
+  const originalCheckpoint = StructuredWorkflow.prototype.checkpoint;
+  let targetHeld = false;
+  let targetReleased = false;
+  let targetLoadLogged = false;
+  let siblingCheckpointSeen = false;
+  let siblingSaveSeen = false;
+  let siblingBranchSavedSeen = false;
+  let siblingCheckpointPromise: Promise<void> | undefined;
+
+  options.runner.observe(
+    options.parentId,
+    (snapshot) => {
+      if (!snapshot || snapshot.id !== options.runId || !targetHeld) return;
+      events.push(`publish:${snapshot.status}`);
+    },
+    observer.signal,
+    options.runId,
+  );
+
+  const isSiblingSnapshot = (snapshot: Run) =>
+    snapshot.id === options.runId &&
+    (snapshot.members?.some((member) => member.agentId === options.siblingAgentId) ||
+      snapshot.execution?.some(
+        (entry) => entry.key === "sibling" && entry.agentId === options.siblingAgentId,
+      ));
+
+  const saveSpy = vi
+    .spyOn(WorkflowStore.prototype, "save")
+    .mockImplementation(async function (this: WorkflowStore, owner, snapshot, assertCurrent) {
+      if (
+        !targetHeld &&
+        owner === options.parentId &&
+        snapshot.id === options.runId &&
+        options.matchTarget(snapshot)
+      ) {
+        targetHeld = true;
+        events.push("target:save-enter");
+        const savedWrite = await originalSave.call(this, owner, snapshot, assertCurrent);
+        record("target:atomic-write", snapshot);
+        targetEntered.resolve();
+        await releaseTargetGate.promise;
+        return savedWrite;
+      }
+      if (!siblingSaveSeen && owner === options.parentId && isSiblingSnapshot(snapshot)) {
+        siblingSaveSeen = true;
+        events.push("sibling:save-enter");
+        siblingSaveEntered.resolve();
+        const savedWrite = await originalSave.call(this, owner, snapshot, assertCurrent);
+        record("sibling:atomic-write", snapshot);
+        siblingSaveCompleted.resolve();
+        if (
+          !siblingBranchSavedSeen &&
+          snapshot.execution?.some((entry) => entry.key === "sibling" && entry.status === "done")
+        ) {
+          siblingBranchSavedSeen = true;
+          siblingBranchSaved.resolve();
+        }
+        return savedWrite;
+      }
+      const savedWrite = await originalSave.call(this, owner, snapshot, assertCurrent);
+      if (
+        !siblingBranchSavedSeen &&
+        owner === options.parentId &&
+        snapshot.id === options.runId &&
+        snapshot.execution?.some((entry) => entry.key === "sibling" && entry.status === "done")
+      ) {
+        siblingBranchSavedSeen = true;
+        siblingBranchSaved.resolve();
+      }
+      return savedWrite;
+    });
+
+  const loadSpy = vi
+    .spyOn(WorkflowStore.prototype, "load")
+    .mockImplementation(async function (this: WorkflowStore, runId) {
+      const loaded = await originalLoad.call(this, runId);
+      if (runId === options.runId && targetReleased && !targetLoadLogged && loaded) {
+        targetLoadLogged = true;
+        record("target:load", loaded.run);
+      }
+      return loaded;
+    });
+
+  const checkpointSpy = vi
+    .spyOn(StructuredWorkflow.prototype, "checkpoint")
+    .mockImplementation(function (this: StructuredWorkflow) {
+      const pending = originalCheckpoint.call(this);
+      const state = runStateFor(options.runner, options.runId);
+      if (
+        targetHeld &&
+        !targetReleased &&
+        !siblingCheckpointSeen &&
+        state?.structured === this &&
+        isSiblingSnapshot(state.run)
+      ) {
+        siblingCheckpointSeen = true;
+        siblingCheckpointPromise = pending;
+        events.push("sibling:checkpoint-enqueue");
+        siblingCheckpointEnqueued.resolve();
+      }
+      return pending;
+    });
+
+  return {
+    events,
+    targetEntered: targetEntered.promise,
+    siblingSaveEntered: siblingSaveEntered.promise,
+    waitForSiblingCheckpoint: async () => {
+      await boundedWait(siblingCheckpointEnqueued.promise, "sibling checkpoint enqueue", 5000);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      if (siblingSaveSeen) {
+        events.push("sibling:entered-before-release");
+        await boundedWait(siblingSaveCompleted.promise, "sibling save completion", 5000);
+        if (siblingCheckpointPromise)
+          await boundedWait(siblingCheckpointPromise, "sibling checkpoint completion", 5000);
+        return "entered" as const;
+      }
+      events.push("sibling:queued-behind-target");
+      return "queued" as const;
+    },
+    releaseTarget: () => {
+      if (!targetReleased) {
+        targetReleased = true;
+        events.push("target:release");
+        releaseTargetGate.resolve();
+      }
+    },
+    waitForSiblingBranch: () =>
+      boundedWait(siblingBranchSaved.promise, "sibling branch save", 5000),
+    restore: () => {
+      observer.abort();
+      saveSpy.mockRestore();
+      loadSpy.mockRestore();
+      checkpointSpy.mockRestore();
+    },
+  };
+}
+
+function raceItem() {
+  return {
+    id: "op-1",
+    kind: "operation" as const,
+    operation: "isolated-test",
+    summary: "targeted test",
+    count: 1,
+  };
+}
+
+// eslint-disable-next-line complexity
+test("R20.3 keeps revocation durable across a concurrent structured checkpoint", async () => {
+  const fixture = await approvalCheckpointFixture({
+    nodes: [
+      {
+        kind: "parallel",
+        id: "group",
+        label: "Group",
+        branches: [
+          [
+            {
+              kind: "approval",
+              id: "answered",
+              label: "Answered",
+              question: "Answered?",
+              output: "answered.json",
+            },
+          ],
+          [
+            {
+              kind: "approval",
+              id: "precharged",
+              label: "Precharged",
+              question: "Precharged?",
+              output: "precharged.json",
+              fields: [{ key: "note", label: "Note", type: "text" }],
+            },
+          ],
+          [{ kind: "create-agent", id: "sibling", label: "Sibling", access: "read-only" }],
+        ],
+      },
+    ],
+    execution: [
+      {
+        key: "answered",
+        nodeId: "answered",
+        label: "Answered",
+        kind: "approval",
+        status: "done",
+        question: "Answered?",
+        answer: JSON.stringify({
+          approved: true,
+          values: {},
+          comment: "模型自动审批：durable auto decision",
+        }),
+        decision: true,
+      },
+      {
+        key: "precharged",
+        nodeId: "precharged",
+        label: "Precharged",
+        kind: "approval",
+        status: "waiting",
+        question: "Precharged?",
+      },
+    ],
+    args: () => ({
+      autoApprovalRequest: {
+        id: "configure-request",
+        runId: "filled",
+        node: "filled",
+        nodeInstance: "filled",
+        materialVersion: "filled",
+        createdAt: 1,
+        items: [raceItem()],
+      },
+    }),
+    autoApproval: (materialVersion) => ({
+      grant: {
+        enabled: true,
+        operations: ["isolated-test"],
+        files: [],
+        environments: ["isolated"],
+        maxUses: 4,
+        used: 2,
+        version: 1,
+        source: "user",
+        updatedAt: 1,
+      },
+      decisions: [
+        {
+          id: "decision-answered",
+          requestId: "request-answered",
+          node: "answered",
+          nodeInstance: "answered:",
+          materialVersion,
+          decidedAt: 1,
+          source: "model",
+          grantVersion: 1,
+          model: "fake-judge",
+          rationale: "durable auto decision",
+          approvedItemIds: ["op-1"],
+          manualItemIds: [],
+          outcome: "auto-approved",
+          receipt: {
+            consumedAt: 2,
+            grantVersion: 1,
+            remainingUses: 0,
+            itemIds: ["op-1"],
+          },
+        },
+        {
+          id: "decision-precharged",
+          requestId: "configure-request",
+          node: "precharged",
+          nodeInstance: "precharged:",
+          materialVersion,
+          decidedAt: 1,
+          source: "model",
+          grantVersion: 1,
+          model: "fake-judge",
+          rationale: "precharged before configure",
+          approvedItemIds: ["op-1"],
+          manualItemIds: [],
+          outcome: "auto-approved",
+          receipt: {
+            consumedAt: 2,
+            grantVersion: 1,
+            remainingUses: 0,
+            itemIds: ["op-1"],
+          },
+        },
+      ],
+      pending: [],
+    }),
+  });
+  const model = vi.fn(async () => {
+    throw new Error("revocation must not evaluate the approval model");
+  });
+  const runner = new Orchestration(fixture.root, {
+    now: () => 500,
+    approvalModel: model as never,
+  });
+  const race = installApprovalCheckpointRace({
+    runner,
+    parentId: fixture.parent.id,
+    runId: fixture.runId,
+    siblingAgentId: fixture.workerId,
+    matchTarget: (snapshot) =>
+      snapshot.autoApproval?.grant?.enabled === false &&
+      snapshot.autoApproval.grant.version === 2 &&
+      Boolean(
+        snapshot.autoApproval.revocations?.some(
+          (entry) => entry.decision.id === "decision-precharged",
+        ),
+      ),
+  });
+  let revoking: Promise<{ run: Run }> | undefined;
+  try {
+    await runner.restore(fixture.paseo);
+    await boundedWait(fixture.createStarted.promise, "sibling create start", 5000);
+    const state = runStateFor(runner, fixture.runId);
+    expect(state?.structured).toBeTruthy();
+    await boundedWait(
+      (state!.structured as unknown as { writes: Promise<void> }).writes,
+      "prior structured writes",
+      5000,
+    );
+    expect(
+      runner
+        .inspect(fixture.parent.id, fixture.runId)
+        ?.execution?.find((entry) => entry.key === "precharged")?.status,
+    ).toBe("waiting");
+    revoking = runner.revokeAutoApproval(fixture.parent.id, fixture.runId);
+    await boundedWait(race.targetEntered, "revocation save held", 5000);
+    fixture.createGate.resolve(fixture.handle);
+    const siblingMode = await race.waitForSiblingCheckpoint();
+    expect(["entered", "queued"]).toContain(siblingMode);
+    race.releaseTarget();
+    const revoked = await boundedWait(revoking, "revocation completes", 5000);
+    await race.waitForSiblingBranch();
+    await vi.waitFor(
+      () =>
+        expect(
+          runner
+            .inspect(fixture.parent.id, fixture.runId)
+            ?.execution?.find((entry) => entry.key === "sibling")?.status,
+        ).toBe("done"),
+      { timeout: 5000 },
+    );
+    const final = runner.inspect(fixture.parent.id, fixture.runId)!;
+    const saved = (await fixture.store.load(fixture.runId))!.run;
+    expect(model).not.toHaveBeenCalled();
+    for (const snapshot of [final, saved]) {
+      expect(snapshot.autoApproval?.grant).toMatchObject({
+        enabled: false,
+        used: 1,
+        version: 2,
+        revokedAt: 500,
+      });
+      expect(snapshot.autoApproval?.decisions).toHaveLength(1);
+      expect(snapshot.autoApproval?.decisions?.[0]).toMatchObject({
+        id: "decision-answered",
+        requestId: "request-answered",
+        source: "model",
+        model: "fake-judge",
+        rationale: "durable auto decision",
+        grantVersion: 1,
+        receipt: { consumedAt: 2, grantVersion: 1, itemIds: ["op-1"] },
+      });
+      expect(snapshot.autoApproval?.revocations).toHaveLength(1);
+      expect(snapshot.autoApproval?.revocations?.[0]).toMatchObject({
+        reason: "revoked-before-answer",
+        refundedUses: 1,
+        revokedAt: 500,
+        decision: {
+          id: "decision-precharged",
+          requestId: "configure-request",
+          rationale: "precharged before configure",
+          grantVersion: 1,
+          materialVersion: fixture.materialVersion,
+          receipt: { consumedAt: 2, grantVersion: 1, itemIds: ["op-1"] },
+        },
+      });
+      expect(snapshot.autoApproval?.pending).toEqual([]);
+      expect(snapshot.execution?.find((entry) => entry.key === "sibling")).toMatchObject({
+        status: "done",
+        agentId: fixture.workerId,
+      });
+      expect(snapshot.members?.find((member) => member.agentId === fixture.workerId)).toMatchObject(
+        {
+          status: "waiting",
+          directory: fixture.root,
+        },
+      );
+    }
+    expect(approvalFundsSnapshot(final)).toEqual(approvalFundsSnapshot(saved));
+    expect(revoked.run.autoApproval?.grant).toMatchObject({
+      enabled: false,
+      used: 1,
+      version: 2,
+      revokedAt: 500,
+    });
+    expect(revoked.run.autoApproval?.revocations).toHaveLength(1);
+    expect(revoked.run.autoApproval?.decisions).toHaveLength(1);
+    const oldModel = vi.fn(async () => {
+      throw new Error("the revoked grant must not execute");
+    });
+    const oldEvaluation = await evaluateAutoApproval({
+      state: saved.autoApproval!,
+      request: {
+        id: "configure-request",
+        runId: fixture.runId,
+        node: "precharged",
+        nodeInstance: "precharged:",
+        materialVersion: fixture.materialVersion,
+        createdAt: 1,
+        items: [raceItem()],
+      },
+      model: oldModel,
+      signal: new AbortController().signal,
+      now: 501,
+    });
+    expect(oldModel).not.toHaveBeenCalled();
+    expect(oldEvaluation.decision).toBeUndefined();
+    const oldSubmission = submitAutoApproval(saved.autoApproval!, {
+      requestId: "configure-request",
+      nodeInstance: "precharged:",
+      materialVersion: fixture.materialVersion,
+      now: 501,
+    });
+    expect(oldSubmission.approved).toBe(false);
+    expect(oldSubmission.state).toEqual(saved.autoApproval);
+    for (const event of [
+      "target:save-enter",
+      "target:atomic-write",
+      "target:load",
+      "target:release",
+      "sibling:checkpoint-enqueue",
+      "sibling:save-enter",
+      "sibling:atomic-write",
+    ])
+      expect(race.events).toContain(event);
+    expect(race.events.some((event) => event.startsWith("publish:"))).toBe(true);
+    await boundedWait(runner.dispose(), "revocation runner dispose", 5000);
+    race.restore();
+    const reopenModel = vi.fn(async () => {
+      throw new Error("the revoked run must not evaluate after reopening");
+    });
+    const reopened = new Orchestration(fixture.root, {
+      now: () => 502,
+      approvalModel: reopenModel as never,
+    });
+    try {
+      await reopened.restore(fixture.paseo);
+      expect(reopenModel).not.toHaveBeenCalled();
+      const memory = reopened.inspect(fixture.parent.id, fixture.runId)!;
+      const disk = (await fixture.store.load(fixture.runId))!.run;
+      expect(approvalFundsSnapshot(memory)).toEqual(approvalFundsSnapshot(disk));
+      expect(memory.autoApproval?.grant).toMatchObject({
+        enabled: false,
+        used: 1,
+        version: 2,
+        revokedAt: 500,
+      });
+      expect(memory.autoApproval?.decisions).toHaveLength(1);
+      expect(memory.autoApproval?.decisions?.[0]?.id).toBe("decision-answered");
+      expect(memory.autoApproval?.revocations).toHaveLength(1);
+      expect(memory.autoApproval?.revocations?.[0]?.decision.id).toBe("decision-precharged");
+      expect(memory.execution?.find((entry) => entry.key === "sibling")).toMatchObject({
+        status: "done",
+        agentId: fixture.workerId,
+      });
+    } finally {
+      await boundedWait(reopened.dispose(), "revocation reopen dispose", 5000);
+    }
+  } finally {
+    race.releaseTarget();
+    fixture.createGate.resolve(fixture.handle);
+    race.restore();
+    if (revoking) await revoking.catch(() => undefined);
+    await boundedWait(
+      runner.dispose().catch(() => undefined),
+      "revocation dispose",
+      5000,
+    );
+  }
+});
+
+// eslint-disable-next-line complexity
+test("R20.3 preserves the approval decision across a concurrent structured checkpoint", async () => {
+  const fixture = await approvalCheckpointFixture({
+    nodes: [
+      {
+        kind: "parallel",
+        id: "group",
+        label: "Group",
+        branches: [
+          [
+            {
+              kind: "approval",
+              id: "approve",
+              label: "Approve",
+              question: "Run?",
+              output: "approval.json",
+            },
+          ],
+          [{ kind: "create-agent", id: "sibling", label: "Sibling", access: "read-only" }],
+        ],
+      },
+    ],
+    args: () => ({
+      autoApprovalRequest: {
+        id: "synthetic-request",
+        runId: "filled",
+        node: "filled",
+        nodeInstance: "filled",
+        materialVersion: "filled",
+        createdAt: 1,
+        items: [raceItem()],
+      },
+    }),
+    autoApproval: () => ({
+      grant: {
+        enabled: true,
+        operations: ["isolated-test"],
+        files: [],
+        environments: ["isolated"],
+        maxUses: 1,
+        used: 0,
+        version: 1,
+        source: "user",
+        updatedAt: 1,
+      },
+      decisions: [],
+      pending: [],
+    }),
+  });
+  const model = autoApprovalModel(["op-1"], "durable decision across checkpoint");
+  const runner = new Orchestration(fixture.root, { now: () => 600, approvalModel: model });
+  const race = installApprovalCheckpointRace({
+    runner,
+    parentId: fixture.parent.id,
+    runId: fixture.runId,
+    siblingAgentId: fixture.workerId,
+    matchTarget: (snapshot) =>
+      Boolean(
+        snapshot.autoApproval?.decisions?.some(
+          (decision) =>
+            decision.requestId === "synthetic-request" &&
+            decision.nodeInstance === "approve:" &&
+            decision.outcome === "auto-approved" &&
+            decision.receipt === undefined &&
+            decision.rationale === "durable decision across checkpoint",
+        ),
+      ),
+  });
+  const settleObserver = new AbortController();
+  const settled = Promise.withResolvers<void>();
+  let released = false;
+  runner.observe(
+    fixture.parent.id,
+    (snapshot) => {
+      if (!snapshot || snapshot.id !== fixture.runId || !released) return;
+      if (
+        ["done", "failed", "canceled"].includes(snapshot.status) ||
+        (snapshot.autoApproval?.decisions ?? []).length === 0
+      )
+        settled.resolve();
+    },
+    settleObserver.signal,
+    fixture.runId,
+  );
+  let opening: Promise<void> | undefined;
+  try {
+    opening = runner.restore(fixture.paseo);
+    await opening;
+    await boundedWait(race.targetEntered, "decision save held", 5000);
+    const durable = (await fixture.store.load(fixture.runId))!.run;
+    const decided = durable.autoApproval?.decisions?.find(
+      (decision) =>
+        decision.requestId === "synthetic-request" && decision.nodeInstance === "approve:",
+    );
+    expect(decided).toMatchObject({
+      id: expect.any(String),
+      requestId: "synthetic-request",
+      node: "approve",
+      nodeInstance: "approve:",
+      materialVersion: fixture.materialVersion,
+      decidedAt: 600,
+      source: "model",
+      model: "fake-judge",
+      rationale: "durable decision across checkpoint",
+      approvedItemIds: ["op-1"],
+      manualItemIds: [],
+      outcome: "auto-approved",
+      grantVersion: 1,
+    });
+    expect(decided?.receipt).toBeUndefined();
+    const decisionId = decided!.id;
+    expect(durable.autoApproval?.grant).toMatchObject({
+      enabled: true,
+      used: 0,
+      version: 1,
+    });
+    expect(durable.autoApproval?.pending).toEqual([
+      expect.objectContaining({
+        id: "synthetic-request",
+        node: "approve",
+        nodeInstance: "approve:",
+        materialVersion: fixture.materialVersion,
+      }),
+    ]);
+    expect(model).toHaveBeenCalledTimes(1);
+    fixture.createGate.resolve(fixture.handle);
+    const siblingMode = await race.waitForSiblingCheckpoint();
+    expect(["entered", "queued"]).toContain(siblingMode);
+    released = true;
+    race.releaseTarget();
+    await boundedWait(settled.promise, "decision race settled", 5000);
+    await race.waitForSiblingBranch();
+    const final = runner.inspect(fixture.parent.id, fixture.runId)!;
+    const saved = (await fixture.store.load(fixture.runId))!.run;
+    expect(model).toHaveBeenCalledTimes(1);
+    expect(final.status).toBe("done");
+    expect(saved.status).toBe("done");
+    expect(approvalFundsSnapshot(final)).toEqual(approvalFundsSnapshot(saved));
+    for (const snapshot of [final, saved]) {
+      expect(snapshot.autoApproval?.grant).toMatchObject({
+        enabled: true,
+        used: 1,
+        version: 1,
+      });
+      expect(snapshot.autoApproval?.decisions).toHaveLength(1);
+      expect(snapshot.autoApproval?.decisions?.[0]).toMatchObject({
+        id: decisionId,
+        requestId: "synthetic-request",
+        node: "approve",
+        nodeInstance: "approve:",
+        materialVersion: fixture.materialVersion,
+        decidedAt: 600,
+        source: "model",
+        model: "fake-judge",
+        rationale: "durable decision across checkpoint",
+        approvedItemIds: ["op-1"],
+        manualItemIds: [],
+        outcome: "auto-approved",
+        grantVersion: 1,
+        receipt: {
+          consumedAt: 600,
+          grantVersion: 1,
+          remainingUses: 0,
+          itemIds: ["op-1"],
+        },
+      });
+      expect(snapshot.autoApproval?.pending).toEqual([]);
+      expect(snapshot.execution?.find((entry) => entry.key === "approve")).toMatchObject({
+        status: "done",
+        decision: true,
+      });
+      expect(snapshot.execution?.find((entry) => entry.key === "approve")?.answer).toContain(
+        "durable decision across checkpoint",
+      );
+      expect(snapshot.execution?.find((entry) => entry.key === "sibling")).toMatchObject({
+        status: "done",
+        agentId: fixture.workerId,
+      });
+      expect(snapshot.members?.find((member) => member.agentId === fixture.workerId)).toBeTruthy();
+    }
+    const answer = final.execution?.find((entry) => entry.key === "approve")?.answer ?? "";
+    expect(answer).toMatch(/模型自动审批/);
+    expect(await fixture.store.read(fixture.runId, "approval.json")).toBe(answer);
+    for (const event of [
+      "target:save-enter",
+      "target:atomic-write",
+      "target:load",
+      "target:release",
+      "sibling:checkpoint-enqueue",
+      "sibling:save-enter",
+      "sibling:atomic-write",
+    ])
+      expect(race.events).toContain(event);
+    expect(race.events.some((event) => event.startsWith("publish:"))).toBe(true);
+    await boundedWait(runner.dispose(), "decision runner dispose", 5000);
+    race.restore();
+    const reopenModel = vi.fn(async () => {
+      throw new Error("the settled decision must not be evaluated again");
+    });
+    const reopened = new Orchestration(fixture.root, {
+      now: () => 601,
+      approvalModel: reopenModel as never,
+    });
+    try {
+      await reopened.restore(fixture.paseo);
+      expect(reopenModel).not.toHaveBeenCalled();
+      const memory = reopened.inspect(fixture.parent.id, fixture.runId)!;
+      const disk = (await fixture.store.load(fixture.runId))!.run;
+      expect(memory.status).toBe("done");
+      expect(approvalFundsSnapshot(memory)).toEqual(approvalFundsSnapshot(disk));
+      expect(memory.autoApproval?.grant).toMatchObject({
+        enabled: true,
+        used: 1,
+        version: 1,
+      });
+      expect(memory.autoApproval?.decisions).toHaveLength(1);
+      expect(memory.autoApproval?.decisions?.[0]).toMatchObject({
+        id: decisionId,
+        rationale: "durable decision across checkpoint",
+        receipt: {
+          consumedAt: 600,
+          grantVersion: 1,
+          remainingUses: 0,
+          itemIds: ["op-1"],
+        },
+      });
+      expect(memory.autoApproval?.pending).toEqual([]);
+      const reopenedAnswer =
+        memory.execution?.find((entry) => entry.key === "approve")?.answer ?? "";
+      expect(reopenedAnswer).toBe(answer);
+      expect(await fixture.store.read(fixture.runId, "approval.json")).toBe(reopenedAnswer);
+      expect(memory.execution?.find((entry) => entry.key === "sibling")).toMatchObject({
+        status: "done",
+        agentId: fixture.workerId,
+      });
+    } finally {
+      await boundedWait(reopened.dispose(), "decision reopen dispose", 5000);
+    }
+  } finally {
+    settleObserver.abort();
+    race.releaseTarget();
+    fixture.createGate.resolve(fixture.handle);
+    race.restore();
+    if (opening) await opening.catch(() => undefined);
+    await boundedWait(
+      runner.dispose().catch(() => undefined),
+      "decision dispose",
+      5000,
+    );
+  }
+});
+
+// eslint-disable-next-line complexity
+test("R20.3 preserves the consumption receipt across a concurrent structured checkpoint", async () => {
+  const fixture = await approvalCheckpointFixture({
+    nodes: [
+      {
+        kind: "parallel",
+        id: "group",
+        label: "Group",
+        branches: [
+          [
+            {
+              kind: "approval",
+              id: "approve",
+              label: "Approve",
+              question: "Run?",
+              output: "approval.json",
+            },
+          ],
+          [{ kind: "create-agent", id: "sibling", label: "Sibling", access: "read-only" }],
+        ],
+      },
+    ],
+    args: () => ({
+      autoApprovalRequest: {
+        id: "synthetic-request",
+        runId: "filled",
+        node: "filled",
+        nodeInstance: "filled",
+        materialVersion: "filled",
+        createdAt: 1,
+        items: [raceItem()],
+      },
+    }),
+    autoApproval: (materialVersion) => ({
+      grant: {
+        enabled: true,
+        operations: ["isolated-test"],
+        files: [],
+        environments: ["isolated"],
+        maxUses: 1,
+        used: 0,
+        version: 1,
+        source: "user",
+        updatedAt: 1,
+      },
+      decisions: [
+        {
+          id: "decision-approve",
+          requestId: "synthetic-request",
+          node: "approve",
+          nodeInstance: "approve:",
+          materialVersion,
+          decidedAt: 1,
+          source: "model",
+          grantVersion: 1,
+          model: "fake-judge",
+          rationale: "persisted decision before checkpoint",
+          approvedItemIds: ["op-1"],
+          manualItemIds: [],
+          outcome: "auto-approved",
+        },
+      ],
+      pending: [],
+    }),
+  });
+  const model = vi.fn(async () => {
+    throw new Error("the stored decision must not call the approval model");
+  });
+  const runner = new Orchestration(fixture.root, { now: () => 700, approvalModel: model as never });
+  const race = installApprovalCheckpointRace({
+    runner,
+    parentId: fixture.parent.id,
+    runId: fixture.runId,
+    siblingAgentId: fixture.workerId,
+    matchTarget: (snapshot) =>
+      snapshot.autoApproval?.grant?.used === 1 &&
+      Boolean(
+        snapshot.autoApproval.decisions?.some(
+          (decision) => decision.id === "decision-approve" && decision.receipt !== undefined,
+        ),
+      ),
+  });
+  const settleObserver = new AbortController();
+  const settled = Promise.withResolvers<void>();
+  let released = false;
+  runner.observe(
+    fixture.parent.id,
+    (snapshot) => {
+      if (!snapshot || snapshot.id !== fixture.runId || !released) return;
+      if (
+        ["done", "failed", "canceled"].includes(snapshot.status) ||
+        snapshot.autoApproval?.grant?.used === 0 ||
+        snapshot.autoApproval?.decisions?.find((decision) => decision.id === "decision-approve")
+          ?.receipt === undefined
+      )
+        settled.resolve();
+    },
+    settleObserver.signal,
+    fixture.runId,
+  );
+  let opening: Promise<void> | undefined;
+  try {
+    opening = runner.restore(fixture.paseo);
+    await opening;
+    await boundedWait(race.targetEntered, "consumption save held", 5000);
+    const durable = (await fixture.store.load(fixture.runId))!.run;
+    expect(durable.autoApproval?.grant).toMatchObject({
+      enabled: true,
+      used: 1,
+      version: 1,
+    });
+    expect(durable.autoApproval?.decisions).toHaveLength(1);
+    expect(durable.autoApproval?.decisions?.[0]).toMatchObject({
+      id: "decision-approve",
+      requestId: "synthetic-request",
+      node: "approve",
+      nodeInstance: "approve:",
+      materialVersion: fixture.materialVersion,
+      decidedAt: 1,
+      source: "model",
+      model: "fake-judge",
+      rationale: "persisted decision before checkpoint",
+      approvedItemIds: ["op-1"],
+      manualItemIds: [],
+      outcome: "auto-approved",
+      grantVersion: 1,
+      receipt: {
+        consumedAt: 700,
+        grantVersion: 1,
+        remainingUses: 0,
+        itemIds: ["op-1"],
+      },
+    });
+    expect(durable.execution?.find((entry) => entry.key === "approve")).toMatchObject({
+      status: "waiting",
+    });
+    expect(durable.execution?.find((entry) => entry.key === "approve")?.answer).toBeUndefined();
+    await expect(fixture.store.read(fixture.runId, "approval.json")).rejects.toThrow();
+    expect(model).not.toHaveBeenCalled();
+    fixture.createGate.resolve(fixture.handle);
+    const siblingMode = await race.waitForSiblingCheckpoint();
+    expect(["entered", "queued"]).toContain(siblingMode);
+    released = true;
+    race.releaseTarget();
+    await boundedWait(settled.promise, "consumption race settled", 5000);
+    await race.waitForSiblingBranch();
+    const final = runner.inspect(fixture.parent.id, fixture.runId)!;
+    const saved = (await fixture.store.load(fixture.runId))!.run;
+    expect(model).not.toHaveBeenCalled();
+    expect(fixture.create).toHaveBeenCalledTimes(1);
+    expect(final.status).toBe("done");
+    expect(saved.status).toBe("done");
+    expect(approvalFundsSnapshot(final)).toEqual(approvalFundsSnapshot(saved));
+    for (const snapshot of [final, saved]) {
+      expect(snapshot.autoApproval?.grant).toMatchObject({
+        enabled: true,
+        used: 1,
+        version: 1,
+      });
+      expect(snapshot.autoApproval?.decisions).toHaveLength(1);
+      expect(snapshot.autoApproval?.decisions?.[0]).toMatchObject({
+        id: "decision-approve",
+        requestId: "synthetic-request",
+        node: "approve",
+        nodeInstance: "approve:",
+        materialVersion: fixture.materialVersion,
+        decidedAt: 1,
+        source: "model",
+        grantVersion: 1,
+        model: "fake-judge",
+        rationale: "persisted decision before checkpoint",
+        approvedItemIds: ["op-1"],
+        manualItemIds: [],
+        outcome: "auto-approved",
+        receipt: {
+          consumedAt: 700,
+          grantVersion: 1,
+          remainingUses: 0,
+          itemIds: ["op-1"],
+        },
+      });
+      expect(snapshot.autoApproval?.pending).toEqual([]);
+      expect(snapshot.execution?.find((entry) => entry.key === "approve")).toMatchObject({
+        status: "done",
+        decision: true,
+      });
+      expect(snapshot.execution?.find((entry) => entry.key === "approve")?.answer).toContain(
+        "persisted decision before checkpoint",
+      );
+      expect(snapshot.execution?.find((entry) => entry.key === "sibling")).toMatchObject({
+        status: "done",
+        agentId: fixture.workerId,
+      });
+      expect(snapshot.members?.find((member) => member.agentId === fixture.workerId)).toBeTruthy();
+    }
+    const answer = final.execution?.find((entry) => entry.key === "approve")?.answer ?? "";
+    expect(answer).toMatch(/模型自动审批/);
+    expect(await fixture.store.read(fixture.runId, "approval.json")).toBe(answer);
+    for (const event of [
+      "target:save-enter",
+      "target:atomic-write",
+      "target:load",
+      "target:release",
+      "sibling:checkpoint-enqueue",
+      "sibling:save-enter",
+      "sibling:atomic-write",
+    ])
+      expect(race.events).toContain(event);
+    expect(race.events.some((event) => event.startsWith("publish:"))).toBe(true);
+    await boundedWait(runner.dispose(), "consumption runner dispose", 5000);
+    race.restore();
+    const reopenModel = vi.fn(async () => {
+      throw new Error("the consumed decision must not be re-evaluated");
+    });
+    const reopened = new Orchestration(fixture.root, {
+      now: () => 701,
+      approvalModel: reopenModel as never,
+    });
+    try {
+      await reopened.restore(fixture.paseo);
+      expect(reopenModel).not.toHaveBeenCalled();
+      expect(fixture.create).toHaveBeenCalledTimes(1);
+      const memory = reopened.inspect(fixture.parent.id, fixture.runId)!;
+      const disk = (await fixture.store.load(fixture.runId))!.run;
+      expect(memory.status).toBe("done");
+      expect(approvalFundsSnapshot(memory)).toEqual(approvalFundsSnapshot(disk));
+      expect(memory.autoApproval?.grant).toMatchObject({
+        enabled: true,
+        used: 1,
+        version: 1,
+      });
+      expect(memory.autoApproval?.decisions).toHaveLength(1);
+      expect(memory.autoApproval?.decisions?.[0]).toMatchObject({
+        id: "decision-approve",
+        rationale: "persisted decision before checkpoint",
+        receipt: {
+          consumedAt: 700,
+          grantVersion: 1,
+          remainingUses: 0,
+          itemIds: ["op-1"],
+        },
+      });
+      expect(memory.autoApproval?.pending).toEqual([]);
+      const reopenedAnswer =
+        memory.execution?.find((entry) => entry.key === "approve")?.answer ?? "";
+      expect(reopenedAnswer).toBe(answer);
+      expect(await fixture.store.read(fixture.runId, "approval.json")).toBe(reopenedAnswer);
+      expect(memory.execution?.find((entry) => entry.key === "sibling")).toMatchObject({
+        status: "done",
+        agentId: fixture.workerId,
+      });
+      const replayed = submitAutoApproval(disk.autoApproval!, {
+        requestId: "synthetic-request",
+        nodeInstance: "approve:",
+        materialVersion: fixture.materialVersion,
+        now: 702,
+      });
+      expect(replayed.state.grant?.used).toBe(1);
+      expect(replayed.state.decisions).toHaveLength(1);
+      expect(replayed.state.decisions?.[0]?.receipt).toEqual({
+        consumedAt: 700,
+        grantVersion: 1,
+        remainingUses: 0,
+        itemIds: ["op-1"],
+      });
+      expect(replayed.state).toEqual(disk.autoApproval);
+    } finally {
+      await boundedWait(reopened.dispose(), "consumption reopen dispose", 5000);
+    }
+  } finally {
+    settleObserver.abort();
+    race.releaseTarget();
+    fixture.createGate.resolve(fixture.handle);
+    race.restore();
+    if (opening) await opening.catch(() => undefined);
+    await boundedWait(
+      runner.dispose().catch(() => undefined),
+      "consumption dispose",
+      5000,
+    );
+  }
+});
+
+// eslint-disable-next-line complexity
+function installFakeClockTimers(start = 1000) {
+  const realSetTimeout = globalThis.setTimeout;
+  const state = { now: start };
+  let nextTimerId = 0;
+  const timers = new Map<number, { due: number; callback: () => void; handle: object }>();
+  const handlesToIds = new Map<object, number>();
+  const dateNow = vi.spyOn(Date, "now").mockImplementation(() => state.now);
+  const timeoutSpy = vi
+    .spyOn(globalThis, "setTimeout")
+    .mockImplementation((callback: TimerHandler, milliseconds?: number, ...args: unknown[]) => {
+      const id = ++nextTimerId;
+      const handle = {
+        unref() {
+          return this;
+        },
+        ref() {
+          return this;
+        },
+      };
+      timers.set(id, {
+        due: state.now + Math.max(0, Number(milliseconds ?? 0)),
+        callback: () => {
+          if (typeof callback === "function") callback(...args);
+        },
+        handle,
+      });
+      handlesToIds.set(handle, id);
+      return handle as unknown as ReturnType<typeof setTimeout>;
+    });
+  const clearTimeoutSpy = vi.spyOn(globalThis, "clearTimeout").mockImplementation((handle) => {
+    if (typeof handle !== "object" || handle === null) return;
+    const id = handlesToIds.get(handle);
+    if (id === undefined) return;
+    timers.delete(id);
+    handlesToIds.delete(handle);
+  });
+  const advanceTo = (target: number) => {
+    state.now = Math.max(state.now, target);
+    for (;;) {
+      const due = [...timers.entries()]
+        .filter(([, timer]) => timer.due <= state.now)
+        .sort((left, right) => left[1].due - right[1].due)[0];
+      if (!due) break;
+      const [id, timer] = due;
+      timers.delete(id);
+      handlesToIds.delete(timer.handle);
+      timer.callback();
+    }
+  };
+  return {
+    state,
+    realSetTimeout,
+    advanceTo,
+    advance: (ms: number) => advanceTo(state.now + ms),
+    restore: () => {
+      timers.clear();
+      handlesToIds.clear();
+      clearTimeoutSpy.mockRestore();
+      timeoutSpy.mockRestore();
+      dateNow.mockRestore();
+    },
+  };
+}
+
+async function waitRealUntil(
+  predicate: () => boolean | Promise<boolean>,
+  realSetTimeout: typeof setTimeout,
+  attempts = 200,
+  interval = 10,
+) {
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    if (await predicate()) return true;
+    await new Promise<void>((resolve) => realSetTimeout(resolve, interval));
+  }
+  return predicate();
+}
+
+interface CreationRecoveryOptions {
+  includeGate?: boolean;
+  parallelSibling?: boolean;
+  accepted?: boolean;
+  exposeWorker?: boolean;
+  emitSnapshot?: "none" | "accepted" | "completed" | "failed";
+  query?: (entry: AcpRecoveryEntry) => unknown;
+  probeError?: string;
+  probeReply?: string;
+  firstError?: string;
+  legacyHost?: boolean;
+  probeShape?: "both" | "restricted" | "legacy" | "none";
+}
+
+// eslint-disable-next-line complexity
+async function startCreationRecovery(options: CreationRecoveryOptions) {
+  const clock = installFakeClockTimers(1000);
+  try {
+    let runner: Orchestration | undefined;
+    const fixture = await retryFixture(undefined, async (root) => {
+      runner = new Orchestration(root, { now: () => clock.state.now, random: () => 0 });
+      return runner;
+    });
+    const activeRunner = fixture.runner;
+    const root = fixture.root;
+    const workers = new Map<string, PaseoAgentHandle>();
+    const agentsList: Array<Record<string, unknown>> = [];
+    const turns = new Map<string, { name: string; prompt: string }>();
+    const siblingDone = Promise.withResolvers<void>();
+    const creationSnapshots = new Map<string, Record<string, unknown>>();
+    const logs = {
+      observations: [] as Array<{ kind: string; idempotencyKey: string }>,
+      observationsReleased: 0,
+      createCalls: [] as Array<{
+        idempotencyKey?: string;
+        title?: string;
+        config?: unknown;
+        labels?: Record<string, string>;
+        hasOnEvent: boolean;
+      }>,
+      acceptedWorkerCreates: 0,
+      extraCreateKeys: [] as string[],
+      starts: [] as Array<{ agent: string; prompt: string }>,
+      probes: [] as Array<{
+        prompt: string;
+        tools: string;
+        signalAborted: boolean;
+        model?: string;
+        thinking?: string;
+      }>,
+      modelSets: [] as string[],
+      thinkingSets: [] as string[],
+      queries: [] as Array<{ nodeKey?: string; sessionId?: string }>,
+      listCalls: 0,
+      firstBreak: "" as string,
+    };
+    let workerAgentId: string | undefined;
+    let siblingHandle:
+      | {
+          id: string;
+          refresh: () => Promise<{ agent: Record<string, unknown> }>;
+        }
+      | undefined;
+    let workerHandle:
+      | {
+          id: string;
+          refresh: () => Promise<{ agent: Record<string, unknown> }>;
+        }
+      | undefined;
+    const makeAgent = (
+      id: string,
+      config: { provider?: string; thinkingOptionId?: string } | undefined,
+    ) => {
+      const providerModel = config?.provider ?? "codex";
+      const slash = providerModel.indexOf("/");
+      const provider = slash === -1 ? providerModel : providerModel.slice(0, slash);
+      const fallback = providerModel === "codex" ? "test" : providerModel;
+      const model = slash === -1 ? fallback : providerModel.slice(slash + 1);
+      const thinking = config?.thinkingOptionId;
+      return {
+        id,
+        cwd: root,
+        provider,
+        model,
+        ...(thinking ? { thinkingOptionId: thinking } : {}),
+        status: "idle",
+        options: { sandbox_mode: "read-only", approval_policy: "never" },
+        labels: {} as Record<string, string>,
+        archivedAt: undefined as number | undefined,
+      };
+    };
+    const makeHandle: (agent: Record<string, unknown>, name: string) => PaseoAgentHandle = (
+      agent,
+      name,
+    ) => {
+      const id = String(agent.id);
+      const handle = {
+        id,
+        refresh: async () => ({ agent }),
+        startTurn: vi.fn(async (prompt: string) => {
+          logs.starts.push({ agent: name, prompt });
+          const turnId = randomUUID();
+          turns.set(turnId, { name, prompt });
+          return turnId;
+        }),
+        waitForFinish: vi.fn(async (_timeout: number, turnId: string) => {
+          const info = turns.get(turnId);
+          if (!info) throw new Error("Unknown synthetic turn");
+          if (info.name === "sibling") {
+            await activeRunner.writeArtifact(id, "other.md", "sibling done", { turnId });
+            return { status: "idle", lastMessage: "Other done" };
+          }
+          await activeRunner.writeArtifact(id, "result.md", "worked " + info.name, { turnId });
+          return { status: "idle", lastMessage: "Work done" };
+        }),
+        timeline: { refetch: async () => ({ entries: [] }) },
+        closeSession: vi.fn(async () => {}),
+        workflowProbe: "no-tools-with-abort",
+        queryWorkflowRound: vi.fn(async (entry: AcpRecoveryEntry) => {
+          logs.queries.push({ nodeKey: entry.nodeKey, sessionId: entry.sessionId });
+          return options.query
+            ? options.query(entry)
+            : {
+                receipt: "missing",
+                sameSession: true,
+                hasResult: false,
+                artifactVersionMatches: true,
+              };
+        }),
+        setModel: vi.fn(async (model: string) => {
+          logs.modelSets.push(model);
+          agent.model = model;
+        }),
+        setOptions: vi.fn(async ({ thinkingOptionId }: { thinkingOptionId: string }) => {
+          logs.thinkingSets.push(thinkingOptionId);
+          agent.thinkingOptionId = thinkingOptionId;
+        }),
+        run: vi.fn(
+          async (
+            prompt: string,
+            runOptions: { tools?: string; signal?: AbortSignal; timeoutMs?: number },
+          ) => {
+            logs.probes.push({
+              prompt,
+              tools: runOptions.tools ?? "",
+              signalAborted: runOptions.signal?.aborted ?? false,
+              model: typeof agent.model === "string" ? agent.model : undefined,
+              thinking:
+                typeof agent.thinkingOptionId === "string" ? agent.thinkingOptionId : undefined,
+            });
+            if (options.probeError) throw new Error(options.probeError);
+            return {
+              status: "idle",
+              lastMessage: options.probeReply ?? "OK",
+              model: agent.model,
+              thinking: agent.thinkingOptionId,
+              thinkingOptionId: agent.thinkingOptionId,
+              turnUnavailable: false,
+            } as never;
+          },
+        ),
+        restrictedProbe: vi.fn(
+          async (probeRequest: { prompt: string; timeoutMs?: number; signal?: AbortSignal }) => {
+            probeRequest.signal?.throwIfAborted();
+            logs.probes.push({
+              prompt: probeRequest.prompt,
+              tools: "disabled",
+              signalAborted: probeRequest.signal?.aborted ?? false,
+              model: typeof agent.model === "string" ? agent.model : undefined,
+              thinking:
+                typeof agent.thinkingOptionId === "string" ? agent.thinkingOptionId : undefined,
+            });
+            if (options.probeError) throw new Error(options.probeError);
+            if (probeRequest.signal?.aborted) throw new Error("Probe canceled.");
+            return {
+              reply: options.probeReply ?? "OK",
+              complete: true,
+              provider: typeof agent.provider === "string" ? agent.provider : undefined,
+              model: typeof agent.model === "string" ? agent.model : null,
+              thinkingOptionId:
+                typeof agent.thinkingOptionId === "string" ? agent.thinkingOptionId : null,
+            };
+          },
+        ),
+      };
+      const probeShape = options.probeShape ?? "both";
+      const mutable = handle as unknown as Record<string, unknown>;
+      if (probeShape === "restricted" || probeShape === "none") {
+        delete mutable.workflowProbe;
+        delete mutable.queryWorkflowRound;
+        delete mutable.run;
+      }
+      if (probeShape === "legacy" || probeShape === "none") {
+        delete mutable.restrictedProbe;
+      }
+      return handle as unknown as PaseoAgentHandle;
+    };
+    let firstWorkerKey: string | undefined;
+    function recordCreation(request: Record<string, unknown>) {
+      const labels = (request.labels as Record<string, string> | undefined) ?? {};
+      const member = labels["agent-orchestration/member"] ?? "";
+      const key = typeof request.idempotencyKey === "string" ? request.idempotencyKey : "";
+      const config = request.config as { provider?: string; thinkingOptionId?: string } | undefined;
+      const onEvent =
+        typeof request.onEvent === "function"
+          ? (request.onEvent as (snapshot: unknown) => void)
+          : undefined;
+      logs.createCalls.push({
+        ...(key ? { idempotencyKey: key } : {}),
+        ...(typeof request.title === "string" ? { title: request.title } : {}),
+        ...(config ? { config } : {}),
+        labels,
+        hasOnEvent: Boolean(onEvent),
+      });
+      return { labels, member, key, config, onEvent };
+    }
+    // eslint-disable-next-line complexity
+    const create = vi.fn(async (request: Record<string, unknown>) => {
+      const { labels, member, key, config, onEvent } = recordCreation(request);
+      if (member === "sibling") {
+        if (!siblingHandle) {
+          const agent = makeAgent(
+            typeof request.agentId === "string" ? request.agentId : randomUUID(),
+            config,
+          );
+          agent.labels = { ...labels };
+          agentsList.push(agent);
+          siblingHandle = makeHandle(agent, "sibling") as unknown as typeof siblingHandle;
+          workers.set(agent.id, siblingHandle as unknown as PaseoAgentHandle);
+        }
+        return siblingHandle as unknown as PaseoAgentHandle;
+      }
+      if (member === "worker") {
+        if (!firstWorkerKey) {
+          firstWorkerKey = key;
+          if (options.accepted !== false) {
+            const agent = makeAgent(
+              typeof request.agentId === "string" ? request.agentId : randomUUID(),
+              config,
+            );
+            agent.labels = { ...labels };
+            agentsList.push(agent);
+            workerAgentId = agent.id;
+            workerHandle = makeHandle(agent, "worker") as unknown as typeof workerHandle;
+            workers.set(agent.id, workerHandle as unknown as PaseoAgentHandle);
+            logs.acceptedWorkerCreates += 1;
+          }
+          if (options.emitSnapshot && options.emitSnapshot !== "none") {
+            const snapshot = {
+              kind: "agent",
+              idempotencyKey: key,
+              revision: 1,
+              phase: options.emitSnapshot,
+              workspaceId: null,
+              agentId: workerAgentId ?? null,
+              error: null,
+              outcomeUnknown: false,
+            } as const;
+            if (workerAgentId && workerHandle) {
+              creationSnapshots.set(`agent:${key}`, snapshot);
+            }
+            onEvent?.(snapshot as never);
+          }
+          if (options.parallelSibling) await siblingDone.promise;
+          logs.firstBreak = options.firstBreak ?? "create-agent-threw";
+          throw new Error(options.firstError ?? "ACP session does not expose model configuration");
+        }
+        if (key === firstWorkerKey) {
+          if (workerHandle) return workerHandle as unknown as PaseoAgentHandle;
+          throw new Error(options.firstError ?? "ACP session does not expose model configuration");
+        }
+        logs.extraCreateKeys.push(key);
+        const agent = makeAgent(
+          typeof request.agentId === "string" ? request.agentId : randomUUID(),
+          config,
+        );
+        agent.labels = { ...labels };
+        agentsList.push(agent);
+        const extra = makeHandle(agent, "extra");
+        workers.set(agent.id, extra);
+        return extra;
+      }
+      logs.extraCreateKeys.push(key);
+      const agent = makeAgent(
+        typeof request.agentId === "string" ? request.agentId : randomUUID(),
+        config,
+      );
+      agent.labels = { ...labels };
+      agentsList.push(agent);
+      const extra = makeHandle(agent, "extra");
+      workers.set(agent.id, extra);
+      return extra;
+    });
+    const list = vi.fn(async () => {
+      logs.listCalls += 1;
+      return {
+        entries: agentsList
+          .filter(
+            (agent) =>
+              !(
+                options.exposeWorker === false &&
+                (agent.labels as Record<string, string>)["agent-orchestration/member"] === "worker"
+              ),
+          )
+          .map((agent) => ({ agent, project: null })),
+        pageInfo: { nextCursor: null },
+      };
+    });
+    const observeCreation = vi.fn(
+      (input: { kind?: "agent" | "workspace"; idempotencyKey: string; onEvent?: unknown }) => {
+        const kind = input.kind ?? "agent";
+        logs.observations.push({ kind, idempotencyKey: input.idempotencyKey });
+        if (options.accepted === false && kind === "agent") {
+          return {
+            ready: Promise.resolve(null),
+            snapshot: () => null,
+            subscribe: () => () => {},
+            release: async () => {
+              logs.observationsReleased += 1;
+            },
+          };
+        }
+        const initial = creationSnapshots.get(`${kind}:${input.idempotencyKey}`) ?? null;
+        const listeners = new Set<(snapshot: unknown) => void>();
+        let latest = initial;
+        return {
+          ready: Promise.resolve(initial),
+          snapshot: () => latest,
+          subscribe(listener: (snapshot: unknown) => void) {
+            listeners.add(listener);
+            if (latest) listener(latest);
+            return () => listeners.delete(listener);
+          },
+          release: async () => {
+            logs.observationsReleased += 1;
+            listeners.clear();
+            latest = null;
+          },
+        };
+      },
+    );
+    const originalRef = fixture.paseo.agents.ref;
+    fixture.paseo.agents.create = create as never;
+    fixture.paseo.agents.list = list as never;
+    if (!options.legacyHost) fixture.paseo.agents.observeCreation = observeCreation as never;
+    fixture.paseo.agents.ref = ((id: unknown) => {
+      if (typeof id === "string" && workers.has(id)) return workers.get(id)!;
+      return originalRef(id as never);
+    }) as never;
+    Object.assign(fixture.paseo.providers, {
+      listModels: vi.fn(async () => ({
+        models: [{ id: "test" }, { id: "gemini", thinkingOptions: [{ id: "high" }] }],
+      })),
+    });
+    const workerNode = {
+      kind: "create-agent" as const,
+      id: "worker",
+      label: "Worker",
+      access: "read-only" as const,
+      model: "gemini",
+      thinking: "high",
+    };
+    const workNode = {
+      kind: "agent-turn" as const,
+      id: "work",
+      label: "Work",
+      agent: "worker",
+      prompt: "Publish result",
+      outputs: ["result.md"],
+    };
+    const nodes: WorkflowDefinition["nodes"] = [];
+    if (options.includeGate) {
+      nodes.push({
+        kind: "approval",
+        id: "gate",
+        label: "Gate",
+        question: "Proceed?",
+        output: "approval.json",
+      });
+    }
+    if (options.parallelSibling) {
+      nodes.push(
+        {
+          kind: "create-agent",
+          id: "sibling",
+          label: "Sibling",
+          access: "read-only",
+        },
+        {
+          kind: "parallel",
+          id: "branches",
+          label: "Branches",
+          branches: [
+            [workerNode, workNode],
+            [
+              {
+                kind: "agent-turn",
+                id: "other",
+                label: "Other",
+                agent: "sibling",
+                prompt: "Publish other",
+                outputs: ["other.md"],
+              },
+            ],
+          ],
+        },
+      );
+    } else {
+      nodes.push(workerNode, workNode);
+    }
+    fixture.nodes.splice(0, fixture.nodes.length, ...nodes);
+    const script = workflowSource({ version: 1, nodes });
+    await activeRunner.launch(
+      fixture.parent.id,
+      { mode: "workflow", request: "Creation recovery", script, forceReview: true },
+      fixture.paseo,
+    );
+    const review = activeRunner.inspect(fixture.parent.id);
+    if (!review) throw new Error("Workflow review was not created");
+    const runId = review.id;
+    const inspect = () => activeRunner.inspect(fixture.parent.id, runId)!;
+    await activeRunner.approve(fixture.parent.id, runId, review.digest, {
+      autoRetry: true,
+      autoOptimize: false,
+    });
+    if (options.parallelSibling) {
+      void (async () => {
+        for (let attempt = 0; attempt < 400; attempt++) {
+          const saved = await fixture.store.load(runId).catch(() => undefined);
+          if (
+            saved?.run.execution?.some((step) => step.key === "other" && step.status === "done")
+          ) {
+            siblingDone.resolve();
+            return;
+          }
+          await new Promise<void>((resolve) => clock.realSetTimeout(resolve, 10));
+        }
+      })();
+    }
+    if (options.includeGate) {
+      const waiting = await waitRealUntil(
+        () => inspect()?.execution?.find((step) => step.key === "gate")?.status === "waiting",
+        clock.realSetTimeout,
+        200,
+        10,
+      );
+      if (!waiting) throw new Error("Gate did not reach waiting state");
+      await activeRunner.answer(
+        fixture.parent.id,
+        runId,
+        "gate",
+        JSON.stringify({ approved: true, values: {}, comment: "keep approval" }),
+      );
+    }
+    const registered = await waitRealUntil(
+      () => {
+        const current = inspect();
+        return (
+          current?.status === "failed" &&
+          (current.acpRecovery?.entries?.length ?? 0) > 0 &&
+          (!options.parallelSibling ||
+            current.execution?.find((step) => step.key === "other")?.status === "done")
+        );
+      },
+      clock.realSetTimeout,
+      400,
+      10,
+    );
+    if (!registered) {
+      throw new Error(
+        "Creation failure did not register recovery: " +
+          JSON.stringify({ status: inspect()?.status, logs: logs.firstBreak }),
+      );
+    }
+    return {
+      root,
+      store: fixture.store,
+      parent: fixture.parent,
+      paseo: fixture.paseo,
+      runner: activeRunner,
+      runId,
+      clock,
+      logs,
+      inspect,
+      workerAgentId,
+      dispose: async () => {
+        try {
+          await activeRunner.dispose();
+        } finally {
+          clock.restore();
+        }
+      },
+    };
+  } catch (error) {
+    clock.restore();
+    throw error;
+  }
+}
+
+async function driveCreationRecovery(
+  fixture: Awaited<ReturnType<typeof startCreationRecovery>>,
+  predicate: () => boolean,
+  maxTurns = 80,
+) {
+  for (let turn = 0; turn < maxTurns; turn++) {
+    if (predicate()) return true;
+    const run = fixture.inspect();
+    const entries = run.acpRecovery?.entries ?? [];
+    if (entries.some((entry) => entry.status === "probing")) {
+      await new Promise<void>((resolve) => fixture.clock.realSetTimeout(resolve, 10));
+      continue;
+    }
+    const due = entries
+      .filter((entry) => entry.status === "waiting" && entry.nextRetryAt !== undefined)
+      .map((entry) => entry.nextRetryAt!);
+    if (due.length) {
+      fixture.clock.advanceTo(Math.max(fixture.clock.state.now + 1, Math.min(...due)));
+    } else {
+      fixture.clock.advance(500);
+    }
+    await new Promise<void>((resolve) => fixture.clock.realSetTimeout(resolve, 10));
+  }
+  return predicate();
+}
+
+test("default ACP recovers a create-agent model configuration error without sessionId", async () => {
+  const fixture = await startCreationRecovery({
+    includeGate: true,
+    accepted: true,
+    exposeWorker: true,
+    emitSnapshot: "accepted",
+    firstError: "ACP session does not expose model configuration",
+  });
+  try {
+    const failed = fixture.inspect();
+    expect(failed.status).toBe("failed");
+    expect(failed.acpRecovery?.entries).toHaveLength(1);
+    const entry = failed.acpRecovery!.entries[0]!;
+    expect(entry.nodeKey).toBe("worker");
+    expect(entry.cause).toBe("model-configuration");
+    expect(fixture.logs.acceptedWorkerCreates).toBe(1);
+    const finished = await driveCreationRecovery(
+      fixture,
+      () => fixture.inspect().status === "done",
+    );
+    expect(finished).toBe(true);
+    const final = fixture.inspect();
+    expect(final.status).toBe("done");
+    expect(final.acpRecovery?.entries).toHaveLength(1);
+    expect(final.acpRecovery?.entries[0]?.nodeKey).toBe("worker");
+    expect(fixture.logs.acceptedWorkerCreates).toBe(1);
+    const workerCreateKeys = fixture.logs.createCalls
+      .filter((call) => call.labels?.["agent-orchestration/member"] === "worker")
+      .map((call) => call.idempotencyKey);
+    expect(new Set(workerCreateKeys).size).toBe(1);
+    expect(fixture.logs.extraCreateKeys).toEqual([]);
+    expect(fixture.logs.modelSets.length).toBeGreaterThanOrEqual(1);
+    expect(fixture.logs.modelSets.every((model) => model === "gemini")).toBe(true);
+    expect(fixture.logs.thinkingSets.length).toBeGreaterThanOrEqual(1);
+    expect(fixture.logs.thinkingSets.every((level) => level === "high")).toBe(true);
+    expect(fixture.logs.probes.length).toBeGreaterThanOrEqual(1);
+    expect(
+      fixture.logs.probes.every(
+        (probe) =>
+          probe.prompt === ACP_PROBE_PROMPT &&
+          probe.tools === "disabled" &&
+          probe.model === "gemini" &&
+          probe.thinking === "high" &&
+          probe.signalAborted === false,
+      ),
+    ).toBe(true);
+    const workStarts = fixture.logs.starts.filter((start) => start.agent === "worker");
+    expect(workStarts).toHaveLength(1);
+    expect(workStarts[0]?.prompt).toContain("Publish result");
+    const saved = (await fixture.store.load(fixture.runId))!.run;
+    expect(saved.status).toBe("done");
+    expect(saved.sharedDirectory).toBeDefined();
+    expect(await fixture.store.read(fixture.runId, "approval.json")).toContain("keep approval");
+    expect(await fixture.store.read(fixture.runId, "result.md")).toContain("worked worker");
+    const workerStep = saved.execution?.find((step) => step.key === "worker");
+    expect(workerStep?.status).toBe("done");
+    expect(workerStep?.agentId).toBe(fixture.workerAgentId);
+    expect(saved.execution?.find((step) => step.key === "work")?.status).toBe("done");
+  } finally {
+    await fixture.dispose();
+  }
+
+  const legacy = await startCreationRecovery({
+    accepted: true,
+    exposeWorker: true,
+    emitSnapshot: "accepted",
+    firstError: "ACP session does not expose model configuration",
+    legacyHost: true,
+  });
+  try {
+    const unsupported = await driveCreationRecovery(
+      legacy,
+      () => legacy.inspect().acpRecovery?.entries[0]?.status === "manual",
+    );
+    expect(unsupported).toBe(true);
+    const entry = legacy.inspect().acpRecovery?.entries[0];
+    expect(entry?.status).toBe("manual");
+    expect(entry?.lastError).toMatch(/unsupported|observation/i);
+    expect(legacy.logs.probes).toHaveLength(0);
+    expect(legacy.logs.starts.filter((start) => start.agent === "worker")).toHaveLength(0);
+    expect(legacy.logs.acceptedWorkerCreates).toBe(1);
+    expect(legacy.logs.extraCreateKeys).toEqual([]);
+    expect(legacy.inspect().status).toBe("failed");
+    await expect(legacy.store.read(legacy.runId, "result.md")).rejects.toThrow();
+  } finally {
+    await legacy.dispose();
+  }
+});
+
+async function advanceUnknownCreation(fixture: Awaited<ReturnType<typeof startCreationRecovery>>) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const entries = fixture.inspect().acpRecovery?.entries ?? [];
+    const nextRetry = entries
+      .filter((entry) => entry.status === "waiting" && entry.nextRetryAt !== undefined)
+      .map((entry) => entry.nextRetryAt!);
+    if (nextRetry.length)
+      fixture.clock.advanceTo(Math.max(fixture.clock.state.now + 1, Math.min(...nextRetry)));
+    await new Promise<void>((resolve) => fixture.clock.realSetTimeout(resolve, 20));
+  }
+}
+// eslint-disable-next-line complexity
+test("unresolved or canceled ACP creation never dispatches twice", async () => {
+  const scenarios = [
+    {
+      name: "unknown",
+      options: {
+        accepted: false,
+        exposeWorker: false,
+        emitSnapshot: "none" as const,
+        query: () => ({
+          receipt: "unknown",
+          sameSession: true,
+          hasResult: false,
+          artifactVersionMatches: false,
+        }),
+      },
+      expectation: "unknown",
+    },
+    {
+      name: "received",
+      options: {
+        accepted: true,
+        exposeWorker: true,
+        emitSnapshot: "accepted" as const,
+        query: () => ({
+          receipt: "running",
+          sameSession: true,
+          hasResult: false,
+          artifactVersionMatches: true,
+        }),
+      },
+      expectation: "received",
+    },
+    {
+      name: "completed-same-version",
+      options: {
+        accepted: true,
+        exposeWorker: true,
+        emitSnapshot: "completed" as const,
+        query: () => ({
+          receipt: "completed",
+          sameSession: true,
+          hasResult: true,
+          artifactVersionMatches: true,
+          result: "Already created child",
+        }),
+      },
+      expectation: "reuse",
+    },
+    {
+      name: "completed-different-version",
+      options: {
+        accepted: true,
+        exposeWorker: true,
+        emitSnapshot: "completed" as const,
+        query: () => ({
+          receipt: "completed",
+          sameSession: true,
+          hasResult: true,
+          artifactVersionMatches: false,
+        }),
+      },
+      expectation: "version",
+    },
+    {
+      name: "permission-denied",
+      options: {
+        accepted: true,
+        exposeWorker: true,
+        emitSnapshot: "accepted" as const,
+        query: () => ({
+          receipt: "missing",
+          sameSession: true,
+          hasResult: false,
+          artifactVersionMatches: true,
+        }),
+        probeError: "permission denied",
+      },
+      expectation: "manual",
+    },
+    {
+      name: "cancel-during-backoff",
+      options: {
+        accepted: true,
+        exposeWorker: true,
+        emitSnapshot: "accepted" as const,
+        query: () => ({
+          receipt: "unknown",
+          sameSession: true,
+          hasResult: false,
+          artifactVersionMatches: false,
+        }),
+      },
+      expectation: "cancel",
+    },
+  ] as const;
+  for (const scenario of scenarios) {
+    const fixture = await startCreationRecovery({
+      parallelSibling: true,
+      ...scenario.options,
+    });
+    try {
+      expect(fixture.inspect().status).toBe("failed");
+      expect(fixture.logs.starts.filter((start) => start.agent === "sibling")).toHaveLength(1);
+      expect(fixture.inspect().execution?.find((step) => step.key === "other")?.status).toBe(
+        "done",
+      );
+      const persistedAtFailure = (await fixture.store.load(fixture.runId))!.run;
+      expect(persistedAtFailure.execution?.find((step) => step.key === "other")).toMatchObject({
+        status: "done",
+      });
+      expect(persistedAtFailure.execution?.find((step) => step.key === "worker")).toMatchObject({
+        kind: "create-agent",
+        status: "failed",
+        error: "ACP session does not expose model configuration",
+      });
+      expect(persistedAtFailure.acpRecovery?.entries).toHaveLength(1);
+      if (scenario.expectation === "unknown") {
+        expect(fixture.logs.acceptedWorkerCreates).toBe(0);
+        const beforeList = fixture.logs.listCalls;
+        await advanceUnknownCreation(fixture);
+        expect(fixture.logs.probes).toHaveLength(0);
+        expect(fixture.logs.starts.filter((start) => start.agent === "worker")).toHaveLength(0);
+        expect(fixture.logs.extraCreateKeys).toEqual([]);
+        expect(fixture.logs.acceptedWorkerCreates).toBe(0);
+        expect(fixture.logs.listCalls).toBeGreaterThanOrEqual(beforeList);
+        expect(fixture.inspect().status).not.toBe("done");
+      } else if (scenario.expectation === "received") {
+        const queried = await driveCreationRecovery(
+          fixture,
+          () => fixture.logs.queries.length >= 1,
+        );
+        expect(queried).toBe(true);
+        const entry = fixture.inspect().acpRecovery?.entries[0];
+        expect(entry?.status).toBe("waiting");
+        expect(entry?.lastError).toBe("still-running");
+        await new Promise<void>((resolve) => fixture.clock.realSetTimeout(resolve, 40));
+        expect(fixture.logs.probes).toHaveLength(0);
+        expect(fixture.logs.starts.filter((start) => start.agent === "worker")).toHaveLength(0);
+        expect(fixture.logs.acceptedWorkerCreates).toBe(1);
+        expect(fixture.logs.extraCreateKeys).toEqual([]);
+        expect(fixture.inspect().status).not.toBe("done");
+      } else if (scenario.expectation === "reuse") {
+        const finished = await driveCreationRecovery(
+          fixture,
+          () => fixture.inspect().status === "done",
+        );
+        expect(finished).toBe(true);
+        expect(fixture.logs.probes).toHaveLength(0);
+        expect(fixture.logs.acceptedWorkerCreates).toBe(1);
+        expect(fixture.logs.extraCreateKeys).toEqual([]);
+        expect(fixture.logs.starts.filter((start) => start.agent === "sibling")).toHaveLength(1);
+        expect(fixture.logs.starts.filter((start) => start.agent === "worker")).toHaveLength(1);
+        expect(await fixture.store.read(fixture.runId, "other.md")).toContain("sibling done");
+        expect(await fixture.store.read(fixture.runId, "result.md")).toContain("worked worker");
+      } else if (scenario.expectation === "version") {
+        const queried = await driveCreationRecovery(
+          fixture,
+          () => fixture.logs.queries.length >= 1,
+        );
+        expect(queried).toBe(true);
+        const entry = fixture.inspect().acpRecovery?.entries[0];
+        expect(entry?.status).toBe("waiting");
+        expect(entry?.lastError).toBe("completed-artifact-version-mismatch");
+        await new Promise<void>((resolve) => fixture.clock.realSetTimeout(resolve, 40));
+        expect(fixture.logs.probes).toHaveLength(0);
+        expect(fixture.logs.starts.filter((start) => start.agent === "worker")).toHaveLength(0);
+        expect(fixture.logs.acceptedWorkerCreates).toBe(1);
+        expect(fixture.logs.extraCreateKeys).toEqual([]);
+        expect(fixture.inspect().status).not.toBe("done");
+      } else if (scenario.expectation === "manual") {
+        const manual = await driveCreationRecovery(
+          fixture,
+          () => fixture.inspect().acpRecovery?.entries[0]?.status === "manual",
+        );
+        expect(manual).toBe(true);
+        const entry = fixture.inspect().acpRecovery?.entries[0];
+        expect(entry?.status).toBe("manual");
+        expect(entry?.cause).toBe("permission");
+        expect(entry?.lastError).toContain("permission denied");
+        const probesAtManual = fixture.logs.probes.length;
+        expect(probesAtManual).toBeGreaterThanOrEqual(1);
+        fixture.clock.advance(120000);
+        await new Promise<void>((resolve) => fixture.clock.realSetTimeout(resolve, 40));
+        expect(fixture.logs.probes).toHaveLength(probesAtManual);
+        expect(fixture.logs.starts.filter((start) => start.agent === "worker")).toHaveLength(0);
+        expect(fixture.logs.acceptedWorkerCreates).toBe(1);
+        expect(fixture.logs.extraCreateKeys).toEqual([]);
+        expect(fixture.inspect().status).toBe("failed");
+      } else {
+        const queried = await driveCreationRecovery(
+          fixture,
+          () => fixture.logs.queries.length >= 1,
+        );
+        expect(queried).toBe(true);
+        const queriesBeforeCancel = fixture.logs.queries.length;
+        await fixture.runner.cancel(fixture.parent.id, fixture.runId);
+        const canceled = await waitRealUntil(
+          () => fixture.inspect().acpRecovery?.entries[0]?.status === "canceled",
+          fixture.clock.realSetTimeout,
+          100,
+          10,
+        );
+        expect(canceled).toBe(true);
+        expect(fixture.inspect().status).toBe("canceled");
+        fixture.clock.advance(120000);
+        await new Promise<void>((resolve) => fixture.clock.realSetTimeout(resolve, 50));
+        expect(fixture.logs.queries).toHaveLength(queriesBeforeCancel);
+        expect(fixture.logs.probes).toHaveLength(0);
+        expect(fixture.logs.starts.filter((start) => start.agent === "worker")).toHaveLength(0);
+        expect(fixture.logs.starts.filter((start) => start.agent === "sibling")).toHaveLength(1);
+        expect(fixture.logs.acceptedWorkerCreates).toBe(1);
+        expect(fixture.logs.extraCreateKeys).toEqual([]);
+        expect(fixture.inspect().status).toBe("canceled");
+      }
+    } finally {
+      await fixture.dispose();
+    }
   }
 });

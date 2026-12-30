@@ -11,6 +11,10 @@ export interface SkillSyncOptions {
 }
 
 export interface SkillSyncResult {
+  /**
+   * Counts managed skill content files written or removed across install targets and retired
+   * copies. The sync manifest is maintained separately and is not included.
+   */
   changedFiles: number;
   processedSkills: number;
 }
@@ -165,7 +169,7 @@ async function syncDirectoryFiles(srcDir: string, dstDir: string): Promise<numbe
     changed++;
   }
   await pruneEmptyParentDirs(dstDir, deletedRels);
-  if (await writeManifestIfChanged(dstDir, srcHashes)) changed++;
+  await writeManifestIfChanged(dstDir, srcHashes);
   return changed;
 }
 
@@ -236,7 +240,7 @@ async function retireManagedSkill(dstDir: string): Promise<number> {
   await fs.rmdir(dstDir).catch((error: NodeJS.ErrnoException) => {
     if (error.code !== "ENOTEMPTY" && error.code !== "ENOENT") throw error;
   });
-  return removed.length + 1;
+  return removed.length;
 }
 
 export async function syncSkills(options: SkillSyncOptions): Promise<SkillSyncResult> {

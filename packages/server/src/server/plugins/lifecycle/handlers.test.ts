@@ -1,7 +1,13 @@
 import { expect, test, vi } from "vitest";
 import { createPaseoApi } from "@getpaseo/client";
 import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
-import { describeHookWorkspace, validateBeforeResult, PluginHookHandlers } from "./index.js";
+import {
+  describeHookAgent,
+  publishAgentStream,
+  describeHookWorkspace,
+  validateBeforeResult,
+  PluginHookHandlers,
+} from "./index.js";
 
 const paseo = createPaseoApi(
   new DaemonClient({ url: "ws://127.0.0.1:1/ws", clientId: "lifecycle-unit" }),
@@ -851,4 +857,37 @@ test("agent.open.before preserves omitted capabilities and rejects mutating capa
   } finally {
     warn.mockRestore();
   }
+});
+
+test("R26.2 publishes optional causes without classifying diagnostic output", () => {
+  const emit = vi.fn();
+  const lifecycle = { emit, wait: vi.fn(), before: vi.fn() };
+  const agent = describeHookAgent({
+    id: "worker",
+    cwd: "/mock",
+    provider: "codex",
+    labels: {},
+    metadata: {},
+  });
+  const event = {
+    type: "turn_failed",
+    provider: "codex",
+    turnId: "turn",
+    error: "failed",
+    code: "503",
+    diagnostic: "permission denied",
+  } as const;
+  publishAgentStream(lifecycle, agent, event);
+  expect(emit).toHaveBeenLastCalledWith("agent.turn.after", {
+    agent,
+    turnId: "turn",
+    outcome: { kind: "failed", error: { message: "failed", code: "503" } },
+  });
+  const cause = { code: "UND_ERR_SOCKET", cause: { message: "billing" } };
+  publishAgentStream(lifecycle, agent, { ...event, cause });
+  expect(emit).toHaveBeenLastCalledWith("agent.turn.after", {
+    agent,
+    turnId: "turn",
+    outcome: { kind: "failed", error: { message: "failed", code: "503", cause } },
+  });
 });

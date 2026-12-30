@@ -9,6 +9,8 @@ import {
 } from "./workflow-definition.js";
 import { deliveryStateSchema } from "./delivery.js";
 import { verificationContextSchema, verificationExecutionSchema } from "./verification.js";
+import { autoApprovalStateSchema } from "./auto-approval.js";
+import { acpRecoveryStateSchema } from "./acp-recovery.js";
 
 export const maxParallel = 6;
 export const maxBoardText = 8000;
@@ -363,6 +365,19 @@ export const workflowOptimization = z.object({
       originalSourceOnly: z.boolean().optional(),
     })
     .optional(),
+  sourceSnapshot: z
+    .object({
+      path: z.string().min(1),
+      digest: z.string().regex(/^[0-9a-f]{64}$/),
+      runId: z.string().min(1),
+      savedAt: z.number().nonnegative(),
+      confirmed: z.literal(true),
+    })
+    .optional(),
+  snapshotError: z.string().optional(),
+  snapshotRetryable: z.boolean().optional(),
+  snapshotRetryCount: z.number().int().nonnegative().optional(),
+  snapshotNextRetryAt: z.number().optional(),
 });
 export type WorkflowOptimization = z.infer<typeof workflowOptimization>;
 
@@ -412,6 +427,8 @@ export const run = z.object({
   outcome: z.literal("blocked").optional(),
   execution: z.array(executionNode).optional(),
   recovery: workflowRecovery.optional(),
+  autoApproval: autoApprovalStateSchema.optional(),
+  acpRecovery: acpRecoveryStateSchema.optional(),
   autoRetry: z.enum(["enabled", "used", "disabled"]).optional(),
   autoOptimizeRetry: z.boolean().optional(),
   autoOptimize: z.boolean().optional(),
@@ -479,7 +496,9 @@ export function reservedRetryId(workflow: Run) {
     workflow.status === "running" &&
     workflow.execution?.some(
       (step) =>
-        step.kind === "agent-turn" && step.status === "failed" && pendingRetry(workflow, step),
+        (step.kind === "agent-turn" || step.kind === "create-agent") &&
+        step.status === "failed" &&
+        pendingRetry(workflow, step),
     )
   )
     return workflow.recovery?.id;
@@ -516,19 +535,25 @@ export function canRerunWorkflow(
 
 export function failedAgentSteps(workflow: Run) {
   return (
-    workflow.execution?.filter((step) => step.kind === "agent-turn" && step.status === "failed") ??
-    []
+    workflow.execution?.filter(
+      (step) =>
+        (step.kind === "agent-turn" && step.status === "failed") ||
+        (step.kind === "create-agent" &&
+          step.status === "failed" &&
+          step.creationAttempt !== undefined),
+    ) ?? []
   );
 }
 
 export function findFailedAgentStep(workflow: Run) {
   if (workflow.publicationIssue) return;
   const failed = failedAgentSteps(workflow);
-  if (failed.length === 1 && failed[0].agentId) return failed[0];
+  if (failed.length === 1 && (failed[0].kind === "create-agent" || failed[0].agentId))
+    return failed[0];
 }
 
 const agent = z.object({ agentId: z.string().min(1) });
-const runRef = agent.extend({ runId: z.string().min(1) });
+const runRef = agent.extend({ runId: z.string().min(1).optional() });
 
 export const prepare = defineRpc({
   name: "orchestration.prepare",
@@ -575,7 +600,7 @@ export const save = defineRpc({
 });
 export const inspect = defineRpc({
   name: "orchestration.inspect",
-  input: agent,
+  input: agent.extend({ runId: z.string().min(1).optional() }),
   output: z.object({ run: run.nullable() }),
 });
 export const cancel = defineRpc({
@@ -591,17 +616,91 @@ export const sendPost = defineRpc({
   input: runRef.extend(postInput.shape),
   output: z.object({}),
 });
+const waitingStatus = z.enum(["approval", "input"]);
+
+// Waiting branches keep the scheduler running. Only the presentation changes.
+export function workflowWaitStatus(workflow: Run): z.infer<typeof waitingStatus> | undefined {
+  if (workflow.mode !== "workflow") return;
+  if (workflow.status === "approval") return "approval";
+  // A push route can advertise a future approval before the node is reached.
+  if (workflow.status === "done" && workflow.delivery?.status === "pending-push-confirmation")
+    return "approval";
+  if (workflow.status !== "running") return;
+  let input = false;
+  for (const step of workflow.execution ?? []) {
+    if (step.status !== "waiting" || step.answer !== undefined || step.decision !== undefined)
+      continue;
+    if (step.kind === "approval") return "approval";
+    if (step.kind === "user-input") input = true;
+  }
+  if (input) return "input";
+}
+
+export const runListEntrySchema = z.object({
+  runId: z.string(),
+  request: z.string(),
+  workflowName: z.string(),
+  status: run.shape.status,
+  waitingForUser: z.boolean(),
+  waitingStatus: waitingStatus.optional(),
+  pendingCount: z.number().int().nonnegative(),
+  startedAt: z.number().optional(),
+  targetDirectory: z.string().optional(),
+  writeConflict: z.boolean(),
+});
+export type RunListEntry = z.infer<typeof runListEntrySchema>;
+
 export const observeRun = defineSubscription({
   name: "orchestration.observe",
-  input: agent,
-  event: z.object({ run: run.nullable() }),
+  input: agent.extend({ runId: z.string().min(1).optional(), allRuns: z.boolean().optional() }),
+  event: z.object({ run: run.nullable(), runs: z.array(runListEntrySchema).optional() }),
 });
 
-const workflowIndicator = z.enum(["running", "failed"]);
+export const listRuns = defineRpc({
+  name: "orchestration.runs.list",
+  input: agent,
+  output: z.object({ runs: z.array(runListEntrySchema) }),
+});
+
+export const configureAutoApproval = defineRpc({
+  name: "orchestration.approval.auto.configure",
+  input: runRef.extend({
+    enabled: z.boolean(),
+    operations: z.array(z.string().trim().min(1).max(120)).max(50).default([]),
+    files: z.array(z.string().trim().min(1).max(1000)).max(100).default([]),
+    environments: z.array(z.string().trim().min(1).max(120)).max(20).default([]),
+    maxUses: z.number().int().positive().max(1000),
+  }),
+  output: z.object({ run: run }),
+});
+
+export const revokeAutoApproval = defineRpc({
+  name: "orchestration.approval.auto.revoke",
+  input: runRef,
+  output: z.object({ run: run }),
+});
+
+export const retryDraftSnapshot = defineRpc({
+  name: "orchestration.workflow.draft-snapshot.retry",
+  input: z.object({ agentId: z.string().min(1), runId: z.string().min(1) }),
+  output: z.object({ run: run }),
+});
+
+const workflowIndicator = z.enum(["running", "failed", "approval", "input"]);
 export type WorkflowIndicator = z.infer<typeof workflowIndicator>;
+
+const indicatorPriority = { failed: 0, running: 1, input: 2, approval: 3 };
+export function preferredIndicator(
+  current: WorkflowIndicator | undefined,
+  next: WorkflowIndicator,
+) {
+  return current && indicatorPriority[current] > indicatorPriority[next] ? current : next;
+}
 
 export function runIndicator(workflow: Run | null): WorkflowIndicator | undefined {
   if (workflow?.mode !== "workflow") return;
+  const waiting = workflowWaitStatus(workflow);
+  if (waiting) return waiting;
   if (
     workflow.status === "running" ||
     workflow.recovery?.status === "diagnosing" ||
@@ -614,7 +713,10 @@ export function runIndicator(workflow: Run | null): WorkflowIndicator | undefine
 export const observeWorkspaceWorkflows = defineSubscription({
   name: "orchestration.workspace-status.observe",
   input: z.object({}),
-  event: z.object({ workspaces: z.record(z.string(), workflowIndicator) }),
+  event: z.object({
+    workspaces: z.record(z.string(), z.enum(["running", "failed"])),
+    waiting: z.record(z.string(), waitingStatus).optional(),
+  }),
 });
 
 export const listPolicies = defineRpc({

@@ -366,7 +366,14 @@ export function publishAgentStream(
     lifecycle.emit("agent.turn.after", {
       agent,
       turnId: event.turnId ?? null,
-      outcome: { kind: "failed", error: { message: event.error, code: event.code } },
+      outcome: {
+        kind: "failed",
+        error: {
+          message: event.error,
+          code: event.code,
+          ...(event.cause ? { cause: event.cause } : {}),
+        },
+      },
     });
   } else if (event.type === "turn_canceled") {
     lifecycle.emit("agent.turn.after", {

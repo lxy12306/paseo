@@ -168,9 +168,15 @@ export interface PluginSessionOpenRequest {
   wrap?: PluginLaunchWrap;
 }
 
+interface ProviderFailureCause {
+  code?: string;
+  message?: string;
+  cause?: ProviderFailureCause;
+}
+
 export type PluginTurnOutcome =
   | { kind: "completed" }
-  | { kind: "failed"; error: { message: string; code?: string } }
+  | { kind: "failed"; error: { message: string; code?: string; cause?: ProviderFailureCause } }
   | { kind: "canceled"; reason: string };
 
 export interface PluginHookEvents {

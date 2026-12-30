@@ -11,6 +11,7 @@ nav: 技能
 | 技能               | 用途                                               |
 | ------------------ | -------------------------------------------------- |
 | `/paseo`           | 查阅如何管理 Agent、工作区、定时任务和 heartbeat。 |
+| `/paseo-workflow`  | 创建或加载工作流，查询进度，协助断点续作。         |
 | `/paseo-handoff`   | 把任务及其上下文移交给另一个 Agent。               |
 | `/paseo-committee` | 对一个难题获取两份独立分析。                       |
 | `/paseo-advisor`   | 对你当前的工作获取第二意见。                       |
@@ -27,6 +28,14 @@ nav: 技能
 其他技能所依赖的基础参考。它教 Agent 在委派之前先查看你的 [Agent 配置及其说明](/docs/agent-profiles#guide-delegation-with-notes)，然后应用选定的启动设置。如果没有合适的配置，它会引导 Agent 发现可用的 Provider 和模型，并告诉你采用了哪个备选方案。
 
 > /paseo 告诉我如何在工作区中创建一个使用 worktree 隔离的 Agent
+
+## `/paseo-workflow` 工作流 {#paseo-workflow-workflows}
+
+通过编排插件准备待审阅的草稿、加载项目里的工作流或查看已有运行。查询进度不会改变运行状态。若某一步断线，Agent 会先核对已有结果，再判断能否重试。
+
+> /paseo-workflow 为当前改动生成只读审查工作流，先给我看草稿。
+
+> /paseo-workflow 当前运行停在哪一步，还缺什么？
 
 ## `/paseo-handoff`：任务移交 {#paseo-handoff-task-handoff}
 

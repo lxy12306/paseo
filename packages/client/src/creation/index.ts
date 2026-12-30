@@ -26,7 +26,7 @@ interface Dependencies {
     key: string,
     next: (snapshot: CreationSnapshot | null) => void,
     error: (error: unknown) => void,
-  ) => () => void;
+  ) => () => void | Promise<void>;
   legacyAgent: (input: CreateAgentRequestOptions) => Promise<AgentSnapshotPayload>;
   legacyWorkspace: (
     input: CreateWorkspaceRequestOptions,
@@ -45,13 +45,95 @@ interface Operation {
   settled: boolean;
   modern: boolean;
   recovering: boolean;
-  stopObserving?: () => void;
+  stopObserving?: () => void | Promise<void>;
+}
+
+export interface CreationObservation {
+  readonly ready: Promise<CreationSnapshot | null>;
+  snapshot(): CreationSnapshot | null;
+  subscribe(listener: (snapshot: CreationSnapshot | null) => void): () => void;
+  release(): Promise<void>;
 }
 
 /** Client-owned observation and compatibility. UI callbacks never advance creation. */
 export class CreationClient {
   private readonly operations = new Map<string, Operation>();
   constructor(private readonly deps: Dependencies) {}
+
+  /**
+   * Observe one original creation key without creating or retrying anything.
+   * Legacy hosts or missing records leave the observation empty; callers must
+   * not infer that an empty result means the creation failed.
+   */
+  observe(
+    kind: Kind,
+    idempotencyKey: string,
+    observer?: Observer,
+  ): CreationObservation | undefined {
+    if (!this.deps.supports("creationLifecycle")) return undefined;
+    if (!idempotencyKey || idempotencyKey.length > 512) return undefined;
+    let disposed = false;
+    let settled = false;
+    let latest: CreationSnapshot | null = null;
+    let resolveReady!: (snapshot: CreationSnapshot | null) => void;
+    const ready = new Promise<CreationSnapshot | null>((resolve) => {
+      resolveReady = resolve;
+    });
+    const listeners = new Set<(snapshot: CreationSnapshot | null) => void>();
+    if (observer)
+      listeners.add((snapshot) => {
+        if (snapshot) observer(snapshot);
+      });
+    const settle = () => {
+      if (settled) return;
+      settled = true;
+      resolveReady(latest);
+    };
+    const accept = (snapshot: CreationSnapshot | null) => {
+      if (disposed) return;
+      if (snapshot === null) {
+        settle();
+        return;
+      }
+      if (snapshot.kind !== kind || snapshot.idempotencyKey !== idempotencyKey) return;
+      if (latest && snapshot.revision <= latest.revision) return;
+      latest = snapshot;
+      for (const listener of listeners) {
+        try {
+          listener(snapshot);
+        } catch {
+          /* Observation cannot control execution. */
+        }
+      }
+      settle();
+    };
+    const stop = this.deps.observe(kind, idempotencyKey, accept, () => {
+      // A failed observation is unresolved, never proof of rejection.
+      if (!disposed) settle();
+    });
+    return {
+      ready,
+      snapshot: () => latest,
+      subscribe(listener) {
+        if (disposed) return () => {};
+        listeners.add(listener);
+        if (settled && latest) listener(latest);
+        return () => {
+          listeners.delete(listener);
+        };
+      },
+      release: async () => {
+        if (disposed) return;
+        disposed = true;
+        settle();
+        try {
+          await stop();
+        } finally {
+          listeners.clear();
+        }
+      },
+    };
+  }
 
   createAgent(input: CreateAgentRequestOptions): Promise<CreationResult> {
     const { onEvent, ...request } = input;

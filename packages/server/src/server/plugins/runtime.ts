@@ -56,6 +56,10 @@ import type {
   PluginUsageSourceMetadata,
   PluginWorktreeManagerCapabilities,
 } from "./plugin-process-protocol.js";
+import type {
+  AgentRestrictedProbeRequest,
+  AgentRestrictedProbeResult,
+} from "../agent/agent-sdk-types.js";
 import {
   PluginProcessMessageSchema,
   TunnelProviderStatusSchema,
@@ -168,6 +172,8 @@ interface LoadedPlugin {
   tunnelExposures: Map<string, RemoteTunnelExposure>;
   sessionSocket: PluginSessionSocket | null;
   sessionClosed: Promise<void> | null;
+  restrictedProbeControllers: Map<string, AbortController>;
+  closed: boolean;
 }
 
 /** The session socket a loaded plugin currently speaks through. */
@@ -222,6 +228,11 @@ interface PluginRuntimeDependencies {
   onUnexpectedExit?: (pluginId: string, reason: string) => void;
   spawnChild?: () => PluginChild;
   sessionHost?: PluginPaseoSessionHost;
+  restrictedProbe?: (
+    agentId: string,
+    request: Omit<AgentRestrictedProbeRequest, "signal">,
+    signal: AbortSignal,
+  ) => Promise<AgentRestrictedProbeResult | undefined>;
 }
 
 interface PluginLogTail {
@@ -1227,6 +1238,8 @@ export class PluginRuntime {
         tunnelExposures: new Map(),
         sessionSocket: null,
         sessionClosed: null,
+        restrictedProbeControllers: new Map(),
+        closed: false,
       };
     }
     return this.launchPlugin({
@@ -1330,6 +1343,7 @@ export class PluginRuntime {
             settingsDirectory: this.dependencies.settingsDirectory
               ? path.join(this.dependencies.settingsDirectory, pluginId)
               : undefined,
+            restrictedProbe: Boolean(this.dependencies.restrictedProbe),
           }).catch(fail);
         },
       );
@@ -1361,6 +1375,8 @@ export class PluginRuntime {
       tunnelExposures: new Map(),
       sessionSocket: session.socket,
       sessionClosed: sessionAttachment.closed,
+      restrictedProbeControllers: new Map(),
+      closed: false,
     };
     session.plugin = loaded;
     this.logger.info(
@@ -1429,6 +1445,7 @@ export class PluginRuntime {
     );
   }
 
+  // eslint-disable-next-line complexity
   private handleChildMessage(loaded: LoadedPlugin, message: PluginProcessMessage): void {
     if (message.type === "hooks.changed") {
       loaded.hooks = message.hooks;
@@ -1465,6 +1482,14 @@ export class PluginRuntime {
       void this.handleNotificationSend(loaded, message);
       return;
     }
+    if (message.type === "host.restricted_probe.cancel") {
+      loaded.restrictedProbeControllers.get(message.requestId)?.abort();
+      return;
+    }
+    if (message.type === "host.restricted_probe.request") {
+      void this.handleRestrictedProbeRequest(loaded, message);
+      return;
+    }
     if (message.type !== "result" && message.type !== "error") return;
     const pending = loaded.pending.get(message.requestId);
     if (!pending) return;
@@ -1496,6 +1521,44 @@ export class PluginRuntime {
       return true;
     }
     return false;
+  }
+
+  private async handleRestrictedProbeRequest(
+    loaded: LoadedPlugin,
+    message: Extract<PluginProcessMessage, { type: "host.restricted_probe.request" }>,
+  ): Promise<void> {
+    if (loaded.closed) return;
+    const controller = new AbortController();
+    loaded.restrictedProbeControllers.set(message.requestId, controller);
+    const respond = (payload: { result?: AgentRestrictedProbeResult; error?: string }) => {
+      if (!loaded.child?.connected || controller.signal.aborted) return;
+      void send(loaded.child, {
+        type: "host.restricted_probe.response",
+        requestId: message.requestId,
+        ...(payload.result ? { result: payload.result } : {}),
+        ...(payload.error ? { error: payload.error } : {}),
+      }).catch(() => undefined);
+    };
+    try {
+      const restrictedProbe = this.dependencies.restrictedProbe;
+      if (!restrictedProbe) throw new Error("Restricted ACP probe is unsupported on this host.");
+      const result = await restrictedProbe(
+        message.agentId,
+        {
+          prompt: message.prompt,
+          ...(message.timeoutMs !== undefined ? { timeoutMs: message.timeoutMs } : {}),
+        },
+        controller.signal,
+      );
+      respond(
+        result ? { result } : { error: "The original Agent does not support a restricted probe." },
+      );
+    } catch (error) {
+      respond({ error: describeError(error) });
+    } finally {
+      if (loaded.restrictedProbeControllers.get(message.requestId) === controller)
+        loaded.restrictedProbeControllers.delete(message.requestId);
+    }
   }
 
   private async handleNotificationSend(
@@ -1840,6 +1903,7 @@ export class PluginRuntime {
   }
 
   private async stopPlugin(loaded: LoadedPlugin): Promise<void> {
+    this.closeRestrictedProbes(loaded);
     this.appendLog(loaded.id, "stdout", "[paseo] Stopping plugin");
     for (const [connectionId, state] of loaded.providerConnections) {
       if (state.connected) continue;
@@ -1883,8 +1947,16 @@ export class PluginRuntime {
     this.appendLog(loaded.id, "stdout", "[paseo] Plugin stopped");
   }
 
+  private closeRestrictedProbes(loaded: LoadedPlugin): void {
+    loaded.closed = true;
+    const controllers = [...loaded.restrictedProbeControllers.values()];
+    loaded.restrictedProbeControllers.clear();
+    for (const controller of controllers) controller.abort();
+  }
+
   /** Rejects in-flight requests and closes open subscriptions with the reason. */
   private rejectPending(loaded: LoadedPlugin, message: string): void {
+    this.closeRestrictedProbes(loaded);
     for (const invocation of loaded.pending.values()) {
       clearTimeout(invocation.timeout);
       invocation.reject(new Error(message));

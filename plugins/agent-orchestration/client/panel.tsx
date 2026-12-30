@@ -1,3 +1,4 @@
+/* eslint-disable react-perf/jsx-no-new-function-as-prop, react-perf/jsx-no-new-object-as-prop, react-perf/jsx-no-new-array-as-prop -- The panel renders inline controls bound to the selected run. */
 import { WorkflowSetting } from "./workflow-setting.js";
 import { useRunSubscription } from "./use-run-subscription.js";
 import {
@@ -14,11 +15,15 @@ import {
   useTranslation,
   useWorkspaceLayout,
   type PluginAgentPanelProps,
+  type PluginWorkspaceLayoutState,
 } from "@getpaseo/plugin/client";
 import { Icon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import {
   approve,
   cancel,
+  configureAutoApproval,
+  retryDraftSnapshot,
+  revokeAutoApproval,
   canRerunWorkflow,
   canPublishOriginalWorkflow,
   cleanupNode,
@@ -28,6 +33,7 @@ import {
   isOptimizing,
   reservedRetryId,
   runIndicator,
+  workflowWaitStatus,
   retryWorkflowWithAi,
   launch,
   observeRun,
@@ -41,6 +47,7 @@ import {
   sendPost,
   sharedCleanupStep,
   type Run,
+  type RunListEntry,
 } from "../shared/contracts.js";
 import { workflowSource, type ExecutionNode } from "../shared/workflow-definition.js";
 import { deliverySummary } from "../shared/delivery.js";
@@ -49,6 +56,7 @@ import { stepStatus, WorkflowCanvas } from "./workflow-canvas.js";
 import { WorkflowEditor } from "./workflow-editor.js";
 import { REVIEW_PANEL, reviewMessages, reviewTitle } from "./workflow-review.js";
 import { WorkflowLibrary } from "./workflow-library.js";
+import { PendingRequestCard } from "./pending-request-card.js";
 import { BoardGraph } from "./board-graph.js";
 import {
   ArtifactViewer,
@@ -95,8 +103,109 @@ function Action({ styles, label, onPress, value, primary, disabled }: ActionProp
   );
 }
 
+const AGENT_PANEL_ID = "paseo/agent";
+const ORCHESTRATION_PANEL_ID = "agent-orchestration/orchestration";
+
+function agentChatTabId(state: PluginWorkspaceLayoutState, agentId: string): string | undefined {
+  const matches = state.tabs.filter(
+    (entry) => entry.panelId === AGENT_PANEL_ID && entry.params.agentId === agentId,
+  );
+  return matches.length === 1 ? matches[0].id : undefined;
+}
+
 export function OrchestrationPanel(props: PluginAgentPanelProps) {
-  return <RunPanel key={props.params.agentId} {...props} />;
+  const { t } = useWorkflowTranslation();
+  const agentId = props.params.agentId;
+  const workspace = useWorkspaceLayout(props.workspaceId);
+  const backTabId = useWorkspaceLayout(props.workspaceId, (state) =>
+    agentChatTabId(state, agentId),
+  );
+  const goBack = useCallback(() => {
+    const state = workspace.get();
+    const current = state.tabs.find((entry) => entry.id === props.tab.id);
+    if (
+      !current ||
+      current.panelId !== ORCHESTRATION_PANEL_ID ||
+      current.params.agentId !== agentId ||
+      !backTabId
+    )
+      return;
+    const target = agentChatTabId(state, agentId);
+    if (target !== backTabId) return;
+    workspace.focus(target);
+  }, [workspace, agentId, backTabId, props.tab.id]);
+  const [selectedRunId, setSelectedRunId] = useState<string | undefined>();
+  const [runs, setRuns] = useState<RunListEntry[]>([]);
+  useSubscription(observeRun, { agentId, allRuns: true }, (event) => {
+    if (event.runs) setRuns(event.runs);
+  });
+  const effectiveRunId = selectedRunId ?? runs[0]?.runId;
+  const colors = props.theme.colors;
+  return (
+    <View style={{ flex: 1 }}>
+      {props.layout.compact && backTabId ? (
+        <View style={{ paddingHorizontal: 12, paddingTop: 8 }}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t("back")}
+            onPress={goBack}
+            style={{
+              alignSelf: "flex-start",
+              paddingHorizontal: 8,
+              paddingVertical: 4,
+              borderRadius: 6,
+              borderWidth: StyleSheet.hairlineWidth,
+              borderColor: colors.border,
+            }}
+          >
+            <Text style={{ color: colors.foreground, fontSize: 12 }}>{t("back")}</Text>
+          </Pressable>
+        </View>
+      ) : null}
+      {runs.length ? (
+        <View
+          style={{
+            flexDirection: "row",
+            flexWrap: "wrap",
+            gap: 6,
+            paddingHorizontal: 12,
+            paddingTop: 8,
+          }}
+        >
+          {runs.slice(0, 8).map((entry) => {
+            const active = entry.runId === effectiveRunId;
+            return (
+              <Pressable
+                key={entry.runId}
+                accessibilityRole="button"
+                accessibilityState={{ selected: active }}
+                onPress={() => setSelectedRunId(entry.runId)}
+                style={{
+                  paddingHorizontal: 8,
+                  paddingVertical: 4,
+                  borderRadius: 6,
+                  borderWidth: StyleSheet.hairlineWidth,
+                  borderColor: active ? colors.accent : colors.border,
+                }}
+              >
+                <Text style={{ color: colors.foreground, fontSize: 12 }}>
+                  {entry.workflowName} · {t(`status.${entry.waitingStatus ?? entry.status}`)} ·{" "}
+                  {entry.runId.slice(0, 8)}
+                  {entry.pendingCount ? ` · 待办 ${entry.pendingCount}` : ""}
+                  {entry.writeConflict ? " · 写入冲突" : ""}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+      ) : null}
+      <RunPanel
+        key={`${agentId}:${effectiveRunId ?? "latest"}`}
+        {...props}
+        selectedRunId={effectiveRunId}
+      />
+    </View>
+  );
 }
 
 export function WorkflowLibraryPanel({
@@ -155,6 +264,7 @@ function canStartWorkflow(run: Run | null) {
   );
 }
 
+// eslint-disable-next-line complexity
 function RunPanel({
   params: { agentId },
   workspaceId,
@@ -162,7 +272,10 @@ function RunPanel({
   layout,
   navigation,
   tab,
-}: PluginAgentPanelProps) {
+  selectedRunId,
+}: PluginAgentPanelProps & {
+  selectedRunId?: string;
+}) {
   const { t } = useWorkflowTranslation();
   const [run, setRun] = useState<Run | null>(null);
   const [artifactState, setArtifactState] = useTabState(tab, artifactTabState, { draft: null });
@@ -190,10 +303,16 @@ function RunPanel({
       Boolean(artifactState.draft) || (modifiedWorkflowId !== null && modifiedWorkflowId === runId),
     );
   }, [artifactState.draft, modifiedWorkflowId, runId, setModified]);
-  const { subscription, live, canReconnect, reconnect } = useRunSubscription(agentId, setRun);
+  const { subscription, live, canReconnect, reconnect } = useRunSubscription(
+    agentId,
+    setRun,
+    selectedRunId,
+  );
   const indicator = live ? runIndicator(run) : undefined;
   useEffect(() => {
     if (indicator === "running") setTitle?.(`◉ ${t("workflowRunningIndicator")}`);
+    else if (indicator === "approval") setTitle?.(`⚠ ${t("workflowApprovalIndicator")}`);
+    else if (indicator === "input") setTitle?.(`… ${t("workflowInputIndicator")}`);
     else if (indicator === "failed") setTitle?.(`⚠ ${t("workflowFailedIndicator")}`);
     else setTitle?.(null);
   }, [indicator, setTitle, t]);
@@ -300,6 +419,24 @@ function RunPanel({
       )}
       {canReconnect(run) && <Action styles={styles} label={t("reconnect")} onPress={reconnect} />}
       <PendingReviews run={run} openReview={openReview} styles={styles} />
+      <PendingRequestCard
+        agentId={agentId}
+        run={run}
+        colors={colors}
+        compact={layout.compact}
+        initialCollapsed={false}
+        inPanel
+        testID="workflow-panel-pending"
+      />
+      {run ? (
+        <AutoApprovalControls
+          key={JSON.stringify([run.id, run.autoApproval?.grant?.version])}
+          agentId={run.coordinator ?? agentId}
+          run={run}
+          styles={styles}
+          colors={colors}
+        />
+      ) : null}
       {run ? (
         <RunDetails
           key={run.id}
@@ -367,6 +504,8 @@ function runAvailability(run: Run, unavailable: boolean) {
 }
 
 function displayRunStatus(run: Run) {
+  const waiting = workflowWaitStatus(run);
+  if (waiting) return waiting;
   // Followers still wait for optimization. The result is already committed.
   return run.status === "running" && !run.publicationIssue && isOptimizing(run)
     ? "done"
@@ -374,8 +513,9 @@ function displayRunStatus(run: Run) {
 }
 
 function runStatusLabel(run: Run, t: WorkflowTranslate) {
-  if (run.recovery?.nextRetryAt !== undefined) return t("retryWaiting");
   const status = displayRunStatus(run);
+  if (status !== "approval" && status !== "input" && run.recovery?.nextRetryAt !== undefined)
+    return t("retryWaiting");
   return t(`status.${status === "done" ? (run.outcome ?? status) : status}`);
 }
 
@@ -386,6 +526,7 @@ function RunHeading({ run, colors, styles }: Pick<RunDetailsProps, "run" | "colo
     failed: { color: colors.statusDanger, icon: "CircleAlert" },
     running: { color: colors.accent, icon: "CirclePlay" },
     approval: { color: colors.statusWarning, icon: "ShieldAlert" },
+    input: { color: colors.statusWarning, icon: "MessageCircle" },
     blocked: { color: colors.statusWarning, icon: "CircleSlash" },
     done: { color: colors.statusSuccess, icon: "CircleCheck" },
     canceled: { color: colors.foregroundMuted, icon: "Circle" },
@@ -406,6 +547,215 @@ function RunHeading({ run, colors, styles }: Pick<RunDetailsProps, "run" | "colo
       <Text selectable style={styles.request}>
         {run.request}
       </Text>
+    </View>
+  );
+}
+
+function probeLabel(probe: { ok: boolean; error?: string } | undefined) {
+  if (!probe) return "未完成";
+  if (probe.ok) return "成功";
+  return probe.error ?? "失败";
+}
+
+// eslint-disable-next-line complexity
+function AutoApprovalControls({
+  agentId,
+  run,
+  styles,
+  colors,
+}: {
+  agentId: string;
+  run: Run;
+  styles: Styles;
+  colors: Record<string, string>;
+}) {
+  const configure = useRpc(configureAutoApproval);
+  const revoke = useRpc(revokeAutoApproval);
+  const retrySnapshot = useRpc(retryDraftSnapshot);
+  const grant = run.autoApproval?.grant;
+  const [enabled, setEnabled] = useState(grant?.enabled ?? false);
+  const [operations, setOperations] = useState((grant?.operations ?? []).join(", "));
+  const [files, setFiles] = useState((grant?.files ?? []).join(", "));
+  const [environments, setEnvironments] = useState((grant?.environments ?? []).join(", "));
+  const [maxUses, setMaxUses] = useState(String(grant?.maxUses ?? 1));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [expanded, setExpanded] = useState(false);
+  const saveGrant = useCallback(() => {
+    const uses = Number(maxUses);
+    if (!Number.isInteger(uses) || uses < 1 || uses > 1000) {
+      setError("允许次数须为 1 至 1000 的整数。");
+      return;
+    }
+    setBusy(true);
+    setError("");
+    const split = (value: string) =>
+      value
+        .split(/[,\n]/)
+        .map((entry) => entry.trim())
+        .filter(Boolean);
+    void configure({
+      agentId,
+      runId: run.id,
+      enabled,
+      operations: split(operations),
+      files: split(files),
+      environments: split(environments),
+      maxUses: uses,
+    })
+      .catch((cause: unknown) => setError(cause instanceof Error ? cause.message : String(cause)))
+      .finally(() => setBusy(false));
+  }, [agentId, configure, enabled, environments, files, maxUses, operations, run.id]);
+  const stop = useCallback(() => {
+    setBusy(true);
+    setError("");
+    void revoke({ agentId, runId: run.id })
+      .catch((cause: unknown) => setError(cause instanceof Error ? cause.message : String(cause)))
+      .finally(() => setBusy(false));
+  }, [agentId, revoke, run.id]);
+  const retry = useCallback(() => {
+    setBusy(true);
+    setError("");
+    void retrySnapshot({ agentId, runId: run.id })
+      .catch((cause: unknown) => setError(cause instanceof Error ? cause.message : String(cause)))
+      .finally(() => setBusy(false));
+  }, [agentId, retrySnapshot, run.id]);
+  const decisions = run.autoApproval?.decisions.slice(-5) ?? [];
+  const revocations = run.autoApproval?.revocations?.slice(-5) ?? [];
+  const pending = new Map<string, NonNullable<Run["autoApproval"]>["pending"][number]>();
+  for (const request of run.autoApproval?.pending ?? []) {
+    if (request.runId !== run.id) continue;
+    const key = JSON.stringify([run.id, request.id, request.nodeInstance, grant?.version]);
+    pending.set(key, request);
+  }
+  const recovery = run.acpRecovery?.entries.slice(-4) ?? [];
+  const snapshotError = run.optimization?.snapshotError;
+  const versionError = run.optimization?.versionError;
+  return (
+    <View style={styles.card} testID="workflow-auto-approval">
+      <Text style={styles.section}>模型自动审批（默认关闭）</Text>
+      <Text style={styles.muted}>
+        仅按用户显式授权判断，服务端提交时复核授权、材料版本与剩余次数。
+        {grant ? ` 已用 ${grant.used}/${grant.maxUses}` : ""}
+      </Text>
+      <Pressable accessibilityRole="button" onPress={() => setExpanded(!expanded)}>
+        <Text style={{ color: colors.accent, fontSize: 12 }}>
+          {expanded ? "收起自动审批设置" : "展开自动审批设置"}
+        </Text>
+      </Pressable>
+      {expanded ? (
+        <View style={{ gap: 6 }}>
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => setEnabled(!enabled)}
+            style={styles.button}
+          >
+            <Text style={styles.text}>{enabled ? "已开启（点击关闭）" : "已关闭（点击开启）"}</Text>
+          </Pressable>
+          <TextInput
+            accessibilityLabel="允许的操作"
+            placeholder="允许的操作，逗号分隔"
+            style={styles.input}
+            value={operations}
+            onChangeText={setOperations}
+          />
+          <TextInput
+            accessibilityLabel="允许的文件"
+            placeholder="允许的文件或目录前缀，逗号分隔"
+            style={styles.input}
+            value={files}
+            onChangeText={setFiles}
+          />
+          <TextInput
+            accessibilityLabel="允许的环境"
+            placeholder="允许的环境，逗号分隔"
+            style={styles.input}
+            value={environments}
+            onChangeText={setEnvironments}
+          />
+          <TextInput
+            accessibilityLabel="允许次数"
+            placeholder="允许次数"
+            style={styles.input}
+            value={maxUses}
+            onChangeText={setMaxUses}
+          />
+        </View>
+      ) : null}
+      <View style={styles.row}>
+        <Action
+          styles={styles}
+          label={busy ? "保存中…" : "保存授权设置"}
+          primary
+          disabled={busy}
+          onPress={saveGrant}
+        />
+        <Action styles={styles} label="撤销授权" disabled={busy} onPress={stop} />
+      </View>
+      {Array.from(pending, ([key, request]) => (
+        <View key={key + request.materialVersion} style={{ gap: 4 }}>
+          <Text style={styles.muted} selectable>
+            待审 · {request.id} · 材料 {request.materialVersion}
+          </Text>
+          {request.items.map((item) => (
+            <Text key={item.id} style={styles.muted} selectable>
+              {item.id} · {item.summary}
+            </Text>
+          ))}
+        </View>
+      ))}
+      {decisions.length ? (
+        <View style={{ gap: 4 }}>
+          {decisions.map((decision) => (
+            <Text key={decision.id} style={styles.muted} selectable>
+              {decision.outcome} · 来源 {decision.source}
+              {decision.model ? ` · ${decision.model}` : ""} · 依据 {decision.rationale ?? "无"} ·
+              材料 {decision.materialVersion.slice(0, 24)}
+              {decision.receipt ? ` · 回执剩余 ${decision.receipt.remainingUses}` : ""}
+            </Text>
+          ))}
+        </View>
+      ) : null}
+      {revocations.length ? (
+        <View style={{ gap: 4 }}>
+          {revocations.map((entry) => (
+            <Text key={entry.id} style={styles.muted} selectable>
+              已撤销未生效 · 来源 {entry.decision.source}
+              {entry.decision.model ? ` · ${entry.decision.model}` : ""} · 依据{" "}
+              {entry.decision.rationale ?? "无"} · 版本 {entry.decision.grantVersion ?? "无"} · 材料{" "}
+              {entry.decision.materialVersion.slice(0, 24)}
+              {entry.decision.receipt
+                ? ` · 原回执剩余 ${entry.decision.receipt.remainingUses}`
+                : ""}{" "}
+              · 撤销于 {entry.revokedAt}
+            </Text>
+          ))}
+        </View>
+      ) : null}
+      {snapshotError || versionError ? (
+        <View style={{ gap: 4 }}>
+          <Text accessibilityRole="alert" style={styles.danger}>
+            {snapshotError ?? versionError}
+          </Text>
+          <Action styles={styles} label="保存并重试" disabled={busy} onPress={retry} />
+        </View>
+      ) : null}
+      {recovery.length ? (
+        <View style={{ gap: 4 }}>
+          {recovery.map((entry) => (
+            <Text key={entry.id} style={styles.muted} selectable>
+              ACP 恢复 · {entry.branch} · 第 {entry.round} 轮/尝试 {entry.attempt} · {entry.status}{" "}
+              · 原因 {entry.cause} · 探测 {probeLabel(entry.probe)}
+              {entry.nextRetryAt ? ` · 下次 ${entry.nextRetryAt}` : ""}
+            </Text>
+          ))}
+        </View>
+      ) : null}
+      {error ? (
+        <Text accessibilityRole="alert" style={styles.danger}>
+          {error}
+        </Text>
+      ) : null}
     </View>
   );
 }

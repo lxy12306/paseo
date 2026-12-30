@@ -492,6 +492,19 @@ export const executionNode = z.object({
   backupAgentId: z.string().optional(),
   activeTarget: z.enum(["primary", "backup"]).optional(),
   activeConfig: runtimeAgentTarget.optional(),
+  creationAttempt: z
+    .object({
+      idempotencyKey: z.string().min(1).max(512),
+      workspaceKey: z.string().min(1).max(512).optional(),
+      role: z.string().min(1).optional(),
+      memberKey: z.string().min(1).optional(),
+      generation: z.number().int().positive().optional(),
+      provider: z.string().min(1).optional(),
+      model: z.string().min(1).optional(),
+      thinking: z.string().min(1).optional(),
+      readOnly: z.boolean().optional(),
+    })
+    .optional(),
   switchReason: z.string().optional(),
   switches: z
     .array(

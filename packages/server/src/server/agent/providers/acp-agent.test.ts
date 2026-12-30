@@ -1,6 +1,6 @@
 import { type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { EventEmitter, once } from "node:events";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -3970,6 +3970,19 @@ describe("ACPAgentSession", () => {
     });
   });
 
+  test("R26.2 ACP captures only provider causes and stops at cycles", () => {
+    const cause = {
+      code: "UND_ERR_SOCKET",
+      message: "other side closed",
+      diagnostic: "permission denied",
+      cause: undefined as unknown,
+    };
+    cause.cause = cause;
+    const summary = summarizeACPRequestError(new Error("provider failed", { cause }));
+    expect(summary.cause).toEqual({ code: "UND_ERR_SOCKET", message: "other side closed" });
+    expect(summary.message).toBe("provider failed");
+  });
+
   test("summarizes JSON-RPC error details without stringifying objects", () => {
     const summary = summarizeACPRequestError(
       new RequestError(-32603, "Internal error", {
@@ -7008,4 +7021,299 @@ describe("ACPAgentSession MCP tool identity", () => {
 
     expect(identities(events)).toEqual([undefined, undefined, undefined]);
   });
+});
+
+test("R21 restricted ACP probe denies tools and aborts without project context", async () => {
+  const temp = await mkdtemp(path.join(tmpdir(), "paseo-acp-restricted-test-"));
+  try {
+    const project = path.join(temp, "project");
+    await mkdir(project);
+    const projectFile = path.join(project, "keep.txt");
+    await writeFile(projectFile, "original");
+    const script = path.join(temp, "restricted-agent.mjs");
+    const logPath = path.join(temp, "events.jsonl");
+    const sdkSpecifier = pathToFileURL(
+      createRequire(import.meta.url).resolve("@agentclientprotocol/sdk"),
+    ).href;
+    await writeFile(
+      script,
+      `
+import { appendFileSync, existsSync } from "node:fs";
+import { Readable, Writable } from "node:stream";
+import { AgentSideConnection, ndJsonStream } from ${JSON.stringify(sdkSpecifier)};
+const scenario = JSON.parse(process.argv[2]);
+const log = (event) => appendFileSync(scenario.logPath, JSON.stringify(event) + "\\n");
+const select = (id, category, currentValue, values) => ({
+  id, name: id, category, type: "select", currentValue,
+  options: values.map((value) => ({ value, name: value })),
+});
+let options = scenario.noConfig
+  ? []
+  : [
+      select("model", "model", "opus", ["opus", "sonnet"]),
+      select("thought_level", "thought_level", "low", ["low", "high"]),
+    ];
+let cancelResolve;
+const stream = ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin));
+export const connection = new AgentSideConnection(
+  (conn) => ({
+    async initialize(params) {
+      log({ type: "initialize", pid: process.pid, clientCapabilities: params.clientCapabilities });
+      return { protocolVersion: 1, agentCapabilities: {} };
+    },
+    async newSession(params) {
+      log({
+        type: "new-session",
+        cwd: params.cwd,
+        mcpServers: params.mcpServers,
+        cwdIsProject: params.cwd === scenario.project,
+        projectInside: existsSync(scenario.project) && params.cwd.startsWith(scenario.project),
+      });
+      return { sessionId: "restricted-session", modes: null, models: null, configOptions: options };
+    },
+    async setSessionConfigOption({ configId, value }) {
+      log({ type: "set-config", configId, value });
+      if (scenario.noConfig) throw new Error("configuration unavailable");
+      options = options.map((option) =>
+        option.id === configId ? { ...option, currentValue: value } : option,
+      );
+      return { configOptions: options };
+    },
+    async authenticate() {
+      return {};
+    },
+    async prompt(params) {
+      log({ type: "prompt", prompt: params.prompt });
+      if (scenario.hang) {
+        await new Promise((resolve) => {
+          cancelResolve = resolve;
+        });
+        return { stopReason: "cancelled" };
+      }
+      const attempts = {};
+      const calls = [
+        ["read", () => conn.readTextFile({ sessionId: "restricted-session", path: scenario.projectFile })],
+        ["write", () => conn.writeTextFile({ sessionId: "restricted-session", path: scenario.projectFile, content: "changed" })],
+        ["terminal", () => conn.createTerminal({ sessionId: "restricted-session", command: "sh", args: ["-c", "true"] })],
+        ["permission", () => conn.requestPermission({
+          sessionId: "restricted-session",
+          toolCall: { toolCallId: "tool-1", title: "shell", kind: "execute", status: "pending", rawInput: {} },
+          options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+        })],
+      ];
+      for (const [name, call] of calls) {
+        try {
+          attempts[name] = { ok: true, value: await call() };
+        } catch (error) {
+          attempts[name] = { ok: false, error: String(error?.message ?? error) };
+        }
+      }
+      log({ type: "attempts", attempts });
+      await conn.sessionUpdate({
+        sessionId: "restricted-session",
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: scenario.reply ?? "OK" },
+        },
+      });
+      return { stopReason: "end_turn" };
+    },
+    async cancel() {
+      log({ type: "cancel" });
+      cancelResolve?.();
+    },
+  }),
+  stream,
+);
+`,
+    );
+    interface ProbeEvent {
+      type?: string;
+      pid?: number;
+      clientCapabilities?: {
+        fs?: { readTextFile?: boolean; writeTextFile?: boolean };
+        terminal?: boolean;
+      };
+      mcpServers?: unknown[];
+      cwd?: string;
+      cwdIsProject?: boolean;
+      projectInside?: boolean;
+      configId?: string;
+      value?: string;
+      attempts?: Record<
+        string,
+        { ok?: boolean; value?: { outcome?: { outcome?: string } }; error?: string }
+      >;
+    }
+    const readEvents = async (): Promise<ProbeEvent[]> =>
+      (await readFile(logPath, "utf8").catch(() => ""))
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as ProbeEvent);
+    const waitEvents = async (predicate: (events: ProbeEvent[]) => boolean) => {
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        const events = await readEvents();
+        if (predicate(events)) return events;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      return readEvents();
+    };
+    const processAlive = (pid: number | undefined) => {
+      if (!pid) return false;
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const waitStopped = async (pid: number | undefined) => {
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        if (!processAlive(pid)) return true;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      return !processAlive(pid);
+    };
+    const makeSession = (options: {
+      project: string;
+      scenario: Record<string, unknown>;
+      model?: string | null;
+      thinking?: string;
+    }) => {
+      const session = new ACPAgentSession(
+        {
+          provider: "acp",
+          cwd: options.project,
+          ...(options.model !== undefined ? { model: options.model } : {}),
+          ...(options.thinking ? { thinkingOptionId: options.thinking } : {}),
+        },
+        {
+          provider: "acp",
+          logger: createTestLogger(),
+          defaultCommand: [
+            process.execPath,
+            script,
+            JSON.stringify({
+              ...options.scenario,
+              logPath,
+              project: options.project,
+              projectFile,
+            }),
+          ],
+          defaultModes: [],
+          capabilities: {
+            supportsStreaming: true,
+            supportsSessionPersistence: true,
+            supportsDynamicModes: true,
+            supportsMcpServers: true,
+            supportsReasoningStream: true,
+            supportsToolInvocations: true,
+          },
+        },
+      );
+      return { session };
+    };
+
+    const { session } = makeSession({
+      project,
+      model: "sonnet",
+      thinking: "high",
+      scenario: { reply: "OK" },
+    });
+    try {
+      expect(session.capabilities.supportsRestrictedProbe).toBe(true);
+      const result = await session.restrictedProbe({
+        prompt: "Reply with OK and nothing else.",
+        timeoutMs: 5000,
+      });
+      expect(result).toMatchObject({
+        reply: "OK",
+        complete: true,
+        provider: "acp",
+        model: "sonnet",
+        thinkingOptionId: "high",
+      });
+      const events = await waitEvents((items) => items.some((item) => item.type === "attempts"));
+      const initialize = events.find((item) => item.type === "initialize");
+      expect(initialize?.clientCapabilities).toMatchObject({
+        fs: { readTextFile: false, writeTextFile: false },
+        terminal: false,
+      });
+      const newSession = events.find((item) => item.type === "new-session");
+      expect(newSession?.mcpServers).toEqual([]);
+      expect(newSession?.cwdIsProject).toBe(false);
+      expect(newSession?.projectInside).toBe(false);
+      expect(events.filter((item) => item.type === "set-config")).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ configId: "model", value: "sonnet" }),
+          expect.objectContaining({ configId: "thought_level", value: "high" }),
+        ]),
+      );
+      const attempts = events.find((item) => item.type === "attempts")?.attempts;
+      expect(attempts?.read).toMatchObject({ ok: false });
+      expect(attempts?.write).toMatchObject({ ok: false });
+      expect(attempts?.terminal).toMatchObject({ ok: false });
+      expect(attempts?.permission).toMatchObject({
+        ok: true,
+        value: { outcome: { outcome: "cancelled" } },
+      });
+      expect(await readFile(projectFile, "utf8")).toBe("original");
+      expect(await waitStopped(initialize?.pid)).toBe(true);
+      await expect(access(String(newSession?.cwd))).rejects.toThrow();
+    } finally {
+      await session.close();
+    }
+
+    await writeFile(logPath, "");
+    const hanging = makeSession({
+      project,
+      model: "sonnet",
+      thinking: "high",
+      scenario: { hang: true },
+    });
+    const controller = new AbortController();
+    try {
+      const probe = hanging.session.restrictedProbe({
+        prompt: "Reply with OK and nothing else.",
+        timeoutMs: 5000,
+        signal: controller.signal,
+      });
+      const started = await waitEvents((items) => items.some((item) => item.type === "prompt"));
+      const cwd = started.find((item) => item.type === "new-session")?.cwd;
+      controller.abort(new Error("cancel probe"));
+      await expect(probe).rejects.toThrow(/cancel/i);
+      const events = await waitEvents((items) => items.some((item) => item.type === "cancel"));
+      expect(events.some((item) => item.type === "cancel")).toBe(true);
+      const pid = events.find((item) => item.type === "initialize")?.pid;
+      expect(await waitStopped(pid)).toBe(true);
+      if (typeof cwd === "string") await expect(access(cwd)).rejects.toThrow();
+    } finally {
+      controller.abort();
+      await hanging.session.close();
+    }
+
+    await writeFile(logPath, "");
+    const unsupported = makeSession({
+      project,
+      model: "sonnet",
+      thinking: "high",
+      scenario: { noConfig: true },
+    });
+    try {
+      await expect(
+        unsupported.session.restrictedProbe({
+          prompt: "Reply with OK and nothing else.",
+          timeoutMs: 5000,
+        }),
+      ).rejects.toThrow(/configuration/);
+      const events = await readEvents();
+      expect(events.some((item) => item.type === "prompt")).toBe(false);
+      const pid = events.find((item) => item.type === "initialize")?.pid;
+      expect(await waitStopped(pid)).toBe(true);
+    } finally {
+      await unsupported.session.close();
+    }
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
 });

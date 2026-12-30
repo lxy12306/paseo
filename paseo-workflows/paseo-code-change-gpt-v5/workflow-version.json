@@ -1,8 +1,8 @@
 {
   "format": 1,
-  "version": 4,
+  "version": 5,
   "entry": "paseo-code-change-gpt.py",
-  "sourceDigest": "7bd6f29d92866e250705e4096b36e899834a3d09e7d2289d13a2519336e765fe",
+  "sourceDigest": "7095ebfaed57aa30986f166272b4343f7e9c9b5d77df4401477ae41e9222fd3f",
   "lessons": [
     {
       "id": "baseline-and-round-scope",
@@ -13,7 +13,7 @@
         "implement",
         "verify",
         "review_evidence",
-        "blocked",
+        "resolve_blocker",
         "local",
         "commit_local",
         "push_fork",
@@ -67,7 +67,7 @@
       "id": "distinguish-workspace-base",
       "title": "分别记录 Git 跟踪分支和 Paseo 比较基线",
       "guidance": "从 Git 读取当前分支的 upstream，另从工作区元数据核对 baseBranch。若工作区查询受限，将 baseBranch 留空并注明原因，保留已核实的检出绑定、分支和 HEAD。不要用 upstream 推断工作区比较基线。",
-      "nodes": ["baseline", "resume_preflight"]
+      "nodes": ["baseline"]
     },
     {
       "id": "inventory-missing-coverage",
@@ -79,14 +79,7 @@
       "id": "preflight-write-scope",
       "title": "分别核对实施和隔离验收所需的写权限",
       "guidance": "只读预检核对工作树绑定与基线，不能用自己的沙箱推断实施权限。由实施 Agent 核实目标路径和检出外独占临时目录的实际写权限。若遭拒，在交接材料中记录缺失权限、未执行阶段和恢复前要复核的基线。共享产物发布成功不能证明项目目录可写。",
-      "nodes": [
-        "baseline",
-        "implement",
-        "verify",
-        "resume_preflight",
-        "regression_repair",
-        "verify_repair"
-      ]
+      "nodes": ["baseline", "implement", "verify", "regression_repair", "verify_repair"]
     },
     {
       "id": "publication-cancel-boundary",
@@ -106,7 +99,14 @@
       "id": "recheck-local-prerequisites",
       "title": "单独复核 Git 忽略的材料和运行时",
       "guidance": "将任务依赖的本地参考文件和工具路径单列。交接时重新检查文件可读性和摘要，核查指定运行时是否存在、当前环境能否执行及版本是否满足仓库要求。分别报告初检结果和当前可用性，避免沿用已失效的环境结论。",
-      "nodes": ["baseline", "implement", "verify", "blocked", "regression_repair", "verify_repair"]
+      "nodes": [
+        "baseline",
+        "implement",
+        "verify",
+        "resolve_blocker",
+        "regression_repair",
+        "verify_repair"
+      ]
     },
     {
       "id": "retry-entry-matrix",
@@ -127,7 +127,6 @@
       "guidance": "预检将外部提供的改动前结果放入 priorReported，只把本轮实际执行的检查列入 executed。交接时保留来源和适用版本。按轮次、HEAD 和内容版本关联实施、验证、设备、裁决及回归记录，复用前核对命令、退出码、报告位置及通过场景。空实施清单只标识该清单。中断、待执行或仅覆盖改动前版本的结果不能计入改动后通过项。",
       "nodes": [
         "baseline",
-        "resume_preflight",
         "implement",
         "verify",
         "review_evidence",
@@ -210,6 +209,31 @@
   ],
   "scripts": [
     {
+      "id": "task-evidence",
+      "filename": "task-evidence.mjs",
+      "description": "按批核对改动与测试证据，按断言判断复用与连续失败。",
+      "usage": "按本次授权重建 match，旧禁发不挡独立隔离测试。接续用 initialize→resume→preflight，传 request、adapterCases。派发绑定 preflightDigest。超长 pendingSource 用 expand 核对。初始化用 initialize，显式传 previous=null 或 {runId,sha256,handoff}，异常交接需另传 legacy 原件。输出作为 audit-history.json 初始索引。仓库 Node 从 stdin 读 JSON。历史传 runId、handoff 和可选增量 delta。compact 仅验证写入者可用，成功发布短索引；lookup 传 caseId。delegate 仅由同一验收节点在本运行归档内登记整份清单，重复调用先核对原委派。sweep 按 required 全清单对账，附 pending 时汇总阻塞并生成修复组，focus 汇总变更范围，regression 核验收和回归清单并集，split 分流，recover 校验裁决，impact 计算复用。reconcile 只读区分证据过期与执行限制，等效引用必须核对原指纹和当前指纹。delivery 输出 changes.json。checkBatch 独立复核。snapshot、check、route 核单例。",
+      "sha256": "bfdd591737ecbc35cab11e2bc38a9676f111a3a12ff2caf9feddadddda90ef52",
+      "nodes": [
+        "baseline",
+        "investigate",
+        "verify",
+        "implement",
+        "takeover",
+        "investigate_more",
+        "complete_assignment",
+        "complete_changes",
+        "regression_repair",
+        "verify_repair",
+        "final_regression",
+        "resolve_deferred",
+        "second_opinion",
+        "resolve_blocker",
+        "record_recovery",
+        "record_regression_scope"
+      ]
+    },
+    {
       "id": "check-browser-receipt",
       "filename": "check-browser-receipt.mjs",
       "description": "按同一次执行校验测试进程退出和浏览器上下文创建、关闭事件。",
@@ -224,6 +248,22 @@
       "usage": "从仓库根设置 PASEO_BROWSER_ROOT 与 PASEO_WORKFLOW_EXECUTION_ID 后运行 node scripts/prepare-browser.mjs。新空目录传 --install，已备好独占 browsers 副本时省略。触摸惯性可传 --inertia，macOS 帧抖动可传 --mac-vsync。保留输出与退出码，清理由调用方负责。",
       "sha256": "ed99330e57f11dc25b5c8725cb404d8ce6929e8984a129dee04e852957810634",
       "nodes": ["implement", "verify", "final_regression", "verify_repair", "regression_repair"]
+    },
+    {
+      "id": "verification-contract",
+      "filename": "verification.md",
+      "description": "单节点验收、集中修复和定向复验的操作说明。",
+      "usage": "只读，不执行。核对节点指定的 SHA256，缺失或不符时不得启动验证。",
+      "sha256": "ea6e82f356edc73d5c7e04d1dfa875c5a38bd829ad71ae9434d62ed45859bee3",
+      "nodes": ["verify"]
+    },
+    {
+      "id": "run-batch",
+      "filename": "run-batch.mjs",
+      "description": "在同一验收节点连续执行所有可验用例，分别保存命中、退出与清理证据。",
+      "usage": "绑定根用仓库 Node 读取标准输入 JSON，传 mode、runId、node、version、workerId、path、sha256。先 bind 绑定唯一执行者，再 run 整份清单。中断用 status 查原结果。专用夹具按验证规则使用 runBatch 接口。",
+      "sha256": "98ad6b6f40a586f197d94db7be0ffb7a609e6e2eb8785037435fb6f1a1f95b1c",
+      "nodes": ["verify"]
     }
   ]
 }

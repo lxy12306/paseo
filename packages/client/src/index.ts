@@ -311,6 +311,33 @@ export interface PaseoAgentConfig {
   mcpServers?: PaseoAgentSessionConfig["mcpServers"];
 }
 
+export interface PaseoCreationObservationOptions {
+  kind?: "agent" | "workspace";
+  idempotencyKey: string;
+  onEvent?: (snapshot: CreationSnapshot | null) => void;
+}
+
+export interface PaseoCreationObservation {
+  readonly ready: Promise<CreationSnapshot | null>;
+  snapshot(): CreationSnapshot | null;
+  subscribe(listener: (snapshot: CreationSnapshot | null) => void): () => void;
+  release(): Promise<void>;
+}
+
+export interface PaseoRestrictedProbeRequest {
+  prompt: string;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+export interface PaseoRestrictedProbeResult {
+  reply: string;
+  complete: boolean;
+  provider?: string;
+  model?: string | null;
+  thinkingOptionId?: string | null;
+}
+
 export interface PaseoAgentCreateOptions {
   idempotencyKey?: string;
   agentId?: string;
@@ -547,6 +574,11 @@ export interface PaseoAgentHandle {
   setMetadata(patch: Record<string, JsonValue>): Promise<void>;
   /** Sends a prompt and resolves when that turn finishes or needs attention. */
   run(text: string, options?: PaseoAgentRunOptions): Promise<PaseoAgentRunResult>;
+  /**
+   * Optional host-confirmed restricted short prompt: no project context, no tools/files/terminals,
+   * original configuration, cancellable, and complete only when the host can guarantee it.
+   */
+  restrictedProbe?(request: PaseoRestrictedProbeRequest): Promise<PaseoRestrictedProbeResult>;
   /** Waits for the current turn, including one started with `prompt`. */
   /** Wait for the agent or, when specified, only this foreground turn. */
   waitForFinish(timeoutMs?: number, expectedTurnId?: string): Promise<PaseoAgentRunResult>;
@@ -573,6 +605,8 @@ export interface PaseoAgentActions {
   list(options?: PaseoAgentListOptions): Promise<PaseoAgentListResult>;
   ref(agent: string | PaseoAgent): PaseoAgentHandle;
   create(options: PaseoAgentCreateOptions): Promise<PaseoAgentHandle>;
+  /** Observe an original creation key without creating or retrying. */
+  observeCreation?(input: PaseoCreationObservationOptions): PaseoCreationObservation | undefined;
   /**
    * Local event subscription over the low-level driver's agent_update stream.
    * The returned function only removes this SDK listener.
@@ -761,7 +795,13 @@ function toDaemonAgentCreateOptions(
 
 export function createPaseoApi(
   daemonClient: DaemonClient,
-  scopeOptions?: { signal?: AbortSignal },
+  scopeOptions?: {
+    signal?: AbortSignal;
+    restrictedProbe?: (
+      agentId: string,
+      request: PaseoRestrictedProbeRequest,
+    ) => Promise<PaseoRestrictedProbeResult>;
+  },
 ): PaseoApi {
   const handles = new Set<{ release(): Promise<void> }>();
   const agentListeners = new Set<PaseoAgentUpdateHandler>();
@@ -798,6 +838,7 @@ export function createPaseoApi(
     (agentId, handler) => own(() => daemonClient.subscribeAgentTimeline(agentId, handler)),
     () => own(() => daemonClient.observeAgentBackgroundWork()),
     own,
+    scopeOptions?.restrictedProbe,
   );
   const createAgent = async (
     options: PaseoAgentCreateOptions,
@@ -963,6 +1004,8 @@ export function createPaseoApi(
       list: listAgents,
       ref: (agent) => createAgentHandle(agent),
       create: (options) => createAgent(options),
+      observeCreation: (input) =>
+        daemonClient.observeCreation(input.kind ?? "agent", input.idempotencyKey, input.onEvent),
       subscribe: listenAgents,
     },
     providers: {
@@ -1142,6 +1185,10 @@ function createAgentHandleFactory(
   subscribeTimeline: DaemonClient["subscribeAgentTimeline"],
   observeBackgroundWork: () => ReturnType<DaemonClient["observeAgentBackgroundWork"]>,
   own: <T extends { release(): Promise<void> }>(create: () => T) => T,
+  restrictedProbe?: (
+    agentId: string,
+    request: PaseoRestrictedProbeRequest,
+  ) => Promise<PaseoRestrictedProbeResult>,
 ): AgentHandleFactory {
   return (agent) => {
     const id = typeof agent === "string" ? agent : agent.id;
@@ -1372,6 +1419,9 @@ function createAgentHandleFactory(
         }),
     };
 
+    if (restrictedProbe) {
+      handle.restrictedProbe = (request) => restrictedProbe(id, request);
+    }
     return handle;
   };
 }

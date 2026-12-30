@@ -1,7 +1,8 @@
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { createHash } from "node:crypto";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { removeSkill, syncSkills } from "./sync";
 
 interface Sandbox {
@@ -40,6 +41,70 @@ async function writeBundleSkill(
   }
 }
 
+async function readSkillTargets({ root, installDirs }: Sandbox) {
+  return Promise.all(
+    installDirs.map(async (dir) => {
+      const files = (await fs.readdir(dir, { recursive: true, withFileTypes: true })).filter((f) =>
+        f.isFile(),
+      );
+      return Promise.all(
+        files
+          .map((f) => path.join(f.parentPath, f.name))
+          .sort()
+          .map(async (file) => ({
+            target: path.relative(root, file),
+            sha256: createHash("sha256")
+              .update(await fs.readFile(file))
+              .digest("hex"),
+            modified: (await fs.stat(file)).mtimeMs,
+          })),
+      );
+    }),
+  );
+}
+
+async function recordSkillSync(sandbox: Sandbox, phase: string, evidence: object) {
+  const json = JSON.stringify(evidence);
+  const directory =
+    process.env.PASEO_WORKFLOW_EXECUTION_ID && process.env.TMPDIR
+      ? await fs.mkdtemp(path.join(os.tmpdir(), "r25-sync-receipt-"))
+      : sandbox.root;
+  const file = path.join(directory, phase + ".json");
+  const output = await fs.open(file, "wx");
+  try {
+    await output.writeFile(json);
+  } finally {
+    await output.close();
+  }
+  const saved = JSON.parse(await fs.readFile(file, "utf8"));
+  expect(saved).toEqual(evidence);
+  console.info("R25.1-S2", phase, file, json);
+}
+
+function syntheticSkillSnapshot(sandbox: Sandbox, skill: string) {
+  return sandbox.installDirs.map((dir) =>
+    ["SKILL.md", ".paseo-managed-files.json"].map((name) => ({
+      target: path.join(path.relative(sandbox.root, dir), skill, name),
+      sha256: createHash("sha256").update(name).digest("hex"),
+      modified: 1,
+    })),
+  );
+}
+
+function checkSkillSnapshot(
+  snapshot: Awaited<ReturnType<typeof readSkillTargets>>,
+  directories: string[],
+) {
+  expect(snapshot).toHaveLength(directories.length);
+  for (const files of snapshot) {
+    for (const name of ["SKILL.md", ".paseo-managed-files.json"]) {
+      expect(files.some((file) => file.target.endsWith(path.join("paseo-workflow", name)))).toBe(
+        true,
+      );
+    }
+  }
+}
+
 describe("syncSkills", () => {
   let sandbox: Sandbox;
 
@@ -49,6 +114,163 @@ describe("syncSkills", () => {
 
   afterEach(async () => {
     await fs.rm(sandbox.root, { recursive: true, force: true });
+  });
+
+  it("R25.1-S1 选装工作流技能并重复同步保留其他选择", async () => {
+    const { sourceDir, installDirs, codexDir } = sandbox;
+    const file = "paseo-workflow/SKILL.md";
+    const source = path.resolve(import.meta.dirname, "../../../../../../skills/paseo-workflow");
+    await fs.cp(source, path.join(sourceDir, "paseo-workflow"), { recursive: true });
+    await writeBundleSkill(sourceDir, "paseo", { "SKILL.md": "chosen" });
+    const prior = ["paseo"];
+    const options = { sourceDir, installDirs, codexDir };
+    await syncSkills({ ...options, skillNames: prior });
+    for (const dir of installDirs) {
+      await expect(fs.stat(path.join(dir, file))).rejects.toMatchObject({ code: "ENOENT" });
+      await writeBundleSkill(dir, "personal", { "SKILL.md": "untouched" });
+    }
+    const selected = [...prior, "paseo-workflow"];
+    async function syncSelected() {
+      const writes = vi.spyOn(fs, "writeFile");
+      try {
+        const result = await syncSkills({ ...options, skillNames: selected });
+        const targets = writes.mock.calls.map(([target]) => String(target)).sort();
+        return { ...result, targets };
+      } finally {
+        writes.mockRestore();
+      }
+    }
+    const skill = "paseo-workflow";
+    const manifest = ".paseo-managed-files.json";
+    const installed = await syncSelected();
+    console.info(
+      "R25.1-S1 writes",
+      JSON.stringify(installed.targets.map((target) => path.relative(sandbox.root, target))),
+    );
+    expect(installed.processedSkills).toBe(2);
+    expect(installed.changedFiles).toBe(installDirs.length);
+    expect(installed.targets).toEqual(
+      installDirs.flatMap((dir) => [path.join(dir, file), path.join(dir, skill, manifest)]).sort(),
+    );
+    const contents = await fs.readFile(path.join(sourceDir, file), "utf8");
+    const hash = (value: string) => createHash("sha256").update(value).digest("hex");
+    const managed = { version: 1, files: { "SKILL.md": hash(contents) } };
+    const first = await readSkillTargets(sandbox);
+    const again = await syncSelected();
+    expect(again.changedFiles).toBe(0);
+    expect(again.targets).toEqual([]);
+    expect(await readSkillTargets(sandbox)).toEqual(first);
+    for (const dir of installDirs) {
+      expect(JSON.parse(await fs.readFile(path.join(dir, skill, manifest), "utf8"))).toEqual(
+        managed,
+      );
+      expect(await fs.readFile(path.join(dir, file), "utf8")).toBe(contents);
+      expect(await fs.readFile(path.join(dir, "personal/SKILL.md"), "utf8")).toBe("untouched");
+      expect(await fs.readFile(path.join(dir, "paseo/SKILL.md"), "utf8")).toBe("chosen");
+    }
+    expect(prior).toEqual(["paseo"]);
+    await expect(fs.stat(path.join(codexDir, file))).rejects.toMatchObject({ code: "ENOENT" });
+
+    const active = path.join(sandbox.agentsDir, skill);
+    const activeManifest = path.join(active, manifest);
+    await fs.rm(activeManifest);
+    const repaired = await syncSelected();
+    expect(repaired.changedFiles).toBe(0);
+    expect(repaired.targets).toEqual([activeManifest]);
+    expect(JSON.parse(await fs.readFile(activeManifest, "utf8"))).toEqual(managed);
+
+    // Both copies have one stale managed file, one user edit and one untracked file.
+    const stale = { "obsolete.md": hash("old"), "edited.md": hash("original") };
+    async function seedOldCopy(dir: string, files: Record<string, string>) {
+      await writeBundleSkill(dir, skill, {
+        "obsolete.md": "old",
+        "edited.md": "user edit",
+        "personal.md": "unmanaged",
+        [manifest]: JSON.stringify({ version: 1, files: { ...files, ...stale } }),
+      });
+    }
+    async function checkPreserved(dir: string) {
+      await expect(fs.stat(path.join(dir, "obsolete.md"))).rejects.toMatchObject({
+        code: "ENOENT",
+      });
+      expect(await fs.readFile(path.join(dir, "edited.md"), "utf8")).toBe("user edit");
+      expect(await fs.readFile(path.join(dir, "personal.md"), "utf8")).toBe("unmanaged");
+    }
+    await seedOldCopy(sandbox.agentsDir, managed.files);
+    const pruned = await syncSelected();
+    expect(pruned.changedFiles).toBe(1);
+    expect(pruned.targets).toEqual([activeManifest]);
+    expect(JSON.parse(await fs.readFile(activeManifest, "utf8"))).toEqual(managed);
+    await checkPreserved(active);
+
+    await seedOldCopy(codexDir, {});
+    const legacy = path.join(codexDir, skill);
+    const retired = await syncSelected();
+    expect(retired.changedFiles).toBe(1);
+    expect(retired.targets).toEqual([]);
+    await expect(fs.stat(path.join(legacy, manifest))).rejects.toMatchObject({ code: "ENOENT" });
+    await checkPreserved(legacy);
+    const stable = await syncSelected();
+    expect(stable.changedFiles).toBe(0);
+    expect(stable.targets).toEqual([]);
+    await checkPreserved(active);
+    await checkPreserved(legacy);
+  });
+
+  it("R25 second sync preserves selected workflow skills without writes", async () => {
+    const { sourceDir, installDirs, codexDir } = sandbox;
+    const skill = "paseo-workflow";
+    const options = { sourceDir, installDirs, codexDir };
+    const source = path.resolve(import.meta.dirname, "../../../../../../skills/paseo-workflow");
+    await fs.cp(source, path.join(sourceDir, skill), { recursive: true });
+    await writeBundleSkill(sourceDir, "paseo", { "SKILL.md": "chosen" });
+    const prior = ["paseo"];
+    await syncSkills({ ...options, skillNames: prior });
+    for (const dir of installDirs) await writeBundleSkill(dir, "personal", { "SKILL.md": "keep" });
+    const selected = [...prior, skill];
+    const original = await readSkillTargets(sandbox);
+    const synthetic = syntheticSkillSnapshot(sandbox, skill);
+    checkSkillSnapshot(synthetic, installDirs);
+    const incomplete = synthetic.map((files) => files.slice(1));
+    expect(() => checkSkillSnapshot(incomplete, installDirs)).toThrow();
+    await recordSkillSync(sandbox, "capture-check", { synthetic, missingRejected: true });
+    const writes = vi.spyOn(fs, "writeFile");
+    try {
+      const installed = await syncSkills({ ...options, skillNames: selected });
+      const first = await readSkillTargets(sandbox);
+      const targets: string[] = [];
+      for (const [target] of writes.mock.calls)
+        targets.push(path.relative(sandbox.root, String(target)));
+      await recordSkillSync(sandbox, "first", { original, first, targets, installed });
+      checkSkillSnapshot(first, installDirs);
+      expect(installed.processedSkills).toBe(2);
+      const content = await fs.readFile(path.join(source, "SKILL.md"), "utf8");
+      for (const [i, dir] of installDirs.entries()) {
+        expect(first[i]).toEqual(expect.arrayContaining(original[i]));
+        expect(await fs.readFile(path.join(dir, skill, "SKILL.md"), "utf8")).toBe(content);
+        const manifest = JSON.parse(
+          await fs.readFile(path.join(dir, skill, ".paseo-managed-files.json"), "utf8"),
+        );
+        expect(manifest.files["SKILL.md"]).toBe(createHash("sha256").update(content).digest("hex"));
+      }
+      writes.mockClear();
+      const again = await syncSkills({ ...options, skillNames: selected });
+      const second = await readSkillTargets(sandbox);
+      await recordSkillSync(sandbox, "second", {
+        second,
+        writes: writes.mock.calls.length,
+        targets: writes.mock.calls.map(([target]) => path.relative(sandbox.root, String(target))),
+        again,
+      });
+      checkSkillSnapshot(second, installDirs);
+      expect(again.changedFiles).toBe(0);
+      expect(writes).not.toHaveBeenCalled();
+      expect(second).toEqual(first);
+      expect(prior).toEqual(["paseo"]);
+      await expect(fs.stat(path.join(codexDir, skill))).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      writes.mockRestore();
+    }
   });
 
   it("overwrites on-disk skill content when the bundle differs", async () => {

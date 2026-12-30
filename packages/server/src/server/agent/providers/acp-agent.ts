@@ -11,7 +11,7 @@ import { type ChildProcess, type ChildProcessWithoutNullStreams } from "node:chi
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import fs from "node:fs/promises";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { Readable, Writable } from "node:stream";
 import { setImmediate } from "node:timers/promises";
@@ -100,7 +100,10 @@ import {
   type AgentSession,
   type AgentSessionConfig,
   type AgentSlashCommand,
+  type AgentRestrictedProbeRequest,
+  type AgentRestrictedProbeResult,
   type AgentStreamEvent,
+  type ProviderFailureCause,
   type AgentTimelineItem,
   type AgentUsage,
   type AgentUsageSession,
@@ -229,11 +232,33 @@ function extractACPErrorDataMessage(data: unknown): string | null {
   return extractACPErrorDataMessage(data.error);
 }
 
+function acpFailureCause(
+  error: unknown,
+  seen = new Set<unknown>(),
+): ProviderFailureCause | undefined {
+  if (!isRecord(error) || seen.has(error) || seen.size >= 10) return;
+  seen.add(error);
+  const cause = acpFailureCause(error.cause, seen);
+  const code =
+    typeof error.code === "string" || typeof error.code === "number"
+      ? String(error.code)
+      : undefined;
+  const message = typeof error.message === "string" ? error.message.slice(0, 1200) : undefined;
+  if (!code && !message && !cause) return;
+  return {
+    ...(code ? { code } : {}),
+    ...(message ? { message } : {}),
+    ...(cause ? { cause } : {}),
+  };
+}
+
 export function summarizeACPRequestError(error: unknown): {
+  cause?: ProviderFailureCause;
   message: string;
   code?: string;
   diagnostic?: string;
 } {
+  const cause = isRecord(error) ? acpFailureCause(error.cause) : undefined;
   // Promise rejections are untyped, but the ACP SDK rejects JSON-RPC failures as response.error.
   if (isACPError(error)) {
     const code = String(error.code);
@@ -244,15 +269,17 @@ export function summarizeACPRequestError(error: unknown): {
     return {
       message,
       code,
+      ...(cause ? { cause } : {}),
       diagnostic: `${message} | code=${code}${data}`,
     };
   }
 
-  if (error instanceof Error) {
-    return { message: error.message };
-  }
-
-  return { message: String(error) };
+  const code = isRecord(error) && typeof error.code === "string" ? error.code : undefined;
+  return {
+    message: error instanceof Error ? error.message : String(error),
+    ...(code ? { code } : {}),
+    ...(cause ? { cause } : {}),
+  };
 }
 
 // Keeps the JSON-RPC code so callers can still tell invalid params from other failures.
@@ -550,6 +577,8 @@ interface ACPAgentSessionOptions {
   interruptGraceMs?: number;
   interruptKillGraceMs?: number;
   terminateProcess?: ProcessTerminator;
+  restrictedProbe?: boolean;
+  restrictedCwd?: string;
 }
 
 export interface SpawnedACPProcess {
@@ -2096,6 +2125,9 @@ export class ACPAgentSession implements AgentSession, ACPClient {
   private readonly resumePurpose: AgentResumePurpose;
 
   private readonly config: AgentSessionConfig;
+  private readonly sessionOptions: ACPAgentSessionOptions;
+  private readonly restrictedMode: boolean;
+  private restrictedCwd?: string;
   private child: ChildProcessWithoutNullStreams | null = null;
   private connection: ClientSideConnection | null = null;
   private agentCapabilities: ACPAgentCapabilities | null = null;
@@ -2145,6 +2177,9 @@ export class ACPAgentSession implements AgentSession, ACPClient {
 
   constructor(config: AgentSessionConfig, options: ACPAgentSessionOptions) {
     this.provider = options.provider;
+    this.sessionOptions = options;
+    this.restrictedMode = options.restrictedProbe === true;
+    this.restrictedCwd = options.restrictedCwd;
     this.interruptGraceMs = options.interruptGraceMs ?? ACP_INTERRUPT_GRACE_MS;
     this.interruptKillGraceMs = options.interruptKillGraceMs ?? ACP_INTERRUPT_KILL_GRACE_MS;
     this.terminateProcess = options.terminateProcess ?? terminateWithTreeKill;
@@ -2176,7 +2211,16 @@ export class ACPAgentSession implements AgentSession, ACPClient {
     });
     this.initialHandle = options.handle;
     this.resumePurpose = options.resumePurpose ?? "interactive";
-    this.config = { ...config, provider: options.provider };
+    this.config = this.restrictedMode
+      ? {
+          ...config,
+          provider: options.provider,
+          mcpServers: undefined,
+          systemPrompt: undefined,
+          daemonAppendSystemPrompt: undefined,
+          pluginAppendSystemPrompt: undefined,
+        }
+      : { ...config, provider: options.provider };
     this.currentMode = config.modeId ?? null;
     this.currentModel = config.model ?? null;
     this.thinkingOptionId = config.thinkingOptionId ?? null;
@@ -2192,6 +2236,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
       supportsHttpMcpServers:
         this.baseCapabilities.supportsMcpServers &&
         this.agentCapabilities?.mcpCapabilities?.http !== false,
+      ...(this.restrictedMode ? {} : { supportsRestrictedProbe: true }),
     };
   }
 
@@ -2350,6 +2395,117 @@ export class ACPAgentSession implements AgentSession, ACPClient {
     return result;
   }
 
+  // eslint-disable-next-line complexity
+  async restrictedProbe(request: AgentRestrictedProbeRequest): Promise<AgentRestrictedProbeResult> {
+    if (this.restrictedMode) throw new Error("A restricted probe session cannot probe again.");
+    if (!request.prompt.trim()) throw new Error("The restricted probe prompt is empty.");
+    request.signal?.throwIfAborted();
+    const cwd = await fs.mkdtemp(path.join(tmpdir(), "paseo-acp-restricted-"));
+    const probe = new ACPAgentSession(
+      {
+        ...this.config,
+        cwd,
+        model: this.currentModel ?? this.config.model,
+        thinkingOptionId: this.thinkingOptionId ?? this.config.thinkingOptionId,
+        mcpServers: undefined,
+        systemPrompt: undefined,
+        daemonAppendSystemPrompt: undefined,
+        pluginAppendSystemPrompt: undefined,
+      },
+      {
+        ...this.sessionOptions,
+        restrictedProbe: true,
+        restrictedCwd: cwd,
+        clientCapabilities: {
+          fs: { readTextFile: false, writeTextFile: false },
+          terminal: false,
+        },
+        handle: undefined,
+        resumePurpose: "interactive",
+        launchEnv: undefined,
+      },
+    );
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let closing: Promise<void> | undefined;
+    const closeProbe = () => {
+      closing ??= probe.close().catch(() => undefined);
+      return closing;
+    };
+    const onAbort = () => {
+      void closeProbe();
+    };
+    request.signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      try {
+        await probe.initializeNewSession();
+      } catch (error) {
+        throw new Error(
+          "The restricted ACP probe could not preserve the original configuration: " +
+            (error instanceof Error ? error.message : String(error)),
+          { cause: error },
+        );
+      }
+      const expectedModel = this.currentModel ?? this.config.model ?? null;
+      const expectedThinking = this.thinkingOptionId ?? this.config.thinkingOptionId ?? null;
+      if (expectedModel !== null && probe.currentModel !== expectedModel)
+        throw new Error("The restricted ACP probe did not preserve the model configuration.");
+      if (expectedThinking !== null && probe.thinkingOptionId !== expectedThinking)
+        throw new Error("The restricted ACP probe did not preserve the thinking configuration.");
+      const timeoutMs = Math.max(1, request.timeoutMs ?? 60_000);
+      const result = await new Promise<AgentRunResult>((resolve, reject) => {
+        let settled = false;
+        const finish = (action: () => void) => {
+          if (settled) return;
+          settled = true;
+          action();
+        };
+        const cancel = (reason: unknown) => {
+          finish(() => {
+            void closeProbe();
+            reject(reason instanceof Error ? reason : new Error(String(reason)));
+          });
+        };
+        const abort = () => cancel(request.signal?.reason ?? new Error("Probe canceled."));
+        if (request.signal?.aborted) {
+          abort();
+          return;
+        }
+        request.signal?.addEventListener("abort", abort, { once: true });
+        timer = setTimeout(
+          () => cancel(new Error("The restricted ACP probe timed out.")),
+          timeoutMs,
+        );
+        void probe.run(request.prompt).then(
+          (value) =>
+            finish(() => {
+              request.signal?.removeEventListener("abort", abort);
+              resolve(value);
+            }),
+          (error) =>
+            finish(() => {
+              request.signal?.removeEventListener("abort", abort);
+              reject(error);
+            }),
+        );
+      });
+      if (result.canceled) throw new Error("The restricted ACP probe was canceled.");
+      const reply = result.finalText.trim();
+      if (!reply) throw new Error("The restricted ACP probe returned an empty reply.");
+      return {
+        reply,
+        complete: true,
+        provider: this.provider,
+        model: probe.currentModel,
+        thinkingOptionId: probe.thinkingOptionId,
+      };
+    } finally {
+      if (timer) clearTimeout(timer);
+      request.signal?.removeEventListener("abort", onAbort);
+      await closeProbe();
+      await fs.rm(cwd, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
+
   async startTurn(
     prompt: AgentPromptInput,
     options?: AgentRunOptions,
@@ -2411,6 +2567,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
           provider: this.provider,
           error: summary.message,
           code: summary.code,
+          ...(summary.cause ? { cause: summary.cause } : {}),
           diagnostic: this.collectDiagnostic(summary.diagnostic ?? summary.message),
           turnId,
         });
@@ -3265,6 +3422,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
   }
 
   async requestPermission(params: RequestPermissionRequest): Promise<RequestPermissionResponse> {
+    if (this.restrictedMode) return { outcome: { outcome: "cancelled" } };
     const canAutoAccept =
       isACPAutoAcceptEnabled(this.config) && !isACPChooserRequest(params.options);
     if (canAutoAccept) {
@@ -3411,6 +3569,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
   }
 
   async readTextFile(params: ReadTextFileRequest): Promise<{ content: string }> {
+    if (this.restrictedMode) throw new Error("Restricted ACP probe cannot read files.");
     const raw = await fs.readFile(params.path, "utf8");
     if (!params.line && !params.limit) {
       return { content: raw };
@@ -3422,12 +3581,14 @@ export class ACPAgentSession implements AgentSession, ACPClient {
   }
 
   async writeTextFile(params: WriteTextFileRequest): Promise<Record<string, never>> {
+    if (this.restrictedMode) throw new Error("Restricted ACP probe cannot write files.");
     await fs.mkdir(path.dirname(params.path), { recursive: true });
     await fs.writeFile(params.path, params.content, "utf8");
     return {};
   }
 
   async createTerminal(params: CreateTerminalRequest): Promise<{ terminalId: string }> {
+    if (this.restrictedMode) throw new Error("Restricted ACP probe cannot create terminals.");
     const terminalId = randomUUID();
     const env = Object.fromEntries(
       (params.env ?? []).map((entry: EnvVariable) => [entry.name, entry.value]),
@@ -3531,6 +3692,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
   // may have been removed with its worktree. session/load still names the original
   // directory; only the process starts from the home directory.
   private resolveProcessCwd(): Promise<string> {
+    if (this.restrictedMode && this.restrictedCwd) return Promise.resolve(this.restrictedCwd);
     return resolveResumeProcessCwd(this.config.cwd, this.resumePurpose);
   }
 
@@ -3667,7 +3829,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
   }
 
   private acpMcpServers(): McpServer[] {
-    if (!this.baseCapabilities.supportsMcpServers) {
+    if (this.restrictedMode || !this.baseCapabilities.supportsMcpServers) {
       return [];
     }
     const servers = normalizeMcpServers(this.config.mcpServers);

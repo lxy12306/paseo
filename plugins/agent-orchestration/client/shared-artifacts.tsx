@@ -467,37 +467,41 @@ function useArtifactAvailability(agentId: string, runId: string, online: boolean
   }, [key, client, refreshDirectory, online]);
   const needsRefresh = blocked || cleanup === "running";
   const deleted = cleanup === "done" || directory.data?.directoryDeleted;
-  const { live, disconnected, reconnect } = useRunSubscription(agentId, (run) => {
-    const needsCheck = needsRefresh || awaitingSnapshot.current;
-    awaitingSnapshot.current = false;
-    const previous = lastRun.current;
-    lastRun.current = run?.id;
-    if (deleted) return;
-    if (run?.id === runId && run.publicationIssue) {
-      generation.current++;
-      setBlocked(run.error || t("unverifiedPublication"));
-      void client.cancelQueries({ queryKey: key, exact: true });
-      void client.cancelQueries({ queryKey: ["workflow-artifact", agentId, runId] });
-      return;
-    }
-    setBlocked(undefined);
-    if (run?.id !== runId) {
-      // A reconnect can replay a newer run. Only the original run's RPC can unlock its draft.
-      if (needsCheck || !previous || previous !== lastRun.current) void recheck();
-      return;
-    }
-    const currentlyOptimizing = isOptimizing(run);
-    setOptimizing(currentlyOptimizing);
-    const status = currentlyOptimizing ? undefined : sharedCleanupStep(run)?.status;
-    if (status === "running" || status === "done") {
-      generation.current++;
-      setCleanup(status);
-      if (status === "done") {
+  const { live, disconnected, reconnect } = useRunSubscription(
+    agentId,
+    (run) => {
+      const needsCheck = needsRefresh || awaitingSnapshot.current;
+      awaitingSnapshot.current = false;
+      const previous = lastRun.current;
+      lastRun.current = run?.id;
+      if (deleted) return;
+      if (run?.id === runId && run.publicationIssue) {
+        generation.current++;
+        setBlocked(run.error || t("unverifiedPublication"));
         void client.cancelQueries({ queryKey: key, exact: true });
-        client.setQueryData(key, { files: [], directoryDeleted: true });
+        void client.cancelQueries({ queryKey: ["workflow-artifact", agentId, runId] });
+        return;
       }
-    } else if (needsCheck || status === "failed") void recheck();
-  });
+      setBlocked(undefined);
+      if (run?.id !== runId) {
+        // A reconnect can replay a newer run. Only the original run's RPC can unlock its draft.
+        if (needsCheck || !previous || previous !== lastRun.current) void recheck();
+        return;
+      }
+      const currentlyOptimizing = isOptimizing(run);
+      setOptimizing(currentlyOptimizing);
+      const status = currentlyOptimizing ? undefined : sharedCleanupStep(run)?.status;
+      if (status === "running" || status === "done") {
+        generation.current++;
+        setCleanup(status);
+        if (status === "done") {
+          void client.cancelQueries({ queryKey: key, exact: true });
+          client.setQueryData(key, { files: [], directoryDeleted: true });
+        }
+      } else if (needsCheck || status === "failed") void recheck();
+    },
+    runId,
+  );
   useEffect(() => {
     if (!online || disconnected) {
       ++generation.current;

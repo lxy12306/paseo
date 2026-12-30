@@ -1,5 +1,10 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { createHash } from "node:crypto";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import type {
+  PluginChatFooterItemProps,
+  PluginWorkspaceLayoutState,
+} from "@getpaseo/plugin/client";
 import {
   PaseoApiProvider,
   PluginTranslationProvider,
@@ -10,13 +15,20 @@ import {
 } from "@getpaseo/plugin/client/host";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { expect, test, vi } from "vitest";
+import { workflowExample } from "../server/workflow-example.fixture.js";
 import { ArtifactViewer, SharedArtifacts } from "./shared-artifacts.js";
 import { WorkflowLibrary } from "./workflow-library.js";
 import {
+  configureAutoApproval,
+  revokeAutoApproval,
   optimizationSourceApprovalError,
   retryVersionPublication,
+  retryDraftSnapshot,
   answerInput,
   approve,
+  inspect,
+  listRuns,
+  observeRun,
   cancel,
   rerunWorkflow,
   retryWorkflowWithAi,
@@ -33,6 +45,9 @@ import { attachPointerDrag } from "./web.js";
 import { WorkflowCanvas } from "./workflow-canvas.js";
 import { WorkflowEditor } from "./workflow-editor.js";
 import { OrchestrationPanel } from "./panel.js";
+import { PendingRequestCard } from "./pending-request-card.js";
+import { approvalPresentation, pendingRequestStore, requestKey } from "./pending-requests.js";
+import contribute from "../index.client.js";
 import { WorkflowReview } from "./workflow-review.js";
 
 vi.mock("react-native", () => vi.importActual("react-native-web"));
@@ -164,8 +179,14 @@ function panelFixture(locale: string) {
     move: vi.fn(),
     closePane: vi.fn(),
     explorer: { show: vi.fn(), hide: vi.fn(), toggle: vi.fn() },
-    get: vi.fn(),
-    subscribe: vi.fn(),
+    get: vi.fn().mockReturnValue({
+      panes: [],
+      tabs: [],
+      focusedPaneId: null,
+      focusedTabId: null,
+      explorer: { visible: false },
+    } satisfies PluginWorkspaceLayoutState),
+    subscribe: vi.fn(() => () => {}),
   };
   const openAgent = vi.fn();
   const navigation = { openAgent } as unknown as NonNullable<
@@ -188,11 +209,22 @@ function panelFixture(locale: string) {
     },
   };
   const observers = new Set<PluginSubscriptionObserver>();
-  function subscribe(_method: string, _input: unknown, next: PluginSubscriptionObserver) {
+  const subscriptions = new Set<{
+    input: unknown;
+    observer: PluginSubscriptionObserver;
+  }>();
+  function subscribe(
+    _method: string,
+    subscriptionInput: unknown,
+    next: PluginSubscriptionObserver,
+  ) {
     observers.add(next);
+    const entry = { input: subscriptionInput, observer: next };
+    subscriptions.add(entry);
     return Object.assign(
       () => {
         observers.delete(next);
+        subscriptions.delete(entry);
       },
       { ready: Promise.resolve(), release: async () => {} },
     );
@@ -219,6 +251,16 @@ function panelFixture(locale: string) {
       for (const observer of observers) observer.event({ run });
     });
   }
+  function publishEvent(
+    event: { run?: Run | null; runs?: unknown[] },
+    predicate: (input: unknown) => boolean = () => true,
+  ) {
+    act(() => {
+      for (const { input: subscriptionInput, observer } of subscriptions) {
+        if (predicate(subscriptionInput)) observer.event(event);
+      }
+    });
+  }
   function dispose() {
     cleanup();
     client.clear();
@@ -227,7 +269,19 @@ function panelFixture(locale: string) {
   const panel = (
     <OrchestrationPanel {...props} context="agent" agentId="agent" params={agentParams} />
   );
-  return { props, panel, mount, publish, invoke, dispose, observers, openAgent };
+  return {
+    props,
+    layout,
+    panel,
+    mount,
+    publish,
+    publishEvent,
+    invoke,
+    dispose,
+    observers,
+    subscriptions,
+    openAgent,
+  };
 }
 
 test("the graph locates deep activity and the tab title clears after a rerun", async () => {
@@ -275,7 +329,8 @@ test("the graph locates deep activity and the tab title clears after a rerun", a
   try {
     await mount(panel);
     publish(run);
-    expect(props.tab.setTitle).toHaveBeenLastCalledWith("◉ Workflow running");
+    expect(props.tab.setTitle).toHaveBeenLastCalledWith("… Awaiting reply");
+    expect(screen.getByTestId("workflow-run-status").textContent).toBe("Awaiting reply");
     expect(screen.queryByTestId("workflow-canvas")).toBeNull();
     const locate = screen.getByRole("button", { name: "Locate Review draft in workflow graph" });
     fireEvent.click(locate);
@@ -295,6 +350,57 @@ test("the graph locates deep activity and the tab title clears after a rerun", a
     publish({ ...run, id: crypto.randomUUID(), execution: [] });
     expect(props.tab.setTitle).toHaveBeenLastCalledWith("◉ Workflow running");
     publish({ ...run, status: "done", execution: [{ ...review, status: "done" }] });
+    expect(props.tab.setTitle).toHaveBeenLastCalledWith(null);
+  } finally {
+    dispose();
+  }
+});
+
+test("R27 shows pending approval until the server confirms the decision", async () => {
+  const { panel, props, mount, publish, dispose } = panelFixture("zh-CN");
+  const step = {
+    key: "cycle:1/sign",
+    nodeId: "sign",
+    label: "Sign",
+    kind: "approval",
+    status: "waiting",
+  } as const;
+  const run: Run = {
+    id: crypto.randomUUID(),
+    mode: "workflow",
+    request: "Sign off",
+    status: "running",
+    members: [],
+    posts: [],
+    execution: [step],
+  };
+  try {
+    await mount(panel);
+    publish(run);
+    expect(screen.getByTestId("workflow-run-status").textContent).toBe("待审批");
+    expect(props.tab.setTitle).toHaveBeenLastCalledWith("⚠ 工作流待审批");
+    const ask = {
+      ...step,
+      key: "ask",
+      nodeId: "ask",
+      kind: "user-input" as const,
+      label: "Question",
+      question: "Ready?",
+    };
+    publish({ ...run, execution: [ask, step] });
+    expect(screen.getByTestId("workflow-run-status").textContent).toBe("待审批");
+    publish({ ...run, execution: [ask, { ...step, decision: false }] });
+    expect(screen.getByTestId("workflow-run-status").textContent).toBe("待回复");
+    expect(props.tab.setTitle).toHaveBeenLastCalledWith("… 工作流待回复");
+    const delivery = { route: "push", status: "pending-push-confirmation" } as const;
+    publish({ ...run, execution: [], delivery });
+    expect(screen.getByTestId("workflow-run-status").textContent).toBe("运行中");
+    publish({ ...run, status: "done", execution: [], delivery });
+    expect(screen.getByTestId("workflow-run-status").textContent).toBe("待审批");
+    publish({ ...run, execution: [{ ...step, answer: "yes" }] });
+    expect(screen.getByTestId("workflow-run-status").textContent).toBe("运行中");
+    publish({ ...run, status: "canceled" });
+    expect(screen.getByTestId("workflow-run-status").textContent).toBe("已停止");
     expect(props.tab.setTitle).toHaveBeenLastCalledWith(null);
   } finally {
     dispose();
@@ -2551,5 +2657,2379 @@ test("the panel shows failed and unknown session close states and keeps legacy s
     expect(screen.queryByText(/Session close/)).toBeNull();
   } finally {
     dispose();
+  }
+});
+
+test("ACP recovery panel shows failed branch, probe and next retry, then clears queue state after cancel and reopen", async () => {
+  const entry = {
+    id: "run:review-b:10:1",
+    runId: "run-1",
+    nodeKey: "review-b",
+    branch: "review-b",
+    round: 10,
+    attempt: 1,
+    model: "gemini",
+    thinking: "high",
+    status: "waiting" as const,
+    failures: 2,
+    cause: "model-configuration",
+    lastError: "models list only",
+    nextRetryAt: 123456789,
+    probe: { ok: false, error: "models list only", at: 1 },
+    createdAt: 1,
+    updatedAt: 2,
+  };
+  const baseRun: Run = {
+    id: crypto.randomUUID(),
+    request: "ACP recovery",
+    mode: "workflow",
+    status: "failed",
+    members: [],
+    posts: [],
+    acpRecovery: { entries: [entry] },
+  };
+  const otherRun: Run = {
+    ...baseRun,
+    id: crypto.randomUUID(),
+    request: "Other run",
+    acpRecovery: {
+      entries: [
+        { ...entry, id: "other", runId: "run-2", branch: "other-branch", status: "waiting" },
+      ],
+    },
+  };
+  const otherSnapshot = JSON.stringify(otherRun);
+  const fixture = panelFixture("zh-CN");
+  let reopened: ReturnType<typeof panelFixture> | undefined;
+  try {
+    await fixture.mount(fixture.panel);
+    fixture.publish(baseRun);
+    const recoveryText = await screen.findByText(/ACP 恢复/);
+    expect(recoveryText.textContent).toContain("review-b");
+    expect(recoveryText.textContent).toContain("第 10 轮/尝试 1");
+    expect(recoveryText.textContent).toContain("waiting");
+    expect(recoveryText.textContent).toContain("model-configuration");
+    expect(recoveryText.textContent).toContain("models list only");
+    expect(recoveryText.textContent).toContain("下次 123456789");
+    fixture.publish({
+      ...baseRun,
+      acpRecovery: { entries: [{ ...entry, status: "probing", nextRetryAt: undefined }] },
+    });
+    const probing = screen.getByText(/ACP 恢复 · review-b/);
+    expect(probing.textContent).toContain("probing");
+    expect(probing.textContent).not.toContain("下次 123456789");
+    fixture.publish({
+      ...baseRun,
+      acpRecovery: {
+        entries: [
+          entry,
+          {
+            ...entry,
+            id: "second",
+            branch: "review-a",
+            round: 9,
+            status: "manual",
+            nextRetryAt: undefined,
+          },
+        ],
+      },
+    });
+    expect(screen.getByText(/ACP 恢复 · review-a/).textContent).toContain("第 9 轮/尝试 1");
+    expect(screen.getByText(/ACP 恢复 · review-b/).textContent).toContain("下次 123456789");
+    const canceled: Run = {
+      ...baseRun,
+      acpRecovery: {
+        entries: [
+          {
+            ...entry,
+            status: "canceled",
+            nextRetryAt: undefined,
+            probe: { ok: false, error: "models list only", at: 1 },
+            updatedAt: 3,
+          },
+        ],
+      },
+    };
+    fixture.publish(canceled);
+    await waitFor(() => {
+      const texts = screen
+        .getAllByText(/ACP 恢复/)
+        .map((node) => node.textContent ?? "")
+        .join("\n");
+      expect(texts).toContain("canceled");
+      expect(texts).toContain("review-b");
+      expect(texts).not.toContain("下次 123456789");
+    });
+    fixture.dispose();
+    reopened = panelFixture("zh-CN");
+    await reopened.mount(reopened.panel);
+    reopened.publish(canceled);
+    const reopenedText = await screen.findByText(/ACP 恢复/);
+    expect(reopenedText.textContent).toContain("canceled");
+    expect(reopenedText.textContent).not.toContain("下次 123456789");
+    expect(JSON.stringify(otherRun)).toBe(otherSnapshot);
+  } finally {
+    fixture.dispose();
+    reopened?.dispose();
+  }
+});
+
+test("R24 review rechecks focus before closing a confirmed temporary tab", async () => {
+  const { props, layout, mount, publish, dispose } = panelFixture("en");
+  const runId = crypto.randomUUID();
+  const node = {
+    id: "review",
+    kind: "approval" as const,
+    label: "Review focus",
+    question: "Approve focus?",
+    output: "focus.json",
+  };
+  const waiting: Run = {
+    id: runId,
+    status: "running",
+    request: "Focus review",
+    mode: "workflow",
+    members: [],
+    posts: [],
+    definition: { version: 1, nodes: [node] },
+    execution: [
+      { key: "review", nodeId: "review", kind: "approval", label: node.label, status: "waiting" },
+    ],
+  };
+  const done: Run = {
+    ...waiting,
+    status: "done",
+    execution: [
+      {
+        key: "review",
+        nodeId: "review",
+        kind: "approval",
+        label: node.label,
+        status: "done",
+        answer: JSON.stringify({ approved: true, values: {}, comment: "ok" }),
+      },
+    ],
+  };
+  const frames: FrameRequestCallback[] = [];
+  const request = vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => {
+    frames.push(callback);
+    return frames.length;
+  });
+  const cancelFrame = vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
+  // eslint-disable-next-line react-perf/jsx-no-new-object-as-prop
+  const tab = { ...props.tab, id: "temp-review" };
+  layout.get.mockReturnValue({
+    tabs: [{ id: "temp-review" }, { id: "fixed" }, { id: "history" }, { id: "b" }],
+    focusedTabId: "other",
+  });
+  try {
+    await mount(
+      // eslint-disable-next-line react-perf/jsx-no-new-object-as-prop
+      <WorkflowReview
+        {...props}
+        context="workspace"
+        // eslint-disable-next-line react-perf/jsx-no-new-object-as-prop
+        params={{ agentId: "agent", runId, node: "review" }}
+        // eslint-disable-next-line react-perf/jsx-no-new-object-as-prop
+        tab={tab}
+      />,
+    );
+    publish(waiting);
+    expect(layout.close).not.toHaveBeenCalled();
+    publish(done);
+    expect(frames.length).toBeGreaterThan(0);
+    expect(layout.close).not.toHaveBeenCalled();
+    // The user returns to this tab before the controlled frame runs; keep it as history.
+    layout.get.mockReturnValue({
+      tabs: [{ id: "temp-review" }, { id: "fixed" }, { id: "history" }, { id: "b" }],
+      focusedTabId: "temp-review",
+    });
+    act(() => frames.shift()?.(16));
+    expect(layout.close).not.toHaveBeenCalled();
+    expect(tab.setModified).toHaveBeenCalledWith(false);
+    // A duplicate confirmation does not schedule another close or close other tabs.
+    publish({ ...done });
+    expect(layout.close).not.toHaveBeenCalled();
+  } finally {
+    request.mockRestore();
+    cancelFrame.mockRestore();
+    dispose();
+  }
+});
+
+test("R24 closes the confirmed temporary tab once across duplicate snapshots before the frame", async () => {
+  const controlledFrames = () => {
+    const pending = new Map<number, FrameRequestCallback>();
+    const scheduled: number[] = [];
+    const canceled: number[] = [];
+    const executed: number[] = [];
+    let nextId = 1;
+    let frameTime = 0;
+    const request = vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => {
+      const id = nextId++;
+      pending.set(id, callback);
+      scheduled.push(id);
+      return id;
+    });
+    const cancelFrame = vi.spyOn(window, "cancelAnimationFrame").mockImplementation((id) => {
+      if (typeof id !== "number") return;
+      if (pending.delete(id)) canceled.push(id);
+    });
+    const runNextFrame = () => {
+      frameTime += 16;
+      // A callback can cancel a later one or queue work for the next frame.
+      const frameIds = Array.from(pending.keys());
+      for (const id of frameIds) {
+        const callback = pending.get(id);
+        if (!callback) continue;
+        pending.delete(id);
+        executed.push(id);
+        callback(frameTime);
+      }
+    };
+    const restore = () => {
+      request.mockRestore();
+      cancelFrame.mockRestore();
+    };
+    return { pending, scheduled, canceled, executed, runNextFrame, restore };
+  };
+  const reviewRun = (fixture: ReturnType<typeof panelFixture>) => {
+    const runId = crypto.randomUUID();
+    const node = {
+      id: "review",
+      kind: "approval" as const,
+      label: "Review close frame",
+      question: "Approve close frame?",
+      output: "close-frame.json",
+    };
+    const waiting: Run = {
+      id: runId,
+      status: "running",
+      request: "Close frame review",
+      mode: "workflow",
+      members: [],
+      posts: [],
+      definition: { version: 1, nodes: [node] },
+      execution: [
+        {
+          key: "review",
+          nodeId: "review",
+          kind: "approval",
+          label: node.label,
+          status: "waiting",
+        },
+      ],
+    };
+    const done: Run = {
+      ...waiting,
+      status: "done",
+      execution: [
+        {
+          key: "review",
+          nodeId: "review",
+          kind: "approval",
+          label: node.label,
+          status: "done",
+          answer: JSON.stringify({ approved: true, values: {}, comment: "ok" }),
+        },
+      ],
+    };
+    return {
+      waiting,
+      done,
+      tab: { ...fixture.props.tab, id: "temp-review" },
+      params: { agentId: "agent", runId, node: "review" },
+    };
+  };
+  const tabs = [{ id: "temp-review" }, { id: "fixed" }, { id: "history" }, { id: "other-run" }];
+  {
+    const fixture = panelFixture("en");
+    const frames = controlledFrames();
+    const { waiting, done, tab, params } = reviewRun(fixture);
+    fixture.layout.get.mockReturnValue({ tabs, focusedTabId: "other-run" });
+    try {
+      await fixture.mount(
+        <WorkflowReview {...fixture.props} context="workspace" params={params} tab={tab} />,
+      );
+      fixture.publish(waiting);
+      expect(fixture.layout.close).not.toHaveBeenCalled();
+      fixture.publish(done);
+      const duplicate = { ...done };
+      expect(duplicate).not.toBe(done);
+      expect(duplicate).toEqual(done);
+      expect(frames.scheduled).toEqual([1]);
+      expect(fixture.layout.close).not.toHaveBeenCalled();
+      fixture.publish(duplicate);
+      expect(frames.scheduled).toEqual([1]);
+      expect(frames.canceled).toEqual([]);
+      expect(frames.executed).toEqual([]);
+      expect(fixture.layout.close).not.toHaveBeenCalled();
+      act(() => frames.runNextFrame());
+      expect(frames.executed).toEqual([1]);
+      expect(frames.canceled).toEqual([]);
+      expect(fixture.layout.close.mock.calls).toEqual([["temp-review"]]);
+      expect(tab.setModified).toHaveBeenCalledWith(false);
+      fixture.publish({ ...done });
+      act(() => frames.runNextFrame());
+      expect(frames.executed).toEqual([1]);
+      expect(fixture.layout.close.mock.calls).toEqual([["temp-review"]]);
+      expect(fixture.layout.focus).not.toHaveBeenCalled();
+      expect(fixture.layout.open).not.toHaveBeenCalled();
+      expect(frames.pending.size).toBe(0);
+    } finally {
+      frames.restore();
+      fixture.dispose();
+    }
+  }
+  {
+    const fixture = panelFixture("en");
+    const frames = controlledFrames();
+    const { waiting, done, tab, params } = reviewRun(fixture);
+    fixture.layout.get.mockReturnValue({ tabs, focusedTabId: "temp-review" });
+    try {
+      await fixture.mount(
+        <WorkflowReview {...fixture.props} context="workspace" params={params} tab={tab} />,
+      );
+      fixture.publish(waiting);
+      fixture.publish(done);
+      fixture.publish({ ...done });
+      expect(frames.scheduled).toEqual([]);
+      expect(frames.canceled).toEqual([]);
+      expect(frames.executed).toEqual([]);
+      act(() => frames.runNextFrame());
+      expect(fixture.layout.close).not.toHaveBeenCalled();
+      expect(tab.setModified).toHaveBeenCalledWith(false);
+      expect(fixture.layout.focus).not.toHaveBeenCalled();
+      expect(fixture.layout.open).not.toHaveBeenCalled();
+    } finally {
+      frames.restore();
+      fixture.dispose();
+    }
+  }
+  {
+    const fixture = panelFixture("en");
+    const frames = controlledFrames();
+    const { waiting, done, tab, params } = reviewRun(fixture);
+    fixture.layout.get.mockReturnValue({ tabs, focusedTabId: "other-run" });
+    try {
+      await fixture.mount(
+        <WorkflowReview {...fixture.props} context="workspace" params={params} tab={tab} />,
+      );
+      fixture.publish(waiting);
+      fixture.publish(done);
+      expect(frames.scheduled).toEqual([1]);
+      expect(fixture.layout.close).not.toHaveBeenCalled();
+      fixture.layout.get.mockReturnValue({ tabs, focusedTabId: "temp-review" });
+      act(() => frames.runNextFrame());
+      expect(frames.executed).toEqual([1]);
+      expect(frames.canceled).toEqual([]);
+      expect(fixture.layout.close).not.toHaveBeenCalled();
+      fixture.publish({ ...done });
+      act(() => frames.runNextFrame());
+      expect(fixture.layout.close).not.toHaveBeenCalled();
+      expect(fixture.layout.focus).not.toHaveBeenCalled();
+      expect(fixture.layout.open).not.toHaveBeenCalled();
+    } finally {
+      frames.restore();
+      fixture.dispose();
+    }
+  }
+});
+
+test("R24 approval card validates fields and only collapses on later without approving", async () => {
+  const { mount, invoke, dispose } = panelFixture("en");
+  pendingRequestStore.reset();
+  // eslint-disable-next-line react-perf/jsx-no-new-object-as-prop
+  const run: Run = {
+    id: crypto.randomUUID(),
+    request: "Approve config",
+    mode: "workflow",
+    status: "running",
+    members: [],
+    posts: [],
+    definition: {
+      version: 1,
+      nodes: [
+        {
+          kind: "approval",
+          id: "approve",
+          label: "Deploy config",
+          question: "Apply this config?",
+          output: "approval.json",
+          fields: [
+            { key: "count", type: "number", label: "Count" },
+            { key: "note", type: "text", label: "Note" },
+          ],
+        },
+      ],
+    },
+    execution: [
+      {
+        key: "approve",
+        nodeId: "approve",
+        kind: "approval",
+        label: "Deploy config",
+        status: "waiting",
+      },
+    ],
+  };
+  try {
+    await mount(
+      // eslint-disable-next-line react-perf/jsx-no-new-object-as-prop
+      <PendingRequestCard
+        agentId="agent"
+        run={run}
+        colors={colors}
+        compact
+        initialCollapsed
+        testID="pending-card-test"
+      />,
+    );
+    const summary = screen.getByText(/待处理 · 1/);
+    expect(invoke).not.toHaveBeenCalled();
+    fireEvent.click(summary);
+    const card = await screen.findByTestId("pending-card-test");
+    expect(card.textContent).toContain("Apply this config?");
+    expect(card.textContent).toContain("拒绝后将停止此工作流");
+    const approveButton = screen.getByRole("button", { name: /^批准：Deploy config/ });
+    fireEvent.click(approveButton);
+    await screen.findByText("请完整填写审批表单。");
+    expect(invoke).not.toHaveBeenCalledWith(answerInput.name, expect.anything());
+    fireEvent.change(input("Count"), { target: { value: "not-a-number" } });
+    fireEvent.change(input("Note"), { target: { value: "keep this note" } });
+    fireEvent.click(approveButton);
+    expect(invoke).not.toHaveBeenCalledWith(answerInput.name, expect.anything());
+    fireEvent.keyDown(input("Count"), { key: "Enter" });
+    fireEvent.keyDown(input("Note"), { key: "Enter" });
+    expect(invoke).not.toHaveBeenCalledWith(answerInput.name, expect.anything());
+    fireEvent.click(screen.getByRole("button", { name: "稍后处理" }));
+    await screen.findByText(/待处理 · 1/);
+    expect(invoke).not.toHaveBeenCalledWith(answerInput.name, expect.anything());
+    fireEvent.click(screen.getByText(/待处理 · 1/));
+    expect(input("Note").value).toBe("keep this note");
+    fireEvent.change(input("Count"), { target: { value: "2" } });
+    fireEvent.click(screen.getByRole("button", { name: /^批准：Deploy config/ }));
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith(answerInput.name, {
+        agentId: "agent",
+        runId: run.id,
+        node: "approve",
+        answer: JSON.stringify({ approved: true, values: { count: 2, note: "keep this note" } }),
+      }),
+    );
+    await screen.findByText(/回执：已提交 · 人工处理/);
+    expect(screen.queryByText(/另一设备已处理/)).toBeNull();
+  } finally {
+    dispose();
+    pendingRequestStore.reset();
+  }
+});
+test("shows the configured rejection consequence in both inline approval surfaces", async () => {
+  pendingRequestStore.reset();
+  for (const locale of ["en", "zh-CN"] as const) {
+    for (const variant of ["footer", "panel"] as const) {
+      for (const mode of ["continue", "stop", undefined] as const) {
+        const fixture = panelFixture(locale);
+        const agentId = `agent-reject-${locale}-${variant}-${mode ?? "legacy"}`;
+        const label = locale === "en" ? "Deploy config" : "部署配置";
+        const fieldLabel = locale === "en" ? "Environment" : "目标环境";
+        const node = {
+          kind: "approval" as const,
+          id: "approve",
+          label,
+          question: locale === "en" ? "Apply this config?" : "应用此配置？",
+          output: "approval.json",
+          fields: [{ key: "target", type: "text" as const, label: fieldLabel }],
+          ...(mode ? { onReject: mode } : {}),
+        };
+        const run: Run = {
+          id: crypto.randomUUID(),
+          request: "Approve config",
+          mode: "workflow",
+          status: "running",
+          members: [],
+          posts: [],
+          definition: { version: 1, nodes: [node] },
+          execution: [
+            {
+              key: "approve",
+              nodeId: "approve",
+              kind: "approval",
+              label,
+              status: "waiting",
+              question: node.question,
+            },
+          ],
+        };
+        try {
+          await fixture.mount(
+            <PendingRequestCard
+              agentId={agentId}
+              {...(variant === "footer" ? { run: null, runs: [run] } : { run })}
+              colors={colors}
+              compact={variant === "footer"}
+              initialCollapsed={false}
+              inPanel={variant === "panel"}
+              testID={`reject-${locale}-${variant}-${mode ?? "legacy"}`}
+            />,
+          );
+          const card = await screen.findByTestId(`reject-${locale}-${variant}-${mode ?? "legacy"}`);
+          const expected = approvalPresentation(node as never);
+          expect(card.textContent).toContain(`对象：${expected.object}`);
+          expect(card.textContent).toContain(`范围：${expected.scope}`);
+          expect(card.textContent).toContain(expected.rejectConsequence);
+          expect(within(card).getByRole("button", { name: expected.approveLabel })).toBeTruthy();
+          expect(within(card).getByRole("button", { name: expected.rejectLabel })).toBeTruthy();
+          // eslint-disable-next-line max-depth
+          if (mode === "continue") {
+            expect(expected.rejectLabel).toContain("跳过并继续");
+            expect(expected.rejectConsequence).toContain("流程继续");
+          } else {
+            expect(expected.rejectLabel).toContain("停止工作流");
+            expect(expected.rejectConsequence).toContain("停止此工作流");
+          }
+          const state = pendingRequestStore.get(
+            requestKey({ agentId, runId: run.id, node: "approve", nodeInstance: "approve" }),
+          );
+          expect(state?.onReject).toBe(mode);
+          expect(expected.scope).toContain(label);
+          expect(expected.scope).toContain(fieldLabel);
+        } finally {
+          fixture.dispose();
+          pendingRequestStore.reset();
+        }
+      }
+    }
+  }
+});
+
+test("renders a single expandable receipt per request with or without another active request", async () => {
+  pendingRequestStore.reset();
+  for (const variant of ["footer", "panel"] as const) {
+    const fixture = panelFixture("en");
+    const agentId = `agent-receipt-once-${variant}`;
+    const runId = crypto.randomUUID();
+    const receiptDefinition = {
+      version: 1 as const,
+      nodes: [
+        {
+          kind: "approval" as const,
+          id: "a",
+          label: "Approval A",
+          question: "Approve A?",
+          output: "a.json",
+        },
+        {
+          kind: "user-input" as const,
+          id: "b",
+          label: "Question B",
+          question: "Answer B?",
+          output: "b.json",
+        },
+      ],
+    };
+    const makeRun = (aDone: boolean, bDone: boolean): Run => ({
+      id: runId,
+      request: "Parallel requests",
+      mode: "workflow",
+      status: "running",
+      startedAt: 1,
+      members: [],
+      posts: [],
+      definition: receiptDefinition,
+      execution: [
+        {
+          key: "a",
+          nodeId: "a",
+          kind: "approval",
+          label: "Approval A",
+          status: aDone ? "done" : "waiting",
+          question: "Approve A?",
+          ...(aDone
+            ? {
+                answer: JSON.stringify({ approved: true, values: {}, comment: "approved" }),
+                decision: true,
+              }
+            : {}),
+        },
+        {
+          key: "b",
+          nodeId: "b",
+          kind: "user-input",
+          label: "Question B",
+          status: bDone ? "done" : "waiting",
+          question: "Answer B?",
+          ...(bDone ? { answer: "B answer", decision: true } : {}),
+        },
+      ],
+    });
+    const waiting = makeRun(false, false);
+    const allDone = makeRun(true, true);
+    const keyA = requestKey({ agentId, runId, node: "a", nodeInstance: "a" });
+    const keyB = requestKey({ agentId, runId, node: "b", nodeInstance: "b" });
+    const testID = `receipt-once-${variant}`;
+    try {
+      await fixture.mount(
+        <PendingRequestCard
+          agentId={agentId}
+          {...(variant === "footer" ? { run: null, runs: [waiting] } : { run: waiting })}
+          colors={colors}
+          compact={variant === "footer"}
+          initialCollapsed={false}
+          inPanel={variant === "panel"}
+          testID={testID}
+        />,
+      );
+      const container = await screen.findByTestId(testID);
+      act(() => {
+        pendingRequestStore.setDraft(keyB, { answer: "draft B" });
+        pendingRequestStore.beginSubmit(keyA);
+        pendingRequestStore.markSubmitted(keyA, {
+          answer: JSON.stringify({ approved: true, values: {}, comment: "approved" }),
+          approved: true,
+          source: "user",
+          at: 2,
+        });
+      });
+      expect(within(container).getAllByTestId(`pending-receipt-${keyA}`)).toHaveLength(1);
+      expect(input("补充输入").value).toBe("draft B");
+      const localSummary = within(container).getByRole("button", {
+        name: /回执：已提交 · 人工处理/,
+      });
+      fireEvent.click(localSummary);
+      const rowA = within(container).getByTestId(`pending-receipt-${keyA}`);
+      expect(rowA.textContent).toContain("答复：");
+      expect(within(rowA).getByText("收起")).toBeTruthy();
+      fireEvent.click(localSummary);
+      expect(within(rowA).queryByText("答复：")).toBeNull();
+      expect(within(rowA).getByText("展开")).toBeTruthy();
+
+      act(() => {
+        pendingRequestStore.syncRun(agentId, allDone, 5);
+        pendingRequestStore.syncRun(agentId, allDone, 6);
+        pendingRequestStore.syncRun(agentId, allDone, 7);
+      });
+      expect(within(container).getAllByTestId(/^pending-receipt-/)).toHaveLength(2);
+      expect(within(container).getAllByTestId(`pending-receipt-${keyA}`)).toHaveLength(1);
+      expect(within(container).getAllByTestId(`pending-receipt-${keyB}`)).toHaveLength(1);
+      const rowB = within(container).getByTestId(`pending-receipt-${keyB}`);
+      expect(rowB.textContent).toContain("另一设备已处理：已提交 · 人工处理");
+      fireEvent.click(within(rowB).getByRole("button", { name: /另一设备已处理：已提交/ }));
+      expect(rowB.textContent).toContain("draft B");
+      expect(rowB.textContent).toContain("另一设备已处理，保留本机未发送草稿（可复制）：");
+      expect(pendingRequestStore.get(keyB)?.draft.answer).toBe("draft B");
+    } finally {
+      fixture.dispose();
+      pendingRequestStore.reset();
+    }
+  }
+});
+
+// eslint-disable-next-line complexity
+test("distinguishes local and external completion across receipt synchronization", async () => {
+  const originDefinition = {
+    version: 1 as const,
+    nodes: [
+      {
+        kind: "approval" as const,
+        id: "a",
+        label: "Approve A",
+        question: "Approve A?",
+        output: "a.json",
+      },
+      {
+        kind: "user-input" as const,
+        id: "b",
+        label: "Question B",
+        question: "Type B?",
+        output: "b.json",
+      },
+    ],
+  };
+  const script = workflowSource(originDefinition);
+  const digest = createHash("sha256").update(script).digest("hex");
+  const realMaterialVersion = () =>
+    createHash("sha256")
+      .update(JSON.stringify({ digest, materials: {}, sharedDirectory: null }))
+      .digest("hex");
+  const materialVersion = realMaterialVersion();
+  const answerA = JSON.stringify({
+    approved: true,
+    values: {},
+    comment: "模型自动审批：safe decision",
+  });
+  type Decision = NonNullable<NonNullable<Run["autoApproval"]>["decisions"]>[number];
+  const makeDecision = (runId: string, nodeInstance = "a:"): Decision => ({
+    id: `decision-${runId}`,
+    requestId: "request-a",
+    node: "a",
+    nodeInstance,
+    materialVersion,
+    decidedAt: 2,
+    source: "model",
+    grantVersion: 1,
+    model: "fake-judge",
+    rationale: "safe decision",
+    approvedItemIds: ["op-1"],
+    manualItemIds: [],
+    receipt: { consumedAt: 3, grantVersion: 1, remainingUses: 0, itemIds: ["op-1"] },
+    outcome: "auto-approved",
+  });
+  const makeRun = (
+    runId: string,
+    options: {
+      status?: "running" | "done";
+      aDone?: boolean;
+      bDone?: boolean;
+      decision?: Decision;
+      bAnswer?: string;
+    } = {},
+  ): Run => {
+    const grant = {
+      enabled: true,
+      operations: ["approve-a"],
+      files: [],
+      environments: [],
+      maxUses: 1,
+      used: options.decision ? 1 : 0,
+      version: 1,
+      source: "user" as const,
+      updatedAt: 1,
+    };
+    const request = {
+      id: "request-a",
+      runId,
+      node: "a",
+      nodeInstance: "a:",
+      materialVersion,
+      createdAt: 1,
+      items: [
+        {
+          id: "op-1",
+          kind: "operation" as const,
+          operation: "approve-a",
+          summary: "Approve routine A",
+          count: 1,
+        },
+      ],
+    };
+    return {
+      id: runId,
+      mode: "workflow",
+      request: "Origin review",
+      status: options.status ?? "running",
+      startedAt: 1,
+      members: [],
+      posts: [],
+      digest,
+      script,
+      definition: originDefinition,
+      args: { autoApprovalRequest: request },
+      autoApproval: {
+        grant,
+        decisions: options.decision ? [options.decision] : [],
+        pending: options.decision ? [] : [request],
+      },
+      execution: [
+        {
+          key: "a",
+          nodeId: "a",
+          kind: "approval",
+          label: "Approve A",
+          status: options.aDone ? "done" : "waiting",
+          question: "Approve A?",
+          ...(options.aDone ? { answer: answerA, decision: true } : {}),
+        },
+        {
+          key: "b",
+          nodeId: "b",
+          kind: "user-input",
+          label: "Question B",
+          status: options.bDone ? "done" : "waiting",
+          question: "Type B?",
+          ...(options.bDone ? { answer: options.bAnswer ?? "B answer", decision: true } : {}),
+        },
+      ],
+    };
+  };
+  // The card uses the execution key. The runner also binds the iteration to its decision.
+  const keyFor = (runId: string, node: "a" | "b") =>
+    requestKey({ agentId: "agent", runId, node, nodeInstance: node });
+  const runEntry = (run: Run) => ({
+    runId: run.id,
+    request: run.request,
+    workflowName: run.request,
+    status: run.status,
+    waitingForUser: run.status === "running",
+    pendingCount: run.execution?.filter((step) => step.status === "waiting").length ?? 0,
+    startedAt: run.startedAt ?? 1,
+    writeConflict: false,
+  });
+  const pendingCard = (surface: "footer" | "panel") =>
+    screen.findByTestId(surface === "footer" ? "workflow-chat-footer" : "workflow-panel-pending");
+  const draftValue = (container: HTMLElement) =>
+    (within(container).getByLabelText("补充输入") as HTMLInputElement | HTMLTextAreaElement).value;
+
+  // Real subscription frames: model source beside a preserved B draft, then stale/duplicate frames.
+  for (const surface of ["footer", "panel"] as const) {
+    pendingRequestStore.reset();
+    const runId = crypto.randomUUID();
+    const decision = makeDecision(runId);
+    const waiting = makeRun(runId);
+    const completed = makeRun(runId, { aDone: true, decision });
+    const staleWaiting = makeRun(runId);
+    let fixture: ReturnType<typeof panelFixture> | ReturnType<typeof footerFixture> | undefined;
+    let currentRun = waiting;
+    let listCalls = 0;
+    let inspectCalls = 0;
+    const send = async (frame: Run) => {
+      if (!fixture) throw new Error("Pending surface was not mounted");
+      const beforeSync = pendingRequestStore.getSnapshot();
+      currentRun = frame;
+      if (surface === "panel") {
+        (fixture as ReturnType<typeof panelFixture>).publishEvent({ run: frame });
+      } else {
+        const beforeList = listCalls;
+        const beforeInspect = inspectCalls;
+        (fixture as ReturnType<typeof footerFixture>).wake();
+        expect(
+          await waitForUi(() => listCalls > beforeList && inspectCalls > beforeInspect, 100, 10),
+        ).toBe(true);
+      }
+      expect(await waitForUi(() => pendingRequestStore.getSnapshot() !== beforeSync)).toBe(true);
+    };
+    try {
+      if (surface === "panel") {
+        fixture = panelFixture("zh-CN");
+        await (fixture as ReturnType<typeof panelFixture>).mount(
+          (fixture as ReturnType<typeof panelFixture>).panel,
+        );
+        await send(waiting);
+      } else {
+        fixture = footerFixture();
+        (fixture as ReturnType<typeof footerFixture>).invoke.mockImplementation(
+          async (method: string) => {
+            if (method === listRuns.name) {
+              listCalls += 1;
+              return { runs: [runEntry(currentRun)] };
+            }
+            if (method === inspect.name) {
+              inspectCalls += 1;
+              return { run: currentRun };
+            }
+            if (method === answerInput.name) return {};
+            return {};
+          },
+        );
+        await (fixture as ReturnType<typeof footerFixture>).mount("agent");
+        expect(await waitForUi(() => pendingRequestStore.active("agent", runId).length === 2)).toBe(
+          true,
+        );
+        await send(waiting);
+      }
+      const card = await pendingCard(surface);
+      if (surface === "footer") fireEvent.click(within(card).getByText(/待处理 · 2/));
+      fireEvent.click(await within(card).findByRole("button", { name: "Question B" }));
+      if (surface === "footer") {
+        // The compact footer remembers expansion separately for each request.
+        const collapsedB = within(card).getByRole("button", { name: /待处理 · 2.*Type B\?/ });
+        expect(within(card).queryByLabelText("补充输入")).toBeNull();
+        fireEvent.click(collapsedB);
+      }
+      const inputB = await within(card).findByLabelText("补充输入");
+      expect(within(card).getByText("Type B?")).toBeTruthy();
+      fireEvent.change(inputB, { target: { value: "B draft stays" } });
+      expect(draftValue(card)).toBe("B draft stays");
+
+      await send(completed);
+      expect(
+        await waitForUi(() => within(card).queryAllByTestId(/^pending-receipt-/).length === 1),
+      ).toBe(true);
+      expect(card.textContent).toContain("另一设备已处理：已提交 · 模型自动审批");
+      const keyA = keyFor(runId, "a");
+      const keyB = keyFor(runId, "b");
+      expect(within(card).getAllByTestId(/^pending-receipt-/)).toHaveLength(1);
+      expect(within(card).getByTestId(`pending-receipt-${keyA}`)).toBeTruthy();
+      const receiptRow = within(card).getByTestId(`pending-receipt-${keyA}`);
+      fireEvent.click(within(receiptRow).getByRole("button", { name: /模型自动审批 · 展开/ }));
+      expect(receiptRow.textContent).toContain("fake-judge");
+      expect(receiptRow.textContent).toContain("safe decision");
+      expect(completed.autoApproval?.decisions).toMatchObject([
+        { node: "a", nodeInstance: "a:", materialVersion, source: "model" },
+      ]);
+      expect(pendingRequestStore.get(keyA)).toMatchObject({
+        nodeInstance: "a",
+        materialVersion: `${digest}:none`,
+        active: false,
+        receipt: { source: "model", model: "fake-judge", rationale: "safe decision" },
+      });
+      expect(pendingRequestStore.get(keyB)?.draft.answer).toBe("B draft stays");
+      expect(draftValue(card)).toBe("B draft stays");
+      fireEvent.click(within(receiptRow).getByRole("button", { name: /模型自动审批 · 收起/ }));
+      expect(within(receiptRow).queryByText(/fake-judge/)).toBeNull();
+
+      await send(staleWaiting);
+      expect(pendingRequestStore.get(keyA)?.active).toBe(false);
+      expect(pendingRequestStore.get(keyA)?.receipt?.source).toBe("model");
+      expect(within(card).getAllByTestId(/^pending-receipt-/)).toHaveLength(1);
+      expect(within(card).getByTestId(`pending-receipt-${keyA}`)).toBeTruthy();
+      expect(draftValue(card)).toBe("B draft stays");
+
+      await send(completed);
+      expect(within(card).getAllByTestId(/^pending-receipt-/)).toHaveLength(1);
+      const rowAfterDuplicates = within(card).getByTestId(`pending-receipt-${keyA}`);
+      const expand = within(rowAfterDuplicates).getByRole("button", {
+        name: /模型自动审批 · 展开/,
+      });
+      fireEvent.click(expand);
+      expect(rowAfterDuplicates.textContent).toContain("fake-judge");
+      fireEvent.click(expand);
+      expect(within(rowAfterDuplicates).queryByText(/fake-judge/)).toBeNull();
+      expect(pendingRequestStore.get(keyB)?.draft.answer).toBe("B draft stays");
+      expect(draftValue(card)).toBe("B draft stays");
+    } finally {
+      if (fixture) {
+        if (surface === "panel") (fixture as ReturnType<typeof panelFixture>).dispose();
+        else (fixture as ReturnType<typeof footerFixture>).destroy();
+      }
+      pendingRequestStore.reset();
+    }
+  }
+
+  // A decision for another node instance must not lend its model source to A.
+  pendingRequestStore.reset();
+  const mismatchRunId = crypto.randomUUID();
+  const mismatchKey = keyFor(mismatchRunId, "a");
+  pendingRequestStore.syncRun("agent", makeRun(mismatchRunId), 1);
+  pendingRequestStore.syncRun(
+    "agent",
+    makeRun(mismatchRunId, { aDone: true, decision: makeDecision(mismatchRunId, "a:1") }),
+    2,
+  );
+  expect(pendingRequestStore.get(mismatchKey)?.receipt?.source).toBe("user");
+  expect(pendingRequestStore.get(mismatchKey)?.receipt?.model).toBeUndefined();
+  pendingRequestStore.reset();
+
+  // Local commit, then a late sync frame: origin stays local and appears once.
+  const localRunId = crypto.randomUUID();
+  const localKey = keyFor(localRunId, "b");
+  pendingRequestStore.syncRun("agent", makeRun(localRunId), 1);
+  pendingRequestStore.setDraft(localKey, { answer: "local answer" });
+  pendingRequestStore.beginSubmit(localKey);
+  pendingRequestStore.markSubmitted(localKey, {
+    answer: "local answer",
+    approved: true,
+    source: "user",
+    at: 2,
+  });
+  pendingRequestStore.syncRun("agent", makeRun(localRunId, { bDone: true }), 3);
+  pendingRequestStore.syncRun("agent", makeRun(localRunId, { bDone: true }), 4);
+  expect(pendingRequestStore.get(localKey)?.receipt?.external).toBe(false);
+  expect(pendingRequestStore.get(localKey)?.receipt?.source).toBe("user");
+
+  // External completion observed before subscribing, with duplicate frames.
+  const externalRunId = crypto.randomUUID();
+  const externalKey = keyFor(externalRunId, "b");
+  pendingRequestStore.syncRun("agent", makeRun(externalRunId), 1);
+  pendingRequestStore.setDraft(externalKey, { answer: "unsent local draft" });
+  const externalDone = makeRun(externalRunId, { status: "done", bDone: true });
+  pendingRequestStore.syncRun("agent", externalDone, 2);
+  pendingRequestStore.syncRun("agent", externalDone, 3);
+  expect(pendingRequestStore.get(externalKey)?.receipt).toMatchObject({
+    external: true,
+    source: "user",
+  });
+  expect(pendingRequestStore.get(externalKey)?.preservedDraft?.answer).toBe("unsent local draft");
+
+  // Ambiguous reconnect race stays neutral and keeps the unsent draft.
+  const unknownRunId = crypto.randomUUID();
+  const unknownKey = keyFor(unknownRunId, "b");
+  pendingRequestStore.syncRun("agent", makeRun(unknownRunId), 1);
+  pendingRequestStore.setDraft(unknownKey, { answer: "race draft" });
+  pendingRequestStore.beginSubmit(unknownKey);
+  pendingRequestStore.recoverAfterReconnect(unknownKey, true);
+  pendingRequestStore.syncRun("agent", makeRun(unknownRunId, { status: "done", bDone: true }), 2);
+  expect(pendingRequestStore.get(unknownKey)?.receipt?.external).toBeUndefined();
+  expect(pendingRequestStore.get(unknownKey)?.preservedDraft?.answer).toBe("race draft");
+
+  // Confirmation arriving after a pending sync frame restores local origin.
+  const raceRunId = crypto.randomUUID();
+  const raceKey = keyFor(raceRunId, "b");
+  const raceDone = makeRun(raceRunId, { status: "done", bDone: true });
+  pendingRequestStore.syncRun("agent", makeRun(raceRunId), 1);
+  pendingRequestStore.setDraft(raceKey, { answer: "race local answer" });
+  pendingRequestStore.beginSubmit(raceKey);
+  pendingRequestStore.syncRun("agent", raceDone, 2);
+  pendingRequestStore.markSubmitted(raceKey, {
+    answer: "race local answer",
+    approved: true,
+    source: "user",
+    at: 3,
+  });
+  pendingRequestStore.syncRun("agent", raceDone, 4);
+  expect(pendingRequestStore.get(raceKey)?.receipt?.external).toBe(false);
+  expect(pendingRequestStore.get(raceKey)?.receipt?.source).toBe("user");
+  pendingRequestStore.reset();
+});
+
+// eslint-disable-next-line complexity
+test("等待后直接终态仍按唯一匹配的模型决定显示外部回执", async () => {
+  const originDefinition = {
+    version: 1 as const,
+    nodes: [
+      {
+        kind: "approval" as const,
+        id: "a",
+        label: "Approve A",
+        question: "Approve A?",
+        output: "a.json",
+      },
+      {
+        kind: "user-input" as const,
+        id: "b",
+        label: "Question B",
+        question: "Type B?",
+        output: "b.json",
+      },
+    ],
+  };
+  const script = workflowSource(originDefinition);
+  const digest = createHash("sha256").update(script).digest("hex");
+  const materialVersion = createHash("sha256")
+    .update(JSON.stringify({ digest, materials: {}, sharedDirectory: null }))
+    .digest("hex");
+  const answerA = JSON.stringify({
+    approved: true,
+    values: {},
+    comment: "模型自动审批：safe terminal decision",
+  });
+  type Decision = NonNullable<NonNullable<Run["autoApproval"]>["decisions"]>[number];
+  const makeDecision = (runId: string, patch: Partial<Decision> = {}): Decision => ({
+    id: `decision-${runId}`,
+    requestId: "request-a",
+    node: "a",
+    nodeInstance: "a:",
+    materialVersion,
+    decidedAt: 2,
+    source: "model",
+    grantVersion: 1,
+    model: "fake-judge",
+    rationale: "safe terminal decision",
+    approvedItemIds: ["op-1"],
+    manualItemIds: [],
+    receipt: { consumedAt: 3, grantVersion: 1, remainingUses: 0, itemIds: ["op-1"] },
+    outcome: "auto-approved",
+    ...patch,
+  });
+  const request = (runId: string) => ({
+    id: "request-a",
+    runId,
+    node: "a",
+    nodeInstance: "a:",
+    materialVersion,
+    createdAt: 1,
+    items: [
+      {
+        id: "op-1",
+        kind: "operation" as const,
+        operation: "approve-a",
+        summary: "Approve routine A",
+        count: 1,
+      },
+    ],
+  });
+  const makeRun = (
+    runId: string,
+    options: {
+      status?: Run["status"];
+      aDone?: boolean;
+      bDone?: boolean;
+      decisions?: Decision[];
+      aAnswer?: string;
+    } = {},
+  ): Run => ({
+    id: runId,
+    mode: "workflow",
+    request: "Terminal origin review",
+    status: options.status ?? "running",
+    startedAt: 1,
+    members: [],
+    posts: [],
+    digest,
+    script,
+    definition: originDefinition,
+    args: { autoApprovalRequest: request(runId) },
+    autoApproval: {
+      grant: {
+        enabled: true,
+        operations: ["approve-a"],
+        files: [],
+        environments: [],
+        maxUses: 1,
+        used: options.decisions?.length ? 1 : 0,
+        version: 1,
+        source: "user",
+        updatedAt: 1,
+      },
+      decisions: options.decisions ?? [],
+      pending: options.aDone ? [] : [request(runId)],
+    },
+    execution: [
+      {
+        key: "a",
+        nodeId: "a",
+        kind: "approval",
+        label: "Approve A",
+        status: options.aDone ? "done" : "waiting",
+        question: "Approve A?",
+        ...(options.aDone ? { answer: options.aAnswer ?? answerA, decision: true } : {}),
+      },
+      {
+        key: "b",
+        nodeId: "b",
+        kind: "user-input",
+        label: "Question B",
+        status: options.bDone ? "done" : "waiting",
+        question: "Type B?",
+        ...(options.bDone ? { answer: "B answer", decision: true } : {}),
+      },
+    ],
+  });
+  const keyFor = (runId: string, node: "a" | "b") =>
+    requestKey({ agentId: "agent", runId, node, nodeInstance: node });
+  const runEntry = (run: Run) => ({
+    runId: run.id,
+    request: run.request,
+    workflowName: run.request,
+    status: run.status,
+    waitingForUser: run.status === "running",
+    pendingCount: run.execution?.filter((step) => step.status === "waiting").length ?? 0,
+    startedAt: run.startedAt ?? 1,
+    writeConflict: false,
+  });
+  const pendingCard = (surface: "footer" | "panel") =>
+    screen.findByTestId(surface === "footer" ? "workflow-chat-footer" : "workflow-panel-pending");
+  const draftValue = (container: HTMLElement) =>
+    (within(container).getByLabelText("补充输入") as HTMLInputElement | HTMLTextAreaElement).value;
+  const evidence: unknown[] = [];
+
+  for (const surface of ["footer", "panel"] as const) {
+    pendingRequestStore.reset();
+    const runId = crypto.randomUUID();
+    const decision = makeDecision(runId);
+    const waiting = makeRun(runId);
+    const done = makeRun(runId, { status: "done", aDone: true, decisions: [decision] });
+    const staleWaiting = makeRun(runId);
+    let fixture: ReturnType<typeof panelFixture> | ReturnType<typeof footerFixture> | undefined;
+    let currentRun = waiting;
+    let listedRun = waiting;
+    let listCalls = 0;
+    let inspectCalls = 0;
+    const send = async (frame: Run, listed: Run = frame) => {
+      if (!fixture) throw new Error("Pending surface was not mounted");
+      const beforeSync = pendingRequestStore.getSnapshot();
+      currentRun = frame;
+      listedRun = listed;
+      if (surface === "panel") {
+        (fixture as ReturnType<typeof panelFixture>).publishEvent({ run: frame });
+      } else {
+        const beforeList = listCalls;
+        const beforeInspect = inspectCalls;
+        (fixture as ReturnType<typeof footerFixture>).wake();
+        expect(
+          await waitForUi(() => listCalls > beforeList && inspectCalls > beforeInspect, 100, 10),
+        ).toBe(true);
+      }
+      expect(await waitForUi(() => pendingRequestStore.getSnapshot() !== beforeSync)).toBe(true);
+    };
+    try {
+      if (surface === "panel") {
+        fixture = panelFixture("zh-CN");
+        await (fixture as ReturnType<typeof panelFixture>).mount(
+          (fixture as ReturnType<typeof panelFixture>).panel,
+        );
+        await send(waiting);
+      } else {
+        fixture = footerFixture();
+        (fixture as ReturnType<typeof footerFixture>).invoke.mockImplementation(
+          async (method: string) => {
+            if (method === listRuns.name) {
+              listCalls += 1;
+              return { runs: [runEntry(listedRun)] };
+            }
+            if (method === inspect.name) {
+              inspectCalls += 1;
+              return { run: currentRun };
+            }
+            if (method === answerInput.name) return {};
+            return {};
+          },
+        );
+        await (fixture as ReturnType<typeof footerFixture>).mount("agent");
+        expect(await waitForUi(() => pendingRequestStore.active("agent", runId).length === 2)).toBe(
+          true,
+        );
+        await send(waiting);
+      }
+      const card = await pendingCard(surface);
+      if (surface === "footer") fireEvent.click(within(card).getByText(/待处理 · 2/));
+      fireEvent.click(await within(card).findByRole("button", { name: "Question B" }));
+      if (surface === "footer") {
+        const collapsedB = within(card).getByRole("button", { name: /待处理 · 2.*Type B\?/ });
+        expect(within(card).queryByLabelText("补充输入")).toBeNull();
+        fireEvent.click(collapsedB);
+      }
+      const inputB = await within(card).findByLabelText("补充输入");
+      expect(within(card).getByText("Type B?")).toBeTruthy();
+      fireEvent.change(inputB, { target: { value: "B draft stays" } });
+      inputB.focus();
+      expect(document.activeElement).toBe(inputB);
+      expect(draftValue(card)).toBe("B draft stays");
+      const waitingSnapshot = {
+        surface,
+        draft: pendingRequestStore.get(keyFor(runId, "b"))?.draft.answer,
+        active: pendingRequestStore.active("agent", runId).length,
+        focused: document.activeElement === inputB,
+      };
+
+      await send(done);
+      expect(
+        await waitForUi(() => within(card).queryAllByTestId(/^pending-receipt-/).length === 1),
+      ).toBe(true);
+      expect(card.textContent).toContain("另一设备已处理：已提交 · 模型自动审批");
+      expect(card.textContent).not.toContain("人工处理");
+      const keyA = keyFor(runId, "a");
+      const keyB = keyFor(runId, "b");
+      expect(within(card).getAllByTestId(/^pending-receipt-/)).toHaveLength(1);
+      const receiptRow = within(card).getByTestId(`pending-receipt-${keyA}`);
+      fireEvent.click(within(receiptRow).getByRole("button", { name: /模型自动审批 · 展开/ }));
+      expect(receiptRow.textContent).toContain("fake-judge");
+      expect(receiptRow.textContent).toContain("safe terminal decision");
+      expect(done.autoApproval?.decisions).toMatchObject([
+        {
+          node: "a",
+          nodeInstance: "a:",
+          requestId: "request-a",
+          materialVersion,
+          grantVersion: 1,
+          source: "model",
+          receipt: { grantVersion: 1, itemIds: ["op-1"] },
+        },
+      ]);
+      expect(pendingRequestStore.get(keyA)).toMatchObject({
+        nodeInstance: "a",
+        materialVersion: `${digest}:none`,
+        active: false,
+        receipt: {
+          source: "model",
+          model: "fake-judge",
+          rationale: "safe terminal decision",
+          external: true,
+        },
+      });
+      expect(pendingRequestStore.get(keyB)?.draft.answer).toBe("B draft stays");
+      const activeAfterDone = document.activeElement;
+      expect(activeAfterDone === document.body || activeAfterDone === inputB).toBe(true);
+      if (inputB.isConnected) expect(draftValue(card)).toBe("B draft stays");
+      const terminalSnapshot = {
+        surface,
+        draft: pendingRequestStore.get(keyB)?.draft.answer,
+        active: pendingRequestStore.active("agent", runId).length,
+        focused: activeAfterDone === inputB,
+        focusTag: activeAfterDone?.tagName ?? null,
+        receipt: pendingRequestStore.get(keyA)?.receipt,
+      };
+
+      await send(staleWaiting);
+      expect(pendingRequestStore.get(keyA)?.receipt?.source).toBe("model");
+      expect(within(card).getAllByTestId(/^pending-receipt-/)).toHaveLength(1);
+      expect(pendingRequestStore.get(keyB)?.draft.answer).toBe("B draft stays");
+      // After the last pending item closes, only a running list entry triggers
+      // another footer inspection. The detail response is already terminal.
+      await send(done, staleWaiting);
+      expect(within(card).getAllByTestId(/^pending-receipt-/)).toHaveLength(1);
+      const rowAfterReconnect = within(card).getByTestId(`pending-receipt-${keyA}`);
+      // B's waiting frame can remount A's receipt. Compare both sets of expanded details.
+      const expandReceipt = within(rowAfterReconnect).queryByRole("button", {
+        name: /模型自动审批 · 展开/,
+      });
+      if (expandReceipt) fireEvent.click(expandReceipt);
+      expect(rowAfterReconnect.textContent).toBe(receiptRow.textContent);
+      expect(pendingRequestStore.get(keyB)?.draft.answer).toBe("B draft stays");
+      evidence.push({ waitingSnapshot, terminalSnapshot });
+    } finally {
+      if (fixture) {
+        if (surface === "panel") (fixture as ReturnType<typeof panelFixture>).dispose();
+        else (fixture as ReturnType<typeof footerFixture>).destroy();
+      }
+      pendingRequestStore.reset();
+    }
+  }
+
+  // Local commit is never relabeled as an external model approval.
+  const localId = crypto.randomUUID();
+  const localKey = keyFor(localId, "a");
+  pendingRequestStore.reset();
+  pendingRequestStore.syncRun("agent", makeRun(localId), 1);
+  pendingRequestStore.setDraft(localKey, { answer: "local draft" });
+  pendingRequestStore.beginSubmit(localKey);
+  pendingRequestStore.markSubmitted(localKey, {
+    answer: answerA,
+    approved: true,
+    source: "user",
+    at: 2,
+  });
+  pendingRequestStore.syncRun(
+    "agent",
+    makeRun(localId, { status: "done", aDone: true, decisions: [makeDecision(localId)] }),
+    3,
+  );
+  expect(pendingRequestStore.get(localKey)?.receipt).toMatchObject({
+    external: false,
+    source: "user",
+  });
+  expect(pendingRequestStore.get(localKey)?.receipt?.model).toBeUndefined();
+
+  // Manual decisions without a matching model receipt stay user sourced.
+  const manualId = crypto.randomUUID();
+  const manualKey = keyFor(manualId, "a");
+  pendingRequestStore.reset();
+  pendingRequestStore.syncRun("agent", makeRun(manualId), 1);
+  const manualDecision = makeDecision(manualId, {
+    source: "user",
+    outcome: "manual",
+    approvedItemIds: [],
+    manualItemIds: ["op-1"],
+    receipt: undefined,
+    model: "human",
+    rationale: "manual answer",
+  });
+  pendingRequestStore.syncRun(
+    "agent",
+    makeRun(manualId, {
+      status: "done",
+      aDone: true,
+      decisions: [manualDecision],
+      aAnswer: JSON.stringify({ approved: true, values: {}, comment: "human handled" }),
+    }),
+    2,
+  );
+  expect(pendingRequestStore.get(manualKey)?.receipt).toMatchObject({
+    source: "user",
+    external: true,
+  });
+  expect(pendingRequestStore.get(manualKey)?.receipt?.model).toBeUndefined();
+
+  // A terminal snapshot without any decision cannot invent a model origin.
+  const missingId = crypto.randomUUID();
+  const missingKey = keyFor(missingId, "a");
+  pendingRequestStore.reset();
+  pendingRequestStore.syncRun("agent", makeRun(missingId), 1);
+  pendingRequestStore.syncRun("agent", makeRun(missingId, { status: "done", aDone: true }), 2);
+  expect(pendingRequestStore.get(missingKey)?.receipt).toMatchObject({
+    source: "user",
+    external: true,
+  });
+  expect(pendingRequestStore.get(missingKey)?.receipt?.model).toBeUndefined();
+
+  for (const [label, decisions] of [
+    ["request", [makeDecision("mismatch-request", { requestId: "other-request" })]],
+    ["instance", [makeDecision("mismatch-instance", { nodeInstance: "a:1" })]],
+    ["material", [makeDecision("mismatch-material", { materialVersion: "other-material" })]],
+    [
+      "receipt-version",
+      [
+        makeDecision("mismatch-receipt", {
+          receipt: { consumedAt: 3, grantVersion: 2, remainingUses: 0, itemIds: ["op-1"] },
+        }),
+      ],
+    ],
+    [
+      "duplicate",
+      [
+        makeDecision("duplicate-decision", { id: "decision-1" }),
+        makeDecision("duplicate-decision", { id: "decision-2", decidedAt: 3 }),
+      ],
+    ],
+  ] as const) {
+    const mismatchId = crypto.randomUUID();
+    const mismatchKey = keyFor(mismatchId, "a");
+    pendingRequestStore.reset();
+    pendingRequestStore.syncRun("agent", makeRun(mismatchId), 1);
+    pendingRequestStore.setDraft(mismatchKey, { answer: "mismatch draft" });
+    const variants = [...decisions];
+    pendingRequestStore.syncRun(
+      "agent",
+      makeRun(mismatchId, { status: "done", aDone: true, decisions: variants }),
+      2,
+    );
+    expect(pendingRequestStore.get(mismatchKey)?.receipt, label).toMatchObject({
+      source: "user",
+      external: true,
+    });
+    expect(pendingRequestStore.get(mismatchKey)?.receipt?.model, label).toBeUndefined();
+    expect(pendingRequestStore.get(mismatchKey)?.preservedDraft?.answer, label).toBe(
+      "mismatch draft",
+    );
+  }
+  pendingRequestStore.reset();
+  console.info("R24 terminal model origin", JSON.stringify(evidence));
+});
+
+test("R22 late replies and subscriptions preserve selected draft", async () => {
+  const { panel, mount, publishEvent, invoke, subscriptions, dispose } = panelFixture("en");
+  pendingRequestStore.reset();
+  const runA: Run = {
+    id: crypto.randomUUID(),
+    request: "Run A",
+    mode: "workflow",
+    status: "running",
+    startedAt: 1,
+    members: [],
+    posts: [],
+    sharedDirectory: "/tmp/run-a-shared",
+    definition: {
+      version: 1,
+      nodes: [
+        {
+          kind: "user-input",
+          id: "ask",
+          label: "Same ask",
+          question: "A question?",
+          output: "answer.json",
+        },
+      ],
+    },
+    execution: [
+      {
+        key: "ask",
+        nodeId: "ask",
+        label: "Same ask",
+        kind: "user-input",
+        status: "waiting",
+        question: "A question?",
+      },
+    ],
+  };
+  const runB: Run = {
+    ...runA,
+    id: crypto.randomUUID(),
+    request: "Run B",
+    startedAt: 2,
+    sharedDirectory: "/tmp/run-b-shared",
+    definition: {
+      version: 1,
+      nodes: [
+        {
+          kind: "user-input",
+          id: "ask",
+          label: "Same ask",
+          question: "B question?",
+          output: "answer.json",
+        },
+      ],
+    },
+    execution: [
+      {
+        key: "ask",
+        nodeId: "ask",
+        label: "Same ask",
+        kind: "user-input",
+        status: "waiting",
+        question: "B question?",
+      },
+    ],
+  };
+  const entryA = {
+    runId: runA.id,
+    request: runA.request,
+    workflowName: runA.request,
+    status: runA.status,
+    waitingForUser: true,
+    pendingCount: 1,
+    startedAt: runA.startedAt,
+    writeConflict: false,
+    run: runA,
+  };
+  const entryB = {
+    ...entryA,
+    runId: runB.id,
+    request: runB.request,
+    workflowName: runB.request,
+    startedAt: runB.startedAt,
+    run: runB,
+  };
+  let resolveAList!: (value: { files: string[] }) => void;
+  const aList = new Promise<{ files: string[] }>((resolve) => {
+    resolveAList = resolve;
+  });
+  invoke.mockImplementation(async (method: string, payload: unknown) => {
+    if (method === listArtifacts.name) {
+      const { runId } = payload as { runId: string };
+      if (runId === runA.id) return aList;
+      if (runId === runB.id) return { files: ["b.txt"] };
+    }
+    if (method === answerInput.name) return {};
+    return {};
+  });
+  const tabs = (run: Run) => screen.getByRole("button", { name: new RegExp(run.request) });
+  try {
+    await mount(panel);
+    publishEvent({ runs: [entryA, entryB], run: runA });
+    fireEvent.click(tabs(runA));
+    await waitFor(() =>
+      expect(
+        [...subscriptions].some((item) => (item.input as { runId?: string }).runId === runA.id),
+      ).toBe(true),
+    );
+    publishEvent(
+      { run: runA },
+      (filterInput) => (filterInput as { runId?: string }).runId === runA.id,
+    );
+    expect((await screen.findAllByText("A question?")).length).toBeGreaterThan(0);
+    fireEvent.change(input("补充输入"), { target: { value: "A draft" } });
+    const oldA = [...subscriptions].find(
+      (item) => (item.input as { runId?: string }).runId === runA.id,
+    );
+    expect(oldA).toBeTruthy();
+    fireEvent.click(tabs(runB));
+    await waitFor(() =>
+      expect(
+        [...subscriptions].some((item) => (item.input as { runId?: string }).runId === runB.id),
+      ).toBe(true),
+    );
+    publishEvent(
+      { run: runB },
+      (filterInput) => (filterInput as { runId?: string }).runId === runB.id,
+    );
+    expect((await screen.findAllByText("B question?")).length).toBeGreaterThan(0);
+    expect(input("补充输入").value).toBe("");
+    fireEvent.change(input("补充输入"), { target: { value: "B draft" } });
+    expect(input("补充输入").value).toBe("B draft");
+    expect(screen.queryByText("A question?")).toBeNull();
+    await act(async () => resolveAList({ files: ["a.txt"] }));
+    expect(screen.queryByText("a.txt")).toBeNull();
+    expect(screen.queryByText("A question?")).toBeNull();
+    expect(input("补充输入").value).toBe("B draft");
+    act(() => oldA!.observer.event({ run: { ...runA, request: "Late A question" } }));
+    await screen.findByText("b.txt");
+    expect(screen.queryByText("a.txt")).toBeNull();
+    expect(screen.queryByText("Late A question")).toBeNull();
+    expect(screen.queryByText("A question?")).toBeNull();
+    expect(invoke.mock.calls.filter(([name]) => name === answerInput.name)).toHaveLength(0);
+    expect(tabs(runB).getAttribute("style")).toContain("49,106,216");
+    expect(input("补充输入").value).toBe("B draft");
+    fireEvent.click(screen.getByRole("button", { name: "提交答复" }));
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith(answerInput.name, {
+        agentId: "agent",
+        runId: runB.id,
+        node: "ask",
+        answer: "B draft",
+      }),
+    );
+    await screen.findByText(/回执：已提交 · 人工处理/);
+    expect(screen.queryByText(/另一设备已处理/)).toBeNull();
+    publishEvent(
+      { run: { ...runB, request: "Run B updated" } },
+      (item) => (item as { runId?: string }).runId === runB.id,
+    );
+    await screen.findByText("Run B updated");
+    fireEvent.click(tabs(runA));
+    await waitFor(() =>
+      expect(
+        [...subscriptions].some((item) => (item.input as { runId?: string }).runId === runA.id),
+      ).toBe(true),
+    );
+    publishEvent(
+      { run: runA },
+      (filterInput) => (filterInput as { runId?: string }).runId === runA.id,
+    );
+    expect((await screen.findAllByText("A question?")).length).toBeGreaterThan(0);
+    expect(tabs(runA).getAttribute("style")).toContain("49,106,216");
+    expect(input("补充输入").value).toBe("A draft");
+    await screen.findByText("a.txt");
+    expect(screen.queryByText("b.txt")).toBeNull();
+    expect(screen.queryByText(/另一设备已处理/)).toBeNull();
+  } finally {
+    dispose();
+    pendingRequestStore.reset();
+  }
+});
+
+test("R20.1-E3 切换运行不能沿用另一运行的授权草稿", async () => {
+  const { panel, mount, publish, dispose, invoke } = panelFixture("zh-CN");
+  const first: Run = {
+    id: crypto.randomUUID(),
+    mode: "workflow",
+    request: "First",
+    status: "running",
+    members: [],
+    posts: [],
+  };
+  try {
+    await mount(panel);
+    publish(first);
+    fireEvent.click(screen.getByText("展开自动审批设置"));
+    fireEvent.click(screen.getByText("已关闭（点击开启）"));
+    fireEvent.change(input("允许的操作"), { target: { value: "browser-test" } });
+    const second = { ...first, id: crypto.randomUUID(), request: "Second" };
+    publish(second);
+    if (screen.queryByText("展开自动审批设置"))
+      fireEvent.click(screen.getByText("展开自动审批设置"));
+    expect(input("允许的操作").value).toBe("");
+    expect(screen.getByText("已关闭（点击开启）")).toBeTruthy();
+    expect(invoke.mock.calls.some(([name]) => name === configureAutoApproval.name)).toBe(false);
+    fireEvent.click(screen.getByText("已关闭（点击开启）"));
+    fireEvent.change(input("允许的操作"), { target: { value: "isolated-test" } });
+    fireEvent.change(input("允许的环境"), { target: { value: "isolated" } });
+    fireEvent.change(input("允许次数"), { target: { value: "1.5" } });
+    fireEvent.click(screen.getByText("保存授权设置"));
+    expect(screen.getByText("允许次数须为 1 至 1000 的整数。")).toBeTruthy();
+    expect(invoke.mock.calls.some(([name]) => name === configureAutoApproval.name)).toBe(false);
+    fireEvent.change(input("允许次数"), { target: { value: "2" } });
+    await act(async () => {
+      fireEvent.click(screen.getByText("保存授权设置"));
+    });
+    expect(invoke.mock.calls.filter(([name]) => name === configureAutoApproval.name)).toEqual([
+      [
+        configureAutoApproval.name,
+        {
+          agentId: "agent",
+          runId: second.id,
+          enabled: true,
+          operations: ["isolated-test"],
+          files: [],
+          environments: ["isolated"],
+          maxUses: 2,
+        },
+      ],
+    ]);
+    await act(async () => {
+      fireEvent.click(screen.getByText("撤销授权"));
+    });
+    expect(invoke).toHaveBeenCalledWith(revokeAutoApproval.name, {
+      agentId: "agent",
+      runId: second.id,
+    });
+  } finally {
+    dispose();
+  }
+});
+
+test("R25.2-E1 只读审查示例在 Python 和画布间保留用户标签与输出", () => {
+  const example = workflowExample();
+  const edited = structuredClone(example.definition);
+  edited.nodes[0].label = "Edited by user";
+  const recovered = parseWorkflowSource(workflowSource(edited));
+  expect(recovered?.nodes).toEqual(edited.nodes);
+  expect(recovered?.nodes[0]).toMatchObject({
+    id: "reviewer",
+    access: "read-only",
+    label: "Edited by user",
+  });
+  expect(recovered?.nodes[1]).toMatchObject({ agent: "reviewer", outputs: ["review.md"] });
+});
+
+test("R23.2-E2 保存并重试只提交当前运行一次，成功后移除入口", async () => {
+  const { panel, mount, publish, dispose, invoke } = panelFixture("zh-CN");
+  const run: Run = {
+    id: crypto.randomUUID(),
+    request: "Save",
+    mode: "workflow",
+    status: "done",
+    members: [],
+    posts: [],
+  };
+  const pending = deferred<object>();
+  invoke.mockImplementation(async (method) =>
+    method === retryDraftSnapshot.name ? pending.promise : {},
+  );
+  try {
+    await mount(panel);
+    publish({
+      ...run,
+      optimization: {
+        status: "done",
+        workflowKey: "snapshot",
+        snapshotError: "保存获批工作流快照失败",
+      },
+    });
+    const retry = screen.getByRole("button", { name: "保存并重试" });
+    fireEvent.click(retry);
+    fireEvent.click(retry);
+    expect(invoke.mock.calls.filter(([method]) => method === retryDraftSnapshot.name)).toEqual([
+      [retryDraftSnapshot.name, { agentId: "agent", runId: run.id }],
+    ]);
+    await act(async () => {
+      pending.resolve({ run });
+      await pending.promise;
+    });
+    publish(run);
+    expect(screen.queryByText("保存并重试")).toBeNull();
+  } finally {
+    pending.resolve({});
+    dispose();
+  }
+});
+
+test("R20 repeated material differences notify once per grant version", async () => {
+  const { registerAutoApprovalRequest } = await import("../server/model-approval.js");
+  const { panel, mount, publish, invoke, dispose } = panelFixture("zh-CN");
+  const runs = [crypto.randomUUID(), crypto.randomUUID()];
+  const notices: string[] = [];
+  try {
+    await mount(panel);
+    const scenarios = runs.flatMap((runId) => [0, 1, 2].map((version) => ({ runId, version })));
+    for (const { runId, version } of scenarios) {
+      let state: NonNullable<Run["autoApproval"]> = {
+        pending: [],
+        decisions: [],
+        grant: version
+          ? {
+              enabled: true,
+              operations: ["read"],
+              files: [],
+              environments: ["isolated"],
+              maxUses: 1,
+              used: 0,
+              version,
+              source: "user",
+              updatedAt: version,
+            }
+          : undefined,
+      };
+      for (const id of ["a", "b"]) {
+        const marker = [runId, version, id].join("/");
+        for (const materialVersion of ["old", "new", "new"]) {
+          const req = {
+            id,
+            runId,
+            node: "approve",
+            nodeInstance: id,
+            materialVersion,
+            createdAt: 1,
+            items: [
+              {
+                id: "item",
+                kind: "operation" as const,
+                operation: "outside",
+                summary: marker,
+                count: 1,
+              },
+            ],
+          };
+          const changed = registerAutoApprovalRequest(state, req);
+          state = changed.state;
+          notices.push(...(changed.reminder ? [marker] : []));
+          const event: Run = {
+            id: runId,
+            mode: "workflow",
+            status: "running",
+            request: "Review",
+            posts: [],
+            members: [],
+            autoApproval: state,
+          };
+          publish(event);
+          publish(structuredClone(event));
+          expect(screen.getByTestId("workflow-auto-approval")).toBeTruthy();
+          expect(state.pending.filter((entry) => entry.id === id)).toHaveLength(1);
+          expect(
+            invoke.mock.calls.filter(
+              ([name]) => name === answerInput.name || name === configureAutoApproval.name,
+            ),
+          ).toHaveLength(0);
+        }
+        expect(notices.filter((item) => item === marker)).toHaveLength(1);
+        expect.soft(screen.getByTestId("workflow-auto-approval").textContent).toContain(marker);
+      }
+    }
+    expect(notices).toHaveLength(12);
+  } finally {
+    dispose();
+  }
+});
+
+function pendingLaterRun(label = "Deploy config"): Run {
+  const run: Run = {
+    id: crypto.randomUUID(),
+    request: "Approve config",
+    mode: "workflow",
+    status: "running",
+    startedAt: 1,
+    members: [],
+    posts: [],
+    definition: {
+      version: 1,
+      nodes: [
+        {
+          kind: "approval",
+          id: "approve",
+          label,
+          question: "Apply this config?",
+          output: "approval.json",
+          fields: [
+            { key: "count", type: "number", label: "Count" },
+            { key: "note", type: "text", label: "Note" },
+          ],
+        },
+      ],
+    },
+    execution: [
+      {
+        key: "approve",
+        nodeId: "approve",
+        kind: "approval",
+        label,
+        status: "waiting",
+      },
+    ],
+  };
+  return run;
+}
+
+async function mountPendingLaterVariant(
+  variant: "wide-footer" | "wide-panel" | "compact-panel",
+  agentId: string,
+  run: Run,
+) {
+  const fixture = panelFixture("en");
+  pendingRequestStore.reset();
+  const shared = { agentId, colors, testID: `pending-later-${variant}` };
+  const footer = variant === "wide-footer";
+  const cardProps = footer ? { run: null, runs: [run] } : { run };
+  const card = (
+    <PendingRequestCard
+      {...shared}
+      {...cardProps}
+      compact={variant === "compact-panel"}
+      initialCollapsed={footer}
+      inPanel={!footer}
+    />
+  );
+  await fixture.mount(card);
+  return fixture;
+}
+
+test("PendingRequestCard defers and reopens in wide footer", async () => {
+  const agentId = "agent-wide-footer";
+  const run = pendingLaterRun();
+  const otherRun = pendingLaterRun("Other config");
+  const fixture = await mountPendingLaterVariant("wide-footer", agentId, run);
+  const otherKey = requestKey({
+    agentId: "agent-other",
+    runId: otherRun.id,
+    node: "approve",
+    nodeInstance: "approve",
+  });
+  try {
+    act(() => {
+      pendingRequestStore.syncRun("agent-other", otherRun);
+      pendingRequestStore.setDraft(otherKey, { comment: "other draft" });
+    });
+    expect(screen.queryByText(/待处理 · 1/)).toBeNull();
+    expect(input("Note")).toBeTruthy();
+    fireEvent.change(input("Note"), { target: { value: "keep this note" } });
+    input("Note").focus();
+    expect(document.activeElement).toBe(input("Note"));
+    fireEvent.click(screen.getByRole("button", { name: "稍后处理" }));
+    expect(screen.queryByLabelText("Note")).toBeNull();
+    expect(screen.getByText(/待处理 · 1/)).toBeTruthy();
+    act(() => {
+      pendingRequestStore.syncRun(agentId, { ...run }, 12345);
+    });
+    expect(screen.queryByLabelText("Note")).toBeNull();
+    fireEvent.click(screen.getByText(/待处理 · 1/));
+    expect(input("Note").value).toBe("keep this note");
+    input("Note").focus();
+    expect(document.activeElement).toBe(input("Note"));
+    expect(screen.queryByRole("button", { name: "Deploy config" })).toBeNull();
+    expect(fixture.invoke.mock.calls.filter(([name]) => name === answerInput.name)).toHaveLength(0);
+    expect(pendingRequestStore.get(otherKey)).toMatchObject({
+      active: true,
+      collapsed: true,
+      draft: expect.objectContaining({ comment: "other draft" }),
+    });
+  } finally {
+    fixture.dispose();
+    pendingRequestStore.reset();
+  }
+});
+
+test("PendingRequestCard defers and reopens in wide panel", async () => {
+  const agentId = "agent-wide-panel";
+  const run = pendingLaterRun();
+  const otherRun = pendingLaterRun("Other config");
+  const fixture = await mountPendingLaterVariant("wide-panel", agentId, run);
+  const otherKey = requestKey({
+    agentId: "agent-other-panel",
+    runId: otherRun.id,
+    node: "approve",
+    nodeInstance: "approve",
+  });
+  try {
+    act(() => {
+      pendingRequestStore.syncRun("agent-other-panel", otherRun);
+      pendingRequestStore.setDraft(otherKey, { comment: "other draft" });
+    });
+    expect(screen.queryByText(/待处理 · 1/)).toBeNull();
+    expect(input("Note")).toBeTruthy();
+    fireEvent.change(input("Note"), { target: { value: "keep this note" } });
+    input("Note").focus();
+    expect(document.activeElement).toBe(input("Note"));
+    fireEvent.click(screen.getByRole("button", { name: "稍后处理" }));
+    expect(screen.queryByLabelText("Note")).toBeNull();
+    expect(screen.getByText(/待处理 · 1/)).toBeTruthy();
+    act(() => {
+      pendingRequestStore.syncRun(agentId, { ...run }, 12345);
+    });
+    expect(screen.queryByLabelText("Note")).toBeNull();
+    fireEvent.click(screen.getByText(/待处理 · 1/));
+    expect(input("Note").value).toBe("keep this note");
+    input("Note").focus();
+    expect(document.activeElement).toBe(input("Note"));
+    expect(screen.queryByRole("button", { name: "Deploy config" })).toBeNull();
+    expect(fixture.invoke.mock.calls.filter(([name]) => name === answerInput.name)).toHaveLength(0);
+    expect(pendingRequestStore.get(otherKey)).toMatchObject({
+      active: true,
+      collapsed: true,
+      draft: expect.objectContaining({ comment: "other draft" }),
+    });
+  } finally {
+    fixture.dispose();
+    pendingRequestStore.reset();
+  }
+});
+
+test("PendingRequestCard defers and reopens in compact panel", async () => {
+  const agentId = "agent-compact-panel";
+  const run = pendingLaterRun();
+  const otherRun = pendingLaterRun("Other config");
+  const fixture = await mountPendingLaterVariant("compact-panel", agentId, run);
+  const otherKey = requestKey({
+    agentId: "agent-other-compact",
+    runId: otherRun.id,
+    node: "approve",
+    nodeInstance: "approve",
+  });
+  try {
+    act(() => {
+      pendingRequestStore.syncRun("agent-other-compact", otherRun);
+      pendingRequestStore.setDraft(otherKey, { comment: "other draft" });
+    });
+    expect(screen.queryByText(/待处理 · 1/)).toBeNull();
+    expect(input("Note")).toBeTruthy();
+    fireEvent.change(input("Note"), { target: { value: "keep this note" } });
+    input("Note").focus();
+    expect(document.activeElement).toBe(input("Note"));
+    fireEvent.click(screen.getByRole("button", { name: "稍后处理" }));
+    expect(screen.queryByLabelText("Note")).toBeNull();
+    expect(screen.getByText(/待处理 · 1/)).toBeTruthy();
+    act(() => {
+      pendingRequestStore.syncRun(agentId, { ...run }, 12345);
+    });
+    expect(screen.queryByLabelText("Note")).toBeNull();
+    fireEvent.click(screen.getByText(/待处理 · 1/));
+    expect(input("Note").value).toBe("keep this note");
+    input("Note").focus();
+    expect(document.activeElement).toBe(input("Note"));
+    expect(screen.queryByRole("button", { name: "Deploy config" })).toBeNull();
+    expect(fixture.invoke.mock.calls.filter(([name]) => name === answerInput.name)).toHaveLength(0);
+    expect(pendingRequestStore.get(otherKey)).toMatchObject({
+      active: true,
+      collapsed: true,
+      draft: expect.objectContaining({ comment: "other draft" }),
+    });
+  } finally {
+    fixture.dispose();
+    pendingRequestStore.reset();
+  }
+});
+
+function footerFixture() {
+  const runtime = new PluginTranslationRuntime({
+    getLocale: () => "zh-CN",
+    subscribe: () => () => {},
+  });
+  const client = new QueryClient();
+  let Footer: React.ComponentType<PluginChatFooterItemProps> | undefined;
+  const subscriptions: Array<{
+    method: string;
+    input: unknown;
+    observer: PluginSubscriptionObserver;
+    disposed: boolean;
+  }> = [];
+  const intervalSpy = vi
+    .spyOn(globalThis, "setInterval")
+    .mockImplementation((() => 0) as unknown as typeof setInterval);
+  const invoke = vi.fn(async (_method: string, _input: unknown): Promise<unknown> => ({}));
+  const subscribe = vi.fn(
+    (method: string, params: unknown, observer: PluginSubscriptionObserver) => {
+      const entry = { method, input: params, observer, disposed: false };
+      subscriptions.push(entry);
+      const stop = vi.fn(() => {
+        entry.disposed = true;
+      });
+      return Object.assign(() => stop(), {
+        ready: Promise.resolve(),
+        release: async () => {
+          stop();
+        },
+      });
+    },
+  );
+  const noop = vi.fn(() => () => {});
+  const context = {
+    addChatFooterItem: vi.fn(
+      (contribution: { Component: React.ComponentType<PluginChatFooterItemProps> }) => {
+        Footer = contribution.Component;
+        return () => {};
+      },
+    ),
+    addWorkspaceRowBadgeItem: noop,
+    addAgentPanel: noop,
+    addWorkspacePanel: noop,
+    addCommandCenterItem: noop,
+    addSlashCommand: noop,
+    subscribe,
+    openPanel: vi.fn(),
+  };
+  const removePlugin = contribute(context as never);
+  async function mount(agentId: string) {
+    if (!Footer) throw new Error("Chat footer was not registered");
+    const FooterComponent = Footer;
+    const props: PluginChatFooterItemProps = {
+      agentId,
+      theme: { colors } as never,
+      host: { id: "local", label: "Local" },
+      layout: { compact: true, platform: "web" },
+      openScreen: vi.fn(),
+    };
+    await act(async () => {
+      render(
+        <PluginTranslationProvider runtime={runtime}>
+          <PluginRpcProvider invoke={invoke} subscribe={subscribe as never}>
+            <QueryClientProvider client={client}>
+              <FooterComponent {...props} />
+            </QueryClientProvider>
+          </PluginRpcProvider>
+        </PluginTranslationProvider>,
+      );
+    });
+  }
+  function wake() {
+    act(() => {
+      for (const entry of subscriptions) {
+        if (entry.method === observeRun.name) entry.observer.event({ run: null });
+      }
+    });
+  }
+  function destroy() {
+    cleanup();
+    removePlugin();
+    client.clear();
+    runtime.dispose();
+    intervalSpy.mockRestore();
+    return subscriptions.find((entry) => entry.method === observeRun.name)?.disposed ?? false;
+  }
+  return { invoke, subscribe, subscriptions, mount, wake, destroy };
+}
+
+async function waitForUi(predicate: () => boolean, attempts = 150, interval = 10) {
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    if (predicate()) return true;
+    await new Promise<void>((resolve) => setTimeout(resolve, interval));
+  }
+  return predicate();
+}
+
+// eslint-disable-next-line complexity
+async function exerciseTerminalFooter(status: "done" | "failed" | "canceled", realAnswer: boolean) {
+  pendingRequestStore.reset();
+  const fixture = footerFixture();
+  let result:
+    | {
+        status: string;
+        realAnswer: boolean;
+        activeAfterTerminal: number;
+        activeAfterLate: number;
+        receiptCountAfterTerminal: number;
+        receiptCountAfterReconnect: number;
+        receiptCountAfterLate: number;
+        copyText: string;
+        preservedDraft: string | undefined;
+        storeReceiptAnswer: string | undefined;
+        storeActive: boolean | undefined;
+        finalStatus: string | undefined;
+        otherActive: boolean | undefined;
+        otherCollapsed: boolean | undefined;
+        otherDraft: string | undefined;
+        invokeMethods: string[];
+        subscriptionDisposed: boolean;
+      }
+    | undefined;
+  try {
+    const agentId = "agent-footer-" + status + "-" + String(realAnswer);
+    const otherAgentId = "agent-other-" + status;
+    const runId = crypto.randomUUID();
+    const footerDefinition = {
+      version: 1 as const,
+      nodes: [
+        {
+          kind: "user-input" as const,
+          id: "ask",
+          label: "Final question",
+          question: "Final question?",
+          output: "answer.json",
+        },
+      ],
+    };
+    const step = {
+      key: "ask",
+      nodeId: "ask",
+      label: "Final question",
+      kind: "user-input" as const,
+      status: "waiting" as const,
+      question: "Final question?",
+    };
+    const run: Run = {
+      id: runId,
+      request: "Footer terminal",
+      mode: "workflow",
+      status: "running",
+      startedAt: 1,
+      members: [],
+      posts: [],
+      definition: footerDefinition,
+      execution: [step],
+    };
+    const finalRun: Run = {
+      ...run,
+      status,
+      execution: [
+        {
+          ...step,
+          status: realAnswer ? "done" : "waiting",
+          ...(realAnswer ? { answer: "cross-device reply", decision: true } : {}),
+        },
+      ],
+    };
+    const otherRun: Run = {
+      ...run,
+      id: crypto.randomUUID(),
+      request: "Other footer run",
+      definition: {
+        version: 1,
+        nodes: [
+          {
+            kind: "user-input",
+            id: "ask",
+            label: "Final question",
+            question: "Other question?",
+            output: "answer.json",
+          },
+        ],
+      },
+      execution: [{ ...step, question: "Other question?" }],
+    };
+    const entry = (value: Run) => ({
+      runId: value.id,
+      request: value.request,
+      workflowName: value.request,
+      status: value.status,
+      waitingForUser: value.status === "running",
+      pendingCount: value.status === "running" ? 1 : 0,
+      startedAt: 1,
+      writeConflict: false,
+    });
+    let phase: "initial" | "terminal" | "late" = "initial";
+    let listCalls = 0;
+    fixture.invoke.mockImplementation(async (method, payload) => {
+      if (method === listRuns.name) {
+        listCalls += 1;
+        const params = payload as { agentId?: string };
+        if (params.agentId !== agentId) return { runs: [] };
+        if (phase === "initial" || phase === "late") return { runs: [entry(run)] };
+        return { runs: [entry(finalRun)] };
+      }
+      if (method === inspect.name) {
+        const params = payload as { runId?: string };
+        if (params.runId === runId) return { run: phase === "terminal" ? finalRun : run };
+        if (params.runId === otherRun.id) return { run: otherRun };
+        return { run: null };
+      }
+      throw new Error("Unexpected footer RPC: " + method);
+    });
+    await fixture.mount(agentId);
+    const key = requestKey({
+      agentId,
+      runId,
+      node: "ask",
+      nodeInstance: "ask",
+    });
+    const otherKey = requestKey({
+      agentId: otherAgentId,
+      runId: otherRun.id,
+      node: "ask",
+      nodeInstance: "ask",
+    });
+    act(() => {
+      pendingRequestStore.syncRun(otherAgentId, otherRun);
+      pendingRequestStore.setDraft(otherKey, { comment: "other draft" });
+    });
+    await waitForUi(() => Boolean(screen.queryByText(/待处理 · 1/)));
+    fireEvent.click(screen.getByText(/待处理 · 1/));
+    await waitForUi(() => Boolean(screen.queryByLabelText("补充输入")));
+    fireEvent.change(input("补充输入"), { target: { value: "unsent draft" } });
+    await waitForUi(() =>
+      fixture.subscriptions.some((subscription) => subscription.method === observeRun.name),
+    );
+    phase = "terminal";
+    fixture.wake();
+    await waitForUi(() => pendingRequestStore.get(key)?.active === false, 150);
+    if (realAnswer) {
+      await waitForUi(() => screen.queryAllByText(/已提交 · 人工处理/).length > 0, 50);
+      act(() => {
+        for (const receipt of screen.queryAllByRole("button", {
+          name: /已提交 · 人工处理/,
+        })) {
+          fireEvent.click(receipt);
+        }
+      });
+      await waitForUi(() => screen.queryAllByText(/unsent draft/).length > 0, 50);
+    }
+    const activeAfterTerminal = pendingRequestStore.active(agentId).length;
+    const receiptCountAfterTerminal = screen.queryAllByText(/已提交 · 人工处理/).length;
+    const copyText = screen
+      .queryAllByText(/unsent draft/)
+      .map((node) => node.textContent ?? "")
+      .join(" ");
+    const terminalState = pendingRequestStore.get(key);
+    const callsBeforeReconnect = listCalls;
+    fixture.wake();
+    await waitForUi(() => listCalls > callsBeforeReconnect, 80);
+    await new Promise<void>((resolve) => setTimeout(resolve, 80));
+    const receiptCountAfterReconnect = screen.queryAllByText(/已提交 · 人工处理/).length;
+    phase = "late";
+    const lateCallsBefore = listCalls;
+    fixture.wake();
+    await waitForUi(() => listCalls > lateCallsBefore, 80);
+    await new Promise<void>((resolve) => setTimeout(resolve, 120));
+    const activeAfterLate = pendingRequestStore.active(agentId).length;
+    const receiptCountAfterLate = screen.queryAllByText(/已提交 · 人工处理/).length;
+    const afterLateState = pendingRequestStore.get(key);
+    const otherState = pendingRequestStore.get(otherKey);
+    result = {
+      status,
+      realAnswer,
+      activeAfterTerminal,
+      activeAfterLate,
+      receiptCountAfterTerminal,
+      receiptCountAfterReconnect,
+      receiptCountAfterLate,
+      copyText,
+      preservedDraft: afterLateState?.preservedDraft?.answer ?? afterLateState?.draft.answer,
+      storeReceiptAnswer: terminalState?.receipt?.answer,
+      storeActive: terminalState?.active,
+      finalStatus: terminalState && afterLateState?.active === false ? status : undefined,
+      otherActive: otherState?.active,
+      otherCollapsed: otherState?.collapsed,
+      otherDraft: otherState?.draft.comment,
+      invokeMethods: fixture.invoke.mock.calls.map(([method]) => method),
+      subscriptionDisposed: false,
+    };
+  } finally {
+    const disposed = fixture.destroy();
+    if (result) result.subscriptionDisposed = disposed;
+    pendingRequestStore.reset();
+  }
+  return result!;
+}
+
+test("WorkflowPendingFooter reconciles final request on done", async () => {
+  for (const realAnswer of [true, false]) {
+    const outcome = await exerciseTerminalFooter("done", realAnswer);
+    expect(outcome.activeAfterTerminal).toBe(0);
+    expect(outcome.storeActive).toBe(false);
+    expect(outcome.activeAfterLate).toBe(0);
+    expect(outcome.finalStatus).toBe("done");
+    expect(outcome.otherActive).toBe(true);
+    expect(outcome.otherCollapsed).toBe(true);
+    expect(outcome.otherDraft).toBe("other draft");
+    expect(outcome.invokeMethods.every((method) => method !== answerInput.name)).toBe(true);
+    if (realAnswer) {
+      expect(outcome.receiptCountAfterTerminal).toBe(1);
+      expect(outcome.receiptCountAfterReconnect).toBe(1);
+      expect(outcome.receiptCountAfterLate).toBe(1);
+      expect(outcome.storeReceiptAnswer).toBe("cross-device reply");
+      expect(outcome.copyText).toContain("unsent draft");
+      expect(outcome.copyText).toContain("另一设备已处理");
+    } else {
+      expect(outcome.receiptCountAfterTerminal).toBe(0);
+      expect(outcome.receiptCountAfterReconnect).toBe(0);
+      expect(outcome.receiptCountAfterLate).toBe(0);
+      expect(outcome.storeReceiptAnswer).toBeUndefined();
+      expect(outcome.preservedDraft).toBe("unsent draft");
+    }
+    expect(outcome.subscriptionDisposed).toBe(true);
+  }
+});
+
+test("WorkflowPendingFooter reconciles final request on failed", async () => {
+  for (const realAnswer of [true, false]) {
+    const outcome = await exerciseTerminalFooter("failed", realAnswer);
+    expect(outcome.activeAfterTerminal).toBe(0);
+    expect(outcome.storeActive).toBe(false);
+    expect(outcome.activeAfterLate).toBe(0);
+    expect(outcome.finalStatus).toBe("failed");
+    expect(outcome.otherActive).toBe(true);
+    expect(outcome.otherCollapsed).toBe(true);
+    expect(outcome.otherDraft).toBe("other draft");
+    expect(outcome.invokeMethods.every((method) => method !== answerInput.name)).toBe(true);
+    if (realAnswer) {
+      expect(outcome.receiptCountAfterTerminal).toBe(1);
+      expect(outcome.receiptCountAfterReconnect).toBe(1);
+      expect(outcome.receiptCountAfterLate).toBe(1);
+      expect(outcome.storeReceiptAnswer).toBe("cross-device reply");
+      expect(outcome.copyText).toContain("unsent draft");
+      expect(outcome.copyText).toContain("另一设备已处理");
+    } else {
+      expect(outcome.receiptCountAfterTerminal).toBe(0);
+      expect(outcome.receiptCountAfterReconnect).toBe(0);
+      expect(outcome.receiptCountAfterLate).toBe(0);
+      expect(outcome.storeReceiptAnswer).toBeUndefined();
+      expect(outcome.preservedDraft).toBe("unsent draft");
+    }
+    expect(outcome.subscriptionDisposed).toBe(true);
+  }
+});
+
+test("WorkflowPendingFooter reconciles final request on canceled", async () => {
+  for (const realAnswer of [true, false]) {
+    const outcome = await exerciseTerminalFooter("canceled", realAnswer);
+    expect(outcome.activeAfterTerminal).toBe(0);
+    expect(outcome.storeActive).toBe(false);
+    expect(outcome.activeAfterLate).toBe(0);
+    expect(outcome.finalStatus).toBe("canceled");
+    expect(outcome.otherActive).toBe(true);
+    expect(outcome.otherCollapsed).toBe(true);
+    expect(outcome.otherDraft).toBe("other draft");
+    expect(outcome.invokeMethods.every((method) => method !== answerInput.name)).toBe(true);
+    if (realAnswer) {
+      expect(outcome.receiptCountAfterTerminal).toBe(1);
+      expect(outcome.receiptCountAfterReconnect).toBe(1);
+      expect(outcome.receiptCountAfterLate).toBe(1);
+      expect(outcome.storeReceiptAnswer).toBe("cross-device reply");
+      expect(outcome.copyText).toContain("unsent draft");
+      expect(outcome.copyText).toContain("另一设备已处理");
+    } else {
+      expect(outcome.receiptCountAfterTerminal).toBe(0);
+      expect(outcome.receiptCountAfterReconnect).toBe(0);
+      expect(outcome.receiptCountAfterLate).toBe(0);
+      expect(outcome.storeReceiptAnswer).toBeUndefined();
+      expect(outcome.preservedDraft).toBe("unsent draft");
+    }
+    expect(outcome.subscriptionDisposed).toBe(true);
   }
 });

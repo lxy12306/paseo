@@ -4021,8 +4021,12 @@ export class DaemonClientCore {
         },
         error,
       });
-      return () => {
-        void observation.release().catch(error);
+      return async () => {
+        try {
+          await observation.release();
+        } catch (cleanupError) {
+          error(cleanupError);
+        }
       };
     },
     legacyAgent: (input) => this.createLegacyAgent(input),
@@ -4074,6 +4078,14 @@ export class DaemonClientCore {
     } else if (this.lastServerInfoMessage?.features?.backgroundAgents !== true) {
       throw new Error("Update the host to use background agents.");
     }
+  }
+
+  observeCreation(
+    kind: "agent" | "workspace",
+    idempotencyKey: string,
+    observer?: (snapshot: CreationSnapshot | null) => void,
+  ) {
+    return this.creations.observe(kind, idempotencyKey, observer);
   }
 
   async createAgent(options: CreateAgentRequestOptions): Promise<AgentSnapshotPayload> {

@@ -453,6 +453,12 @@ export type AgentTimelineItem =
   | PluginTimelineItem
   | ProviderSwitchTimelineItem;
 
+export interface ProviderFailureCause {
+  code?: string;
+  message?: string;
+  cause?: ProviderFailureCause;
+}
+
 export type AgentStreamEvent =
   | { type: "thread_started"; sessionId: string; provider: AgentProvider }
   | { type: "turn_started"; provider: AgentProvider; turnId?: string }
@@ -496,6 +502,7 @@ export type AgentStreamEvent =
       provider: AgentProvider;
       error: string;
       code?: string;
+      cause?: ProviderFailureCause;
       diagnostic?: string;
       turnId?: string;
     }
@@ -801,6 +808,20 @@ export interface AgentLaunchContext {
   paseoTools?: PaseoToolCatalog;
 }
 
+export interface AgentRestrictedProbeRequest {
+  prompt: string;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+export interface AgentRestrictedProbeResult {
+  reply: string;
+  complete: boolean;
+  provider: string;
+  model?: string | null;
+  thinkingOptionId?: string | null;
+}
+
 export interface AgentCreateSessionOptions {
   /**
    * Whether the provider should leave a durable native session behind.
@@ -874,6 +895,11 @@ export interface AgentSession {
    * replay them at their original timestamps; restored sessions omit old rows. */
   readonly initialTimeline?: ImportedTimelineEntry[];
   run(prompt: AgentPromptInput, options?: AgentRunOptions): Promise<AgentRunResult>;
+  /**
+   * Restricted short prompt using the session's own provider/model/thinking without project context,
+   * tools, files, or terminals. Present only when the provider can enforce it.
+   */
+  restrictedProbe?(request: AgentRestrictedProbeRequest): Promise<AgentRestrictedProbeResult>;
   /** Returns an ID unique across the agent lifetime, including resumed sessions and daemon restarts. */
   startTurn(prompt: AgentPromptInput, options?: AgentRunOptions): Promise<{ turnId: string }>;
   steerActiveTurn?(prompt: AgentPromptInput, options: SteerActiveTurnOptions): Promise<SteerResult>;
