@@ -6,7 +6,13 @@ import { z } from "zod";
 import { PanResponder, Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import { usePaseo, type PluginAgentPanelProps } from "@getpaseo/plugin/client";
 import { Icon, TextInput } from "@getpaseo/plugin/client/ui";
-import { branchLabel, nodeIcons, WorkflowCanvas } from "./workflow-canvas.js";
+import {
+  branchLabel,
+  nodeIcons,
+  WorkflowCanvas,
+  type CanvasDocumentChange,
+  type CanvasDocumentState,
+} from "./workflow-canvas.js";
 import { attachPointerDrag } from "./web.js";
 import { WorkflowLibrary } from "./workflow-library.js";
 import { convertInput, type ApprovalNode } from "../shared/approval.js";
@@ -1022,6 +1028,9 @@ function CanvasEditor({
   styles,
   disabled,
   compact,
+  documentId,
+  documentState,
+  onDocumentStateChange,
 }: {
   nodes: WorkflowNode[];
   update(nodes: WorkflowNode[]): void;
@@ -1032,6 +1041,9 @@ function CanvasEditor({
   styles: Styles;
   disabled: boolean;
   compact: boolean;
+  documentId?: string;
+  documentState?: CanvasDocumentState;
+  onDocumentStateChange?(update: CanvasDocumentChange): void;
 }) {
   const { t } = useWorkflowTranslation();
   const [branch, setBranch] = useState<number>();
@@ -1041,6 +1053,7 @@ function CanvasEditor({
   const target = branch === undefined ? undefined : branches[branch];
   function selectNode(id: string | null) {
     select(id);
+    onDocumentStateChange?.({ documentId, selection: id });
     setBranch(undefined);
   }
   function change(next: WorkflowNode) {
@@ -1076,6 +1089,9 @@ function CanvasEditor({
         colors={theme}
         selected={selected}
         select={selectNode}
+        documentId={documentId}
+        documentState={documentState}
+        onDocumentStateChange={onDocumentStateChange}
         reorder={
           disabled
             ? undefined
@@ -1203,6 +1219,15 @@ function DefaultAutoOptimizeToggle({
   );
 }
 
+function restoredGraph(source: string) {
+  try {
+    return parseWorkflowSource(source);
+  } catch {
+    return undefined;
+  } // A partially typed structured draft can still be edited as Python.
+}
+
+// eslint-disable-next-line complexity -- the editor coordinates canvas, source and document state
 export function WorkflowEditor({
   agentId,
   runId,
@@ -1216,26 +1241,61 @@ export function WorkflowEditor({
   theme,
   dirty,
   onOpeningChange,
+  documentId,
+  documentState,
+  onDocumentStateChange,
 }: {
   agentId: string;
-  runId: string;
+  runId?: string;
   initialSource: string;
   digest: string;
   definition?: WorkflowDefinition;
-  save(source: string, digest: string): void;
-  askAi(instruction: string, source: string, digest: string): Promise<unknown>;
+  save?(source: string, digest: string): void;
+  askAi?(instruction: string, source: string, digest: string): Promise<unknown>;
   disabled: boolean;
   compact?: boolean;
   theme: Theme;
-  dirty(dirty: boolean): void;
-  onOpeningChange(opening: boolean): void;
+  dirty?(dirty: boolean): void;
+  onOpeningChange?(opening: boolean): void;
+  documentId?: string;
+  documentState?: CanvasDocumentState & { source?: string; digest?: string; baseline?: string };
+  onDocumentStateChange?(
+    update: CanvasDocumentChange & {
+      source?: string;
+      digest?: string;
+      baseline?: string;
+      dirty?: boolean;
+    },
+  ): void;
 }) {
   const { t } = useWorkflowTranslation();
   const [view, setView] = useState<"canvas" | "python">(definition ? "canvas" : "python");
-  const [source, setSource] = useState(initialSource);
-  const [base, setBase] = useState({ digest, source: initialSource });
-  const [graph, setGraph] = useState(definition);
-  const [selected, select] = useState<string | null>(null);
+  const [source, setSource] = useState(documentState?.source ?? initialSource);
+  const [base, setBase] = useState({
+    digest: documentState?.digest ?? digest,
+    source: documentState?.baseline ?? documentState?.source ?? initialSource,
+  });
+  const [graph, setGraph] = useState(() =>
+    documentState?.source !== undefined ? restoredGraph(documentState.source) : definition,
+  );
+  const [selected, select] = useState<string | null>(documentState?.selection ?? null);
+  const activeDocument = useRef(documentId);
+  const latestDocumentChange = useRef(onDocumentStateChange);
+  latestDocumentChange.current = onDocumentStateChange;
+  useEffect(() => {
+    if (!documentId || activeDocument.current === documentId) return;
+    activeDocument.current = documentId;
+    if (!documentState) return;
+    const nextSource = documentState.source ?? initialSource;
+    setSource(nextSource);
+    setBase({
+      digest: documentState.digest ?? digest,
+      source: documentState.baseline ?? nextSource,
+    });
+    setGraph(restoredGraph(nextSource));
+    select(documentState.selection ?? null);
+    setSent(false);
+  }, [digest, documentId, documentState, initialSource]);
   const [instruction, setInstruction] = useState("");
   const [requesting, setRequesting] = useState(false);
   const [sent, setSent] = useState(false);
@@ -1246,8 +1306,18 @@ export function WorkflowEditor({
   const locked = disabled || requesting || conflict;
 
   useEffect(() => {
-    dirty(changed);
+    dirty?.(changed);
   }, [changed, dirty]);
+  useEffect(() => {
+    if (!documentId || activeDocument.current !== documentId) return;
+    latestDocumentChange.current?.({
+      documentId,
+      source,
+      digest: base.digest,
+      baseline: base.source,
+      dirty: changed,
+    });
+  }, [base.digest, base.source, changed, documentId, source]);
   useEffect(() => {
     if (base.digest === digest || conflict) return;
     setBase({ digest, source: initialSource });
@@ -1288,6 +1358,7 @@ export function WorkflowEditor({
     setError("");
     setSent(false);
     setRequesting(true);
+    if (!askAi) return;
     void askAi(instruction.trim(), source, base.digest)
       .then(() => {
         setInstruction("");
@@ -1316,22 +1387,26 @@ export function WorkflowEditor({
           onPress={() => setView("python")}
           styles={styles}
         />
-        <Button
-          icon="Check"
-          label={t("apply")}
-          disabled={!changed || locked}
-          onPress={() => save(source, base.digest)}
-          styles={styles}
-        />
+        {save && (
+          <Button
+            icon="Check"
+            label={t("apply")}
+            disabled={!changed || locked}
+            onPress={() => save(source, base.digest)}
+            styles={styles}
+          />
+        )}
       </View>
-      <WorkflowLibrary
-        agentId={agentId}
-        colors={theme}
-        disabled={locked}
-        review={{ runId, digest: base.digest, script: changed ? source : undefined }}
-        onOpeningChange={onOpeningChange}
-      />
-      {conflict && (
+      {runId && (
+        <WorkflowLibrary
+          agentId={agentId}
+          colors={theme}
+          disabled={locked}
+          review={{ runId, digest: base.digest, script: changed ? source : undefined }}
+          onOpeningChange={onOpeningChange}
+        />
+      )}
+      {conflict && save && (
         <View style={styles.field}>
           <Text accessibilityRole="alert" style={styles.muted}>
             {t("conflict")}
@@ -1388,6 +1463,9 @@ export function WorkflowEditor({
               select={select}
               styles={styles}
               theme={theme}
+              documentId={documentId}
+              documentState={documentState}
+              onDocumentStateChange={onDocumentStateChange}
               disabled={locked}
               update={(nodes) => {
                 const next = { ...graph, nodes };
@@ -1398,28 +1476,32 @@ export function WorkflowEditor({
           </>
         )
       )}
-      <Field
-        label={t("aiChanges")}
-        disabled={disabled}
-        value={instruction}
-        onChange={setInstruction}
-        styles={styles}
-        multiline
-      />
-      <View style={styles.buttons}>
-        <Button
-          icon="Sparkles"
-          label={t("askAi")}
-          styles={styles}
-          disabled={locked || !instruction.trim()}
-          onPress={requestEdit}
-        />
-        {sent && (
-          <Text accessibilityLiveRegion="polite" style={styles.muted}>
-            {t("sent")}
-          </Text>
-        )}
-      </View>
+      {askAi && (
+        <>
+          <Field
+            label={t("aiChanges")}
+            disabled={disabled}
+            value={instruction}
+            onChange={setInstruction}
+            styles={styles}
+            multiline
+          />
+          <View style={styles.buttons}>
+            <Button
+              icon="Sparkles"
+              label={t("askAi")}
+              styles={styles}
+              disabled={locked || !instruction.trim()}
+              onPress={requestEdit}
+            />
+            {sent && (
+              <Text accessibilityLiveRegion="polite" style={styles.muted}>
+                {t("sent")}
+              </Text>
+            )}
+          </View>
+        </>
+      )}
     </View>
   );
 }

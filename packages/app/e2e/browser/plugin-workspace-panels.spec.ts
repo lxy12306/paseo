@@ -963,6 +963,26 @@ async function verifyWideCanvasGestures(page: Page, testInfo: TestInfo) {
       if (!card) throw new Error("The canvas has no reference card");
       const canvasBounds = element.getBoundingClientRect();
       const cardBounds = card.getBoundingClientRect();
+      // Scrolling changes the floating-point precision of viewport coordinates.
+      // Compare the card's local position before the viewport translation.
+      const layer = card.parentElement;
+      if (!layer || layer.parentElement !== element) throw new Error("Missing graph layer");
+      const graph = getComputedStyle(layer);
+      const nodeStyle = getComputedStyle(card);
+      const matrix = new DOMMatrixReadOnly(graph.transform);
+      const local = matrix.transformPoint({
+        x: parseFloat(nodeStyle.left),
+        y: parseFloat(nodeStyle.top),
+      });
+      const relative = {
+        x: element.clientLeft + parseFloat(graph.left) + local.x,
+        y: element.clientTop + parseFloat(graph.top) + local.y,
+      };
+      if (
+        !(Math.abs(relative.x - (cardBounds.x - canvasBounds.x)) < 0.05) ||
+        !(Math.abs(relative.y - (cardBounds.y - canvasBounds.y)) < 0.05)
+      )
+        throw new Error("Graph coordinates disagree with rendered card");
       const hit = document.elementFromPoint(coords.x, coords.y);
       const hitElement = hit instanceof HTMLElement ? hit : null;
       const testIdHost = hitElement?.closest("[data-testid]") as HTMLElement | null;
@@ -971,10 +991,7 @@ async function verifyWideCanvasGestures(page: Page, testInfo: TestInfo) {
         ancestors.push({ left: parent.scrollLeft, top: parent.scrollTop });
       }
       return {
-        relative: {
-          x: cardBounds.x - canvasBounds.x,
-          y: cardBounds.y - canvasBounds.y,
-        },
+        relative,
         page: [window.scrollX, window.scrollY],
         ancestors,
         hit: {
@@ -1010,7 +1027,15 @@ async function verifyWideCanvasGestures(page: Page, testInfo: TestInfo) {
       });
       await fit.click();
       const surface = (await canvas.boundingBox())!;
-      const wheelPoint = { x: surface.x + 30, y: surface.y + 210 };
+      // Keep the same screen point on the visible graph after the full 200px handoff.
+      const clip = await scroller.evaluate((element) => {
+        const bounds = element.getBoundingClientRect();
+        return { top: bounds.top, bottom: bounds.bottom };
+      });
+      const top = Math.max(surface.y, clip.top);
+      const bottom = Math.min(surface.y + surface.height - 200, clip.bottom);
+      expect(bottom - top).toBeGreaterThan(0);
+      const wheelPoint = { x: surface.x + 30, y: (top + bottom) / 2 };
       await page.mouse.move(wheelPoint.x, wheelPoint.y);
       const before = await startNodeY();
       const outer = await scroller.evaluate((element) => element.scrollTop);

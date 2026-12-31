@@ -40,6 +40,16 @@ import {
   deletePolicy,
   providerUsage,
   setBudget,
+  readWorkflowManagement,
+  readWorkflowHistoryPage,
+  readWorkflowDocument,
+  openWorkflowDocument,
+  readWorkflowManagementState,
+  writeWorkflowManagementState,
+  setWorkflowFavorite,
+  previewWorkflowFileAction,
+  applyWorkflowFileAction,
+  observeWorkflowManagement,
 } from "./shared/contracts.js";
 import { Orchestration, workflowInstructions } from "./server/runner.js";
 import { canonicalWorkspace, piWorkspaceSandbox } from "./server/execution.js";
@@ -382,6 +392,77 @@ export default function contribute(server: PluginServerContext) {
   server.handle(answerInput, async ({ agentId, runId, node, answer, revisions }) => {
     await orchestration.answer(agentId, runId, node, answer, revisions);
     return {};
+  });
+  server.handle(readWorkflowManagement, ({ agentId }, { paseo }) =>
+    orchestration.workflowManagement(agentId, paseo),
+  );
+  server.handle(readWorkflowHistoryPage, ({ agentId, templateKey, cursor, limit }, { paseo }) =>
+    orchestration.workflowHistoryPageManaged(agentId, paseo, { templateKey, cursor, limit }),
+  );
+  server.handle(readWorkflowDocument, ({ agentId, source, documentId }, { paseo }) =>
+    orchestration.readManagedWorkflowDocument(agentId, source, documentId, paseo),
+  );
+  server.handle(
+    openWorkflowDocument,
+    ({ agentId, source, documentId, expectedRevision }, { paseo }) =>
+      orchestration.openManagedWorkflowDocument(
+        agentId,
+        source,
+        documentId,
+        paseo,
+        expectedRevision,
+      ),
+  );
+  server.handle(readWorkflowManagementState, async ({ agentId }, { paseo }) => ({
+    state: await orchestration.readWorkflowManagementState(agentId, paseo),
+  }));
+  server.handle(writeWorkflowManagementState, async ({ agentId, ...input }, { paseo }) => ({
+    state: await orchestration.writeWorkflowManagementState(agentId, paseo, input),
+  }));
+  server.handle(setWorkflowFavorite, async ({ agentId, ...input }, { paseo }) => ({
+    state: await orchestration.setWorkflowFavoriteManaged(agentId, paseo, input),
+  }));
+  server.handle(previewWorkflowFileAction, ({ agentId, ...input }, { paseo }) =>
+    orchestration.previewManagedWorkflowFile(agentId, paseo, input),
+  );
+  server.handle(applyWorkflowFileAction, ({ agentId, ...input }, { paseo }) =>
+    orchestration.applyManagedWorkflowFile(agentId, paseo, input),
+  );
+  server.handle(observeWorkflowManagement, ({ agentId }, { push, signal, paseo }) => {
+    if (signal.aborted) return;
+    let pending = false;
+    let queued = false;
+    const send = () => {
+      if (signal.aborted) return;
+      if (pending) {
+        queued = true;
+        return;
+      }
+      pending = true;
+      void (async () => {
+        try {
+          const snapshot = await orchestration.managementSnapshot(agentId, paseo);
+          if (signal.aborted) return;
+          await push({
+            workspaceId: snapshot.workspaceId,
+            revision: snapshot.revision,
+            documents: snapshot.documents,
+            counts: snapshot.counts,
+          });
+        } catch {
+          // Release the in-flight marker; a queued trigger retries once with a fresh snapshot.
+        } finally {
+          pending = false;
+          if (queued && !signal.aborted) {
+            queued = false;
+            send();
+          } else queued = false;
+        }
+      })();
+    };
+    orchestration.observeManagement(agentId, send, signal);
+    void orchestration.restore(paseo).then(send, send);
+    return undefined;
   });
   server.handle(listWorkflowFiles, ({ agentId, directory, sourceDirectory }, { paseo }) =>
     orchestration.workflowFiles(agentId, directory, paseo, sourceDirectory),

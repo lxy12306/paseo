@@ -55,7 +55,12 @@ import { classifyVerificationEvidence, verificationSummary } from "../shared/ver
 import { stepStatus, WorkflowCanvas } from "./workflow-canvas.js";
 import { WorkflowEditor } from "./workflow-editor.js";
 import { REVIEW_PANEL, reviewMessages, reviewTitle } from "./workflow-review.js";
-import { WorkflowLibrary } from "./workflow-library.js";
+import {
+  WorkflowLibrary,
+  WorkflowManager,
+  makeStyles as makeLibraryStyles,
+  useWorkflowManager,
+} from "./workflow-library.js";
 import { PendingRequestCard } from "./pending-request-card.js";
 import { BoardGraph } from "./board-graph.js";
 import {
@@ -114,12 +119,21 @@ function agentChatTabId(state: PluginWorkspaceLayoutState, agentId: string): str
 }
 
 export function OrchestrationPanel(props: PluginAgentPanelProps) {
+  return (
+    <AgentWorkflows key={JSON.stringify([props.workspaceId, props.params.agentId])} {...props} />
+  );
+}
+// eslint-disable-next-line complexity -- selected document and run are independently navigable
+function AgentWorkflows(props: PluginAgentPanelProps) {
   const { t } = useWorkflowTranslation();
   const agentId = props.params.agentId;
   const workspace = useWorkspaceLayout(props.workspaceId);
   const backTabId = useWorkspaceLayout(props.workspaceId, (state) =>
     agentChatTabId(state, agentId),
   );
+  const manager = useWorkflowManager(agentId);
+  const [managerOpen, setManagerOpen] = useState(false);
+  const styles = useMemo(() => makeLibraryStyles(props.theme.colors), [props.theme.colors]);
   const goBack = useCallback(() => {
     const state = workspace.get();
     const current = state.tabs.find((entry) => entry.id === props.tab.id);
@@ -141,8 +155,56 @@ export function OrchestrationPanel(props: PluginAgentPanelProps) {
   });
   const effectiveRunId = selectedRunId ?? runs[0]?.runId;
   const colors = props.theme.colors;
+  const view = manager.view;
+  const [showRun, setShowRun] = useState(false);
+  useEffect(() => {
+    setShowRun(false);
+  }, [view?.selectedDocumentId]);
+  const showDocument = () => {
+    setShowRun(false);
+    setManagerOpen(false);
+  };
+  const draft = manager.detail;
+  const activeDraft =
+    !showRun && draft?.source !== undefined && draft.digest
+      ? { ...draft, source: draft.source, digest: draft.digest }
+      : undefined;
+
+  const documents = useMemo(
+    () =>
+      view
+        ? view.openOrder
+            .map((id) => view.documents.find((doc) => doc.documentId === id))
+            .filter((doc): doc is NonNullable<typeof doc> => Boolean(doc))
+        : [],
+    [view],
+  );
+  const selectedDocument = view?.documents.find(
+    (doc) => doc.documentId === view.selectedDocumentId,
+  );
+  const counts = {
+    unsaved: view ? view.documents.filter((doc) => doc.dirty).length : 0,
+    running: runs.filter((run) => run.waitingStatus === undefined && run.status === "running")
+      .length,
+    approval: runs.filter((run) => run.waitingStatus === "approval").length,
+    input: runs.filter((run) => run.waitingStatus === "input").length,
+    failed: runs.filter((run) => run.status === "failed").length,
+  };
+  const navigateTab = useCallback(
+    (offset: number) => {
+      if (!view || documents.length === 0) return;
+      const current = view.selectedDocumentId
+        ? documents.findIndex((doc) => doc.documentId === view.selectedDocumentId)
+        : -1;
+      const next = (current + offset + documents.length) % documents.length;
+      void manager.selectDocument(documents[next]!.documentId);
+    },
+    [documents, manager, view],
+  );
+  const showManager = props.layout.compact && managerOpen;
+  const wideSidebar = !props.layout.compact;
   return (
-    <View style={{ flex: 1 }}>
+    <View testID="orchestration-panel" style={{ flex: 1 }}>
       {props.layout.compact && backTabId ? (
         <View style={{ paddingHorizontal: 12, paddingTop: 8 }}>
           <Pressable
@@ -162,48 +224,227 @@ export function OrchestrationPanel(props: PluginAgentPanelProps) {
           </Pressable>
         </View>
       ) : null}
-      {runs.length ? (
-        <View
-          style={{
-            flexDirection: "row",
-            flexWrap: "wrap",
-            gap: 6,
-            paddingHorizontal: 12,
-            paddingTop: 8,
-          }}
-        >
-          {runs.slice(0, 8).map((entry) => {
-            const active = entry.runId === effectiveRunId;
-            return (
+      <View style={{ flexDirection: "row", flex: 1 }}>
+        {wideSidebar && view ? (
+          <ScrollView testID="workflow-sidebar" style={{ width: 280, flexGrow: 0, padding: 8 }}>
+            <WorkflowManager
+              manager={manager}
+              styles={styles}
+              colors={colors}
+              liveCounts={counts}
+              onOpenDocument={showDocument}
+            />
+          </ScrollView>
+        ) : null}
+        <View style={{ flex: 1 }}>
+          {props.layout.compact ? (
+            <View
+              style={{
+                paddingHorizontal: 12,
+                paddingTop: 8,
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 8,
+              }}
+            >
               <Pressable
-                key={entry.runId}
+                testID="workflow-name-button"
                 accessibilityRole="button"
-                accessibilityState={{ selected: active }}
-                onPress={() => setSelectedRunId(entry.runId)}
+                accessibilityLabel={t("manageWorkflows")}
+                onPress={() => setManagerOpen(true)}
                 style={{
                   paddingHorizontal: 8,
                   paddingVertical: 4,
                   borderRadius: 6,
                   borderWidth: StyleSheet.hairlineWidth,
-                  borderColor: active ? colors.accent : colors.border,
+                  borderColor: colors.border,
                 }}
               >
                 <Text style={{ color: colors.foreground, fontSize: 12 }}>
-                  {entry.workflowName} · {t(`status.${entry.waitingStatus ?? entry.status}`)} ·{" "}
-                  {entry.runId.slice(0, 8)}
-                  {entry.pendingCount ? ` · 待办 ${entry.pendingCount}` : ""}
-                  {entry.writeConflict ? " · 写入冲突" : ""}
+                  {selectedDocument?.name ?? selectedDocument?.path ?? t("workflowManager")} ·{" "}
+                  {t("manageWorkflows")}
                 </Text>
               </Pressable>
-            );
-          })}
+              <Text
+                testID="workflow-counts-compact"
+                style={{ color: colors.foregroundMuted, fontSize: 11 }}
+              >
+                {t("unsavedDraft")} {counts.unsaved} · {t("runningCount")} {counts.running} ·{" "}
+                {t("approvalCount")} {counts.approval} · {t("inputCount")} {counts.input} ·{" "}
+                {t("failedCount")} {counts.failed}
+              </Text>
+            </View>
+          ) : null}
+          {showManager ? (
+            <View testID="workflow-manager-sheet" style={{ padding: 8, maxHeight: "70%" }}>
+              <ScrollView>
+                <WorkflowManager
+                  manager={manager}
+                  styles={styles}
+                  colors={colors}
+                  liveCounts={counts}
+                  onOpenDocument={showDocument}
+                />
+              </ScrollView>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={t("back")}
+                onPress={() => setManagerOpen(false)}
+                style={{ padding: 8 }}
+              >
+                <Text style={{ color: colors.foreground }}>{t("back")}</Text>
+              </Pressable>
+            </View>
+          ) : null}
+          {documents.length ? (
+            <ScrollView
+              horizontal
+              style={{ maxHeight: 44 }}
+              contentContainerStyle={{
+                flexDirection: "row",
+                gap: 6,
+                paddingHorizontal: 12,
+                paddingTop: 8,
+              }}
+            >
+              {documents.map((doc) => {
+                const active = doc.documentId === view?.selectedDocumentId;
+                return (
+                  <View key={doc.documentId} style={{ flexDirection: "row", alignItems: "center" }}>
+                    <Pressable
+                      testID={`workflow-document-tab-${doc.documentId}`}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: active }}
+                      accessibilityLabel={`${doc.name ?? doc.path}${doc.dirty ? " " + t("unsavedDraft") : ""}`}
+                      onPress={() => {
+                        showDocument();
+                        void manager.selectDocument(doc.documentId);
+                      }}
+                      {...({
+                        onKeyDown: (event: { key?: string; preventDefault?: () => void }) => {
+                          if (event.key === "ArrowRight" || event.key === "ArrowLeft") {
+                            event.preventDefault?.();
+                            navigateTab(event.key === "ArrowRight" ? 1 : -1);
+                          }
+                        },
+                      } as object)}
+                      style={{
+                        paddingHorizontal: 8,
+                        paddingVertical: 4,
+                        borderRadius: 6,
+                        borderWidth: StyleSheet.hairlineWidth,
+                        borderColor: active ? colors.accent : colors.border,
+                      }}
+                    >
+                      <Text style={{ color: colors.foreground, fontSize: 12 }}>
+                        {doc.name ?? doc.path}
+                        {doc.dirty ? " •" : ""}
+                        {doc.origin === "history-draft" ? " · draft" : ""}
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={t("closeDocument", { name: doc.path })}
+                      onPress={() => void manager.closeDocument(doc.documentId)}
+                      style={{ paddingHorizontal: 4, paddingVertical: 4 }}
+                    >
+                      <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>×</Text>
+                    </Pressable>
+                  </View>
+                );
+              })}
+            </ScrollView>
+          ) : null}
+          {manager.closeConfirm ? (
+            <View testID="workflow-close-confirm" style={{ padding: 12, gap: 8 }}>
+              <Text style={{ color: colors.foreground }}>{t("closeDirtyTitle")}</Text>
+              <Text style={{ color: colors.foregroundMuted }}>{t("closeDirtyHint")}</Text>
+              <View style={{ flexDirection: "row", gap: 8 }}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={t("keepEditing")}
+                  onPress={manager.cancelClose}
+                  style={{ padding: 8, borderWidth: 1, borderColor: colors.border }}
+                >
+                  <Text style={{ color: colors.foreground }}>{t("keepEditing")}</Text>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={t("discardClose")}
+                  onPress={() => void manager.confirmClose()}
+                  style={{ padding: 8, borderWidth: 1, borderColor: colors.statusDanger }}
+                >
+                  <Text style={{ color: colors.statusDanger }}>{t("discardClose")}</Text>
+                </Pressable>
+              </View>
+            </View>
+          ) : null}
+          {runs.length ? (
+            <View
+              style={{
+                flexDirection: "row",
+                flexWrap: "wrap",
+                gap: 6,
+                paddingHorizontal: 12,
+                paddingTop: 8,
+              }}
+            >
+              {runs.map((entry) => {
+                const active = entry.runId === effectiveRunId;
+                return (
+                  <Pressable
+                    key={entry.runId}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: active }}
+                    accessibilityLabel={`${entry.workflowName} · ${t(`status.${entry.waitingStatus ?? entry.status}`)} · Run ${entry.request} ${entry.runId}${entry.pendingCount ? " 待办 " + entry.pendingCount : ""}`}
+                    onPress={() => {
+                      setSelectedRunId(entry.runId);
+                      setShowRun(true);
+                    }}
+                    style={{
+                      paddingHorizontal: 8,
+                      paddingVertical: 4,
+                      borderRadius: 6,
+                      borderWidth: StyleSheet.hairlineWidth,
+                      borderColor: active ? colors.accent : colors.border,
+                    }}
+                  >
+                    <Text style={{ color: colors.foreground, fontSize: 12 }}>
+                      {entry.workflowName} · {t(`status.${entry.waitingStatus ?? entry.status}`)} ·{" "}
+                      {entry.runId.slice(0, 8)}
+                      {entry.pendingCount ? ` · 待办 ${entry.pendingCount}` : ""}
+                      {entry.writeConflict ? " · 写入冲突" : ""}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          ) : null}
+          {activeDraft && (
+            <ScrollView style={{ flex: 1 }}>
+              <WorkflowEditor
+                key={activeDraft.documentId}
+                agentId={agentId}
+                documentId={activeDraft.documentId}
+                initialSource={activeDraft.source}
+                digest={activeDraft.digest}
+                documentState={activeDraft}
+                disabled={false}
+                compact={props.layout.compact}
+                theme={colors}
+                onDocumentStateChange={manager.changeDocument}
+              />
+            </ScrollView>
+          )}
+          <View style={{ flex: 1, display: activeDraft ? "none" : "flex" }}>
+            <RunPanel
+              key={`${agentId}:${effectiveRunId ?? "latest"}`}
+              {...props}
+              selectedRunId={effectiveRunId}
+            />
+          </View>
         </View>
-      ) : null}
-      <RunPanel
-        key={`${agentId}:${effectiveRunId ?? "latest"}`}
-        {...props}
-        selectedRunId={effectiveRunId}
-      />
+      </View>
     </View>
   );
 }

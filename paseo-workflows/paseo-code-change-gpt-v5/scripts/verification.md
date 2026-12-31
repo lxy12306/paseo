@@ -14,6 +14,8 @@ next.md 只写当前轮次、目标、待办分组、阻塞和证据索引，限
 
 接续时，若提供新旧清单，在 initialize 后、首次 compact 前调用 mode="resume"。传本次 runId、初始 handoff、request、完整 required、按当前授权独立核对的 tasks 和 prior={runId,required,tasks,cases}。prior 取旧运行完整清单和原始盘点。保留输出 tasks 及合并后的依赖，交接只写路径和摘要。restored 表示已解除旧缺证标记，仍须判定执行或复用。
 
+保留原始清单和证明。按 plan.md 的 required 加已确认的新增编号生成 planRequired。接续新增用例另传 added（仅本次新增编号），不得删旧项或冒用旧回执。将 planRequired 和完整 required、tasks 一起交给 resume、preflight、delegate、reconcile 和 sweep。脚本按 ID 同步两表顺序，按依赖确认，缺目标保留 missing-target。计划与清单编号冲突先查来源，不能删除缺项。仅顺序不同时离线复算，不增加测试次数。回归用 accepted、required、added、adjacent 的稳定并集，逐例检查参数化分支的完整标题，按 sources 核对重叠来源。
+
 先区分首次验证、缺证补采和失败复验。旧结果无法证明等效时，Astra 直接把当前指纹尚未执行的用例放入首次验证，无需先证明业务受影响或改代码。共用依赖变化、旧回执缺 profile、未能证明等效均适用。等效候选无法确认时设 requireExecution=true。不得更改依赖表、断言或环境来制造新指纹。
 
 按本次授权、独占环境、当前操作和本次限制判定 match。不要继承旧派工的 safe、untried 或历史 fingerprint。复用不足不构成安全风险。旧执行已命中并成功退出、清场均可核实，仅报告不足时，在本次默认授权允许且无更严限制下，给对应 task 加 evidenceGap={executionId,reason,limitsSatisfied:true}，注明缺少的原件。按原编号集中补采一次，登记返回的 evidenceFor。相同输入已有多次尝试、补采仍缺证、失败、未清场、用户禁发或次数已尽均不得借此重发。本次在途先查原件，不以改名、换轮、换运行重置计次。
@@ -25,6 +27,8 @@ next.md 只写当前轮次、目标、待办分组、阻塞和证据索引，限
 在同一 verify 节点内完成。默认 tester 本地执行，先 compact 归档，再将 sweep 的完整输入和 node="cycle:N/verify"、version、localBatch=true、authorized=false、available=false 传给 mode="delegate"。返回 local-batch 时 workerId 为 local。以仓库 Node 调用本版 run-batch.mjs，标准输入传 {mode,runId,node,version,workerId,path,sha256}，路径与摘要取自登记结果。首次 bind 后 run，一次调用处理全部 execute。200 项即传 200 项，禁止逐项发消息、逐项调用工具或按数量切换节点。内部单 worker 串行、每例独占、零自动重试。普通失败不打断其他独立项。进程组已退出但报告解析异常，保留原件并继续下一独立项。同节点修采集器，用原执行 ID 离线核对、清场，不能将解析失败当通过。若旧票据含 continuation-summary.json，核对其摘要、执行者、完整清单和逐项归档，不重派已完成项。
 
 在用户允许且工具和模型支持时，可将执行独占交给一个原生子 Agent，此时 authorized、available 均为 true。仅 action=delegate 可创建，优先 gpt-6.2-sol、medium，绑定真实 workerId。后续 resume 只续用同一执行者。禁止二次委派、创建独立会话或启动工作流。执行期间父 Agent 只读核查。子 Agent 不改源码、不写工作流产物、不审批。结束后父 Agent 核实原件并负责所有修复。
+
+专用驱动和独立回归共用 run-batch.mjs 导出的 createCaseEnvironment(record,executionId)，record 是仓库外本例新建的私有空目录（mkdir mode 0700），返回 {home,env}。适配器准备前用 checkCaseEnvironment(record,env) 核实目录真实、独占、为空且同属 record 直属的 work-\*。先用合成目录验证适配器要求，探针不计验收。登记前被拒时保留原因并核实登记、子进程、夹具和清场。确认从未启动才按原编号修正目录后执行，测试退出码留空。状态不明先对账。
 
 运行前核实全部用例的执行入口。内置驱动仅适用独立、可精确按全名命中的 Vitest 用例。浏览器、插件、专用环境等用同一入口导出的 runBatch(input,adapter)，调用前核实已有夹具或在授权内准备适配器并用合成数据自测。adapter({task,record,env,identity}) 返回 Node 参数 args 与 collect(exit)，后者核验原断言、原始报告、隔离与清场，返回 {matched,passed,clean,report:{path,sha256}}。内置用例返回 undefined。禁止把清单内容当命令执行。单项条件不满足时先标 safe=false，其他可执行项照常运行。
 
@@ -57,6 +61,8 @@ status 只查进度，complete 表示已执行完，仍需检查 coverage 和全
 按 plan.md 和 experience.md 验证适用场景。界面改动用隔离主机跑定向浏览器用例，确认命中，保留入口、填写、成功及相关异常态截图，按需覆盖窄屏和暗色。涉及插件分发时核对 build-plugins.mjs 和 scripts/builtin-plugins-dist.test.mjs，把构建产物复制到仓库外验证独立启动，清除 NODE_PATH 后测内置加载器，区分隔离构建和生产安装。涉及拖放时用真实指针事件，保留拖前、落点、松手后三张截图，核对保存顺序、取消后无残拖和运行态只读。桌面打包改动须验证最终包，不操作生产环境。
 
 checks.json 记录 round、head、version、files（相对路径到最终 SHA-256 的映射，删除记 deleted）、命令、退出码、适用场景与证据、阻塞原因、布尔 passed。用按路径排序的 files 紧凑 JSON（UTF-8，中文不转义，无空格或尾换行）的 SHA-256 作 version。按 changes.json 逐项核对摘要，关联本轮 round、head、version。仅复用同版本已通过的检查，命令标明 reused 或 executed，优先补测未覆盖的失败路径。范围扩大时补查新增风险。纳入当前验收的自动验证失败、缺证、未验证、轮次或版本不符一律不通过。当前适用的触控模拟失败或缺证必须判失败，已知实机故障也不得放行。checks.md 只写分组计数、变动、未结风险与逐例索引，区分实测、模拟、推断。逐例原件保留预期、实际、路径和限制。round.json 只写 round、head、version、passed（与 checks.json 一致）、status、各验收编号的结论、关键证据位置、失败原因和上轮修复结果，说明文字尽量在 350 字内。不贴日志、diff 或逐文件摘要。
+
+涉及滚动时按适用入口（直接窄屏、宽转窄、重开）和输入方式逐格采证。每格复位并核余量，触摸与像素滚轮分别记录命中容器、运动和释放后稳定帧。核背景、祖先、选区和写入未漂移。用错容器、缺帧和祖先移动反例验证采集器。涉及画布时核倍率、锚点、控件拖出及两稿修订序列，预览零写入，合法释放只提交一次。
 
 AI 在隔离浏览器中自行模拟触屏和触控板，不等待人工操作。涉及工作流画布或编辑器手势时，在 root 运行 node paseo-workflows/canvas-qa/simulate.mjs，核对退出码、输出目录的 result.json 和截图。其他触控改动用等效脚本覆盖实际改动入口。用浏览器触摸输入点选、拖放、边缘平移、touchCancel；触控板用滚轮和带 Ctrl 的滚轮模拟双指平移和捏合，检查锚点、恢复视图、松手与 Esc 取消。核对合法落点只移动一次、非法落点不变、无残拖、运行态只读。不得仅用鼠标冒充触屏或把模拟称为实机实测。
 

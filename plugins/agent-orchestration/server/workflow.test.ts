@@ -6,10 +6,12 @@ import { once } from "node:events";
 import { createServer } from "node:http";
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import {
+  chmod,
   link,
   lstat,
   mkdir,
   mkdtemp,
+  open as openFile,
   readFile,
   readdir,
   realpath,
@@ -74,7 +76,15 @@ import {
 } from "./optimization-store.js";
 import { StructuredWorkflow } from "./structured-workflow.js";
 import { WorkflowStore } from "./workflow-store.js";
-import { scriptDigest, workflowFiles, readWorkflowSourceFile } from "./workflow.js";
+import {
+  listManagedWorkflows,
+  readWorkflowSourceFile,
+  resolveManagedWorkflow,
+  scriptDigest,
+  workflowFiles,
+  workflowTemplateKey,
+} from "./workflow.js";
+import { buildHistoryGroups } from "./workflow-management.js";
 import { checkWorkerTarget, workerConfig } from "./worker-config.js";
 import { runWorkflowPreflight } from "./preflight.js";
 import { VerificationExecutor } from "./verification.js";
@@ -12459,6 +12469,27 @@ test("portable publication rejects run data in every exported surface before wri
 
 const approvalPublicationCases = [
   {
+    label: "a fixed choice already present in the source",
+    approvalValue: "仅保留本地修改",
+    type: "choice",
+    location: "format",
+    format: "standard",
+  },
+  {
+    label: "a selected choice copied into a new lesson",
+    approvalValue: "仅保留本地修改",
+    type: "choice",
+    location: "guidance",
+    format: "standard",
+  },
+  {
+    label: "a choice also supplied as private free text",
+    approvalValue: "仅保留本地修改",
+    type: "choice",
+    location: "comment",
+    format: "standard",
+  },
+  {
     label: "a text answer copied into guidance",
     approvalValue: "QA-App",
     type: "text",
@@ -12524,7 +12555,14 @@ test.each(approvalPublicationCases)(
     const approvalNode = {
       ...approvalStep,
       label: location === "node" ? "Review " + approvalValue : approvalStep.label,
-      fields: [{ key: "review", type, label: "Review" }],
+      fields: [
+        {
+          key: "review",
+          type,
+          label: "Review",
+          ...(type === "choice" ? { options: [approvalValue, "提交到本地分支"] } : {}),
+        },
+      ],
     };
     const nodes = [approvalNode];
     const reversed = format === "version-last" || format === "crlf";
@@ -12584,7 +12622,11 @@ test.each(approvalPublicationCases)(
         parent.id,
         draft.id,
         "ask",
-        JSON.stringify({ approved: true, values: { review: approvalValue } }),
+        JSON.stringify({
+          approved: true,
+          values: { review: approvalValue },
+          ...(type === "choice" && location === "comment" ? { comment: approvalValue } : {}),
+        }),
       );
       await expect
         .poll(() => runner.inspect(parent.id)?.optimization?.status)
@@ -26187,5 +26229,2060 @@ test("unresolved or canceled ACP creation never dispatches twice", async () => {
     } finally {
       await fixture.dispose();
     }
+  }
+});
+
+async function managedFixture() {
+  const base = await directory();
+  const data = path.join(base, "data");
+  const first = path.join(base, "first");
+  const second = path.join(base, "second");
+  await Promise.all([mkdir(data), mkdir(first), mkdir(second)]);
+  const agents = new Map<string, PaseoAgent>();
+  const workspaces = new Map<
+    string,
+    { id: string; workspaceDirectory: string; workspaceKind: "directory" }
+  >();
+  const create = vi.fn(async () => {
+    throw new Error("Management must not start agents.");
+  });
+  const paseo = {
+    agents: {
+      create,
+      ref: (id: string) => ({ refresh: async () => ({ agent: agents.get(id) ?? null }) }),
+    },
+    workspaces: {
+      ref: (id: string) => ({ refresh: async () => workspaces.get(id) ?? null }),
+    },
+  } as unknown as PaseoApi;
+  function addWorkspace(id: string, dir: string) {
+    workspaces.set(id, { id, workspaceDirectory: dir, workspaceKind: "directory" });
+  }
+  function addOwner(id: string, workspaceId: string, dir: string) {
+    const agent = {
+      id,
+      workspaceId,
+      cwd: dir,
+      provider: "codex",
+      status: "idle",
+    } as unknown as PaseoAgent;
+    agents.set(id, agent);
+    return agent;
+  }
+  const runner = (storeDir = data) => new Orchestration(storeDir);
+  return { base, data, first, second, paseo, create, addWorkspace, addOwner, runner };
+}
+
+function managedRunRecord(options: {
+  path?: string;
+  script?: string;
+  startedAt?: number;
+  status?: Run["status"];
+  extra?: Partial<Run>;
+}): Run {
+  const { path: savedPath, script, startedAt, status = "done", extra } = options;
+  return {
+    id: randomUUID(),
+    mode: "workflow",
+    request: "managed run",
+    status,
+    ...(savedPath !== undefined ? { path: savedPath } : {}),
+    ...(script !== undefined ? { script, digest: scriptDigest(script) } : {}),
+    ...(startedAt !== undefined ? { startedAt } : {}),
+    logs: [],
+    phases: [],
+    members: [],
+    posts: [],
+    ...extra,
+  };
+}
+
+async function writeTemplate(root: string, relative: string, source: string) {
+  const file = path.join(root, relative);
+  await mkdir(path.dirname(file), { recursive: true });
+  await writeFile(file, source);
+}
+
+async function writeVersionedTemplate(
+  root: string,
+  relativeDirectory: string,
+  entryName: string,
+  entrySource: string,
+  options: { helperName?: string; helperSource?: string } = {},
+) {
+  const folder = path.join(root, relativeDirectory);
+  const helperName = options.helperName ?? "helper.py";
+  const helperSource = options.helperSource ?? "print('helper')";
+  await mkdir(path.join(folder, "scripts"), { recursive: true });
+  const entry = path.join(folder, entryName);
+  const helper = path.join(folder, "scripts", helperName);
+  const manifest = path.join(folder, "workflow-version.json");
+  await writeFile(entry, entrySource);
+  await writeFile(helper, helperSource);
+  await writeFile(
+    manifest,
+    JSON.stringify({
+      format: 1,
+      version: 1,
+      entry: entryName,
+      sourceDigest: scriptDigest(entrySource),
+      lessons: [],
+      scripts: [
+        {
+          id: "helper",
+          filename: helperName,
+          description: "Fixture helper",
+          usage: "Import",
+          sha256: createHash("sha256").update(helperSource).digest("hex"),
+          nodes: [],
+        },
+      ],
+    }),
+  );
+  return { folder, entry, helper, manifest };
+}
+
+test("loaded-manager-S01 双会话双树目录", async () => {
+  const fx = await managedFixture();
+  const fsActual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+  const accessed: string[] = [];
+  const readdirSpy = vi.mocked(readdir).mockImplementation(async (dir, options) => {
+    accessed.push(String(dir));
+    return (fsActual.readdir as typeof readdir)(dir, options);
+  });
+  const realpathSpy = vi.mocked(realpath).mockImplementation(async (target) => {
+    accessed.push("realpath:" + String(target));
+    return fsActual.realpath(target);
+  });
+  const openSpy = vi.mocked(openFile).mockImplementation((async (
+    target: string,
+    ...rest: unknown[]
+  ) => {
+    accessed.push("open:" + String(target));
+    return (fsActual.open as (...args: unknown[]) => unknown)(target, ...rest);
+  }) as typeof openFile);
+  try {
+    await writeTemplate(fx.first, "one/flow.py", "print('tree one a')");
+    await writeTemplate(fx.first, "two/flow.py", "print('tree one b')");
+    await writeTemplate(fx.first, "scripts/collect.py", "print('legit scripts folder')");
+    await writeVersionedTemplate(fx.first, "one/flow-v1", "flow.py", "print('versioned one')");
+    await symlink("flow-v1", path.join(fx.first, "one", "flow-last"));
+    await writeTemplate(fx.first, "node_modules/pkg/trap.py", "print('trap nm')");
+    await writeTemplate(fx.first, "dist/trap.py", "print('trap dist')");
+    await writeTemplate(fx.first, "build/trap.py", "print('trap build')");
+    await writeTemplate(fx.first, "__pycache__/trap.py", "print('trap cache')");
+    await writeTemplate(fx.first, "one/node_modules/trap2.py", "print('nested trap')");
+    await writeTemplate(fx.second, "one/flow.py", "print('tree two')");
+    fx.addWorkspace("ws1", fx.first);
+    fx.addWorkspace("ws2", fx.second);
+    fx.addOwner("owner-a", "ws1", fx.first);
+    fx.addOwner("owner-b", "ws1", fx.first);
+    fx.addOwner("owner-c", "ws2", fx.second);
+    const orchestration = fx.runner();
+    try {
+      const a = await orchestration.workflowManagement("owner-a", fx.paseo);
+      const paths = a.templates.map((entry) => entry.path);
+      expect(paths).toContain("one/flow.py");
+      expect(paths).toContain("two/flow.py");
+      expect(paths).toContain("scripts/collect.py");
+      expect(paths).toContain("one/flow-last/flow.py");
+      expect(a.templates.find((entry) => entry.path === "one/flow-last/flow.py")).toMatchObject({
+        resolvedPath: "one/flow-v1/flow.py",
+        available: true,
+      });
+      expect(paths.some((entry) => entry.endsWith("helper.py"))).toBe(false);
+      expect(paths.some((entry) => /trap/.test(entry))).toBe(false);
+      const ignoredTrees = ["node_modules", "dist", "build", "__pycache__"];
+      for (const entry of accessed) {
+        for (const ignored of ignoredTrees) {
+          expect(entry).not.toContain(path.sep + ignored + path.sep);
+          expect(entry).not.toMatch(new RegExp(`[\\/]${ignored}(?:[\\/]|$)`));
+        }
+      }
+      expect(accessed.some((entry) => entry.includes("one/flow-v1/flow.py"))).toBe(true);
+      expect(a.templates.find((entry) => entry.path === "one/flow.py")?.available).toBe(true);
+      const key = workflowTemplateKey("ws1", "one/flow.py");
+      expect(a.templates.find((entry) => entry.path === "one/flow.py")?.templateKey).toBe(key);
+      const listing = await listManagedWorkflows(fx.first, fx.first);
+      expect(listing.filter((entry) => entry.available).map((entry) => entry.path)).toEqual(
+        expect.arrayContaining([
+          "one/flow.py",
+          "two/flow.py",
+          "scripts/collect.py",
+          "one/flow-last/flow.py",
+        ]),
+      );
+      expect((await resolveManagedWorkflow(fx.first, "one/flow.py")).resolvedPath).toBe(
+        "one/flow.py",
+      );
+      await orchestration.setWorkflowFavoriteManaged("owner-a", fx.paseo, {
+        workspaceId: "ws1",
+        templateKey: key,
+        favorite: true,
+        path: "one/flow.py",
+        name: "flow",
+      });
+      await orchestration.setWorkflowFavoriteManaged("owner-a", fx.paseo, {
+        workspaceId: "ws1",
+        templateKey: key,
+        favorite: true,
+        path: "one/flow.py",
+        name: "flow",
+      });
+      const favoriteState = await orchestration.readWorkflowManagementState("owner-a", fx.paseo);
+      expect(favoriteState.favorites.filter((item) => item.templateKey === key)).toHaveLength(1);
+      const b = await orchestration.workflowManagement("owner-b", fx.paseo);
+      expect(b.templates.find((entry) => entry.templateKey === key)?.favorite).toBe(true);
+      expect(b.recent).toBeUndefined();
+      const c = await orchestration.workflowManagement("owner-c", fx.paseo);
+      expect(c.templates.map((entry) => entry.path)).toEqual(["one/flow.py"]);
+      expect(c.templates.find((entry) => entry.path === "one/flow.py")?.templateKey).not.toBe(key);
+      expect(c.templates.find((entry) => entry.templateKey === key)).toBeUndefined();
+      const opened = await orchestration.openManagedWorkflowDocument(
+        "owner-a",
+        { kind: "template", path: "one/flow.py" },
+        undefined,
+        fx.paseo,
+      );
+      expect(opened.source).toContain("tree one a");
+      const afterOpen = await orchestration.readWorkflowManagementState("owner-a", fx.paseo);
+      expect(afterOpen.recent).toContain(key);
+      const afterReadOnly = await orchestration.readManagedWorkflowDocument(
+        "owner-b",
+        { kind: "template", path: "one/flow.py" },
+        undefined,
+        fx.paseo,
+      );
+      expect(afterReadOnly.source).toContain("tree one a");
+      expect(
+        (await orchestration.readWorkflowManagementState("owner-b", fx.paseo)).recent,
+      ).toBeUndefined();
+    } finally {
+      await orchestration.dispose();
+    }
+  } finally {
+    readdirSpy.mockRestore();
+    realpathSpy.mockRestore();
+    openSpy.mockRestore();
+    await rm(fx.base, { recursive: true, force: true });
+  }
+});
+
+test("loaded-manager-S02 权限不同的会话与订阅", async () => {
+  const fx = await managedFixture();
+  const ownerA = randomUUID();
+  const ownerB = randomUUID();
+  const orchestration = fx.runner();
+  try {
+    await writeTemplate(fx.first, "secret/flow.py", "print('SECRET_SCRIPT_MARKER')");
+    fx.addWorkspace("ws1", fx.first);
+    fx.addOwner(ownerA, "ws1", fx.first);
+    fx.addOwner(ownerB, "ws1", fx.first);
+    const store = new WorkflowStore(fx.data);
+    const secretRun = managedRunRecord({
+      path: "secret/flow.py",
+      script: "print('SECRET_SCRIPT_MARKER')",
+      startedAt: 7,
+    });
+    await store.save(ownerA, secretRun);
+    await orchestration.openManagedWorkflowDocument(
+      ownerA,
+      { kind: "template", path: "secret/flow.py" },
+      undefined,
+      fx.paseo,
+    );
+    const stateBefore = await readFile(path.join(fx.data, "management.json"), "utf8");
+    await expect(orchestration.workflowManagement("owner-unknown", fx.paseo)).rejects.toThrow(
+      /Open a workspace agent/,
+    );
+    const view = await orchestration.workflowManagement(ownerB, fx.paseo);
+    expect(view.documents).toEqual([]);
+    expect(view.history).toEqual([]);
+    expect(JSON.stringify(view)).not.toContain("SECRET_SCRIPT_MARKER");
+    await expect(
+      orchestration.readManagedWorkflowDocument(
+        ownerB,
+        { kind: "history", runId: secretRun.id, mode: "view" },
+        undefined,
+        fx.paseo,
+      ),
+    ).rejects.toThrow(/unavailable/);
+    await expect(
+      orchestration.openManagedWorkflowDocument(
+        ownerB,
+        { kind: "history", runId: secretRun.id, mode: "draft" },
+        undefined,
+        fx.paseo,
+      ),
+    ).rejects.toThrow(/unavailable/);
+    await expect(
+      orchestration.openManagedWorkflowDocument(
+        ownerB,
+        { kind: "current", runId: secretRun.id },
+        undefined,
+        fx.paseo,
+      ),
+    ).rejects.toThrow(/unavailable/);
+    expect(await readFile(path.join(fx.data, "management.json"), "utf8")).toBe(stateBefore);
+    expect((await store.load(secretRun.id))?.owner).toBe(ownerA);
+    expect(fx.create).not.toHaveBeenCalled();
+    const events: unknown[] = [];
+    const controller = new AbortController();
+    orchestration.observeManagement(ownerB, () => events.push("b"), controller.signal);
+    orchestration.observeManagement(ownerA, () => events.push("a"), controller.signal);
+    controller.abort();
+    const snapshotB = await orchestration.managementSnapshot(ownerB, fx.paseo);
+    expect(JSON.stringify(snapshotB)).not.toContain("SECRET_SCRIPT_MARKER");
+    expect(snapshotB.documents).toEqual([]);
+  } finally {
+    await orchestration.dispose();
+    await rm(fx.base, { recursive: true, force: true });
+  }
+});
+
+test("loaded-manager-S03 同级 -last 指向 V5 后切 V6", async () => {
+  const fx = await managedFixture();
+  const ownerA = randomUUID();
+  const orchestration = fx.runner();
+  try {
+    await writeTemplate(fx.first, "flow-v5/flow.py", "print('version five')");
+    await writeTemplate(fx.first, "flow-v6/flow.py", "print('version six')");
+    await symlink("flow-v5", path.join(fx.first, "flow-last"));
+    fx.addWorkspace("ws1", fx.first);
+    fx.addOwner(ownerA, "ws1", fx.first);
+    const aliasPath = "flow-last/flow.py";
+    const key = workflowTemplateKey("ws1", aliasPath);
+    await orchestration.setWorkflowFavoriteManaged(ownerA, fx.paseo, {
+      workspaceId: "ws1",
+      templateKey: key,
+      favorite: true,
+      path: aliasPath,
+      name: "flow",
+    });
+    const storedFavorite = (await orchestration.readWorkflowManagementState(ownerA, fx.paseo))
+      .favorites[0];
+    expect(storedFavorite.path).toBe(aliasPath);
+    const first = await orchestration.openManagedWorkflowDocument(
+      ownerA,
+      { kind: "template", path: aliasPath },
+      undefined,
+      fx.paseo,
+    );
+    expect(first.source).toContain("version five");
+    expect(first.path).toBe(aliasPath);
+    expect(first.resolvedPath).toBe("flow-v5/flow.py");
+    const store = new WorkflowStore(fx.data);
+    const snapshot = managedRunRecord({ path: aliasPath, script: first.source, startedAt: 3 });
+    await store.save(ownerA, snapshot);
+    await rm(path.join(fx.first, "flow-last"));
+    await symlink("flow-v6", path.join(fx.first, "flow-last"));
+    const oldDraft = await orchestration.readManagedWorkflowDocument(
+      ownerA,
+      { kind: "template", path: aliasPath },
+      first.documentId,
+      fx.paseo,
+    );
+    expect(oldDraft.source).toBe(first.source);
+    expect(oldDraft.versionChanged).toBe(true);
+    const explicitV5 = await orchestration.readManagedWorkflowDocument(
+      ownerA,
+      { kind: "template", path: "flow-v5/flow.py" },
+      undefined,
+      fx.paseo,
+    );
+    expect(explicitV5.source).toContain("version five");
+    const history = await orchestration.readManagedWorkflowDocument(
+      ownerA,
+      { kind: "history", runId: snapshot.id, mode: "view" },
+      undefined,
+      fx.paseo,
+    );
+    expect(history.source).toContain("version five");
+    expect((await store.load(snapshot.id))?.run.script).toBe(first.source);
+    const fresh = await orchestration.openManagedWorkflowDocument(
+      ownerA,
+      { kind: "template", path: aliasPath },
+      undefined,
+      fx.paseo,
+    );
+    expect(fresh.source).toContain("version six");
+    expect(fresh.path).toBe(aliasPath);
+    expect(fresh.resolvedPath).toBe("flow-v6/flow.py");
+    expect(
+      (await orchestration.readWorkflowManagementState(ownerA, fx.paseo)).favorites[0].path,
+    ).toBe(aliasPath);
+    await rm(path.join(fx.first, "flow-last"));
+    await symlink("flow-v9", path.join(fx.first, "flow-last"));
+    await expect(
+      orchestration.openManagedWorkflowDocument(
+        ownerA,
+        { kind: "template", path: aliasPath },
+        undefined,
+        fx.paseo,
+      ),
+    ).rejects.toThrow(/missing|alias|version/i);
+    await rm(path.join(fx.first, "flow-v6"), { recursive: true, force: true });
+    await rm(path.join(fx.first, "flow-last"));
+    await symlink("flow-v6", path.join(fx.first, "flow-last"));
+    await expect(
+      orchestration.openManagedWorkflowDocument(
+        ownerA,
+        { kind: "template", path: aliasPath },
+        undefined,
+        fx.paseo,
+      ),
+    ).rejects.toThrow(/missing|not found|alias/i);
+  } finally {
+    await orchestration.dispose();
+    await rm(fx.base, { recursive: true, force: true });
+  }
+});
+
+test("loaded-manager-S04 合成存储及运行快照", async () => {
+  const fx = await managedFixture();
+  const ownerA = randomUUID();
+  const ownerB = randomUUID();
+  const orchestration = fx.runner();
+  try {
+    await writeTemplate(fx.first, "template.py", "print('original template')");
+    await writeTemplate(fx.first, "owned.py", "print('owned original')");
+    await writeTemplate(fx.first, "owned2.py", "print('owned two')");
+    await writeTemplate(fx.first, "owner-b.py", "print('private b')");
+    fx.addWorkspace("ws1", fx.first);
+    fx.addOwner(ownerA, "ws1", fx.first);
+    fx.addOwner(ownerB, "ws1", fx.first);
+    const key = workflowTemplateKey("ws1", "template.py");
+    await orchestration.setWorkflowFavoriteManaged(ownerA, fx.paseo, {
+      workspaceId: "ws1",
+      templateKey: key,
+      favorite: true,
+      path: "template.py",
+      name: "template",
+    });
+    const opened = await orchestration.openManagedWorkflowDocument(
+      ownerA,
+      { kind: "template", path: "template.py" },
+      undefined,
+      fx.paseo,
+    );
+    const store = new WorkflowStore(fx.data);
+    const snapshotRun = managedRunRecord({
+      path: "template.py",
+      script: opened.source,
+      startedAt: 4,
+    });
+    await store.save(ownerA, snapshotRun);
+    const previewCopy = await orchestration.previewManagedWorkflowFile(ownerA, fx.paseo, {
+      workspaceId: "ws1",
+      action: "copy",
+      path: "template.py",
+      targetPath: "copies/template-copy.py",
+    });
+    expect(previewCopy.conflict).toBeUndefined();
+    const copied = await orchestration.applyManagedWorkflowFile(ownerA, fx.paseo, {
+      workspaceId: "ws1",
+      action: "copy",
+      path: "template.py",
+      targetPath: "copies/template-copy.py",
+      confirmation: previewCopy.confirmation,
+    });
+    expect(copied.path).toBe("copies/template-copy.py");
+    expect(await readFile(path.join(fx.first, "copies/template-copy.py"), "utf8")).toBe(
+      "print('original template')",
+    );
+    await writeFile(path.join(fx.first, "copies/template-copy.py"), "print('independent copy')");
+    expect(await readFile(path.join(fx.first, "template.py"), "utf8")).toBe(
+      "print('original template')",
+    );
+    const previewRename = await orchestration.previewManagedWorkflowFile(ownerA, fx.paseo, {
+      workspaceId: "ws1",
+      action: "rename",
+      path: "copies/template-copy.py",
+      targetPath: "renamed/flow.py",
+    });
+    await orchestration.applyManagedWorkflowFile(ownerA, fx.paseo, {
+      workspaceId: "ws1",
+      action: "rename",
+      path: "copies/template-copy.py",
+      targetPath: "renamed/flow.py",
+      confirmation: previewRename.confirmation,
+    });
+    await expect(lstat(path.join(fx.first, "copies/template-copy.py"))).rejects.toThrow();
+    expect(await readFile(path.join(fx.first, "renamed/flow.py"), "utf8")).toBe(
+      "print('independent copy')",
+    );
+    const beforeDelete = await readFile(path.join(fx.first, "template.py"), "utf8");
+    const previewDelete = await orchestration.previewManagedWorkflowFile(ownerA, fx.paseo, {
+      workspaceId: "ws1",
+      action: "delete",
+      path: "template.py",
+    });
+    await expect(
+      orchestration.applyManagedWorkflowFile(ownerA, fx.paseo, {
+        workspaceId: "ws1",
+        action: "delete",
+        path: "template.py",
+        confirmation: "wrong-confirmation",
+      }),
+    ).rejects.toThrow(/changed before deletion/);
+    expect(await readFile(path.join(fx.first, "template.py"), "utf8")).toBe(beforeDelete);
+    expect(await readFile(path.join(fx.first, "template.py"), "utf8")).toBe(beforeDelete);
+    await orchestration.applyManagedWorkflowFile(ownerA, fx.paseo, {
+      workspaceId: "ws1",
+      action: "delete",
+      path: "template.py",
+      confirmation: previewDelete.confirmation,
+    });
+    await expect(lstat(path.join(fx.first, "template.py"))).rejects.toThrow();
+    expect((await store.load(snapshotRun.id))?.run.script).toBe("print('original template')");
+    const stateAfter = await orchestration.readWorkflowManagementState(ownerA, fx.paseo);
+    expect(stateAfter.documents.some((doc) => doc.documentId === opened.documentId)).toBe(true);
+    expect(stateAfter.documents.find((doc) => doc.documentId === opened.documentId)?.source).toBe(
+      "print('original template')",
+    );
+    const historyAfter = await orchestration.workflowManagement(ownerA, fx.paseo);
+    expect(
+      historyAfter.history.some((group) => group.runs.some((run) => run.runId === snapshotRun.id)),
+    ).toBe(true);
+    expect(historyAfter.templates.find((template) => template.templateKey === key)?.favorite).toBe(
+      false,
+    );
+
+    // Renaming the favorite/open/dirty template itself must migrate all identity keys together.
+    const oldOwnedKey = workflowTemplateKey("ws1", "owned.py");
+    const newOwnedKey = workflowTemplateKey("ws1", "moved/owned-renamed.py");
+    await orchestration.setWorkflowFavoriteManaged(ownerA, fx.paseo, {
+      workspaceId: "ws1",
+      templateKey: oldOwnedKey,
+      favorite: true,
+      path: "owned.py",
+      name: "owned",
+    });
+    const ownedDoc = await orchestration.openManagedWorkflowDocument(
+      ownerA,
+      { kind: "template", path: "owned.py" },
+      undefined,
+      fx.paseo,
+    );
+    const ownedState = await orchestration.readWorkflowManagementState(ownerA, fx.paseo);
+    const ownedSaved = ownedState.documents.find((doc) => doc.documentId === ownedDoc.documentId)!;
+    await orchestration.writeWorkflowManagementState(ownerA, fx.paseo, {
+      workspaceId: "ws1",
+      expectedRevision: ownedState.revision,
+      documents: [
+        {
+          ...ownedSaved,
+          dirty: true,
+          source: "print('owned dirty draft')",
+          viewport: { zoom: 1.25, pan: { x: 3, y: 4 } },
+          selection: "step-1",
+        },
+      ],
+      openOrder: [...new Set([...ownedState.openOrder, ownedDoc.documentId])],
+      selectedDocumentId: ownedDoc.documentId,
+    });
+    const ownedSnapshot = managedRunRecord({
+      path: "owned.py",
+      script: "print('owned original')",
+      startedAt: 5,
+    });
+    await store.save(ownerA, ownedSnapshot);
+    await orchestration.openManagedWorkflowDocument(
+      ownerB,
+      { kind: "template", path: "owner-b.py" },
+      undefined,
+      fx.paseo,
+    );
+    const bState = await orchestration.readWorkflowManagementState(ownerB, fx.paseo);
+    const bDoc = bState.documents[0]!;
+    await orchestration.writeWorkflowManagementState(ownerB, fx.paseo, {
+      workspaceId: "ws1",
+      expectedRevision: bState.revision,
+      documents: [{ ...bDoc, dirty: true, source: "print('private b draft')" }],
+    });
+    const bBefore = await orchestration.readWorkflowManagementState(ownerB, fx.paseo);
+    const previousOwned = await readFile(path.join(fx.first, "owned.py"), "utf8");
+    const previewOwned = await orchestration.previewManagedWorkflowFile(ownerA, fx.paseo, {
+      workspaceId: "ws1",
+      action: "rename",
+      path: "owned.py",
+      targetPath: "moved/owned-renamed.py",
+    });
+    const renamedOwned = await orchestration.applyManagedWorkflowFile(ownerA, fx.paseo, {
+      workspaceId: "ws1",
+      action: "rename",
+      path: "owned.py",
+      targetPath: "moved/owned-renamed.py",
+      confirmation: previewOwned.confirmation,
+    });
+    const renamedStateDoc = renamedOwned.state.documents.find(
+      (doc) => doc.documentId === ownedDoc.documentId,
+    )!;
+    expect(renamedStateDoc).toMatchObject({
+      documentId: ownedDoc.documentId,
+      path: "moved/owned-renamed.py",
+      templateKey: newOwnedKey,
+      name: "owned-renamed",
+      resolvedPath: "moved/owned-renamed.py",
+    });
+    expect(await readFile(path.join(fx.first, "moved/owned-renamed.py"), "utf8")).toBe(
+      previousOwned,
+    );
+    await expect(lstat(path.join(fx.first, "owned.py"))).rejects.toThrow();
+    const rebuilt = fx.runner();
+    try {
+      const a = await rebuilt.readWorkflowManagementState(ownerA, fx.paseo);
+      expect(a.favorites).toEqual([
+        expect.objectContaining({
+          templateKey: newOwnedKey,
+          path: "moved/owned-renamed.py",
+          name: "owned-renamed",
+        }),
+      ]);
+      expect(a.favorites.some((item) => item.templateKey === oldOwnedKey)).toBe(false);
+      expect(a.recent).toContain(newOwnedKey);
+      expect(a.recent).not.toContain(oldOwnedKey);
+      const migrated = a.documents.find((doc) => doc.documentId === ownedDoc.documentId)!;
+      expect(migrated).toMatchObject({
+        documentId: ownedDoc.documentId,
+        templateKey: newOwnedKey,
+        path: "moved/owned-renamed.py",
+        resolvedPath: "moved/owned-renamed.py",
+        name: "owned-renamed",
+        dirty: true,
+        source: "print('owned dirty draft')",
+        digest: ownedSaved.digest,
+        baseline: ownedSaved.baseline,
+        viewport: { zoom: 1.25, pan: { x: 3, y: 4 } },
+        selection: "step-1",
+      });
+      const b = await rebuilt.readWorkflowManagementState(ownerB, fx.paseo);
+      expect(b.documents).toEqual(bBefore.documents);
+      expect(b.openOrder).toEqual(bBefore.openOrder);
+      expect(b.selectedDocumentId).toBe(bBefore.selectedDocumentId);
+      expect((await store.load(ownedSnapshot.id))?.run.script).toBe("print('owned original')");
+      const view = await rebuilt.workflowManagement(ownerA, fx.paseo);
+      const newTemplate = view.templates.find((template) => template.templateKey === newOwnedKey);
+      expect(newTemplate).toMatchObject({
+        path: "moved/owned-renamed.py",
+        favorite: true,
+        available: true,
+      });
+      expect(
+        view.templates.some(
+          (template) => template.templateKey === oldOwnedKey && template.available,
+        ),
+      ).toBe(false);
+      expect(
+        view.history.some(
+          (group) =>
+            group.templateKey === oldOwnedKey &&
+            group.runs.some((run) => run.runId === ownedSnapshot.id),
+        ),
+      ).toBe(true);
+      // Production write contract: reuse the pre-rename cached draft, refresh only server
+      // identity fields from the real rename response, then submit via management RPC.
+      const identityFields = {
+        path: renamedStateDoc.path,
+        name: renamedStateDoc.name,
+        templateKey: renamedStateDoc.templateKey,
+        ...(renamedStateDoc.sourceDirectory !== undefined
+          ? { sourceDirectory: renamedStateDoc.sourceDirectory }
+          : {}),
+        ...(renamedStateDoc.resolvedPath !== undefined
+          ? { resolvedPath: renamedStateDoc.resolvedPath }
+          : {}),
+        ...(renamedStateDoc.versionDigest !== undefined
+          ? { versionDigest: renamedStateDoc.versionDigest }
+          : {}),
+        origin: renamedStateDoc.origin,
+      };
+      const editedAfterRename = {
+        ...ownedSaved,
+        ...identityFields,
+        source: "print('owned edited after rename')",
+        baseline: ownedSaved.baseline,
+        dirty: true,
+        viewport: { zoom: 1.6, pan: { x: 8, y: -2 } },
+        selection: "step-2",
+        expanded: ["loop", "branch"],
+        updatedAt: Date.now(),
+      };
+      const afterRenameEdit = await rebuilt.writeWorkflowManagementState(ownerA, fx.paseo, {
+        workspaceId: "ws1",
+        expectedRevision: a.revision,
+        documents: [editedAfterRename],
+        openOrder: a.openOrder,
+        selectedDocumentId: ownedDoc.documentId,
+        recent: a.recent,
+      });
+      expect(afterRenameEdit.revision).toBe(a.revision + 1);
+      expect(
+        afterRenameEdit.documents.find((doc) => doc.documentId === ownedDoc.documentId),
+      ).toMatchObject({
+        ...identityFields,
+        documentId: ownedDoc.documentId,
+        source: "print('owned edited after rename')",
+        digest: ownedSaved.digest,
+        baseline: ownedSaved.baseline,
+        dirty: true,
+        viewport: { zoom: 1.6, pan: { x: 8, y: -2 } },
+        selection: "step-2",
+        expanded: ["loop", "branch"],
+      });
+      expect(afterRenameEdit.recent).toContain(newOwnedKey);
+      expect(afterRenameEdit.recent).not.toContain(oldOwnedKey);
+      expect(afterRenameEdit.favorites.map((item) => item.templateKey)).toEqual([newOwnedKey]);
+      expect(afterRenameEdit.selectedDocumentId).toBe(ownedDoc.documentId);
+      const afterRenameViewport = await rebuilt.writeWorkflowManagementState(ownerA, fx.paseo, {
+        workspaceId: "ws1",
+        expectedRevision: afterRenameEdit.revision,
+        documents: [
+          {
+            ...editedAfterRename,
+            viewport: { zoom: 1.8, pan: { x: -2, y: 7 } },
+            selection: "step-3",
+            updatedAt: Date.now(),
+          },
+        ],
+        openOrder: afterRenameEdit.openOrder,
+        selectedDocumentId: ownedDoc.documentId,
+        recent: afterRenameEdit.recent,
+      });
+      expect(afterRenameViewport.revision).toBe(afterRenameEdit.revision + 1);
+      const reread = fx.runner();
+      try {
+        const diskState = await reread.readWorkflowManagementState(ownerA, fx.paseo);
+        const diskDoc = diskState.documents.find((doc) => doc.documentId === ownedDoc.documentId)!;
+        expect(diskDoc).toMatchObject({
+          ...identityFields,
+          documentId: ownedDoc.documentId,
+          source: "print('owned edited after rename')",
+          baseline: ownedSaved.baseline,
+          digest: ownedSaved.digest,
+          dirty: true,
+          viewport: { zoom: 1.8, pan: { x: -2, y: 7 } },
+          selection: "step-3",
+          expanded: ["loop", "branch"],
+        });
+        expect(diskState.favorites.map((item) => item.templateKey)).toEqual([newOwnedKey]);
+        expect(diskState.recent).toContain(newOwnedKey);
+        expect(diskState.recent).not.toContain(oldOwnedKey);
+        expect(diskState.selectedDocumentId).toBe(ownedDoc.documentId);
+        const diskB = await reread.readWorkflowManagementState(ownerB, fx.paseo);
+        expect(diskB.documents).toEqual(bBefore.documents);
+        expect(diskB.openOrder).toEqual(bBefore.openOrder);
+        expect(diskB.selectedDocumentId).toBe(bBefore.selectedDocumentId);
+        const rawManagement = JSON.parse(
+          await readFile(path.join(fx.data, "management.json"), "utf8"),
+        ) as {
+          workspaces: Record<
+            string,
+            {
+              favorites: Array<{ templateKey: string; path: string }>;
+              owners: Record<string, { documents: Array<Record<string, unknown>> }>;
+            }
+          >;
+        };
+        const rawOwner = rawManagement.workspaces.ws1!.owners[ownerA]!;
+        const rawDoc = rawOwner.documents.find((doc) => doc.documentId === ownedDoc.documentId)!;
+        expect(rawDoc).toMatchObject({
+          ...identityFields,
+          documentId: ownedDoc.documentId,
+          source: "print('owned edited after rename')",
+          dirty: true,
+          viewport: { zoom: 1.8, pan: { x: -2, y: 7 } },
+          selection: "step-3",
+        });
+        expect(rawOwner.documents.some((doc) => doc.path === "owned.py")).toBe(false);
+        expect(
+          rawManagement.workspaces.ws1!.favorites.some((item) => item.templateKey === oldOwnedKey),
+        ).toBe(false);
+        const diskView = await reread.workflowManagement(ownerA, fx.paseo);
+        expect(
+          diskView.templates.filter(
+            (template) => template.favorite && template.templateKey === newOwnedKey,
+          ),
+        ).toHaveLength(1);
+        expect(
+          diskView.templates.some(
+            (template) => template.templateKey === oldOwnedKey && template.favorite,
+          ),
+        ).toBe(false);
+        expect(
+          diskView.history.some(
+            (group) =>
+              group.templateKey === oldOwnedKey &&
+              group.runs.some((run) => run.runId === ownedSnapshot.id),
+          ),
+        ).toBe(true);
+        expect((await store.load(ownedSnapshot.id))?.run.script).toBe("print('owned original')");
+      } finally {
+        await reread.dispose();
+      }
+      await rebuilt.setWorkflowFavoriteManaged(ownerA, fx.paseo, {
+        workspaceId: "ws1",
+        templateKey: newOwnedKey,
+        favorite: false,
+      });
+      const unfavorited = await rebuilt.readWorkflowManagementState(ownerA, fx.paseo);
+      expect(unfavorited.favorites).toEqual([]);
+    } finally {
+      await rebuilt.dispose();
+    }
+
+    // Persistence failure during rename rolls the file back; retry succeeds without losing originals.
+    const oldTwoKey = workflowTemplateKey("ws1", "owned2.py");
+    await orchestration.setWorkflowFavoriteManaged(ownerA, fx.paseo, {
+      workspaceId: "ws1",
+      templateKey: oldTwoKey,
+      favorite: true,
+      path: "owned2.py",
+      name: "owned2",
+    });
+    const previewTwo = await orchestration.previewManagedWorkflowFile(ownerA, fx.paseo, {
+      workspaceId: "ws1",
+      action: "rename",
+      path: "owned2.py",
+      targetPath: "owned2-renamed.py",
+    });
+    const managementBefore = await readFile(path.join(fx.data, "management.json"), "utf8");
+    const stateBeforeFailure = await orchestration.readWorkflowManagementState(ownerA, fx.paseo);
+    await chmod(fx.data, 0o500);
+    try {
+      await expect(
+        orchestration.applyManagedWorkflowFile(ownerA, fx.paseo, {
+          workspaceId: "ws1",
+          action: "rename",
+          path: "owned2.py",
+          targetPath: "owned2-renamed.py",
+          confirmation: previewTwo.confirmation,
+        }),
+      ).rejects.toThrow();
+    } finally {
+      await chmod(fx.data, 0o700);
+    }
+    expect(await readFile(path.join(fx.first, "owned2.py"), "utf8")).toBe("print('owned two')");
+    await expect(lstat(path.join(fx.first, "owned2-renamed.py"))).rejects.toThrow();
+    expect(await readFile(path.join(fx.data, "management.json"), "utf8")).toBe(managementBefore);
+    const stateAfterFailure = await orchestration.readWorkflowManagementState(ownerA, fx.paseo);
+    expect(stateAfterFailure.revision).toBe(stateBeforeFailure.revision);
+    expect(stateAfterFailure.favorites.find((item) => item.templateKey === oldTwoKey)?.path).toBe(
+      "owned2.py",
+    );
+    const retryPreview = await orchestration.previewManagedWorkflowFile(ownerA, fx.paseo, {
+      workspaceId: "ws1",
+      action: "rename",
+      path: "owned2.py",
+      targetPath: "owned2-renamed.py",
+    });
+    await orchestration.applyManagedWorkflowFile(ownerA, fx.paseo, {
+      workspaceId: "ws1",
+      action: "rename",
+      path: "owned2.py",
+      targetPath: "owned2-renamed.py",
+      confirmation: retryPreview.confirmation,
+    });
+    const newTwoKey = workflowTemplateKey("ws1", "owned2-renamed.py");
+    const afterRetry = await orchestration.readWorkflowManagementState(ownerA, fx.paseo);
+    expect(afterRetry.favorites.find((item) => item.templateKey === newTwoKey)?.path).toBe(
+      "owned2-renamed.py",
+    );
+    expect(await readFile(path.join(fx.first, "owned2-renamed.py"), "utf8")).toBe(
+      "print('owned two')",
+    );
+  } finally {
+    await orchestration.dispose();
+    await rm(fx.base, { recursive: true, force: true });
+  }
+});
+
+test("loaded-manager-S05 重名、失效源、目录逃逸、链接改指及依赖绑定", async () => {
+  const fx = await managedFixture();
+  const orchestration = fx.runner();
+  const outside = path.join(fx.base, "outside.py");
+  await writeFile(outside, "print('outside')");
+  try {
+    await writeTemplate(fx.first, "flow.py", "print('source')");
+    await writeTemplate(fx.first, "existing.py", "print('existing')");
+    fx.addWorkspace("ws1", fx.first);
+    fx.addOwner("owner-a", "ws1", fx.first);
+    await expect(resolveManagedWorkflow(fx.first, "../outside.py")).rejects.toThrow(/relative/);
+    await symlink(outside, path.join(fx.first, "escape.py"));
+    await expect(resolveManagedWorkflow(fx.first, "escape.py")).rejects.toThrow(
+      /symbolic links|inside/,
+    );
+    await expect(
+      orchestration.previewManagedWorkflowFile("owner-a", fx.paseo, {
+        workspaceId: "ws1",
+        action: "copy",
+        path: "flow.py",
+        sourceDirectory: fx.second,
+        targetPath: "copy.py",
+      }),
+    ).rejects.toThrow(/limited to this workspace/);
+    const conflictPreview = await orchestration.previewManagedWorkflowFile("owner-a", fx.paseo, {
+      workspaceId: "ws1",
+      action: "copy",
+      path: "flow.py",
+      targetPath: "existing.py",
+    });
+    expect(conflictPreview.conflict).toBe(true);
+    await expect(
+      orchestration.applyManagedWorkflowFile("owner-a", fx.paseo, {
+        workspaceId: "ws1",
+        action: "copy",
+        path: "flow.py",
+        targetPath: "existing.py",
+      }),
+    ).rejects.toThrow(/already exists/);
+    expect(await readFile(path.join(fx.first, "existing.py"), "utf8")).toBe("print('existing')");
+    expect(await readFile(path.join(fx.first, "flow.py"), "utf8")).toBe("print('source')");
+
+    // A real version entry with manifest, helper and sibling alias must be loadable first.
+    const entryScript = "print('version entry')";
+    const helperScript = "print('version helper')";
+    const version = await writeVersionedTemplate(fx.first, "versioned-v1", "flow.py", entryScript, {
+      helperSource: helperScript,
+    });
+    await symlink("versioned-v1", path.join(fx.first, "versioned-last"));
+    const loaded = await resolveManagedWorkflow(fx.first, "versioned-v1/flow.py");
+    expect(loaded).toMatchObject({
+      path: "versioned-v1/flow.py",
+      resolvedPath: "versioned-v1/flow.py",
+    });
+    expect(loaded.script).toBe(entryScript);
+    expect(await resolveManagedWorkflow(fx.first, "versioned-last/flow.py")).toMatchObject({
+      path: "versioned-last/flow.py",
+      resolvedPath: "versioned-v1/flow.py",
+    });
+    const { readlink } = await import("node:fs/promises");
+    const versionSnapshot = async () => ({
+      entry: await readFile(version.entry, "utf8"),
+      helper: await readFile(version.helper, "utf8"),
+      manifest: await readFile(version.manifest, "utf8"),
+      alias: await readlink(path.join(fx.first, "versioned-last")),
+    });
+    const beforeBinding = await versionSnapshot();
+    for (const action of ["rename", "delete"] as const) {
+      await expect(
+        orchestration.previewManagedWorkflowFile("owner-a", fx.paseo, {
+          workspaceId: "ws1",
+          action,
+          path: "versioned-v1/flow.py",
+          ...(action === "rename" ? { targetPath: "versioned-v1/other-entry.py" } : {}),
+        }),
+      ).rejects.toThrow(/bound|manifest|alias|versioned/i);
+      await expect(
+        orchestration.applyManagedWorkflowFile("owner-a", fx.paseo, {
+          workspaceId: "ws1",
+          action,
+          path: "versioned-v1/flow.py",
+          ...(action === "rename" ? { targetPath: "versioned-v1/other-entry.py" } : {}),
+          confirmation: "any",
+        }),
+      ).rejects.toThrow(/bound|manifest|alias|versioned/i);
+    }
+    expect(await versionSnapshot()).toEqual(beforeBinding);
+    // Copy creates an independent ordinary template without touching version bindings.
+    const versionCopyPreview = await orchestration.previewManagedWorkflowFile("owner-a", fx.paseo, {
+      workspaceId: "ws1",
+      action: "copy",
+      path: "versioned-v1/flow.py",
+      targetPath: "copy-version.py",
+    });
+    expect(versionCopyPreview.error).toBeUndefined();
+    const versionCopy = await orchestration.applyManagedWorkflowFile("owner-a", fx.paseo, {
+      workspaceId: "ws1",
+      action: "copy",
+      path: "versioned-v1/flow.py",
+      targetPath: "copy-version.py",
+      confirmation: versionCopyPreview.confirmation,
+    });
+    expect(versionCopy.path).toBe("copy-version.py");
+    expect(await readFile(path.join(fx.first, "copy-version.py"), "utf8")).toBe(entryScript);
+    expect(await versionSnapshot()).toEqual(beforeBinding);
+    const copyRenamePreview = await orchestration.previewManagedWorkflowFile("owner-a", fx.paseo, {
+      workspaceId: "ws1",
+      action: "rename",
+      path: "copy-version.py",
+      targetPath: "copy-version-moved.py",
+    });
+    await orchestration.applyManagedWorkflowFile("owner-a", fx.paseo, {
+      workspaceId: "ws1",
+      action: "rename",
+      path: "copy-version.py",
+      targetPath: "copy-version-moved.py",
+      confirmation: copyRenamePreview.confirmation,
+    });
+    const copyDeletePreview = await orchestration.previewManagedWorkflowFile("owner-a", fx.paseo, {
+      workspaceId: "ws1",
+      action: "delete",
+      path: "copy-version-moved.py",
+    });
+    await orchestration.applyManagedWorkflowFile("owner-a", fx.paseo, {
+      workspaceId: "ws1",
+      action: "delete",
+      path: "copy-version-moved.py",
+      confirmation: copyDeletePreview.confirmation,
+    });
+    await expect(lstat(path.join(fx.first, "copy-version-moved.py"))).rejects.toThrow();
+
+    // A plain template previewed before an alias starts referencing its directory must recheck and reject.
+    await writeTemplate(fx.first, "plain-v1/plain.py", "print('plain source')");
+    const staleAliasPreview = await orchestration.previewManagedWorkflowFile("owner-a", fx.paseo, {
+      workspaceId: "ws1",
+      action: "rename",
+      path: "plain-v1/plain.py",
+      targetPath: "plain-v1/plain-renamed.py",
+    });
+    await symlink("plain-v1", path.join(fx.first, "plain-last"));
+    await expect(
+      orchestration.applyManagedWorkflowFile("owner-a", fx.paseo, {
+        workspaceId: "ws1",
+        action: "rename",
+        path: "plain-v1/plain.py",
+        targetPath: "plain-v1/plain-renamed.py",
+        confirmation: staleAliasPreview.confirmation,
+      }),
+    ).rejects.toThrow(/bound|manifest|alias/i);
+    expect(await readFile(path.join(fx.first, "plain-v1/plain.py"), "utf8")).toBe(
+      "print('plain source')",
+    );
+    await expect(lstat(path.join(fx.first, "plain-v1/plain-renamed.py"))).rejects.toThrow();
+    await rm(path.join(fx.first, "plain-last"));
+    const retriedAliasPreview = await orchestration.previewManagedWorkflowFile(
+      "owner-a",
+      fx.paseo,
+      {
+        workspaceId: "ws1",
+        action: "rename",
+        path: "plain-v1/plain.py",
+        targetPath: "plain-v1/plain-renamed.py",
+      },
+    );
+    await orchestration.applyManagedWorkflowFile("owner-a", fx.paseo, {
+      workspaceId: "ws1",
+      action: "rename",
+      path: "plain-v1/plain.py",
+      targetPath: "plain-v1/plain-renamed.py",
+      confirmation: retriedAliasPreview.confirmation,
+    });
+    expect(await readFile(path.join(fx.first, "plain-v1/plain-renamed.py"), "utf8")).toBe(
+      "print('plain source')",
+    );
+
+    // Preview then content replacement still refuses to delete the changed source.
+    const previewDelete = await orchestration.previewManagedWorkflowFile("owner-a", fx.paseo, {
+      workspaceId: "ws1",
+      action: "delete",
+      path: "flow.py",
+    });
+    await writeFile(path.join(fx.first, "flow.py"), "print('changed between preview and commit')");
+    await expect(
+      orchestration.applyManagedWorkflowFile("owner-a", fx.paseo, {
+        workspaceId: "ws1",
+        action: "delete",
+        path: "flow.py",
+        confirmation: previewDelete.confirmation,
+      }),
+    ).rejects.toThrow(/changed before deletion/);
+    expect(await readFile(path.join(fx.first, "flow.py"), "utf8")).toBe(
+      "print('changed between preview and commit')",
+    );
+    // Version helper tampering must refuse to load the template.
+    expect(
+      (await listManagedWorkflows(fx.first)).some(
+        (entry) => entry.path === "versioned-v1/flow.py" && entry.available,
+      ),
+    ).toBe(true);
+    await writeFile(version.helper, "print('tampered')");
+    await expect(resolveManagedWorkflow(fx.first, "versioned-v1/flow.py")).rejects.toThrow(
+      /helper differs/,
+    );
+    // Read-only directory rejects writes and preserves the source.
+    const locked = path.join(fx.first, "locked");
+    await mkdir(locked);
+    await writeFile(path.join(locked, "flow.py"), "print('locked')");
+    await chmod(locked, 0o500);
+    try {
+      await expect(
+        orchestration.applyManagedWorkflowFile("owner-a", fx.paseo, {
+          workspaceId: "ws1",
+          action: "copy",
+          path: "locked/flow.py",
+          targetPath: "locked/copy.py",
+        }),
+      ).rejects.toThrow();
+      expect(await readFile(path.join(locked, "flow.py"), "utf8")).toBe("print('locked')");
+    } finally {
+      await chmod(locked, 0o700);
+    }
+    // Failed target parent leaves the source intact and a retry succeeds.
+    await writeFile(path.join(fx.first, "blocked"), "not a directory");
+    await expect(
+      orchestration.applyManagedWorkflowFile("owner-a", fx.paseo, {
+        workspaceId: "ws1",
+        action: "copy",
+        path: "flow.py",
+        targetPath: "blocked/copy.py",
+      }),
+    ).rejects.toThrow();
+    expect(await readFile(path.join(fx.first, "flow.py"), "utf8")).toBe(
+      "print('changed between preview and commit')",
+    );
+    await rm(path.join(fx.first, "blocked"));
+    const retried = await orchestration.applyManagedWorkflowFile("owner-a", fx.paseo, {
+      workspaceId: "ws1",
+      action: "copy",
+      path: "flow.py",
+      targetPath: "blocked/copy.py",
+    });
+    expect(retried.path).toBe("blocked/copy.py");
+    expect(await readFile(path.join(fx.first, "blocked/copy.py"), "utf8")).toBe(
+      "print('changed between preview and commit')",
+    );
+    expect(await readFile(outside, "utf8")).toBe("print('outside')");
+  } finally {
+    await orchestration.dispose();
+    await rm(fx.base, { recursive: true, force: true });
+  }
+});
+
+test("loaded-manager-S06 两授权会话 V5×100 加异路径同名及不可见记录", async () => {
+  const fx = await managedFixture();
+  const ownerA = randomUUID();
+  const ownerB = randomUUID();
+  const orchestration = fx.runner();
+  try {
+    await writeTemplate(fx.first, "flow-v5/flow.py", "print('v5')");
+    await writeTemplate(fx.first, "other/flow.py", "print('other')");
+    fx.addWorkspace("ws1", fx.first);
+    fx.addOwner(ownerA, "ws1", fx.first);
+    fx.addOwner(ownerB, "ws1", fx.first);
+    const store = new WorkflowStore(fx.data);
+    const statuses: Run["status"][] = ["done", "failed", "canceled", "approval", "running"];
+    const expected = new Map<string, Run["status"]>();
+    const allRuns: Run[] = [];
+    for (let index = 0; index < 100; index += 1) {
+      const status = statuses[index % statuses.length]!;
+      const run = managedRunRecord({
+        path: "flow-v5/flow.py",
+        script: "print('v5')",
+        startedAt: index,
+        status,
+      });
+      expected.set(run.id, status);
+      allRuns.push(run);
+      await store.save(ownerA, run);
+    }
+    const other = managedRunRecord({
+      path: "other/flow.py",
+      script: "print('other')",
+      startedAt: 500,
+      status: "done",
+    });
+    await store.save(ownerA, other);
+    const hidden = managedRunRecord({
+      path: "flow-v5/flow.py",
+      script: "print('hidden')",
+      startedAt: 600,
+      status: "done",
+    });
+    await store.save(ownerB, hidden);
+    const view = await orchestration.workflowManagement(ownerA, fx.paseo);
+    const groups = view.history;
+    const flowGroup = groups.find((group) => group.path === "flow-v5/flow.py");
+    expect(flowGroup?.total).toBe(100);
+    expect(flowGroup?.runs).toHaveLength(100);
+    expect(flowGroup?.runs.some((entry) => entry.runId === hidden.id)).toBe(false);
+    expect(new Set(flowGroup?.runs.map((entry) => entry.runId)).size).toBe(100);
+    expect(flowGroup?.runs.find((entry) => entry.startedAt === 0)?.runId).toBe(allRuns[0]!.id);
+    for (const entry of flowGroup!.runs) {
+      expect(entry.status).toBe(expected.get(entry.runId));
+    }
+    const otherGroup = groups.find((group) => group.path === "other/flow.py");
+    expect(otherGroup?.total).toBe(1);
+    expect(otherGroup?.templateKey).not.toBe(flowGroup?.templateKey);
+    expect(view.templates.find((template) => template.path === "flow-v5/flow.py")?.runCount).toBe(
+      100,
+    );
+    expect(view.templates.find((template) => template.path === "other/flow.py")?.runCount).toBe(1);
+    const pages: string[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await orchestration.workflowHistoryPageManaged(ownerA, fx.paseo, {
+        templateKey: flowGroup!.templateKey,
+        ...(cursor ? { cursor } : {}),
+        limit: 25,
+      });
+      expect(page.total).toBe(100);
+      pages.push(...page.entries.map((entry) => entry.runId));
+      cursor = page.nextCursor;
+    } while (cursor);
+    expect(pages).toHaveLength(100);
+    expect(new Set(pages).size).toBe(100);
+    expect(pages).toEqual(expect.arrayContaining([...expected.keys()]));
+    const hiddenView = await orchestration.workflowManagement(ownerB, fx.paseo);
+    expect(hiddenView.history.flatMap((group) => group.runs.map((run) => run.runId))).toEqual([
+      hidden.id,
+    ]);
+    const deduped = buildHistoryGroups(
+      "ws1",
+      ownerA,
+      allRuns.map((run) => ({ owner: ownerA, run })),
+      [allRuns[0]!],
+    );
+    expect(deduped.find((group) => group.path === "flow-v5/flow.py")?.total).toBe(100);
+    const liveWait = managedRunRecord({ path: "flow-v5/flow.py", startedAt: 1, status: "running" });
+    liveWait.execution = [
+      {
+        key: "ask",
+        nodeId: "ask",
+        label: "Ask",
+        kind: "user-input",
+        status: "waiting",
+      },
+    ];
+    const dedupedLive = buildHistoryGroups(
+      "ws1",
+      ownerA,
+      [{ owner: ownerA, run: liveWait }],
+      [liveWait],
+    );
+    expect(dedupedLive[0]?.runs).toHaveLength(1);
+    expect(dedupedLive[0]?.runs[0]?.startedAt).toBe(1);
+  } finally {
+    await orchestration.dispose();
+    await rm(fx.base, { recursive: true, force: true });
+  }
+});
+
+test("loaded-manager-S07 旧格式、无路径、缺记录、零时间戳及已删源", async () => {
+  const fx = await managedFixture();
+  const ownerA = randomUUID();
+  const orchestration = fx.runner();
+  try {
+    await writeTemplate(fx.first, "deleted-later/flow.py", "print('to be deleted')");
+    fx.addWorkspace("ws1", fx.first);
+    fx.addOwner(ownerA, "ws1", fx.first);
+    const store = new WorkflowStore(fx.data);
+    const noPath = managedRunRecord({ script: "print('no path')", startedAt: 0, status: "done" });
+    const noPathTwo = managedRunRecord({
+      script: "print('no path two')",
+      startedAt: 0,
+      status: "failed",
+    });
+    const missingScript = managedRunRecord({ path: "flow.py", startedAt: 8, status: "done" });
+    const deletedSource = managedRunRecord({
+      path: "deleted-later/flow.py",
+      script: "print('to be deleted')",
+      startedAt: 9,
+      status: "done",
+    });
+    for (const run of [noPath, noPathTwo, missingScript, deletedSource])
+      await store.save(ownerA, run);
+    await rm(path.join(fx.first, "deleted-later"), { recursive: true, force: true });
+    const corruptId = randomUUID();
+    const corruptFile = path.join(fx.data, "runs", corruptId, "run.json");
+    await mkdir(path.dirname(corruptFile), { recursive: true });
+    await writeFile(corruptFile, "{not-json");
+    const view = await orchestration.workflowManagement(ownerA, fx.paseo);
+    const entries = view.history.flatMap((group) => group.runs);
+    const noPathEntry = entries.find((entry) => entry.runId === noPath.id);
+    expect(noPathEntry?.startedAt).toBe(0);
+    const groupKeys = new Set(
+      view.history
+        .filter((group) =>
+          group.runs.some((entry) => entry.runId === noPath.id || entry.runId === noPathTwo.id),
+        )
+        .map((group) => group.templateKey),
+    );
+    expect(groupKeys.size).toBe(2);
+    expect(
+      view.history.find((group) => group.runs.some((entry) => entry.runId === noPath.id))
+        ?.templateKey,
+    ).not.toBe(
+      view.history.find((group) => group.runs.some((entry) => entry.runId === noPathTwo.id))
+        ?.templateKey,
+    );
+    const missingEntry = entries.find((entry) => entry.runId === missingScript.id);
+    expect(missingEntry?.unavailable).toBe(true);
+    expect(missingEntry?.error).toMatch(/snapshot/i);
+    await expect(
+      orchestration.readManagedWorkflowDocument(
+        ownerA,
+        { kind: "history", runId: missingScript.id, mode: "view" },
+        undefined,
+        fx.paseo,
+      ),
+    ).rejects.toThrow(/snapshot is unavailable/);
+    const deletedEntry = entries.find((entry) => entry.runId === deletedSource.id);
+    expect(deletedEntry?.unavailable).toBeUndefined();
+    const deletedHistory = await orchestration.readManagedWorkflowDocument(
+      ownerA,
+      { kind: "history", runId: deletedSource.id, mode: "view" },
+      undefined,
+      fx.paseo,
+    );
+    expect(deletedHistory.source).toBe("print('to be deleted')");
+    expect(
+      view.templates.find((template) => template.path === "deleted-later/flow.py")?.available,
+    ).toBe(false);
+    expect(await readFile(corruptFile, "utf8")).toBe("{not-json");
+    const rebuilt = fx.runner();
+    try {
+      const afterRebuild = await rebuilt.workflowManagement(ownerA, fx.paseo);
+      expect(afterRebuild.history.flatMap((group) => group.runs.map((run) => run.runId))).toEqual(
+        expect.arrayContaining([noPath.id, noPathTwo.id, missingScript.id, deletedSource.id]),
+      );
+      expect(await readFile(corruptFile, "utf8")).toBe("{not-json");
+    } finally {
+      await rebuilt.dispose();
+    }
+  } finally {
+    await orchestration.dispose();
+    await rm(fx.base, { recursive: true, force: true });
+  }
+});
+
+test("loaded-manager-S08 独占磁盘重建实例及同工作区重入", async () => {
+  const fx = await managedFixture();
+  const ownerA = randomUUID();
+  const ownerB = randomUUID();
+  const contracts = await import("../shared/contracts.js");
+  const handlers = new Map<string, RegisteredHandler>();
+  const dispose = contribute({
+    dataDirectory: fx.data,
+    onReady: vi.fn(),
+    addHook: vi.fn(),
+    notifications: { send: vi.fn() },
+    handle(contract: RpcContractShape, handler: RegisteredHandler) {
+      handlers.set(contract.name, handler);
+    },
+    registerProvider: vi.fn(),
+    registerUsageSource: vi.fn(),
+    registerSettings: vi.fn(),
+    registerWorktreeManager: vi.fn(),
+    registerTunnelProvider: vi.fn(),
+    on: vi.fn(),
+    before: vi.fn(),
+  } as never);
+  const call = async (contract: RpcContractShape, raw: unknown) => {
+    const handler = handlers.get(contract.name);
+    if (!handler) throw new Error(`Missing handler ${contract.name}`);
+    const input = contract.input.parse(raw);
+    const output = (await handler(input, { paseo: fx.paseo })) as Record<string, unknown>;
+    return contract.output ? contract.output.parse(output) : output;
+  };
+  const controller = new AbortController();
+  const events: unknown[] = [];
+  let disposed = false;
+  const disposeHarness = async () => {
+    if (disposed) return;
+    disposed = true;
+    controller.abort();
+    await dispose();
+  };
+  try {
+    await writeTemplate(fx.first, "flow.py", "print('flow')");
+    await writeTemplate(fx.first, "flow2.py", "print('flow two')");
+    await writeTemplate(fx.first, "flow3.py", "print('flow three')");
+    await writeTemplate(fx.first, "flow4.py", "print('flow four')");
+    fx.addWorkspace("ws1", fx.first);
+    fx.addOwner(ownerA, "ws1", fx.first);
+    fx.addOwner(ownerB, "ws1", fx.first);
+    handlers.get(contracts.observeWorkflowManagement.name)!(
+      contracts.observeWorkflowManagement.input.parse({ agentId: ownerA }),
+      {
+        paseo: fx.paseo,
+        signal: controller.signal,
+        push: (event: unknown) => {
+          contracts.observeWorkflowManagement.event.parse(event);
+          events.push(event);
+        },
+      },
+    );
+    await vi.waitFor(() => expect(events.length).toBeGreaterThan(0));
+    events.length = 0;
+    const initial = (await call(contracts.readWorkflowManagementState, { agentId: ownerA }))
+      .state as Record<string, unknown>;
+    expect(initial).toEqual({
+      revision: 0,
+      workspaceId: "ws1",
+      favorites: [],
+      documents: [],
+      openOrder: [],
+    });
+    const opened = (await call(contracts.openWorkflowDocument, {
+      agentId: ownerA,
+      source: { kind: "template", path: "flow.py" },
+      expectedRevision: 0,
+    })) as Record<string, unknown>;
+    expect(opened.persisted).toBe(true);
+    expect(opened.revision).toBe(1);
+    await vi.waitFor(() => expect(events.length).toBeGreaterThan(0));
+    events.length = 0;
+    const state1 = (await call(contracts.readWorkflowManagementState, { agentId: ownerA }))
+      .state as Record<string, unknown>;
+    expect(state1.revision).toBe(1);
+    expect(state1.documents).toHaveLength(1);
+    const updated = (await call(contracts.writeWorkflowManagementState, {
+      agentId: ownerA,
+      workspaceId: "ws1",
+      expectedRevision: state1.revision,
+      documents: [
+        {
+          ...state1.documents[0],
+          dirty: true,
+          source: "print('draft')",
+          viewport: { zoom: 1.5, pan: { x: 10, y: -4 } },
+          selection: "node-1",
+          expanded: ["loop"],
+        },
+      ],
+      openOrder: [opened.documentId],
+      selectedDocumentId: opened.documentId,
+    })) as { state: Record<string, unknown> };
+    expect(updated.state.revision).toBe(2);
+    // Drain the edit notification before testing the next write in isolation.
+    await vi.waitFor(() => {
+      if (
+        !events.some((event) => (event as { revision: number }).revision === updated.state.revision)
+      )
+        throw new Error("Missing edit revision");
+    });
+    events.length = 0;
+    const favorited = (await call(contracts.setWorkflowFavorite, {
+      agentId: ownerA,
+      workspaceId: "ws1",
+      templateKey: workflowTemplateKey("ws1", "flow.py"),
+      favorite: true,
+      path: "flow.py",
+      name: "flow",
+      expectedRevision: updated.state.revision,
+    })) as { state: Record<string, unknown> };
+    expect(favorited.state.revision).toBe(3);
+    await vi.waitFor(() => {
+      if (
+        !events.some(
+          (event) => (event as { revision: number }).revision === favorited.state.revision,
+        )
+      )
+        throw new Error("Missing favorite revision");
+    });
+    await vi.waitFor(() => expect(events.length).toBeGreaterThan(0));
+    events.length = 0;
+    const before = await readFile(path.join(fx.data, "management.json"), "utf8");
+    const viewBefore = await call(contracts.readWorkflowManagement, { agentId: ownerA });
+    const stateBefore = (await call(contracts.readWorkflowManagementState, { agentId: ownerA }))
+      .state as Record<string, unknown>;
+    for (const stale of [0, stateBefore.revision - 1]) {
+      await expect(
+        call(contracts.openWorkflowDocument, {
+          agentId: ownerA,
+          source: { kind: "template", path: "flow2.py" },
+          expectedRevision: stale,
+        }),
+      ).rejects.toThrow(/changed|reload/);
+    }
+    expect(await readFile(path.join(fx.data, "management.json"), "utf8")).toBe(before);
+    expect((await call(contracts.readWorkflowManagementState, { agentId: ownerA })).state).toEqual(
+      stateBefore,
+    );
+    expect(await call(contracts.readWorkflowManagement, { agentId: ownerA })).toEqual(viewBefore);
+    await delay(20);
+    expect(events).toHaveLength(0);
+
+    // Concurrent opens with the same expected revision: exactly one commits.
+    const concurrent = await Promise.allSettled([
+      call(contracts.openWorkflowDocument, {
+        agentId: ownerA,
+        source: { kind: "template", path: "flow2.py" },
+        expectedRevision: stateBefore.revision,
+      }),
+      call(contracts.openWorkflowDocument, {
+        agentId: ownerA,
+        source: { kind: "template", path: "flow3.py" },
+        expectedRevision: stateBefore.revision,
+      }),
+    ]);
+    expect(concurrent.filter((item) => item.status === "fulfilled")).toHaveLength(1);
+    expect(concurrent.filter((item) => item.status === "rejected")).toHaveLength(1);
+    const winner = concurrent.find(
+      (item): item is PromiseFulfilledResult<Record<string, unknown>> =>
+        item.status === "fulfilled",
+    )!.value;
+    const afterConcurrent = (await call(contracts.readWorkflowManagementState, { agentId: ownerA }))
+      .state as Record<string, unknown>;
+    expect(afterConcurrent.revision).toBe(stateBefore.revision + 1);
+    expect(afterConcurrent.selectedDocumentId).toBe(winner.documentId);
+    expect(afterConcurrent.openOrder.filter((id: string) => id === winner.documentId)).toHaveLength(
+      1,
+    );
+    expect(
+      afterConcurrent.documents.filter(
+        (doc: { documentId: string }) => doc.documentId === winner.documentId,
+      ),
+    ).toHaveLength(1);
+
+    // A matching explicit revision and an omitted revision both keep the original contract.
+    const fourth = "flow4.py";
+    const legalRevision = afterConcurrent.revision;
+    const legal = (await call(contracts.openWorkflowDocument, {
+      agentId: ownerA,
+      source: { kind: "template", path: fourth },
+      expectedRevision: legalRevision,
+    })) as Record<string, unknown>;
+    expect(legal.persisted).toBe(true);
+    expect(legal.revision).toBe(legalRevision + 1);
+    const stateAfterLegal = (await call(contracts.readWorkflowManagementState, { agentId: ownerA }))
+      .state as Record<string, unknown>;
+    const omitted = (await call(contracts.openWorkflowDocument, {
+      agentId: ownerA,
+      source: { kind: "template", path: "flow.py" },
+    })) as Record<string, unknown>;
+    expect(omitted.persisted).toBe(true);
+    expect(omitted.revision).toBe(stateAfterLegal.revision + 1);
+    const finalState = (await call(contracts.readWorkflowManagementState, { agentId: ownerA }))
+      .state as Record<string, unknown>;
+    expect(finalState.selectedDocumentId).toBe(omitted.documentId);
+    expect(finalState.documents.some((doc: { dirty?: boolean }) => doc.dirty)).toBe(true);
+    expect(fx.create).not.toHaveBeenCalled();
+    await disposeHarness();
+    const rebuilt = fx.runner();
+    try {
+      const readBack = await rebuilt.readWorkflowManagementState(ownerA, fx.paseo);
+      expect(readBack.documents).toHaveLength(finalState.documents.length);
+      expect(readBack.documents.some((doc) => doc.dirty)).toBe(true);
+      expect(readBack.selectedDocumentId).toBe(omitted.documentId);
+      expect(readBack.favorites).toHaveLength(1);
+      const other = await rebuilt.readWorkflowManagementState(ownerB, fx.paseo);
+      expect(other.documents).toEqual([]);
+      expect(other.favorites).toHaveLength(1);
+      const cleared = await rebuilt.writeWorkflowManagementState(ownerA, fx.paseo, {
+        workspaceId: "ws1",
+        expectedRevision: readBack.revision,
+        selectedDocumentId: null,
+      });
+      expect(cleared.selectedDocumentId).toBeUndefined();
+      expect(cleared.documents.some((doc) => doc.dirty)).toBe(true);
+      const reopened = fx.runner();
+      try {
+        const emptySelection = await reopened.readWorkflowManagementState(ownerA, fx.paseo);
+        expect(emptySelection.selectedDocumentId).toBeUndefined();
+        expect(emptySelection.documents.some((doc) => doc.dirty)).toBe(true);
+      } finally {
+        await reopened.dispose();
+      }
+      const beforeFailure = await readFile(path.join(fx.data, "management.json"), "utf8");
+      await chmod(fx.data, 0o500);
+      try {
+        await expect(
+          rebuilt.writeWorkflowManagementState(ownerA, fx.paseo, {
+            workspaceId: "ws1",
+            expectedRevision: cleared.revision,
+            openOrder: [],
+          }),
+        ).rejects.toThrow();
+      } finally {
+        await chmod(fx.data, 0o700);
+      }
+      expect(await readFile(path.join(fx.data, "management.json"), "utf8")).toBe(beforeFailure);
+      const retried = await rebuilt.writeWorkflowManagementState(ownerA, fx.paseo, {
+        workspaceId: "ws1",
+        expectedRevision: cleared.revision,
+        openOrder: [],
+      });
+      expect(retried.openOrder).toEqual([]);
+      expect(retried.documents.some((doc) => doc.dirty)).toBe(true);
+      expect(retried.favorites).toHaveLength(1);
+    } finally {
+      await rebuilt.dispose();
+    }
+  } finally {
+    await disposeHarness();
+    await rm(fx.base, { recursive: true, force: true });
+  }
+});
+
+test("loaded-manager-S09 旧运行、当前文件和脏稿并存", async () => {
+  const fx = await managedFixture();
+  const ownerA = randomUUID();
+  const orchestration = fx.runner();
+  try {
+    await writeTemplate(fx.first, "flow.py", "print('current file')");
+    fx.addWorkspace("ws1", fx.first);
+    fx.addOwner(ownerA, "ws1", fx.first);
+    const opened = await orchestration.openManagedWorkflowDocument(
+      ownerA,
+      { kind: "template", path: "flow.py" },
+      undefined,
+      fx.paseo,
+    );
+    const draftState = await orchestration.readWorkflowManagementState(ownerA, fx.paseo);
+    await orchestration.writeWorkflowManagementState(ownerA, fx.paseo, {
+      workspaceId: "ws1",
+      expectedRevision: draftState.revision,
+      documents: [
+        {
+          ...draftState.documents[0]!,
+          dirty: true,
+          source: "print('dirty draft')",
+        },
+      ],
+    });
+    const store = new WorkflowStore(fx.data);
+    const oldRun = managedRunRecord({
+      path: "flow.py",
+      script: "print('old snapshot')",
+      startedAt: 5,
+      status: "done",
+    });
+    await store.save(ownerA, oldRun);
+    const rerunSpy = vi.spyOn(orchestration, "rerunWorkflow").mockResolvedValue(undefined as never);
+    const stateBefore = await readFile(path.join(fx.data, "management.json"), "utf8");
+    const recordBefore = await readFile(path.join(fx.data, "runs", oldRun.id, "run.json"), "utf8");
+    expect(await readFile(path.join(fx.first, "flow.py"), "utf8")).toBe("print('current file')");
+    const viewed = await orchestration.readManagedWorkflowDocument(
+      ownerA,
+      { kind: "history", runId: oldRun.id, mode: "view" },
+      undefined,
+      fx.paseo,
+    );
+    expect(viewed.source).toBe("print('old snapshot')");
+    const current = await orchestration.openManagedWorkflowDocument(
+      ownerA,
+      { kind: "current", runId: oldRun.id },
+      undefined,
+      fx.paseo,
+    );
+    expect(current.source).toBe("print('current file')");
+    expect(current.origin).toBe("current");
+    const draft = await orchestration.openManagedWorkflowDocument(
+      ownerA,
+      { kind: "history", runId: oldRun.id, mode: "draft" },
+      undefined,
+      fx.paseo,
+    );
+    expect(draft.source).toBe("print('old snapshot')");
+    expect(draft.origin).toBe("history-draft");
+    expect(draft.documentId).not.toBe(opened.documentId);
+    const after = await orchestration.readWorkflowManagementState(ownerA, fx.paseo);
+    expect(after.documents.find((doc) => doc.documentId === opened.documentId)?.source).toBe(
+      "print('dirty draft')",
+    );
+    expect(after.documents.find((doc) => doc.documentId === draft.documentId)?.source).toBe(
+      "print('old snapshot')",
+    );
+    expect(await readFile(path.join(fx.first, "flow.py"), "utf8")).toBe("print('current file')");
+    expect(await readFile(path.join(fx.data, "runs", oldRun.id, "run.json"), "utf8")).toBe(
+      recordBefore,
+    );
+    expect(rerunSpy).not.toHaveBeenCalled();
+    expect(fx.create).not.toHaveBeenCalled();
+    await orchestration.rerunManagedWorkflow(ownerA, oldRun.id, fx.paseo);
+    expect(rerunSpy).toHaveBeenCalledTimes(1);
+    expect(rerunSpy).toHaveBeenCalledWith(ownerA, oldRun.id, fx.paseo, {});
+    expect(await readFile(path.join(fx.first, "flow.py"), "utf8")).toBe("print('current file')");
+    expect(stateBefore.length).toBeGreaterThan(0);
+  } finally {
+    await orchestration.dispose();
+    await rm(fx.base, { recursive: true, force: true });
+  }
+});
+
+test("loaded-manager-S10 无 target/workspaceId 的旧稿与移动双树", async () => {
+  const fx = await managedFixture();
+  const ownerA = randomUUID();
+  const orchestration = fx.runner();
+  try {
+    await writeTemplate(fx.first, "flow.py", "print('first tree')");
+    await writeTemplate(fx.second, "flow.py", "print('second tree')");
+    fx.addWorkspace("ws-first", fx.first);
+    fx.addWorkspace("ws-second", fx.second);
+    const owner = fx.addOwner(ownerA, "ws-first", fx.first);
+    const store = new WorkflowStore(fx.data);
+    const legacy = managedRunRecord({
+      path: "flow.py",
+      script: "print('legacy')",
+      startedAt: 2,
+      status: "approval",
+    });
+    await store.save(ownerA, legacy);
+    const state = await orchestration.readWorkflowManagementState(ownerA, fx.paseo);
+    await expect(
+      orchestration.writeWorkflowManagementState(ownerA, fx.paseo, {
+        workspaceId: "ws-second",
+        expectedRevision: state.revision,
+        openOrder: [],
+      }),
+    ).rejects.toThrow(/workspace changed/);
+    const message = "This saved workflow has no recorded target. Open it again for approval.";
+    owner.cwd = fx.second;
+    owner.workspaceId = "ws-second";
+    await orchestration.restore(fx.paseo);
+    await expect(orchestration.save(ownerA, legacy.id, legacy.digest!, "saved.py")).rejects.toThrow(
+      message,
+    );
+    await expect(orchestration.approve(ownerA, legacy.id, legacy.digest!)).rejects.toThrow(message);
+    expect(await readdir(fx.second)).toEqual(["flow.py"]);
+    expect((await store.load(legacy.id))?.run.status).toBe("approval");
+    // Concurrent writes to the same target serialize: only one copy succeeds.
+    owner.cwd = fx.first;
+    owner.workspaceId = "ws-first";
+    const preview = await orchestration.previewManagedWorkflowFile(ownerA, fx.paseo, {
+      workspaceId: "ws-first",
+      action: "copy",
+      path: "flow.py",
+      targetPath: "shared-copy.py",
+    });
+    const results = await Promise.allSettled([
+      orchestration.applyManagedWorkflowFile(ownerA, fx.paseo, {
+        workspaceId: "ws-first",
+        action: "copy",
+        path: "flow.py",
+        targetPath: "shared-copy.py",
+        confirmation: preview.confirmation,
+      }),
+      orchestration.applyManagedWorkflowFile(ownerA, fx.paseo, {
+        workspaceId: "ws-first",
+        action: "copy",
+        path: "flow.py",
+        targetPath: "shared-copy.py",
+        confirmation: preview.confirmation,
+      }),
+    ]);
+    expect(results.filter((item) => item.status === "fulfilled")).toHaveLength(1);
+    expect(results.filter((item) => item.status === "rejected")).toHaveLength(1);
+    expect(await readFile(path.join(fx.first, "shared-copy.py"), "utf8")).toBe(
+      "print('first tree')",
+    );
+    expect(await readFile(path.join(fx.first, "flow.py"), "utf8")).toBe("print('first tree')");
+    // The legacy caller contract for saving into the same target still works.
+    const bound = {
+      ...legacy,
+      id: randomUUID(),
+      target: (await resolveWorkflowTarget(fx.paseo, owner)).target,
+    };
+    await store.save(ownerA, bound);
+    const restored = fx.runner();
+    await restored.restore(fx.paseo);
+    const saved = await restored
+      .save(ownerA, bound.id, bound.digest!, "saved-legacy.py")
+      .finally(() => restored.dispose());
+    expect(saved).toBe("saved-legacy.py");
+    expect(await readFile(path.join(fx.first, "saved-legacy.py"), "utf8")).toBe("print('legacy')");
+  } finally {
+    await orchestration.dispose();
+    await rm(fx.base, { recursive: true, force: true });
+  }
+});
+
+test("loaded-manager-S02.push 双会话订阅只推送所属文档摘要", async () => {
+  // S02.push（按 checks.refs.inventory 绑定原题）
+  const fx = await managedFixture();
+  const ownerA = randomUUID();
+  const ownerB = randomUUID();
+  const {
+    observeWorkflowManagement,
+    openWorkflowDocument,
+    setWorkflowFavorite,
+    readWorkflowManagementState,
+  } = await import("../shared/contracts.js");
+  const handlers = new Map<string, RegisteredHandler>();
+  const dispose = contribute({
+    dataDirectory: fx.data,
+    onReady: vi.fn(),
+    addHook: vi.fn(),
+    notifications: { send: vi.fn() },
+    handle(contract: RpcContractShape, handler: RegisteredHandler) {
+      handlers.set(contract.name, handler);
+    },
+    registerProvider: vi.fn(),
+    registerUsageSource: vi.fn(),
+    registerSettings: vi.fn(),
+    registerWorktreeManager: vi.fn(),
+    registerTunnelProvider: vi.fn(),
+    on: vi.fn(),
+    before: vi.fn(),
+  } as never);
+  const call = async (contract: RpcContractShape, raw: unknown) => {
+    const handler = handlers.get(contract.name);
+    if (!handler) throw new Error(`Missing handler ${contract.name}`);
+    const input = contract.input.parse(raw);
+    const output = (await handler(input, { paseo: fx.paseo })) as Record<string, unknown>;
+    return contract.output ? contract.output.parse(output) : output;
+  };
+  interface Gate {
+    promise: Promise<void>;
+    resolve: () => void;
+  }
+  const makeGate = () => {
+    let resolve!: () => void;
+    const promise = new Promise<void>((done) => {
+      resolve = done;
+    });
+    return { promise, resolve };
+  };
+  function watch(agentId: string) {
+    const events: unknown[] = [];
+    const controller = new AbortController();
+    let pushGate: Gate | undefined;
+    let failNext = false;
+    let calls = 0;
+    let active = 0;
+    let maxActive = 0;
+    handlers.get(observeWorkflowManagement.name)!(
+      observeWorkflowManagement.input.parse({ agentId }),
+      {
+        paseo: fx.paseo,
+        signal: controller.signal,
+        async push(event: unknown) {
+          calls += 1;
+          active += 1;
+          maxActive = Math.max(maxActive, active);
+          try {
+            observeWorkflowManagement.event.parse(event);
+            if (failNext) {
+              failNext = false;
+              throw new Error("synthetic push failure");
+            }
+            events.push(event);
+            if (pushGate) {
+              const waiting = pushGate;
+              pushGate = undefined;
+              await waiting.promise;
+            }
+          } finally {
+            active -= 1;
+          }
+        },
+      },
+    );
+    return {
+      events,
+      pushCalls: () => calls,
+      maxActive: () => maxActive,
+      blockNextPush() {
+        const next = makeGate();
+        pushGate = next;
+        return next;
+      },
+      failNextPush() {
+        failNext = true;
+      },
+      abort() {
+        controller.abort();
+      },
+    };
+  }
+  const stateOf = async (agentId: string) =>
+    ((await call(readWorkflowManagementState, { agentId })) as { state: Record<string, unknown> })
+      .state;
+  async function openDocument(agentId: string, file: string) {
+    const state = await stateOf(agentId);
+    return call(openWorkflowDocument, {
+      agentId,
+      source: { kind: "template", path: file },
+      expectedRevision: state.revision,
+    });
+  }
+  async function favorite(agentId: string, pathName: string, favoriteValue: boolean) {
+    const state = await stateOf(agentId);
+    return call(setWorkflowFavorite, {
+      agentId,
+      workspaceId: "ws1",
+      templateKey: workflowTemplateKey("ws1", pathName),
+      favorite: favoriteValue,
+      path: pathName,
+      name: pathName.replace(/\.py$/, ""),
+      expectedRevision: state.revision,
+    });
+  }
+  const originalSnapshot = Orchestration.prototype.managementSnapshot;
+  const snapshotSpy = vi.spyOn(Orchestration.prototype, "managementSnapshot");
+  let disposeDone = false;
+  const disposeHarness = async () => {
+    if (disposeDone) return;
+    disposeDone = true;
+    await dispose();
+  };
+  try {
+    fx.addWorkspace("ws1", fx.first);
+    fx.addOwner(ownerA, "ws1", fx.first);
+    fx.addOwner(ownerB, "ws1", fx.first);
+    for (const [name, sentinelValue] of [
+      ["private-a.py", "PRIVATE-A1"],
+      ["private-a2.py", "PRIVATE-A2"],
+      ["private-a3.py", "PRIVATE-A3"],
+      ["private-a4.py", "PRIVATE-A4"],
+      ["private-b.py", "PRIVATE-B1"],
+    ] as const)
+      await writeTemplate(fx.first, name, `print('${sentinelValue}')`);
+    const a = watch(ownerA);
+    const b = watch(ownerB);
+    try {
+      await vi.waitFor(() => {
+        expect(a.events).toHaveLength(1);
+        expect(b.events).toHaveLength(1);
+      });
+      await openDocument(ownerA, "private-a.py");
+      await vi.waitFor(() =>
+        expect(a.events.at(-1)).toMatchObject({ documents: [{ path: "private-a.py" }] }),
+      );
+      await openDocument(ownerB, "private-b.py");
+      await vi.waitFor(() =>
+        expect(b.events.at(-1)).toMatchObject({ documents: [{ path: "private-b.py" }] }),
+      );
+      for (const [events, other] of [
+        [a.events, "private-b.py"],
+        [b.events, "private-a.py"],
+      ] as const) {
+        expect(events).toHaveLength(2);
+        for (const event of events) {
+          expect(Object.keys(event as object).sort()).toEqual([
+            "counts",
+            "documents",
+            "revision",
+            "workspaceId",
+          ]);
+          const payload = JSON.stringify(event);
+          expect(payload).not.toContain(other);
+          expect(payload).not.toContain("PRIVATE-");
+          expect(payload).not.toContain(fx.base);
+        }
+      }
+
+      // An unfinished push keeps one coalesced latest snapshot queued.
+      a.events.length = 0;
+      const callsBeforePush = a.pushCalls();
+      const blockedPush = a.blockNextPush();
+      await openDocument(ownerA, "private-a2.py");
+      await vi.waitFor(() => expect(a.pushCalls()).toBe(callsBeforePush + 1));
+      const frozenRevision = (await stateOf(ownerA)).revision;
+      await openDocument(ownerA, "private-a3.py");
+      await favorite(ownerA, "private-a.py", true);
+      const afterQueued = await stateOf(ownerA);
+      blockedPush.resolve();
+      await vi.waitFor(() => expect(a.events).toHaveLength(2));
+      expect((a.events[0] as { revision: number }).revision).toBe(frozenRevision);
+      expect((a.events[1] as { revision: number }).revision).toBe(afterQueued.revision);
+      const latestQueuedPayload = JSON.stringify(a.events[1]);
+      expect(latestQueuedPayload).toContain("private-a2.py");
+      expect(latestQueuedPayload).toContain("private-a3.py");
+      expect(latestQueuedPayload).not.toContain("private-b.py");
+      expect(latestQueuedPayload).not.toContain("PRIVATE-");
+      await delay(20);
+      expect(a.pushCalls()).toBe(callsBeforePush + 2);
+      expect(a.events).toHaveLength(2);
+      expect(a.maxActive()).toBe(1);
+
+      // Blocking the initial snapshot after it captured a value still coalesces queued writes.
+      a.events.length = 0;
+      const callsBeforeSnapshot = a.pushCalls();
+      const snapshotGate = makeGate();
+      let snapshotHeld = false;
+      snapshotSpy.mockImplementation(async function (
+        this: Orchestration,
+        agentId: string,
+        paseo: PaseoApi,
+      ) {
+        if (agentId === ownerA && !snapshotHeld) {
+          snapshotHeld = true;
+          const value = await originalSnapshot.call(this, agentId, paseo);
+          await snapshotGate.promise;
+          return value;
+        }
+        return originalSnapshot.call(this, agentId, paseo);
+      });
+      await openDocument(ownerA, "private-a4.py");
+      await vi.waitFor(() => expect(snapshotHeld).toBe(true));
+      const snapshotCapturedRevision = (await stateOf(ownerA)).revision;
+      await favorite(ownerA, "private-a2.py", true);
+      await favorite(ownerA, "private-a2.py", false);
+      const finalRevision = (await stateOf(ownerA)).revision;
+      snapshotGate.resolve();
+      await vi.waitFor(() => expect(a.events).toHaveLength(2));
+      expect((a.events[0] as { revision: number }).revision).toBe(snapshotCapturedRevision);
+      expect((a.events[1] as { revision: number }).revision).toBe(finalRevision);
+      expect(JSON.stringify(a.events[1])).toContain("private-a4.py");
+      expect(JSON.stringify(a.events[1])).not.toContain("private-b.py");
+      await delay(20);
+      expect(a.pushCalls()).toBe(callsBeforeSnapshot + 2);
+      expect(a.events).toHaveLength(2);
+      expect(a.maxActive()).toBe(1);
+      snapshotSpy.mockImplementation(async function (
+        this: Orchestration,
+        agentId: string,
+        paseo: PaseoApi,
+      ) {
+        return originalSnapshot.call(this, agentId, paseo);
+      });
+
+      // A failed push releases the in-flight slot; the next notification delivers.
+      a.events.length = 0;
+      const callsBeforeFailure = a.pushCalls();
+      a.failNextPush();
+      await favorite(ownerA, "private-a3.py", true);
+      await vi.waitFor(() => expect(a.pushCalls()).toBe(callsBeforeFailure + 1));
+      await delay(20);
+      expect(a.events).toHaveLength(0);
+      expect(a.maxActive()).toBeLessThanOrEqual(1);
+      await favorite(ownerA, "private-a4.py", true);
+      const recoveredRevision = (await stateOf(ownerA)).revision;
+      await vi.waitFor(() => expect(a.events).toHaveLength(1));
+      expect((a.events[0] as { revision: number }).revision).toBe(recoveredRevision);
+      expect(a.pushCalls()).toBe(callsBeforeFailure + 2);
+
+      // Aborting while a push is in flight stops any queued resend.
+      a.events.length = 0;
+      const callsBeforeAbort = a.pushCalls();
+      const abortGate = a.blockNextPush();
+      await favorite(ownerA, "private-a.py", false);
+      await vi.waitFor(() => expect(a.pushCalls()).toBe(callsBeforeAbort + 1));
+      const eventsBeforeAbort = a.events.length;
+      await favorite(ownerA, "private-a.py", true);
+      a.abort();
+      abortGate.resolve();
+      await delay(20);
+      expect(a.pushCalls()).toBe(callsBeforeAbort + 1);
+      expect(a.events).toHaveLength(eventsBeforeAbort);
+      expect(JSON.stringify(b.events)).not.toContain("private-a");
+      expect(b.events.every((event) => !JSON.stringify(event).includes("private-a"))).toBe(true);
+      expect(fx.create).not.toHaveBeenCalled();
+    } finally {
+      a.abort();
+      b.abort();
+    }
+  } finally {
+    snapshotSpy.mockRestore();
+    await disposeHarness();
+    await rm(fx.base, { recursive: true, force: true });
+  }
+});
+
+// A subscription canceled before registration must not start a restore or read a snapshot.
+test("S02.push（按 checks.refs.inventory 绑定原题）", async () => {
+  const fixture = await r22PairFixture();
+  const rpc = await openR22RpcHarness(fixture);
+  const { observeWorkflowManagement } = await import("../shared/contracts.js");
+  const watch = vi.spyOn(Orchestration.prototype, "observeManagement");
+  const snapshot = vi.spyOn(Orchestration.prototype, "managementSnapshot");
+  try {
+    const canceled = await rpc.subscribeRpc(
+      observeWorkflowManagement,
+      { agentId: fixture.parent.id },
+      true,
+    );
+    await canceled.ready;
+    expect(watch).not.toHaveBeenCalled();
+    expect(Orchestration.prototype.restore).not.toHaveBeenCalled();
+    expect(snapshot).not.toHaveBeenCalled();
+    expect(canceled.events).toEqual([]);
+  } finally {
+    watch.mockRestore();
+    snapshot.mockRestore();
+    await rpc.dispose();
   }
 });

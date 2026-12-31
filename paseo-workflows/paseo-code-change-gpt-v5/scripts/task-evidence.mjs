@@ -1191,20 +1191,65 @@ function focus({ files, previous = {}, tasks, open = [] }) {
   return { paths, cases: [...cases].sort() };
 }
 
-// Acceptance is the minimum inventory. A narrower review request cannot
-// erase an earlier obligation. Reuse still goes through live fingerprints.
+// Keep the sealed inputs intact. A different order must not change the
+// confirmation traversal or make a valid receipt look like a new attempt.
+function planOrder(required, planRequired = required) {
+  assert.ok(Array.isArray(required) && Array.isArray(planRequired));
+  const ids = new Set(required.map(text));
+  assert.equal(ids.size, required.length, "Duplicate inventory ID");
+  assert.ok(
+    planRequired.length === ids.size &&
+      new Set(planRequired).size === ids.size &&
+      planRequired.every((id) => ids.has(id)),
+    "Plan inventory drift",
+  );
+  return planRequired;
+}
+
+function alignInventory(input) {
+  const { tasks } = input;
+  const planRequired = planOrder(input.required, input.planRequired);
+  const ids = new Set(planRequired);
+  assert.ok(Array.isArray(tasks));
+  const byId = new Map(tasks.map((t) => [text(t.caseId), t]));
+  assert.equal(byId.size, tasks.length, "Duplicate verification target");
+  assert.ok(
+    tasks.every((t) => ids.has(t.caseId)),
+    "Unexpected verification target",
+  );
+  return {
+    ...input,
+    required: planRequired,
+    tasks: planRequired.filter((id) => byId.has(id)).map((id) => byId.get(id)),
+  };
+}
+
+// An ID may be required by several sources, but has one task and one receipt.
 function regression(input) {
-  const { accepted, required, version, regressionCycle } = input;
-  assert.ok(Array.isArray(accepted) && Array.isArray(required));
+  const { required, added = [], adjacent = [], version, regressionCycle } = input;
+  const accepted = planOrder(input.accepted, input.planRequired);
   assert.match(text(version), /^[a-f0-9]{64}$/);
   assert.ok(Number.isSafeInteger(regressionCycle) && regressionCycle > 0);
-  for (const ids of [accepted, required]) assert.equal(new Set(ids.map(text)).size, ids.length);
-  const result = sweep({
-    ...input,
-    pass: regressionCycle,
-    required: [...new Set([...accepted, ...required])],
-    pending: undefined,
-  });
+  const sources = new Map();
+  for (const [source, ids] of Object.entries({ accepted, required, added, adjacent })) {
+    assert.ok(Array.isArray(ids));
+    assert.equal(new Set(ids.map(text)).size, ids.length, "Duplicate regression inventory ID");
+    for (const id of ids) {
+      if (!sources.has(id)) sources.set(id, []);
+      sources.get(id).push(source);
+    }
+  }
+  const result = sweep(
+    alignInventory({
+      ...input,
+      pass: regressionCycle,
+      required: [...sources.keys()],
+      planRequired: undefined,
+      pending: undefined,
+    }),
+  );
+  if (input.added !== undefined || input.adjacent !== undefined)
+    result.sources = Object.fromEntries(sources);
   if (result.proof)
     result.proof = hash(JSON.stringify(["regression", version, regressionCycle, result.proof]));
   return result;
@@ -2330,6 +2375,11 @@ function expandInputs(input) {
   if (input.task) input.task = expand(input.task);
   if (input.tasks) input.tasks = input.tasks.map(expand);
   if (input.pending) input.pending = input.pending.map(expand);
+  if (
+    ["sweep", "preflight", "resume", "delegate"].includes(input.mode) ||
+    (input.mode === "reconcile" && input.required !== undefined)
+  )
+    return alignInventory(input);
   return input;
 }
 
@@ -2341,23 +2391,36 @@ function resume(input) {
   assert.equal(text(prior.runId), handoff.previous?.runId, "Wrong previous inventory");
   const ids = new Set(required.map(text));
   assert.equal(ids.size, required.length);
-  function index(rows) {
+  function index(rows, expected) {
     const map = new Map(rows.map((t) => [text(t.caseId), t]));
     assert.ok(
-      rows.length === ids.size && map.size === ids.size && [...ids].every((id) => map.has(id)),
+      rows.length === expected.size &&
+        map.size === expected.size &&
+        [...expected].every((id) => map.has(id)),
       "Inconsistent resume inventory",
     );
     return map;
   }
-  index(tasks);
-  assert.deepEqual([...prior.required].sort(), [...ids].sort(), "Prior inventory drift");
-  const original = index(prior.tasks);
-  index(prior.cases);
+  index(tasks, ids);
+  // Require an explicit delta: a missing predecessor cannot masquerade as a
+  // fresh case, and new cases inherit no previous grant or receipt.
+  const { added = [] } = input;
+  assert.ok(Array.isArray(added) && Array.isArray(prior.required));
+  const previous = new Set(prior.required.map(text));
+  assert.equal(previous.size, prior.required.length, "Duplicate prior ID");
+  assert.deepEqual(
+    [...prior.required, ...added.map(text)].sort(),
+    [...ids].sort(),
+    "Prior inventory drift",
+  );
+  const original = index(prior.tasks, previous);
+  index(prior.cases, previous);
   const restored = [];
   const merged = tasks.map((current) => {
     const id = current.caseId;
     const old = original.get(id);
     assert.equal(current.kind, "verify");
+    if (!old) return current;
     for (const key of ["kind", "file", "testName", "assertion", "dependsOn"])
       assert.deepEqual(current[key], old[key], "Resume target changed: " + id + " " + key);
     const task = Object.assign({}, current, {

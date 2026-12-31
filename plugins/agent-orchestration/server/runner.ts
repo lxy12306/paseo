@@ -16,11 +16,25 @@ import { execCommand } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import {
   PythonWorkflow,
+  applyManagedFileAction,
+  listManagedWorkflows,
+  previewManagedFileAction,
   readWorkflowSourceFile,
+  resolveManagedWorkflow,
   saveScript,
   scriptDigest,
   workflowFiles,
 } from "./workflow.js";
+import {
+  buildHistoryGroups,
+  historyTemplateIdentity,
+  historyTemplateIdentityForPath,
+  managementCounts,
+  newDocumentState,
+  paginateHistoryGroups,
+  summarizeTemplates,
+  view as managementView,
+} from "./workflow-management.js";
 import {
   portableOptimizationRecord,
   publishWorkflowVersion,
@@ -147,6 +161,9 @@ import type {
   SwarmBudget,
   SwarmPolicy,
   SwarmRuntimeState,
+  WorkflowDocumentOpenSource,
+  WorkflowDocumentState,
+  WorkflowManagementView,
   WorkflowOpenSource,
   WorkflowRecovery,
 } from "../shared/contracts.js";
@@ -228,7 +245,8 @@ function stepResultPreview(value: unknown) {
   return serialized.slice(0, 800);
 }
 
-function optimizationPrivateText(run: Run) {
+function optimizationPublicationInputs(run: Run) {
+  const privateChoices: string[] = [];
   const strings: string[] = [run.request];
   function collect(value: unknown) {
     if (typeof value === "string" || typeof value === "number" || typeof value === "boolean")
@@ -244,7 +262,14 @@ function optimizationPrivateText(run: Run) {
       if (node?.kind !== "approval")
         throw new Error("The workflow approval could not be checked before publishing.");
       const { values, comment } = parseDecision(node, step.answer);
-      collect(values);
+      // Only validated, predefined choices can already be part of the template.
+      // Preserve provenance when another field or a log contains the same text.
+      for (const [key, value] of Object.entries(values)) {
+        const field = node.fields?.find((item) => item.key === key);
+        if (field?.type === "choice" && typeof value === "string" && field.options?.includes(value))
+          privateChoices.push(value);
+        else collect(value);
+      }
       collect(comment);
     }
   }
@@ -253,7 +278,7 @@ function optimizationPrivateText(run: Run) {
     // An optimizer can quote one line from a single multiline log event.
     for (const line of log.text.split(/\r\n|\r|\n/)) collect(line);
   }
-  return strings;
+  return { privateText: strings, privateChoices };
 }
 
 function optimizationPrompt(run: Run, sharedArtifacts: string[], existing?: OptimizationRecord) {
@@ -359,6 +384,7 @@ function readRecoveryPlan(text: string, id: string) {
 }
 
 interface State {
+  rerunOf?: string;
   run: Run;
   parent: PaseoAgent;
   paseo: PaseoApi;
@@ -582,6 +608,7 @@ export class Orchestration {
   private readonly snapshotSaves = new Set<Promise<unknown>>();
   private readonly acpRecoveries = new Map<string, AcpRecoveryController>();
   private readonly watchers = new Map<string, Set<(run: Run | null) => void>>();
+  private readonly managementWatchers = new Map<string, Set<() => void>>();
   private readonly indicatorWatchers = new Set<() => void>();
   private restoring?: Promise<void>;
   private readonly deferred = new Map<string, DeferredRun>();
@@ -1999,6 +2026,18 @@ ${JSON.stringify(evidence, null, 2)}`,
     return parent;
   }
 
+  private assertRerunAvailable(agentId: string, completedRunId?: string) {
+    if (!completedRunId) return;
+    for (const candidate of this.runStates.values()) {
+      if (
+        candidate.parent.id === agentId &&
+        candidate.rerunOf === completedRunId &&
+        (activeStatuses.has(candidate.run.status) || runAwaitingUser(candidate.run))
+      )
+        throw new Error("This run is no longer current.");
+    }
+  }
+
   private async initialize(
     agentId: string,
     mode: Mode,
@@ -2027,7 +2066,8 @@ ${JSON.stringify(evidence, null, 2)}`,
     this.assertAvailable(agentId, replacement);
     if (completedRunId && this.get(agentId, completedRunId).run.status !== "done")
       throw new Error("Only completed workflows can run from the start.");
-    const priorTarget = completedRunId || replacement ? previous?.run.target : undefined;
+    let priorTarget = replacement ? previous?.run.target : undefined;
+    if (completedRunId) priorTarget = this.get(agentId, completedRunId).run.target;
     const expectedTarget = openTarget ?? priorTarget;
     const target =
       mode === "workflow"
@@ -2035,7 +2075,10 @@ ${JSON.stringify(evidence, null, 2)}`,
         : undefined;
     this.assertAllowedWorkspace(policy, parent.cwd);
     this.assertAvailable(agentId, replacement);
+    // Target resolution can yield to a second request for the same completed run.
+    this.assertRerunAvailable(agentId, completedRunId);
     const state: State = {
+      rerunOf: completedRunId,
       run: {
         target,
         id: fixedRunId ?? randomUUID(),
@@ -2143,6 +2186,511 @@ ${JSON.stringify(evidence, null, 2)}`,
       byId.set(record.run.id, this.view(record.run));
     }
     return buildRunList([...byId.values()]);
+  }
+
+  private ownedWorkflowRuns(agentId: string) {
+    const byId = new Map<string, Run>();
+    for (const state of this.runStates.values()) {
+      if (state.parent.id === agentId && state.run.mode === "workflow")
+        byId.set(state.run.id, this.view(state.run));
+    }
+    for (const pending of this.deferred.values()) {
+      if (pending.owner === agentId && pending.run.mode === "workflow")
+        byId.set(pending.run.id, this.view(pending.run));
+    }
+    return [...byId.values()];
+  }
+
+  private async managementContext(agentId: string, paseo: PaseoApi) {
+    const parent = (await paseo.agents.ref(agentId).refresh())?.agent;
+    if (!parent || parent.archivedAt)
+      throw new Error("Open a workspace agent to manage workflows.");
+    const { target } = await resolveWorkflowTarget(paseo, parent);
+    const workspaceId = target.workspaceId ?? "directory:" + target.directory;
+    return { parent, target, workspaceId };
+  }
+
+  private async managementHistory(agentId: string, workspaceId: string) {
+    await this.restoring;
+    const records = await this.store.records();
+    return buildHistoryGroups(workspaceId, agentId, records, this.ownedWorkflowRuns(agentId));
+  }
+
+  async workflowManagement(agentId: string, paseo: PaseoApi): Promise<WorkflowManagementView> {
+    const { target, workspaceId } = await this.managementContext(agentId, paseo);
+    const state = await this.store.readManagement(workspaceId, agentId);
+    const templates = await listManagedWorkflows(target.directory);
+    const history = await this.managementHistory(agentId, workspaceId);
+    return managementView(
+      workspaceId,
+      state,
+      summarizeTemplates(workspaceId, templates, state.favorites, history),
+      history,
+      this.ownedWorkflowRuns(agentId),
+    );
+  }
+
+  async workflowHistoryPageManaged(
+    agentId: string,
+    paseo: PaseoApi,
+    input: { templateKey: string; cursor?: string; limit: number },
+  ) {
+    const { workspaceId } = await this.managementContext(agentId, paseo);
+    const history = await this.managementHistory(agentId, workspaceId);
+    return paginateHistoryGroups(
+      workspaceId,
+      agentId,
+      history,
+      input.templateKey,
+      input.cursor,
+      input.limit,
+    );
+  }
+
+  private async historySource(agentId: string, runId: string) {
+    const live = this.ownedWorkflowRuns(agentId).find((run) => run.id === runId);
+    if (live) return live;
+    const saved = await this.store.load(runId);
+    if (saved?.owner === agentId && saved.run.mode === "workflow") return saved.run;
+    throw new Error("This workflow is unavailable in this conversation.");
+  }
+
+  // eslint-disable-next-line complexity -- resolves template, history and current document sources
+  private async documentDetail(
+    agentId: string,
+    workspaceId: string,
+    targetDirectory: string,
+    source: WorkflowDocumentOpenSource,
+    documentId?: string,
+  ): Promise<{
+    existing?: WorkflowDocumentState;
+    documentId: string;
+    templateKey: string;
+    name: string;
+    path: string;
+    sourceDirectory?: string;
+    resolvedPath?: string;
+    versionDigest?: string;
+    source: string;
+    digest: string;
+    origin: "template" | "history-draft" | "current" | "history-view";
+    runId?: string;
+    versionChanged: boolean;
+    notice?: string;
+  }> {
+    if (source.kind === "history") {
+      const run = await this.historySource(agentId, source.runId);
+      if (!run.script) throw new Error("The original workflow snapshot is unavailable.");
+      const identity = historyTemplateIdentity(workspaceId, run);
+      const digest = scriptDigest(run.script);
+      const origin: "history-draft" | "history-view" =
+        source.mode === "draft" ? "history-draft" : "history-view";
+      return {
+        existing: undefined as WorkflowDocumentState | undefined,
+        documentId: documentId ?? randomUUID(),
+        templateKey: identity.templateKey,
+        name: identity.name,
+        path: identity.path ?? identity.name + ".py",
+        ...(identity.sourceDirectory ? { sourceDirectory: identity.sourceDirectory } : {}),
+        source: run.script,
+        digest,
+        origin,
+        ...(run.startedAt !== undefined ? {} : {}),
+        runId: run.id,
+        versionChanged: false,
+        notice: undefined as string | undefined,
+      };
+    }
+    if (source.kind === "current") {
+      await this.restoring;
+      const runs = this.ownedWorkflowRuns(agentId);
+      const run = source.runId
+        ? (runs.find((item) => item.id === source.runId) ??
+          (await this.historySource(agentId, source.runId)))
+        : runs[0];
+      if (!run) throw new Error("No workflow run is available in this conversation.");
+      if (!run.path) throw new Error("This run has no workflow file path to open.");
+      const identity = historyTemplateIdentity(workspaceId, run);
+      const relativePath = identity.path ?? run.path;
+      const resolved = await resolveManagedWorkflow(
+        targetDirectory,
+        relativePath,
+        identity.sourceDirectory,
+      );
+      const digest = scriptDigest(resolved.script);
+      return {
+        existing: undefined as WorkflowDocumentState | undefined,
+        documentId: documentId ?? randomUUID(),
+        templateKey: identity.templateKey,
+        name: identity.name,
+        path: resolved.path,
+        ...(identity.sourceDirectory ? { sourceDirectory: identity.sourceDirectory } : {}),
+        resolvedPath: resolved.resolvedPath,
+        versionDigest: resolved.versionDigest,
+        source: resolved.script,
+        digest,
+        origin: "current" as const,
+        runId: run.id,
+        versionChanged: false,
+        notice: undefined as string | undefined,
+      };
+    }
+    if (source.sourceDirectory !== undefined && source.sourceDirectory !== "")
+      throw new Error("Managed workflow documents are limited to this workspace.");
+    const state = await this.store.readManagement(workspaceId, agentId);
+    const resolved = await resolveManagedWorkflow(targetDirectory, source.path);
+    const templateKey =
+      source.templateKey ?? historyTemplateIdentityForPath(workspaceId, resolved.path).templateKey;
+    const existing = documentId
+      ? state.documents.find((doc) => doc.documentId === documentId)
+      : undefined;
+    if (documentId && !existing) throw new Error("This document is no longer available.");
+    const identity = historyTemplateIdentityForPath(workspaceId, resolved.path);
+    const name = resolved.path.split("/").at(-1)!.replace(/\.py$/, "");
+    if (existing) {
+      // Switching back keeps the loaded snapshot; compare against the current version only to notify.
+      return {
+        existing,
+        documentId: existing.documentId,
+        templateKey: existing.templateKey,
+        name: existing.name ?? name,
+        path: existing.path,
+        ...(existing.sourceDirectory ? { sourceDirectory: existing.sourceDirectory } : {}),
+        resolvedPath: existing.resolvedPath,
+        versionDigest: existing.versionDigest,
+        source: existing.source ?? resolved.script,
+        digest: existing.digest ?? scriptDigest(existing.source ?? resolved.script),
+        origin: existing.origin ?? "template",
+        runId: existing.runId,
+        versionChanged: Boolean(
+          existing.versionDigest && existing.versionDigest !== resolved.versionDigest,
+        ),
+        notice:
+          existing.versionDigest && existing.versionDigest !== resolved.versionDigest
+            ? "A newer workflow version is available. Reload a new document to use it."
+            : undefined,
+      };
+    }
+    const digest = scriptDigest(resolved.script);
+    const previous = state.documents.find(
+      (doc) => doc.templateKey === identity.templateKey || doc.templateKey === templateKey,
+    );
+    const versionChanged = Boolean(
+      previous?.versionDigest && previous.versionDigest !== resolved.versionDigest,
+    );
+    return {
+      existing: undefined as WorkflowDocumentState | undefined,
+      documentId: documentId ?? randomUUID(),
+      templateKey: identity.templateKey,
+      name,
+      path: resolved.path,
+      resolvedPath: resolved.resolvedPath,
+      versionDigest: resolved.versionDigest,
+      source: resolved.script,
+      digest,
+      origin: "template" as const,
+      versionChanged,
+      notice: versionChanged
+        ? "A newer workflow version is available. Previously opened documents keep their snapshot."
+        : undefined,
+    };
+  }
+
+  async readManagedWorkflowDocument(
+    agentId: string,
+    source: WorkflowDocumentOpenSource,
+    documentId: string | undefined,
+    paseo: PaseoApi,
+  ) {
+    const { target, workspaceId } = await this.managementContext(agentId, paseo);
+    const detail = await this.documentDetail(
+      agentId,
+      workspaceId,
+      target.directory,
+      source,
+      documentId,
+    );
+    return {
+      documentId: detail.documentId,
+      templateKey: detail.templateKey,
+      path: detail.path,
+      ...(detail.resolvedPath ? { resolvedPath: detail.resolvedPath } : {}),
+      ...(detail.versionDigest ? { versionDigest: detail.versionDigest } : {}),
+      source: detail.source,
+      digest: detail.digest,
+      origin: detail.origin,
+      ...(detail.runId ? { runId: detail.runId } : {}),
+      ...(detail.versionChanged ? { versionChanged: true } : {}),
+      ...(detail.notice ? { notice: detail.notice } : {}),
+    };
+  }
+
+  async openManagedWorkflowDocument(
+    agentId: string,
+    source: WorkflowDocumentOpenSource,
+    documentId: string | undefined,
+    paseo: PaseoApi,
+    expectedRevision?: number,
+  ) {
+    const { target, workspaceId } = await this.managementContext(agentId, paseo);
+    const state = await this.store.readManagement(workspaceId, agentId);
+    if (expectedRevision !== undefined && state.revision !== expectedRevision)
+      throw new Error("Workflow management state changed. Reload it before opening.");
+    const detail = await this.documentDetail(
+      agentId,
+      workspaceId,
+      target.directory,
+      source,
+      documentId,
+    );
+    if (detail.origin === "history-view") {
+      return {
+        documentId: detail.documentId,
+        templateKey: detail.templateKey,
+        path: detail.path,
+        source: detail.source,
+        digest: detail.digest,
+        origin: detail.origin,
+        ...(detail.runId ? { runId: detail.runId } : {}),
+        persisted: false,
+        revision: state.revision,
+      };
+    }
+    const existing = state.documents.find((doc) => doc.documentId === detail.documentId);
+    let next = existing;
+    let openOrder = state.openOrder;
+    if (!existing) {
+      next = newDocumentState({
+        owner: agentId,
+        templateKey: detail.templateKey,
+        name: detail.name,
+        path: detail.path,
+        sourceDirectory: detail.sourceDirectory,
+        resolvedPath: detail.resolvedPath,
+        versionDigest: detail.versionDigest,
+        origin: detail.origin,
+        runId: detail.runId,
+        source: detail.source,
+        digest: detail.digest,
+        documentId: detail.documentId,
+      });
+      openOrder = [...state.openOrder.filter((id) => id !== next!.documentId), next.documentId];
+    }
+    const updated = await this.store.updateManagementState(workspaceId, agentId, {
+      expectedRevision: expectedRevision ?? state.revision,
+      documents: next ? [next] : undefined,
+      openOrder,
+      selectedDocumentId: detail.documentId,
+      recent: [...new Set([...(state.recent ?? []), detail.templateKey])],
+    });
+    this.changedManagement(agentId);
+    return {
+      documentId: detail.documentId,
+      templateKey: detail.templateKey,
+      path: detail.path,
+      ...(detail.resolvedPath ? { resolvedPath: detail.resolvedPath } : {}),
+      ...(detail.versionDigest ? { versionDigest: detail.versionDigest } : {}),
+      source: detail.source,
+      digest: detail.digest,
+      origin: detail.origin,
+      ...(detail.runId ? { runId: detail.runId } : {}),
+      ...(detail.versionChanged ? { versionChanged: true } : {}),
+      ...(detail.notice ? { notice: detail.notice } : {}),
+      persisted: true,
+      revision: updated.revision,
+    };
+  }
+
+  async readWorkflowManagementState(agentId: string, paseo: PaseoApi) {
+    const { workspaceId } = await this.managementContext(agentId, paseo);
+    return this.store.readManagement(workspaceId, agentId);
+  }
+
+  async writeWorkflowManagementState(
+    agentId: string,
+    paseo: PaseoApi,
+    input: {
+      workspaceId: string;
+      expectedRevision: number;
+      openOrder?: string[];
+      selectedDocumentId?: string | null;
+      documents?: WorkflowDocumentState[];
+      removeDocuments?: string[];
+      recent?: string[];
+    },
+  ) {
+    const { workspaceId } = await this.managementContext(agentId, paseo);
+    if (workspaceId !== input.workspaceId)
+      throw new Error("The workflow workspace changed before saving management state.");
+    const state = await this.store.updateManagementState(workspaceId, agentId, {
+      expectedRevision: input.expectedRevision,
+      openOrder: input.openOrder,
+      selectedDocumentId: input.selectedDocumentId,
+      documents: input.documents,
+      removeDocuments: input.removeDocuments,
+      recent: input.recent,
+    });
+    this.changedManagement(agentId);
+    return state;
+  }
+
+  async setWorkflowFavoriteManaged(
+    agentId: string,
+    paseo: PaseoApi,
+    input: {
+      workspaceId: string;
+      templateKey: string;
+      favorite: boolean;
+      path?: string;
+      sourceDirectory?: string;
+      name?: string;
+      expectedRevision?: number;
+    },
+  ) {
+    const { workspaceId } = await this.managementContext(agentId, paseo);
+    if (workspaceId !== input.workspaceId)
+      throw new Error("The workflow workspace changed before saving favorites.");
+    const state = await this.store.setManagementFavorite(workspaceId, agentId, input);
+    this.changedManagement(agentId);
+    return state;
+  }
+
+  async previewManagedWorkflowFile(
+    agentId: string,
+    paseo: PaseoApi,
+    input: {
+      workspaceId: string;
+      action: "copy" | "rename" | "delete";
+      path: string;
+      sourceDirectory?: string;
+      targetPath?: string;
+    },
+  ) {
+    const { target, workspaceId } = await this.managementContext(agentId, paseo);
+    if (workspaceId !== input.workspaceId)
+      throw new Error("The workflow workspace changed before reviewing this action.");
+    return previewManagedFileAction(target.directory, input);
+  }
+
+  async applyManagedWorkflowFile(
+    agentId: string,
+    paseo: PaseoApi,
+    input: {
+      workspaceId: string;
+      action: "copy" | "rename" | "delete";
+      path: string;
+      sourceDirectory?: string;
+      targetPath?: string;
+      confirmation?: string;
+      expectedRevision?: number;
+    },
+  ) {
+    const { target, workspaceId } = await this.managementContext(agentId, paseo);
+    if (workspaceId !== input.workspaceId)
+      throw new Error("The workflow workspace changed before this action.");
+    const before = await this.store.readManagement(workspaceId, agentId);
+    if (input.expectedRevision !== undefined && before.revision !== input.expectedRevision)
+      throw new Error("Workflow management state changed. Reload it before continuing.");
+    const applied = await applyManagedFileAction(target.directory, input);
+    try {
+      if (
+        input.action === "rename" &&
+        applied.previousPath &&
+        applied.path !== applied.previousPath
+      )
+        await this.store.renameManagementPaths(
+          workspaceId,
+          agentId,
+          applied.previousPath,
+          applied.path,
+        );
+      if (input.action === "delete")
+        await this.store.removeManagementFavoritePath(workspaceId, applied.path);
+    } catch (error) {
+      if (
+        input.action === "rename" &&
+        applied.previousPath &&
+        applied.path !== applied.previousPath
+      ) {
+        try {
+          await applyManagedFileAction(target.directory, {
+            action: "rename",
+            path: applied.path,
+            targetPath: applied.previousPath,
+          });
+        } catch (rollbackError) {
+          throw new Error(
+            "The workflow was renamed but management state could not be saved, and the file could not be restored: " +
+              errorText(rollbackError) +
+              " (management error: " +
+              errorText(error) +
+              ")",
+            { cause: rollbackError },
+          );
+        }
+      }
+      throw error;
+    }
+    const state = await this.store.readManagement(workspaceId, agentId);
+    this.changedManagement(agentId);
+    return {
+      path: applied.path,
+      ...(applied.previousPath && applied.previousPath !== applied.path
+        ? { previousPath: applied.previousPath }
+        : {}),
+      state,
+    };
+  }
+
+  async rerunManagedWorkflow(
+    agentId: string,
+    runId: string | undefined,
+    paseo: PaseoApi,
+    options: Pick<RunOptions, "autoRetry" | "autoOptimize" | "autoOptimizeRetry"> = {},
+  ) {
+    await this.rerunWorkflow(agentId, runId, paseo, options);
+  }
+
+  observeManagement(agentId: string, emit: () => void, signal: AbortSignal) {
+    const watchers = this.managementWatchers.get(agentId) ?? new Set<() => void>();
+    this.managementWatchers.set(agentId, watchers);
+    watchers.add(emit);
+    signal.addEventListener(
+      "abort",
+      () => {
+        watchers.delete(emit);
+        if (!watchers.size) this.managementWatchers.delete(agentId);
+      },
+      { once: true },
+    );
+  }
+
+  private changedManagement(agentId: string) {
+    for (const watcher of this.managementWatchers.get(agentId) ?? []) watcher();
+  }
+
+  async managementSnapshot(agentId: string, paseo: PaseoApi) {
+    const { target, workspaceId } = await this.managementContext(agentId, paseo);
+    const state = await this.store.readManagement(workspaceId, agentId);
+    return {
+      workspaceId,
+      revision: state.revision,
+      documents: state.documents.map((doc) => ({
+        documentId: doc.documentId,
+        templateKey: doc.templateKey,
+        ...(doc.name ? { name: doc.name } : {}),
+        path: doc.path,
+        ...(doc.sourceDirectory ? { sourceDirectory: doc.sourceDirectory } : {}),
+        ...(doc.resolvedPath ? { resolvedPath: doc.resolvedPath } : {}),
+        ...(doc.versionDigest ? { versionDigest: doc.versionDigest } : {}),
+        ...(doc.origin ? { origin: doc.origin } : {}),
+        ...(doc.runId ? { runId: doc.runId } : {}),
+        dirty: doc.dirty,
+        ...(doc.updatedAt !== undefined ? { updatedAt: doc.updatedAt } : {}),
+      })),
+      counts: managementCounts(state.documents, this.ownedWorkflowRuns(agentId)),
+      target: target.directory,
+    };
   }
 
   private legacyRun(agentId: string, runId?: string) {
@@ -4815,7 +5363,7 @@ ${JSON.stringify(evidence, null, 2)}`,
           sourcePath: run.path ?? previous.sourceSnapshot?.path,
           destinationDirectory: reservation.directory,
           source: run.script,
-          privateText: optimizationPrivateText(run),
+          ...optimizationPublicationInputs(run),
           after: originalSourceOnly ? { ...record, revisedSource: undefined } : record,
           reuseExisting: true,
           readScript: (filename) =>
@@ -4988,7 +5536,7 @@ ${JSON.stringify(evidence, null, 2)}`,
             workspace: run.target.directory,
             sourcePath: run.path ?? sourceSnapshot.path,
             source: run.script,
-            privateText: optimizationPrivateText(run),
+            ...optimizationPublicationInputs(run),
             after: record,
             reuseExisting: true,
             readScript: (filename) =>
@@ -5311,7 +5859,7 @@ ${JSON.stringify(evidence, null, 2)}`,
             workspace: state.run.target.directory,
             sourcePath: state.run.path ?? sourceSnapshot?.path,
             source: state.run.script,
-            privateText: optimizationPrivateText(state.run),
+            ...optimizationPublicationInputs(state.run),
             before: applied.before,
             reviewRunId: state.run.id,
             reuseExisting: Boolean(committed),
@@ -6090,6 +6638,7 @@ ${JSON.stringify(evidence, null, 2)}`,
 
   private notify(owner: string, run: Run) {
     for (const publish of this.indicatorWatchers) publish();
+    for (const watcher of this.managementWatchers.get(owner) ?? []) watcher();
     const primary = this.states.get(owner)?.run.id;
     for (const [id, listeners] of this.watchers) {
       const separator = id.indexOf("\u0000");

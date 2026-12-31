@@ -914,3 +914,301 @@ export const writeArtifact = defineRpc({
   }),
   output: z.object({ revision: artifactRevision }),
 });
+
+// Loaded workflow management. Templates, open documents and run history keep
+// separate identities so navigation never starts, cancels or approves a run.
+export const workflowManagementTemplateKey = z.string().min(1).max(600);
+export const workflowDocumentId = z.uuid();
+export const workflowViewportSchema = z.object({
+  zoom: z.number().positive().max(8),
+  pan: z.object({ x: z.number(), y: z.number() }),
+});
+export type WorkflowViewport = z.infer<typeof workflowViewportSchema>;
+
+export const workflowDocumentStateSchema = z.object({
+  documentId: workflowDocumentId,
+  templateKey: workflowManagementTemplateKey,
+  owner: z.string().min(1),
+  name: z.string().optional(),
+  path: z.string(),
+  sourceDirectory: z.string().optional(),
+  resolvedPath: z.string().optional(),
+  versionDigest: z.string().optional(),
+  origin: z.enum(["template", "history-draft", "current", "history-view"]).optional(),
+  runId: z.uuid().optional(),
+  source: z.string().optional(),
+  digest: z.string().optional(),
+  baseline: z.string().optional(),
+  dirty: z.boolean().default(false),
+  viewport: workflowViewportSchema.optional(),
+  selection: z.string().optional(),
+  expanded: z.array(z.string()).optional(),
+  updatedAt: z.number().optional(),
+});
+export type WorkflowDocumentState = z.infer<typeof workflowDocumentStateSchema>;
+
+export const workflowDocumentSummarySchema = workflowDocumentStateSchema.pick({
+  documentId: true,
+  templateKey: true,
+  name: true,
+  path: true,
+  sourceDirectory: true,
+  resolvedPath: true,
+  versionDigest: true,
+  origin: true,
+  runId: true,
+  dirty: true,
+  updatedAt: true,
+});
+export type WorkflowDocumentSummary = z.infer<typeof workflowDocumentSummarySchema>;
+
+export const workflowFavoriteSchema = z.object({
+  templateKey: workflowManagementTemplateKey,
+  name: z.string().optional(),
+  path: z.string(),
+  sourceDirectory: z.string().optional(),
+  updatedAt: z.number().optional(),
+});
+export type WorkflowFavorite = z.infer<typeof workflowFavoriteSchema>;
+
+export const workflowManagementStateSchema = z.object({
+  revision: z.number().int().nonnegative(),
+  workspaceId: z.string(),
+  favorites: z.array(workflowFavoriteSchema),
+  documents: z.array(workflowDocumentStateSchema),
+  openOrder: z.array(workflowDocumentId),
+  selectedDocumentId: workflowDocumentId.optional(),
+  recent: z.array(workflowManagementTemplateKey).optional(),
+});
+export type WorkflowManagementState = z.infer<typeof workflowManagementStateSchema>;
+
+export const workflowTemplateEntrySchema = z.object({
+  templateKey: workflowManagementTemplateKey,
+  name: z.string(),
+  path: z.string(),
+  sourceDirectory: z.string().optional(),
+  resolvedPath: z.string().optional(),
+  versionDigest: z.string().optional(),
+  favorite: z.boolean(),
+  available: z.boolean(),
+  error: z.string().optional(),
+  runCount: z.number().int().nonnegative(),
+  latestRunAt: z.number().optional(),
+});
+export type WorkflowTemplateEntry = z.infer<typeof workflowTemplateEntrySchema>;
+
+export const workflowHistoryEntrySchema = z.object({
+  runId: z.uuid(),
+  templateKey: workflowManagementTemplateKey,
+  name: z.string(),
+  path: z.string().optional(),
+  sourceDirectory: z.string().optional(),
+  request: z.string().optional(),
+  startedAt: z.number().optional(),
+  status: run.shape.status,
+  outcome: run.shape.outcome,
+  waitingStatus: waitingStatus.optional(),
+  pendingCount: z.number().int().nonnegative(),
+  unavailable: z.boolean().optional(),
+  error: z.string().optional(),
+});
+export type WorkflowHistoryEntry = z.infer<typeof workflowHistoryEntrySchema>;
+
+export const workflowHistoryGroupSchema = z.object({
+  templateKey: workflowManagementTemplateKey,
+  name: z.string(),
+  path: z.string().optional(),
+  sourceDirectory: z.string().optional(),
+  runs: z.array(workflowHistoryEntrySchema),
+  total: z.number().int().nonnegative(),
+  nextCursor: z.string().optional(),
+});
+export type WorkflowHistoryGroup = z.infer<typeof workflowHistoryGroupSchema>;
+
+export const workflowManagementCountsSchema = z.object({
+  unsaved: z.number().int().nonnegative(),
+  running: z.number().int().nonnegative(),
+  approval: z.number().int().nonnegative(),
+  input: z.number().int().nonnegative(),
+  failed: z.number().int().nonnegative(),
+});
+export type WorkflowManagementCounts = z.infer<typeof workflowManagementCountsSchema>;
+
+export const workflowDocumentOpenSource = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("template"),
+    path: z.string().min(1).max(4096),
+    sourceDirectory: workflowSourceDirectory,
+    templateKey: workflowManagementTemplateKey.optional(),
+  }),
+  z.object({
+    kind: z.literal("history"),
+    runId: z.uuid(),
+    mode: z.enum(["view", "draft"]).default("view"),
+  }),
+  z.object({ kind: z.literal("current"), runId: z.uuid().optional() }),
+]);
+export type WorkflowDocumentOpenSource = z.infer<typeof workflowDocumentOpenSource>;
+
+export const readWorkflowManagement = defineRpc({
+  name: "orchestration.workflow.manage.list",
+  input: agent,
+  output: z.object({
+    workspaceId: z.string(),
+    revision: z.number().int().nonnegative(),
+    templates: z.array(workflowTemplateEntrySchema),
+    documents: z.array(workflowDocumentSummarySchema),
+    history: z.array(workflowHistoryGroupSchema),
+    openOrder: z.array(workflowDocumentId),
+    selectedDocumentId: workflowDocumentId.optional(),
+    recent: z.array(workflowManagementTemplateKey).optional(),
+    counts: workflowManagementCountsSchema,
+  }),
+});
+export type WorkflowManagementView = z.infer<typeof readWorkflowManagement.output>;
+
+export const readWorkflowHistoryPage = defineRpc({
+  name: "orchestration.workflow.history.page",
+  input: agent.extend({
+    templateKey: workflowManagementTemplateKey,
+    cursor: z.string().optional(),
+    limit: z.number().int().positive().max(200).default(50),
+  }),
+  output: z.object({
+    entries: z.array(workflowHistoryEntrySchema),
+    total: z.number().int().nonnegative(),
+    nextCursor: z.string().optional(),
+  }),
+});
+
+export const readWorkflowDocument = defineRpc({
+  name: "orchestration.workflow.document.read",
+  input: agent.extend({
+    source: workflowDocumentOpenSource,
+    documentId: workflowDocumentId.optional(),
+  }),
+  output: z.object({
+    documentId: workflowDocumentId,
+    templateKey: workflowManagementTemplateKey,
+    path: z.string(),
+    resolvedPath: z.string().optional(),
+    versionDigest: z.string().optional(),
+    source: z.string(),
+    digest: z.string(),
+    origin: z.enum(["template", "history-draft", "current", "history-view"]),
+    runId: z.uuid().optional(),
+    versionChanged: z.boolean().optional(),
+    notice: z.string().optional(),
+  }),
+});
+
+export const openWorkflowDocument = defineRpc({
+  name: "orchestration.workflow.document.open",
+  input: agent.extend({
+    source: workflowDocumentOpenSource,
+    documentId: workflowDocumentId.optional(),
+    expectedRevision: z.number().int().nonnegative().optional(),
+  }),
+  output: z.object({
+    documentId: workflowDocumentId,
+    templateKey: workflowManagementTemplateKey,
+    path: z.string(),
+    resolvedPath: z.string().optional(),
+    versionDigest: z.string().optional(),
+    source: z.string(),
+    digest: z.string(),
+    origin: z.enum(["template", "history-draft", "current", "history-view"]),
+    runId: z.uuid().optional(),
+    versionChanged: z.boolean().optional(),
+    notice: z.string().optional(),
+    persisted: z.boolean(),
+    revision: z.number().int().nonnegative(),
+  }),
+});
+
+export const readWorkflowManagementState = defineRpc({
+  name: "orchestration.workflow.state.read",
+  input: agent,
+  output: z.object({ state: workflowManagementStateSchema }),
+});
+
+export const writeWorkflowManagementState = defineRpc({
+  name: "orchestration.workflow.state.write",
+  input: agent.extend({
+    workspaceId: z.string().min(1),
+    expectedRevision: z.number().int().nonnegative(),
+    openOrder: z.array(workflowDocumentId).optional(),
+    selectedDocumentId: workflowDocumentId.nullable().optional(),
+    documents: z.array(workflowDocumentStateSchema).optional(),
+    removeDocuments: z.array(workflowDocumentId).optional(),
+    recent: z.array(workflowManagementTemplateKey).optional(),
+  }),
+  output: z.object({ state: workflowManagementStateSchema }),
+});
+
+export const setWorkflowFavorite = defineRpc({
+  name: "orchestration.workflow.favorite.set",
+  input: agent.extend({
+    workspaceId: z.string().min(1),
+    templateKey: workflowManagementTemplateKey,
+    favorite: z.boolean(),
+    path: z.string().optional(),
+    sourceDirectory: workflowSourceDirectory,
+    name: z.string().optional(),
+    expectedRevision: z.number().int().nonnegative().optional(),
+  }),
+  output: z.object({ state: workflowManagementStateSchema }),
+});
+
+export const workflowFileAction = z.enum(["copy", "rename", "delete"]);
+export type WorkflowFileAction = z.infer<typeof workflowFileAction>;
+
+const workflowFileRequest = z.object({
+  workspaceId: z.string().min(1),
+  action: workflowFileAction,
+  path: z.string().min(1).max(4096),
+  sourceDirectory: workflowSourceDirectory,
+  targetPath: z.string().min(1).max(4096).optional(),
+});
+
+export const previewWorkflowFileAction = defineRpc({
+  name: "orchestration.workflow.file.preview",
+  input: agent.extend(workflowFileRequest.shape),
+  output: z.object({
+    action: workflowFileAction,
+    path: z.string(),
+    targetPath: z.string().optional(),
+    name: z.string(),
+    impact: z.string(),
+    preservesHistory: z.boolean(),
+    conflict: z.boolean().optional(),
+    error: z.string().optional(),
+    confirmation: z.string().optional(),
+  }),
+});
+
+export const applyWorkflowFileAction = defineRpc({
+  name: "orchestration.workflow.file.apply",
+  input: agent.extend(
+    workflowFileRequest.extend({
+      confirmation: z.string().optional(),
+      expectedRevision: z.number().int().nonnegative().optional(),
+    }).shape,
+  ),
+  output: z.object({
+    path: z.string(),
+    previousPath: z.string().optional(),
+    state: workflowManagementStateSchema,
+  }),
+});
+
+export const observeWorkflowManagement = defineSubscription({
+  name: "orchestration.workflow.manage.observe",
+  input: agent,
+  event: z.object({
+    workspaceId: z.string(),
+    revision: z.number().int().nonnegative(),
+    documents: z.array(workflowDocumentSummarySchema).optional(),
+    counts: workflowManagementCountsSchema.optional(),
+  }),
+});

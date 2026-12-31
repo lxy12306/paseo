@@ -2,7 +2,7 @@
   "format": 1,
   "version": 5,
   "entry": "paseo-code-change-gpt.py",
-  "sourceDigest": "7095ebfaed57aa30986f166272b4343f7e9c9b5d77df4401477ae41e9222fd3f",
+  "sourceDigest": "e6cc5aad15dd8b042d49877749265c541ab4766ffd0f97e0ea1ee9ee2a3c0594",
   "lessons": [
     {
       "id": "baseline-and-round-scope",
@@ -153,9 +153,21 @@
     },
     {
       "id": "gesture-scroll-isolation",
-      "title": "按输入方式验证滚动目标和背景位置",
-      "guidance": "在各目标宽度分别模拟触屏滑动和像素滚轮。对列表与详情记录输入前、过程中和结束后的偏移，详情增加反向操作。检查目标按方向移动，横向偏移、祖先、背景列表、页面和选区保持稳定。报告中注明模拟环境及未覆盖的实机行为。",
-      "nodes": ["verify", "device_review", "review_compat", "review_evidence", "verify_repair"]
+      "title": "按布局入口和输入方式检查滚动隔离",
+      "guidance": "仅适用滚动改动。直接窄屏、缩窄、重开分别复位，按触摸和像素滚轮检查命中、运动与释放后稳定帧。确认容器自身位移、祖先与背景不漂移，详情另核反向，区分模拟和实机。",
+      "nodes": [
+        "verify",
+        "device_review",
+        "review_compat",
+        "review_evidence",
+        "verify_repair",
+        "plan",
+        "investigate",
+        "investigate_more",
+        "implement",
+        "coverage_repair",
+        "final_regression"
+      ]
     },
     {
       "id": "isolated-timezone-fixture",
@@ -184,27 +196,71 @@
     },
     {
       "id": "regression-completeness",
-      "title": "按用例区分实跑、复用与未执行",
-      "guidance": "将必测清单与各套件的实际结果逐项对齐。复用前核对内容版本、筛选条件、环境、退出码和原始报告。未启动的用例保留为未执行，命令和退出码留空。放行时同时核对同版、完整性和通过状态，缺项时列明补验条件。",
+      "title": "合并验收、回修和相邻回归",
+      "guidance": "按稳定编号合并并保留来源，逐例核参数分支全名、实载依赖、环境、报告、退出及清理。同一进程内保留独立执行标识。区分实跑、同指纹复用、等效复用和缺项。并集只计一次。",
       "nodes": [
         "coverage_check",
         "final_regression",
         "regression_passed",
         "regression_repair",
-        "report"
+        "report",
+        "plan",
+        "investigate",
+        "verify",
+        "review_evidence",
+        "verify_repair"
       ]
     },
     {
       "id": "isolated-fixture-permissions",
       "title": "把测试夹具操作与生产插件分开核对",
-      "guidance": "测试会在准备和清理阶段调用安装、重载、移除。一次列明具体用例、插件、操作与隔离边界。缺少许可时记录明确决定，外部条件恢复不能替代授权。复用同范围决定，不因换轮重复确认。",
-      "nodes": ["plan", "implement", "operation_check", "record_operation", "final_regression"]
+      "guidance": "启动答复不含题面。按本次批准条款、用户填写的限制和备注核对实际夹具步骤，附加限制留空不收回许可。执行前查独占空宿主、合成数据和端口，结束后核实还原。工作材料漏记先纠偏，真实越界只询问差额。",
+      "nodes": [
+        "baseline",
+        "plan",
+        "verify",
+        "scope_delta",
+        "record_operation",
+        "verify_repair",
+        "final_regression"
+      ]
     },
     {
       "id": "scope-delta-review",
       "title": "同一运行只审批未覆盖的增量",
       "guidance": "按受影响的行为选择定向测试，未修改的文件也可执行关联单例。仅对超出启动范围的操作列明差额。复验先按工作树、行为、用例与隔离边界求差。仅补测不能授权源码修改，也不能撤销已有业务授权。保留逐例次数，除用户明确限制外不设累计补验上限。复验先核实原执行结束、清理完成及实际修复或恢复，结果不明先查回执。",
       "nodes": ["plan", "implement", "scope_delta", "record_scope", "final_regression"]
+    },
+    {
+      "id": "ordered-sweep-proof",
+      "title": "按计划同步验收编号与确认顺序",
+      "guidance": "封存序和当前计划先按编号对账，保留断言、依赖及回执。用 planRequired 对齐 required 和 tasks，再按依赖复算证明。仅顺序变化时离线复核，不增加执行。",
+      "nodes": ["plan", "investigate", "verify", "review_evidence", "adjudicate", "verify_repair"]
+    },
+    {
+      "id": "adapter-startup-accounting",
+      "title": "在测试登记前核实适配器目录",
+      "guidance": "验证与回归共用本例直属的私有工作目录。准备被拒先核登记、子进程、夹具和清理，确认未启动才按原编号调整，不填测试退出码。",
+      "nodes": [
+        "verify",
+        "final_regression",
+        "regression_repair",
+        "verify_repair",
+        "review_evidence"
+      ]
+    },
+    {
+      "id": "canvas-gesture-commit",
+      "title": "核对画布手势与提交次数",
+      "guidance": "仅适用画布手势。观察倍率、锚点、重复移动及控件拖出。按修订号验证预览不写、合法释放只写一次。区分鼠标、模拟触点和硬件。",
+      "nodes": [
+        "investigate",
+        "verify",
+        "review_logic",
+        "review_compat",
+        "device_repair",
+        "verify_repair"
+      ]
     }
   ],
   "scripts": [
@@ -212,8 +268,8 @@
       "id": "task-evidence",
       "filename": "task-evidence.mjs",
       "description": "按批核对改动与测试证据，按断言判断复用与连续失败。",
-      "usage": "按本次授权重建 match，旧禁发不挡独立隔离测试。接续用 initialize→resume→preflight，传 request、adapterCases。派发绑定 preflightDigest。超长 pendingSource 用 expand 核对。初始化用 initialize，显式传 previous=null 或 {runId,sha256,handoff}，异常交接需另传 legacy 原件。输出作为 audit-history.json 初始索引。仓库 Node 从 stdin 读 JSON。历史传 runId、handoff 和可选增量 delta。compact 仅验证写入者可用，成功发布短索引；lookup 传 caseId。delegate 仅由同一验收节点在本运行归档内登记整份清单，重复调用先核对原委派。sweep 按 required 全清单对账，附 pending 时汇总阻塞并生成修复组，focus 汇总变更范围，regression 核验收和回归清单并集，split 分流，recover 校验裁决，impact 计算复用。reconcile 只读区分证据过期与执行限制，等效引用必须核对原指纹和当前指纹。delivery 输出 changes.json。checkBatch 独立复核。snapshot、check、route 核单例。",
-      "sha256": "bfdd591737ecbc35cab11e2bc38a9676f111a3a12ff2caf9feddadddda90ef52",
+      "usage": "仓库 Node 从 stdin 读 JSON。按当前授权重建 match。initialize 显式传 previous=null 或 {runId,sha256,handoff}，异常交接另传 legacy 原件。发布初始 audit-history.json 后，首次 compact 前执行 resume（新增编号另传 added），再 preflight。传 request、adapterCases、planRequired，按计划同步两表顺序。派发绑定 preflightDigest。归档用 runId、handoff、可选 delta，compact 限验证写入者，lookup 传 caseId。超长 pendingSource 用 expand。delegate 按节点登记整批任务，重复先核原委派。sweep 对账，附 pending 汇总修复组。focus 核变更范围。regression 合并 accepted、required、added、adjacent 并返回 sources。split 分流，recover 校验裁决，impact 核复用。reconcile 只读区分证据过期与执行限制，等效引用须核原指纹与当前指纹。delivery 输出 changes.json。",
+      "sha256": "98874aff45039c770e4cbab6f5670dacaae9ab541859a5d65b89c68e6f7849a1",
       "nodes": [
         "baseline",
         "investigate",
@@ -230,7 +286,8 @@
         "second_opinion",
         "resolve_blocker",
         "record_recovery",
-        "record_regression_scope"
+        "record_regression_scope",
+        "review_evidence"
       ]
     },
     {
@@ -254,16 +311,16 @@
       "filename": "verification.md",
       "description": "单节点验收、集中修复和定向复验的操作说明。",
       "usage": "只读，不执行。核对节点指定的 SHA256，缺失或不符时不得启动验证。",
-      "sha256": "ea6e82f356edc73d5c7e04d1dfa875c5a38bd829ad71ae9434d62ed45859bee3",
+      "sha256": "07e4dc61423b127afd8b7bd2c676dc994027a99488b57d9f9f9aae2171462d51",
       "nodes": ["verify"]
     },
     {
       "id": "run-batch",
       "filename": "run-batch.mjs",
       "description": "在同一验收节点连续执行所有可验用例，分别保存命中、退出与清理证据。",
-      "usage": "绑定根用仓库 Node 读取标准输入 JSON，传 mode、runId、node、version、workerId、path、sha256。先 bind 绑定唯一执行者，再 run 整份清单。中断用 status 查原结果。专用夹具按验证规则使用 runBatch 接口。",
-      "sha256": "98ad6b6f40a586f197d94db7be0ffb7a609e6e2eb8785037435fb6f1a1f95b1c",
-      "nodes": ["verify"]
+      "usage": "绑定根用仓库 Node 读取标准输入 JSON，传 mode、runId、node、version、workerId、path、sha256。先 bind 绑定唯一执行者，再 run 整份清单。中断用 status 查原结果。专用夹具按验证规则使用 runBatch 接口。 独立驱动和回归使用 createCaseEnvironment(record,executionId) 建立并校验本例隔离目录。",
+      "sha256": "2a8d93e6db30fec54c0bacd4daec0f6d079c892c2ca8f9abd50af59d2015a13d",
+      "nodes": ["verify", "final_regression", "verify_repair"]
     }
   ]
 }

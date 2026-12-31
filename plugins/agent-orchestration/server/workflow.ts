@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import {
   link,
+  lstat,
   mkdir,
   open,
   readdir,
@@ -21,7 +22,7 @@ import { z } from "zod";
 import { placement, type Member, type Run } from "../shared/contracts.js";
 import { errorText, memberSummary, type Execution } from "./execution.js";
 import { pythonRuntime } from "./python-runtime.js";
-import { readVersionManifest } from "./workflow-version.js";
+import { readVersionManifest, readWorkflowVersion } from "./workflow-version.js";
 import { readJson } from "./planning.js";
 
 import { workflowSourceLimit } from "./workflow-source-limit.js";
@@ -444,5 +445,446 @@ export class PythonWorkflow {
       this.calls.delete(input.id);
       ctx.publish();
     }
+  }
+}
+
+export interface ManagedWorkflowSource {
+  root: string;
+  path: string;
+  resolvedPath: string;
+  absolutePath: string;
+  script: string;
+  digest: string;
+  versionDigest: string;
+}
+
+export function workflowTemplateKey(
+  workspaceId: string,
+  relativePath: string,
+  sourceDirectory?: string,
+) {
+  return JSON.stringify([
+    workspaceId,
+    sourceDirectory ?? "",
+    relativePath.split(path.sep).join("/"),
+  ]);
+}
+
+function normalizeRelativePath(name: string, what = "workflow") {
+  const value = name.replace(/\\/g, "/");
+  if (!value || value.includes("\0") || value.startsWith("/") || /^[a-zA-Z]:/.test(value))
+    throw new Error(`Choose a relative ${what} path inside this workspace.`);
+  const segments = value.split("/").filter(Boolean);
+  if (
+    !segments.length ||
+    segments.some((part) => part === "." || part === ".." || part.startsWith("."))
+  )
+    throw new Error(`Choose a relative ${what} path inside this workspace.`);
+  return segments;
+}
+
+async function insideRoot(root: string, candidate: string) {
+  const resolved = await realpath(candidate);
+  return pathInside(root, resolved, "this workspace");
+}
+
+// Resolve an aliased sibling (`name-last` -> `name-vN`) without losing the
+// logical path chain. Each segment is checked against its parent root.
+async function resolveLogicalPath(root: string, segments: string[]) {
+  let current = root;
+  const logical: string[] = [];
+  for (const segment of segments) {
+    const candidate = path.join(current, segment);
+    const info = await lstat(candidate).catch((error: unknown) => {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT")
+        throw new Error(`Workflow file not found: ${segments.join("/")}`);
+      throw error;
+    });
+    if (info.isSymbolicLink()) {
+      if (!segment.endsWith("-last"))
+        throw new Error("Workflow symbolic links must use a -last alias to a sibling version.");
+      const target = await readlink(candidate);
+      const prefix = segment.slice(0, -4) + "v";
+      if (
+        target.includes("/") ||
+        target.includes("\\") ||
+        !target.startsWith(prefix) ||
+        !/^[1-9]\d*$/.test(target.slice(prefix.length))
+      )
+        throw new Error("The -last alias must point at a sibling version directory.");
+      const parent = path.dirname(candidate);
+      const realTarget = await realpath(candidate).catch(() => undefined);
+      if (!realTarget)
+        throw new Error(`The workflow alias ${segment} points at a missing version.`);
+      const expected = path.join(parent, target);
+      if ((await realpath(expected).catch(() => undefined)) !== realTarget)
+        throw new Error("The -last alias changed while it was resolved.");
+      const infoTarget = await stat(realTarget);
+      if (!infoTarget.isDirectory()) throw new Error("The -last alias must point at a directory.");
+      pathInside(root, realTarget, "this workspace");
+      current = candidate;
+      logical.push(segment);
+      continue;
+    }
+    pathInside(root, await realpath(candidate), "this workspace");
+    current = candidate;
+    logical.push(segment);
+  }
+  return { logical: logical.join("/"), candidate: current };
+}
+
+export async function resolveManagedWorkflow(
+  cwd: string,
+  name: string,
+  sourceDirectory?: string,
+): Promise<ManagedWorkflowSource> {
+  const root = await workflowFolder(cwd, sourceDirectory);
+  const segments = normalizeRelativePath(name);
+  if (path.extname(segments.at(-1)!) !== ".py") throw new Error("Choose a Python .py file.");
+  const { logical, candidate } = await resolveLogicalPath(root, segments);
+  const info = await lstat(candidate);
+  if (!info.isFile() || info.isSymbolicLink()) throw new Error("Choose a regular workflow file.");
+  const absolutePath = await insideRoot(root, candidate);
+  const script = await readPythonFile(absolutePath);
+  const manifest = await readVersionManifest(path.dirname(absolutePath));
+  if (manifest) {
+    if (manifest.entry !== path.basename(absolutePath))
+      throw new Error("This file is not the workflow entry declared by its version manifest.");
+    const loaded = await readWorkflowVersion(absolutePath, script);
+    if (!loaded?.manifest)
+      throw new Error("The workflow version manifest does not match this source.");
+  }
+  const versionDigest = manifest
+    ? createHash("sha256")
+        .update(JSON.stringify([manifest.entry, manifest.version, manifest.sourceDigest]))
+        .digest("hex")
+    : scriptDigest(script);
+  return {
+    root,
+    path: logical,
+    resolvedPath: path.relative(root, absolutePath).split(path.sep).join("/"),
+    absolutePath,
+    script,
+    digest: scriptDigest(script),
+    versionDigest,
+  };
+}
+
+export interface ManagedTemplate {
+  name: string;
+  path: string;
+  resolvedPath: string;
+  versionDigest: string;
+  available: boolean;
+  error?: string;
+}
+
+const unrelatedWorkflowDirectories = new Set([
+  "node_modules",
+  "dist",
+  "build",
+  "__pycache__",
+  "venv",
+  "coverage",
+  "vendor",
+]);
+
+export async function listManagedWorkflows(cwd: string, sourceDirectory?: string) {
+  const root = await workflowFolder(cwd, sourceDirectory);
+  const templates: ManagedTemplate[] = [];
+  const seen = new Set<string>();
+  // eslint-disable-next-line complexity -- recursive directory listing validates aliases and helpers
+  async function visit(folder: string, logical: string[], depth: number) {
+    if (depth > 8) return;
+    const children = await readdir(folder, { withFileTypes: true });
+    const manifest = await readVersionManifest(folder);
+    const helpers = new Set(manifest?.scripts.map(({ filename }) => filename) ?? []);
+    const aliases = new Set<string>();
+    for (const child of children) {
+      if (!child.isSymbolicLink() || !child.name.endsWith("-last")) continue;
+      const target = await readlink(path.join(folder, child.name)).catch(() => undefined);
+      const prefix = child.name.slice(0, -4) + "v";
+      if (target?.startsWith(prefix) && /^[1-9]\d*$/.test(target.slice(prefix.length))) {
+        const resolved = await realpath(path.join(folder, child.name)).catch(() => undefined);
+        const expected = await realpath(path.join(folder, target)).catch(() => undefined);
+        if (!resolved || resolved !== expected) continue;
+        try {
+          pathInside(root, resolved, "this workspace");
+        } catch {
+          continue;
+        }
+        aliases.add(child.name);
+      }
+    }
+    for (const child of children) {
+      // Prune before descending or resolving any candidate in dependency/build trees.
+      if (
+        child.name.startsWith(".") ||
+        child.name.startsWith(".workflow-version-") ||
+        unrelatedWorkflowDirectories.has(child.name)
+      )
+        continue;
+      const childLogical = [...logical, child.name];
+      if (child.isDirectory() || aliases.has(child.name)) {
+        // Only a version manifest's scripts folder contains helpers, not user templates.
+        if (child.name === "scripts" && manifest) continue;
+        await visit(path.join(folder, child.name), childLogical, depth + 1);
+        continue;
+      }
+      if (!child.isFile() && !child.isSymbolicLink()) continue;
+      if (path.extname(child.name) !== ".py" || helpers.has(child.name)) continue;
+      if (manifest && manifest.entry !== child.name) continue;
+      const logicalPath = childLogical.join("/");
+      if (seen.has(logicalPath)) continue;
+      seen.add(logicalPath);
+      try {
+        const resolved = await resolveManagedWorkflow(cwd, logicalPath, sourceDirectory);
+        templates.push({
+          name: path.basename(child.name, ".py"),
+          path: logicalPath,
+          resolvedPath: resolved.resolvedPath,
+          versionDigest: resolved.versionDigest,
+          available: true,
+        });
+      } catch (error) {
+        templates.push({
+          name: path.basename(child.name, ".py"),
+          path: logicalPath,
+          resolvedPath: logicalPath,
+          versionDigest: "",
+          available: false,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+  }
+  await visit(root, [], 0);
+  templates.sort((a, b) => {
+    if (a.available !== b.available) return a.available ? -1 : 1;
+    return a.path.localeCompare(b.path, undefined, { numeric: true });
+  });
+  return templates;
+}
+
+export interface ManagedFileRequest {
+  action: "copy" | "rename" | "delete";
+  path: string;
+  sourceDirectory?: string;
+  targetPath?: string;
+  confirmation?: string;
+}
+
+async function workspaceWriteRoot(cwd: string, sourceDirectory?: string) {
+  const root = await realpath(cwd);
+  if (sourceDirectory !== undefined && sourceDirectory !== "") {
+    const selected = await workflowFolder(cwd, sourceDirectory);
+    if (selected !== root) throw new Error("Workflow file actions are limited to this workspace.");
+  }
+  return root;
+}
+
+async function boundDirectoryReason(root: string, directory: string) {
+  const realRoot = await realpath(root);
+  let current = await realpath(directory).catch(() => undefined);
+  if (!current) return undefined;
+  while (true) {
+    const relative = path.relative(realRoot, current);
+    if (relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative))
+      break;
+    const manifest = await lstat(path.join(current, "workflow-version.json")).catch(
+      () => undefined,
+    );
+    if (manifest?.isFile())
+      return `This workflow is bound to ${relative || "."}/workflow-version.json and cannot be changed safely.`;
+    if (current !== realRoot) {
+      const parent = path.dirname(current);
+      const realCurrent = await realpath(current).catch(() => undefined);
+      const siblings = await readdir(parent, { withFileTypes: true }).catch(() => []);
+      for (const entry of siblings) {
+        if (!entry.isSymbolicLink() || !entry.name.endsWith("-last")) continue;
+        const target = await realpath(path.join(parent, entry.name)).catch(() => undefined);
+        if (realCurrent && target === realCurrent)
+          return `This workflow is referenced by alias ${entry.name} and cannot be changed safely.`;
+      }
+    }
+    if (current === realRoot) break;
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return undefined;
+}
+
+async function nearestExistingDirectory(file: string) {
+  let directory = path.dirname(file);
+  while (directory !== path.dirname(directory)) {
+    if (await lstat(directory).catch(() => undefined)) return directory;
+    directory = path.dirname(directory);
+  }
+  return directory;
+}
+
+async function ensureBindableTarget(root: string, absolute: string) {
+  const directory = await nearestExistingDirectory(absolute);
+  const reason = await boundDirectoryReason(root, directory);
+  if (reason) throw new Error("Choose a target outside versioned workflow bindings. " + reason);
+}
+
+async function managedFileInfo(cwd: string, name: string) {
+  const segments = normalizeRelativePath(name);
+  if (segments.some((segment) => segment.endsWith("-last")))
+    throw new Error("Choose the resolved workflow version instead of its alias.");
+  const source = await resolveManagedWorkflow(cwd, name);
+  const info = await lstat(source.absolutePath, { bigint: true });
+  if (!info.isFile()) throw new Error("Choose a regular workflow file.");
+  return { source, segments, identity: `${info.dev}:${info.ino}` };
+}
+
+function fileConfirmation(
+  action: ManagedFileRequest["action"],
+  source: ManagedWorkflowSource,
+  identity: string,
+  targetPath?: string,
+) {
+  return createHash("sha256")
+    .update(
+      JSON.stringify([
+        action,
+        source.path,
+        source.resolvedPath,
+        source.digest,
+        identity,
+        targetPath ?? null,
+      ]),
+    )
+    .digest("hex");
+}
+
+async function targetWithinRoot(root: string, targetPath: string) {
+  const segments = normalizeRelativePath(targetPath, "target");
+  if (segments.some((segment) => segment.endsWith("-last")))
+    throw new Error("Choose a resolved target outside workflow aliases.");
+  if (path.extname(segments.at(-1)!) !== ".py") throw new Error("Choose a Python .py target file.");
+  const relative = segments.join("/");
+  const absolute = pathInside(root, path.resolve(root, relative), "this workspace");
+  // Validate the nearest existing ancestor so a symlinked folder cannot escape.
+  let parent = path.dirname(absolute);
+  while (!(await lstat(parent).catch(() => undefined))) {
+    const next = path.dirname(parent);
+    if (next === parent) break;
+    parent = next;
+  }
+  const realParent = await realpath(parent);
+  pathInside(root, realParent, "this workspace");
+  pathInside(root, path.resolve(realParent, path.relative(parent, absolute)), "this workspace");
+  return { relative, absolute };
+}
+
+export async function previewManagedFileAction(cwd: string, request: ManagedFileRequest) {
+  await workspaceWriteRoot(cwd, request.sourceDirectory);
+  const { source, identity } = await managedFileInfo(cwd, request.path);
+  if (request.action !== "copy") {
+    const binding = await boundDirectoryReason(source.root, path.dirname(source.absolutePath));
+    if (binding)
+      throw new Error(
+        "This workflow is bound to a version manifest or alias and cannot be renamed or deleted. " +
+          binding,
+      );
+  }
+  let impact = "Renames this template inside this workspace. Runs and drafts keep their identity.";
+  if (request.action === "delete")
+    impact =
+      "Only this workflow template is removed. Runs, drafts and shared files keep their history.";
+  else if (request.action === "copy")
+    impact = "Creates an independent copy inside this workspace. The original stays unchanged.";
+  const base = {
+    action: request.action,
+    path: source.path,
+    name: path.basename(source.path),
+    preservesHistory: true,
+    impact,
+  } as const;
+  if (request.action === "copy" || request.action === "rename") {
+    if (!request.targetPath) return { ...base, error: "Enter a target workflow path." };
+    const target = await targetWithinRoot(source.root, request.targetPath);
+    await ensureBindableTarget(source.root, target.absolute);
+    const exists = Boolean(await lstat(target.absolute).catch(() => undefined));
+    return {
+      ...base,
+      targetPath: target.relative,
+      conflict: exists || undefined,
+      error: exists ? "A workflow already exists at that path." : undefined,
+      confirmation: fileConfirmation(request.action, source, identity, target.relative),
+    };
+  }
+  return { ...base, confirmation: fileConfirmation("delete", source, identity) };
+}
+
+const fileActionQueue = new Map<string, Promise<unknown>>();
+
+export async function applyManagedFileAction(cwd: string, request: ManagedFileRequest) {
+  const root = await workspaceWriteRoot(cwd, request.sourceDirectory);
+  const key = root;
+  const previous = fileActionQueue.get(key) ?? Promise.resolve();
+  const run = previous
+    .catch(() => undefined)
+    .then(async () => {
+      const { source, identity } = await managedFileInfo(cwd, request.path);
+      if (request.action !== "copy") {
+        const binding = await boundDirectoryReason(source.root, path.dirname(source.absolutePath));
+        if (binding)
+          throw new Error(
+            "This workflow is bound to a version manifest or alias and cannot be renamed or deleted. " +
+              binding,
+          );
+      }
+      if (request.action === "delete") {
+        const expected = fileConfirmation("delete", source, identity);
+        if (!request.confirmation || request.confirmation !== expected)
+          throw new Error("The workflow changed before deletion. Review it again to confirm.");
+        await rm(source.absolutePath);
+        return { path: source.path, previousPath: source.path };
+      }
+      if (!request.targetPath) throw new Error("Enter a target workflow path.");
+      const target = await targetWithinRoot(root, request.targetPath);
+      await ensureBindableTarget(source.root, target.absolute);
+      if (target.relative === source.resolvedPath || target.relative === source.path)
+        throw new Error("Choose a different target path.");
+      const expected = fileConfirmation(request.action, source, identity, target.relative);
+      if (request.confirmation && request.confirmation !== expected)
+        throw new Error("The workflow changed before saving. Review it again to confirm.");
+      await mkdir(path.dirname(target.absolute), { recursive: true, mode: 0o700 });
+      const temp = path.join(path.dirname(target.absolute), ".workflow-" + randomUUID());
+      if (request.action === "copy") {
+        await writeFile(temp, source.script, { flag: "wx", mode: 0o600 });
+        try {
+          await link(temp, target.absolute);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "EEXIST")
+            throw new Error("A workflow already exists at that path.", { cause: error });
+          throw error;
+        } finally {
+          await rm(temp, { force: true });
+        }
+        return { path: target.relative, previousPath: source.path };
+      }
+      await link(source.absolutePath, target.absolute).catch((error: unknown) => {
+        if ((error as NodeJS.ErrnoException).code === "EEXIST")
+          throw new Error("A workflow already exists at that path.", { cause: error });
+        throw error;
+      });
+      try {
+        await rm(source.absolutePath);
+      } catch (error) {
+        await rm(target.absolute, { force: true });
+        throw error;
+      }
+      return { path: target.relative, previousPath: source.path };
+    });
+  fileActionQueue.set(key, run);
+  try {
+    return await run;
+  } finally {
+    if (fileActionQueue.get(key) === run) fileActionQueue.delete(key);
   }
 }

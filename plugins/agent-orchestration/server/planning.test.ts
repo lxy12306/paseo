@@ -1192,7 +1192,9 @@ describe("GPT workflow scope approvals", () => {
     expect(turns).toEqual([
       "complete_assignment",
       "verify",
+      "logic",
       "review_logic",
+      "compat",
       "review_compat",
       "review_evidence",
       "adjudicate",
@@ -1210,7 +1212,9 @@ describe("GPT workflow scope approvals", () => {
     await visit(cycle.body);
     expect(turns).toEqual([
       "verify",
+      "logic",
       "review_logic",
+      "compat",
       "review_compat",
       "review_evidence",
       "adjudicate",
@@ -1495,9 +1499,9 @@ describe("GPT workflow scope approvals", () => {
       expect(instructions(id), id).toMatch(
         /每例每轮(?:按依赖指纹至多|最多)一次|每例每个 regression_cycle 最多一次/,
       );
-      expect(instructions(id), id).toContain("同版已通过不重跑");
+      expect(instructions(id), id).toContain("同版证据完整已通过不重跑");
       expect(instructions(id), id).toContain("结果不明先查回执");
-      expect(instructions(id), id).toContain("同版不得逐轮重复补证");
+      expect(instructions(id), id).toContain("同一输入的缺证补采至多一次");
     }
     const review = findWorkflowNode(template, "scope_review")!;
     const decision = findWorkflowNode(template, "scope_check")!;

@@ -24,7 +24,11 @@ import { seedWorkspace } from "../support/helpers/seed-client";
 import { approveClientPluginsInUi } from "../support/helpers/plugin-execution-approval";
 import { installDaemonWebSocketGate } from "../support/helpers/daemon-websocket-gate";
 import { validateCompactInertia } from "../support/helpers/compact-inertia";
-import { workflowSource } from "../../../../plugins/agent-orchestration/shared/workflow-definition";
+import { createWsTextFrameDecoder } from "../support/helpers/ws-frames";
+import {
+  parseWorkflowSource,
+  workflowSource,
+} from "../../../../plugins/agent-orchestration/shared/workflow-definition";
 import {
   answerInput,
   approve as approveRpc,
@@ -34,6 +38,8 @@ import {
   launch,
   listRuns,
   readArtifact,
+  readWorkflowManagementState,
+  writeWorkflowManagementState,
 } from "../../../../plugins/agent-orchestration/shared/contracts";
 
 const WIDE = { width: 1280, height: 900 };
@@ -2905,21 +2911,23 @@ test.describe("R8 targeted actual app acceptance", () => {
     return gestures;
   }
 
-  test("targeted actual app direct compact inertia frames for touch and trackpad", async ({
-    page,
-  }, testInfo) => {
-    test.setTimeout(90_000);
-    const gestures = await exerciseCompactInertia(page, testInfo, "direct");
-    expect(gestures).toBe(2);
-  });
+  compactScrollTest(
+    "targeted actual app direct compact inertia frames for touch and trackpad",
+    async ({ page }, testInfo) => {
+      test.setTimeout(90_000);
+      const gestures = await exerciseCompactInertia(page, testInfo, "direct");
+      expect(gestures).toBe(2);
+    },
+  );
 
-  test("targeted actual app from-wide compact inertia frames for touch and trackpad", async ({
-    page,
-  }, testInfo) => {
-    test.setTimeout(90_000);
-    const gestures = await exerciseCompactInertia(page, testInfo, "from-wide");
-    expect(gestures).toBe(2);
-  });
+  compactScrollTest(
+    "targeted actual app from-wide compact inertia frames for touch and trackpad",
+    async ({ page }, testInfo) => {
+      test.setTimeout(90_000);
+      const gestures = await exerciseCompactInertia(page, testInfo, "from-wide");
+      expect(gestures).toBe(2);
+    },
+  );
 
   for (const [name, viewport] of [
     ["wide", WIDE],
@@ -3925,248 +3933,252 @@ test.describe("R8 targeted actual app acceptance", () => {
   }
 
   for (const input of ["wheel", "touch"] as const) {
-    test(`targeted actual app wide expanded canvas narrows across breakpoint for ${input}`, async ({
-      page,
-    }, testInfo) => {
-      test.setTimeout(120_000);
-      await withOrchestrationPanel(page, async ({ repoPath }) => {
-        const content = workflowSource({
-          version: 1,
-          nodes: [
-            {
-              kind: "user-input",
-              id: "seed",
-              label: "Seed step",
-              question: "Seed?",
-              output: "seed.txt",
-            },
-            {
-              kind: "condition",
-              id: "check",
-              label: "Check answer",
-              condition: { file: "seed.txt", equals: "x" },
-              whenTrue: [
-                {
-                  kind: "user-input",
-                  id: "yes",
-                  label: "Yes branch",
-                  question: "Yes?",
-                  output: "yes.txt",
-                },
-              ],
-              otherwise: [],
-            },
-          ],
-        });
-        await writeFile(path.join(repoPath, `breakpoint-${input}.py`), content);
-        await page.setViewportSize(WIDE);
-        await submitMessage(page, `/run-workflow breakpoint-${input}.py`);
-        await page.getByRole("button", { name: "Expand workflow graph" }).click();
-        const fit = page.getByRole("button", { name: "Fit", exact: true });
-        await fit.click();
-        const canvas = page.getByTestId("workflow-canvas");
-        await canvas.scrollIntoViewIfNeeded();
-        const wideBefore = await measureCompactPanelState(page);
-        const pan = await canvas.evaluate((element) => {
-          const el = element as HTMLElement;
-          const blocked =
-            '[id^="workflow-card:"], [id^="workflow-branch:"], button, [role="button"], input, textarea, select, [role="slider"]';
-          const view = el.getBoundingClientRect();
-          for (const delta of [
-            { x: 0, y: -80 },
-            { x: 0, y: 80 },
-            { x: 60, y: -70 },
-            { x: -60, y: -70 },
-            { x: 60, y: 70 },
-            { x: -60, y: 70 },
-          ])
-            for (const fy of [0.4, 0.55, 0.3, 0.7])
-              for (const fx of [0.08, 0.15, 0.25, 0.4, 0.55, 0.7, 0.85]) {
-                const candidate = {
-                  x: view.left + view.width * fx,
-                  y: view.top + view.height * fy,
-                };
-                const end = { x: candidate.x + delta.x, y: candidate.y + delta.y };
-                if (
-                  end.x < Math.max(4, view.left + 4) ||
-                  end.x > Math.min(window.innerWidth - 4, view.right - 4) ||
-                  end.y < Math.max(4, view.top + 4) ||
-                  end.y > Math.min(window.innerHeight - 4, view.bottom - 4)
-                )
-                  continue;
-                const target = document.elementFromPoint(candidate.x, candidate.y);
-                if (!(target && el.contains(target) && !target.closest(blocked))) continue;
-                const endTarget = document.elementFromPoint(end.x, end.y);
-                if (!(endTarget && el.contains(endTarget) && !endTarget.closest(blocked))) continue;
-                return { point: candidate, delta };
-              }
-          throw new Error("No wide blank canvas point found");
-        });
-        let touchEvents: {
-          type: string;
-          inputType: string | null;
-          isTrusted: boolean;
-          insideCanvas: boolean;
-          onCard: boolean;
-          onControl: boolean;
-        }[] = [];
-        if (input === "touch") {
-          await page.evaluate(() => {
-            const records: unknown[] = [];
-            (window as unknown as { __breakpointTouchEvents: unknown[] }).__breakpointTouchEvents =
-              records;
-            const canvasElement = document.querySelector('[data-testid="workflow-canvas"]');
-            for (const type of [
-              "pointerdown",
-              "pointermove",
-              "pointerup",
-              "touchstart",
-              "touchmove",
-              "touchend",
-            ]) {
-              window.addEventListener(
-                type,
-                (event) => {
-                  const pointer = event as PointerEvent;
-                  const element = event.target as Element | null;
-                  const isPointer = event.type.startsWith("pointer");
-                  records.push({
-                    type: event.type,
-                    inputType: isPointer ? (pointer.pointerType ?? null) : "touch",
-                    isTrusted: event.isTrusted,
-                    insideCanvas: Boolean(
-                      canvasElement && element instanceof Node && canvasElement.contains(element),
-                    ),
-                    onCard: Boolean(element?.closest?.('[id^="workflow-card:"]')),
-                    onControl: Boolean(element?.closest?.('button, [role="button"]')),
-                  });
-                },
-                true,
-              );
-            }
-          });
-          const cdp = await page.context().newCDPSession(page);
-          try {
-            await cdp.send("Input.dispatchTouchEvent", {
-              type: "touchStart",
-              touchPoints: [{ x: pan.point.x, y: pan.point.y, id: 1 }],
-            });
-            for (let step = 1; step <= 10; step += 1) {
-              await cdp.send("Input.dispatchTouchEvent", {
-                type: "touchMove",
-                touchPoints: [
+    compactScrollTest(
+      `targeted actual app wide expanded canvas narrows across breakpoint for ${input}`,
+      async ({ page }, testInfo) => {
+        test.setTimeout(120_000);
+        await withOrchestrationPanel(page, async ({ repoPath }) => {
+          const content = workflowSource({
+            version: 1,
+            nodes: [
+              {
+                kind: "user-input",
+                id: "seed",
+                label: "Seed step",
+                question: "Seed?",
+                output: "seed.txt",
+              },
+              {
+                kind: "condition",
+                id: "check",
+                label: "Check answer",
+                condition: { file: "seed.txt", equals: "x" },
+                whenTrue: [
                   {
-                    x: pan.point.x + (pan.delta.x * step) / 10,
-                    y: pan.point.y + (pan.delta.y * step) / 10,
-                    id: 1,
+                    kind: "user-input",
+                    id: "yes",
+                    label: "Yes branch",
+                    question: "Yes?",
+                    output: "yes.txt",
                   },
                 ],
+                otherwise: [],
+              },
+            ],
+          });
+          await writeFile(path.join(repoPath, `breakpoint-${input}.py`), content);
+          await page.setViewportSize(WIDE);
+          await submitMessage(page, `/run-workflow breakpoint-${input}.py`);
+          await page.getByRole("button", { name: "Expand workflow graph" }).click();
+          const fit = page.getByRole("button", { name: "Fit", exact: true });
+          await fit.click();
+          const canvas = page.getByTestId("workflow-canvas");
+          await canvas.scrollIntoViewIfNeeded();
+          const wideBefore = await measureCompactPanelState(page);
+          const pan = await canvas.evaluate((element) => {
+            const el = element as HTMLElement;
+            const blocked =
+              '[id^="workflow-card:"], [id^="workflow-branch:"], button, [role="button"], input, textarea, select, [role="slider"]';
+            const view = el.getBoundingClientRect();
+            for (const delta of [
+              { x: 0, y: -80 },
+              { x: 0, y: 80 },
+              { x: 60, y: -70 },
+              { x: -60, y: -70 },
+              { x: 60, y: 70 },
+              { x: -60, y: 70 },
+            ])
+              for (const fy of [0.4, 0.55, 0.3, 0.7])
+                for (const fx of [0.08, 0.15, 0.25, 0.4, 0.55, 0.7, 0.85]) {
+                  const candidate = {
+                    x: view.left + view.width * fx,
+                    y: view.top + view.height * fy,
+                  };
+                  const end = { x: candidate.x + delta.x, y: candidate.y + delta.y };
+                  if (
+                    end.x < Math.max(4, view.left + 4) ||
+                    end.x > Math.min(window.innerWidth - 4, view.right - 4) ||
+                    end.y < Math.max(4, view.top + 4) ||
+                    end.y > Math.min(window.innerHeight - 4, view.bottom - 4)
+                  )
+                    continue;
+                  const target = document.elementFromPoint(candidate.x, candidate.y);
+                  if (!(target && el.contains(target) && !target.closest(blocked))) continue;
+                  const endTarget = document.elementFromPoint(end.x, end.y);
+                  if (!(endTarget && el.contains(endTarget) && !endTarget.closest(blocked)))
+                    continue;
+                  return { point: candidate, delta };
+                }
+            throw new Error("No wide blank canvas point found");
+          });
+          let touchEvents: {
+            type: string;
+            inputType: string | null;
+            isTrusted: boolean;
+            insideCanvas: boolean;
+            onCard: boolean;
+            onControl: boolean;
+          }[] = [];
+          if (input === "touch") {
+            await page.evaluate(() => {
+              const records: unknown[] = [];
+              (
+                window as unknown as { __breakpointTouchEvents: unknown[] }
+              ).__breakpointTouchEvents = records;
+              const canvasElement = document.querySelector('[data-testid="workflow-canvas"]');
+              for (const type of [
+                "pointerdown",
+                "pointermove",
+                "pointerup",
+                "touchstart",
+                "touchmove",
+                "touchend",
+              ]) {
+                window.addEventListener(
+                  type,
+                  (event) => {
+                    const pointer = event as PointerEvent;
+                    const element = event.target as Element | null;
+                    const isPointer = event.type.startsWith("pointer");
+                    records.push({
+                      type: event.type,
+                      inputType: isPointer ? (pointer.pointerType ?? null) : "touch",
+                      isTrusted: event.isTrusted,
+                      insideCanvas: Boolean(
+                        canvasElement && element instanceof Node && canvasElement.contains(element),
+                      ),
+                      onCard: Boolean(element?.closest?.('[id^="workflow-card:"]')),
+                      onControl: Boolean(element?.closest?.('button, [role="button"]')),
+                    });
+                  },
+                  true,
+                );
+              }
+            });
+            const cdp = await page.context().newCDPSession(page);
+            try {
+              await cdp.send("Input.dispatchTouchEvent", {
+                type: "touchStart",
+                touchPoints: [{ x: pan.point.x, y: pan.point.y, id: 1 }],
               });
-              await page.waitForTimeout(10);
+              for (let step = 1; step <= 10; step += 1) {
+                await cdp.send("Input.dispatchTouchEvent", {
+                  type: "touchMove",
+                  touchPoints: [
+                    {
+                      x: pan.point.x + (pan.delta.x * step) / 10,
+                      y: pan.point.y + (pan.delta.y * step) / 10,
+                      id: 1,
+                    },
+                  ],
+                });
+                await page.waitForTimeout(10);
+              }
+              await page.waitForTimeout(20);
+              await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+            } finally {
+              await cdp.detach();
             }
-            await page.waitForTimeout(20);
-            await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
-          } finally {
-            await cdp.detach();
+            touchEvents = (await page.evaluate(
+              () =>
+                (window as unknown as { __breakpointTouchEvents: unknown[] })
+                  .__breakpointTouchEvents,
+            )) as typeof touchEvents;
+            expect(
+              touchEvents.some(
+                (event) =>
+                  event.type === "pointerdown" &&
+                  event.inputType === "touch" &&
+                  event.isTrusted &&
+                  event.insideCanvas &&
+                  !event.onCard &&
+                  !event.onControl,
+              ),
+            ).toBe(true);
+            expect(touchEvents.some((event) => event.type === "touchstart")).toBe(true);
+            expect(touchEvents.some((event) => event.type === "touchmove")).toBe(true);
+            expect(touchEvents.some((event) => event.type === "touchend")).toBe(true);
+            await expect
+              .poll(async () => {
+                const first = await measureCompactPanelState(page);
+                await page.waitForTimeout(40);
+                const second = await measureCompactPanelState(page);
+                return Math.hypot(
+                  second.cardRelative[0] - first.cardRelative[0],
+                  second.cardRelative[1] - first.cardRelative[1],
+                );
+              })
+              .toBeLessThan(0.1);
+          } else {
+            await page.mouse.move(pan.point.x, pan.point.y);
+            await page.mouse.wheel(0, 90);
           }
-          touchEvents = (await page.evaluate(
-            () =>
-              (window as unknown as { __breakpointTouchEvents: unknown[] }).__breakpointTouchEvents,
-          )) as typeof touchEvents;
-          expect(
-            touchEvents.some(
-              (event) =>
-                event.type === "pointerdown" &&
-                event.inputType === "touch" &&
-                event.isTrusted &&
-                event.insideCanvas &&
-                !event.onCard &&
-                !event.onControl,
-            ),
-          ).toBe(true);
-          expect(touchEvents.some((event) => event.type === "touchstart")).toBe(true);
-          expect(touchEvents.some((event) => event.type === "touchmove")).toBe(true);
-          expect(touchEvents.some((event) => event.type === "touchend")).toBe(true);
           await expect
             .poll(async () => {
-              const first = await measureCompactPanelState(page);
-              await page.waitForTimeout(40);
-              const second = await measureCompactPanelState(page);
+              const state = await measureCompactPanelState(page);
               return Math.hypot(
-                second.cardRelative[0] - first.cardRelative[0],
-                second.cardRelative[1] - first.cardRelative[1],
+                state.cardRelative[0] - wideBefore.cardRelative[0],
+                state.cardRelative[1] - wideBefore.cardRelative[1],
               );
             })
-            .toBeLessThan(0.1);
-        } else {
-          await page.mouse.move(pan.point.x, pan.point.y);
-          await page.mouse.wheel(0, 90);
-        }
-        await expect
-          .poll(async () => {
-            const state = await measureCompactPanelState(page);
-            return Math.hypot(
-              state.cardRelative[0] - wideBefore.cardRelative[0],
-              state.cardRelative[1] - wideBefore.cardRelative[1],
-            );
-          })
-          .toBeGreaterThan(20);
-        const wideAfterPan = await measureCompactPanelState(page);
-        expect(wideAfterPan.scale).toBe(wideBefore.scale);
-        expect(wideAfterPan.ids).toEqual(wideBefore.ids);
-        expect(wideAfterPan.selected).toEqual(wideBefore.selected);
-        expect(wideAfterPan.translates).toEqual(wideBefore.translates);
-        expect(wideAfterPan.ancestors).toEqual(wideBefore.ancestors);
-        expect(wideAfterPan.window).toEqual(wideBefore.window);
-        expect(wideAfterPan.canvas).toEqual(wideBefore.canvas);
-        for (const [index, offset] of wideAfterPan.offsets.entries()) {
-          const base = wideBefore.offsets[index]!;
-          expect(offset.id).toBe(base.id);
-          expect(Math.abs(offset.x - base.x)).toBeLessThan(0.05);
-          expect(Math.abs(offset.y - base.y)).toBeLessThan(0.05);
-          expect(Math.abs(offset.width - base.width)).toBeLessThan(0.05);
-          expect(Math.abs(offset.height - base.height)).toBeLessThan(0.05);
-        }
-        await page.setViewportSize({ width: 390, height: 620 });
-        await page.waitForTimeout(150);
-        const narrowBeforeFit = await measureCompactPanelState(page);
-        expect(narrowBeforeFit.panelFound).toBe(true);
-        expect(narrowBeforeFit.scrollable).toBe(true);
-        expect(narrowBeforeFit.ids).toEqual(wideAfterPan.ids);
-        expect(narrowBeforeFit.selected).toEqual(wideAfterPan.selected);
-        expect(narrowBeforeFit.translates.every(([, translate]) => translate === "none")).toBe(
-          true,
-        );
-        expect(narrowBeforeFit.window).toEqual(wideAfterPan.window);
-        await capture(page, testInfo, `r4-breakpoint-${input}-before-fit`);
-        await fit.click();
-        await page.waitForTimeout(120);
-        const compact = await exerciseCompactPanel(
-          page,
-          testInfo,
-          `breakpoint-${input}`,
-          input,
-          input === "touch" ? { framePacedTouch: true } : undefined,
-        );
-        await saveEvidence(testInfo, `r4-breakpoint-${input}`, {
-          input,
-          method: input === "touch" ? "cdp-touch-single-finger" : "mouse-wheel",
-          widePan: {
-            point: pan.point,
-            delta: pan.delta,
-            before: wideBefore,
-            after: wideAfterPan,
-            shift: [
-              wideAfterPan.cardRelative[0] - wideBefore.cardRelative[0],
-              wideAfterPan.cardRelative[1] - wideBefore.cardRelative[1],
-            ],
-            touchEvents,
-          },
-          narrowBeforeFit,
-          compact,
+            .toBeGreaterThan(20);
+          const wideAfterPan = await measureCompactPanelState(page);
+          expect(wideAfterPan.scale).toBe(wideBefore.scale);
+          expect(wideAfterPan.ids).toEqual(wideBefore.ids);
+          expect(wideAfterPan.selected).toEqual(wideBefore.selected);
+          expect(wideAfterPan.translates).toEqual(wideBefore.translates);
+          expect(wideAfterPan.ancestors).toEqual(wideBefore.ancestors);
+          expect(wideAfterPan.window).toEqual(wideBefore.window);
+          expect(wideAfterPan.canvas).toEqual(wideBefore.canvas);
+          for (const [index, offset] of wideAfterPan.offsets.entries()) {
+            const base = wideBefore.offsets[index]!;
+            expect(offset.id).toBe(base.id);
+            expect(Math.abs(offset.x - base.x)).toBeLessThan(0.05);
+            expect(Math.abs(offset.y - base.y)).toBeLessThan(0.05);
+            expect(Math.abs(offset.width - base.width)).toBeLessThan(0.05);
+            expect(Math.abs(offset.height - base.height)).toBeLessThan(0.05);
+          }
+          await page.setViewportSize({ width: 390, height: 620 });
+          await page.waitForTimeout(150);
+          const narrowBeforeFit = await measureCompactPanelState(page);
+          expect(narrowBeforeFit.panelFound).toBe(true);
+          expect(narrowBeforeFit.scrollable).toBe(true);
+          expect(narrowBeforeFit.ids).toEqual(wideAfterPan.ids);
+          expect(narrowBeforeFit.selected).toEqual(wideAfterPan.selected);
+          expect(narrowBeforeFit.translates.every(([, translate]) => translate === "none")).toBe(
+            true,
+          );
+          expect(narrowBeforeFit.window).toEqual(wideAfterPan.window);
+          await capture(page, testInfo, `r4-breakpoint-${input}-before-fit`);
+          await fit.click();
+          await page.waitForTimeout(120);
+          const compact = await exerciseCompactPanel(
+            page,
+            testInfo,
+            `breakpoint-${input}`,
+            input,
+            input === "touch" ? { framePacedTouch: true } : undefined,
+          );
+          await saveEvidence(testInfo, `r4-breakpoint-${input}`, {
+            input,
+            method: input === "touch" ? "cdp-touch-single-finger" : "mouse-wheel",
+            widePan: {
+              point: pan.point,
+              delta: pan.delta,
+              before: wideBefore,
+              after: wideAfterPan,
+              shift: [
+                wideAfterPan.cardRelative[0] - wideBefore.cardRelative[0],
+                wideAfterPan.cardRelative[1] - wideBefore.cardRelative[1],
+              ],
+              touchEvents,
+            },
+            narrowBeforeFit,
+            compact,
+          });
         });
-      });
-    });
+      },
+    );
   }
 
   compactScrollTest(
@@ -5421,7 +5433,10 @@ async function r24RunDetailsLifecycle(
         }
         await expect(review).toBeVisible();
         await markHistory("opened");
-        if (!narrow) expect(await reviewTabs().count()).toBe(1);
+        if (!narrow) {
+          await reviewTabs().first().waitFor({ state: "attached" });
+          expect(await reviewTabs().count()).toBe(1);
+        }
         await review.getByLabel("Workflow answer").fill("history tab draft");
         await review.getByRole("button", { name: "Back to workflow" }).click();
         await markHistory("returned");
@@ -9089,6 +9104,4069 @@ test("R27 cancellation while disconnected clears only confirmed indicators", asy
       await remoteContext.close();
       await recordRemote("closed");
       await saveEvidence(testInfo, "r27-reconnect", states);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Loaded workflow management browser harness. Mounts this tree's real client
+// components in an isolated out-of-checkout temporary site. RPC calls cross an
+// explicit synthetic bridge; no installed plugin or production daemon is used.
+// ---------------------------------------------------------------------------
+import { createServer } from "node:http";
+import {
+  copyFile,
+  mkdir as mkdirAsync,
+  rename as renameAsync,
+  unlink as unlinkAsync,
+} from "node:fs/promises";
+import { build } from "esbuild";
+
+const managedRepoRoot = path.resolve(__dirname, "../../../..");
+let managedBundlePromise: Promise<string> | undefined;
+
+function managedSiteFiles() {
+  const plugin = path.join(managedRepoRoot, "plugins/agent-orchestration");
+  return {
+    pluginShim: `export const defineRpc = (value) => value;
+export const defineSubscription = (value) => value;
+export const defineTranslations = (value) => value;`,
+    clientShim: `import React, { useEffect, useMemo, useRef, useState } from "react";
+export const defineTranslations = (value) => value;
+export function useTranslation(resources) {
+  const locale = window.__locale || "en";
+  const dict = (resources && resources.resources && (resources.resources[locale] || resources.resources.en)) || {};
+  const t = React.useCallback((key, params) => {
+    let value = dict[key] ?? key;
+    if (params) {
+      for (const [name, replacement] of Object.entries(params)) {
+        value = value.replace(new RegExp("\\\\{\\\\{" + name + "\\\\}\\\\}", "g"), String(replacement));
+      }
+    }
+    return value;
+  }, [resources, locale]);
+  return { t, locale };
+}
+export function useRpc(contract) {
+  return useMemo(() => (input) => window.__paseoRpc(contract && contract.name ? contract.name : String(contract), input), [contract]);
+}
+export function useSubscription(contract, input, onEvent) {
+  const callback = useRef(onEvent);
+  callback.current = onEvent;
+  const key = JSON.stringify(input);
+  useEffect(() => {
+    const entry = { method: contract && contract.name ? contract.name : String(contract), input, callback };
+    window.__subs = window.__subs || [];
+    window.__subs.push(entry);
+    return () => {
+      window.__subs = (window.__subs || []).filter((item) => item !== entry);
+    };
+  }, [contract, key]);
+  return { status: "live", error: undefined, ready: Promise.resolve() };
+}
+export function useWorkspaceLayout(workspaceId, selector) {
+  const state = {
+    workspaceId,
+    tabs: [],
+    panes: [],
+    focusedPaneId: null,
+    focusedTabId: null,
+    explorer: { visible: false },
+    open() {},
+    focus() {},
+    close() {},
+    move() {},
+    closePane() {},
+    explorerActions: { show() {}, hide() {}, toggle() {} },
+  };
+  return selector ? selector(state) : { get: () => state, source: { layout: () => state }, ...state };
+}
+export function useTabState(_tab, _parser, initial) {
+  return useState(initial);
+}
+export function usePaseo() {
+  return {
+    agents: { ref: () => ({ refresh: async () => ({ agent: null }), startTurn: async () => "" }) },
+    providers: { listModels: async () => ({ models: [] }) },
+  };
+}
+export function useHosts() {
+  return [];
+}
+window.__emit = (method, event) => {
+  for (const entry of [...(window.__subs || [])]) {
+    if (entry.method === method) entry.callback.current && entry.callback.current(event);
+  }
+};`,
+    uiShim: `import React from "react";
+export { Pressable, ScrollView, StyleSheet, Text, TextInput, View, Platform } from "react-native-web";
+export function Icon() { return null; }
+export function Markdown({ children }) { return React.createElement("span", null, children); }
+function ModalView({ children }) { return React.createElement("div", null, children); }
+ModalView.Content = ({ children }) => React.createElement("div", null, children);
+export const Modal = ModalView;
+export function WorkspaceRowBadge() { return null; }`,
+    entry: `import React, { useEffect, useState } from "react";
+import { createRoot } from "react-dom/client";
+import { OrchestrationPanel } from ${JSON.stringify(path.join(plugin, "client/panel.tsx"))};
+import { WorkflowCanvas } from ${JSON.stringify(path.join(plugin, "client/workflow-canvas.tsx"))};
+
+const colors = {
+  surface0: "#14161b",
+  surface1: "#1c1f26",
+  surface2: "#292e38",
+  border: "#444950",
+  foreground: "#fafafa",
+  foregroundMuted: "#babeca",
+  accent: "#316ad8",
+  accentForeground: "#fff",
+  statusDanger: "#fc8087",
+  statusWarning: "#ffc059",
+  statusSuccess: "#58c080",
+};
+const params = new URLSearchParams(location.search);
+const mode = params.get("mode") || "panel";
+const agentId = params.get("agent") || "agent";
+
+function CanvasHarness() {
+  const [doc, setDoc] = useState("doc-a");
+  const [states, setStates] = useState({
+    "doc-a": {
+      documentId: "doc-a",
+      viewport: { zoom: 1, pan: { x: 0, y: 0 } },
+      expanded: [],
+      selection: null,
+      note: "document note a",
+      nodes: [
+        { kind: "approval", id: "alpha", label: "Alpha sign-off", question: "Ready?", output: "a.json" },
+        { kind: "user-input", id: "beta", label: "Beta reply", question: "Reply?", output: "b.json" },
+      ],
+    },
+    "doc-b": {
+      documentId: "doc-b",
+      viewport: { zoom: 1.5, pan: { x: 8, y: 4 } },
+      expanded: [],
+      selection: "beta",
+      note: "document note b",
+      nodes: [
+        { kind: "approval", id: "alpha", label: "Alpha sign-off", question: "Ready?", output: "a.json" },
+        { kind: "user-input", id: "beta", label: "Beta reply", question: "Reply?", output: "b.json" },
+      ],
+    },
+  });
+  const current = states[doc];
+  const patch = (update) => setStates((previous) => ({ ...previous, [doc]: { ...previous[doc], ...update } }));
+  const reorder = (source, destination, commit) => {
+    if (source === destination) return undefined;
+    const ids = current.nodes.map((node) => node.id);
+    const from = ids.indexOf(source);
+    const to = ids.indexOf(destination);
+    if (from === -1 || to === -1) return undefined;
+    const side = from < to ? "after" : "before";
+    if (commit) {
+      setStates((previous) => {
+        const state = previous[doc];
+        const list = [...state.nodes];
+        const [moved] = list.splice(list.findIndex((node) => node.id === source), 1);
+        const landing = list.findIndex((node) => node.id === destination);
+        list.splice(side === "before" ? landing : landing + 1, 0, moved);
+        return { ...previous, [doc]: { ...state, nodes: list, selection: source } };
+      });
+    }
+    return side;
+  };
+  return React.createElement(
+    "div",
+    { "data-testid": "canvas-harness" },
+    React.createElement("button", { "data-testid": "canvas-doc-a", onClick: () => setDoc("doc-a") }, "A"),
+    React.createElement("button", { "data-testid": "canvas-doc-b", onClick: () => setDoc("doc-b") }, "B"),
+    React.createElement("label", null, "Document text",
+      React.createElement("input", {
+        "data-testid": "canvas-note",
+        value: current.note,
+        onChange: (event) => patch({ note: event.target.value }),
+      }),
+    ),
+    React.createElement("div", { style: { width: "100%", height: 520 } },
+      React.createElement(WorkflowCanvas, {
+        nodes: current.nodes,
+        colors,
+        allowFreePan: true,
+        documentId: doc,
+        selected: current.selection,
+        select: (id) => patch({ selection: id }),
+        reorder,
+        documentState: current,
+        onDocumentStateChange: (update) => {
+          const id = update.documentId || doc;
+          setStates((previous) => ({ ...previous, [id]: { ...previous[id], ...update } }));
+        },
+      }),
+    ),
+    React.createElement("pre", { "data-testid": "canvas-state" }, JSON.stringify(states)),
+    React.createElement("div", { "data-testid": "canvas-page-spacer", style: { height: 3000 } }),
+  );
+}
+
+function Harness() {
+  const [compact, setCompact] = useState(window.innerWidth < 600);
+  useEffect(() => {
+    const update = () => setCompact(window.innerWidth < 600);
+    window.addEventListener("resize", update);
+    return () => window.removeEventListener("resize", update);
+  }, []);
+  if (mode === "canvas") return React.createElement(CanvasHarness);
+  return React.createElement(
+    "div",
+    { "data-testid": "panel-harness", style: { height: "100%", display: "flex", flexDirection: "column" } },
+    React.createElement(OrchestrationPanel, {
+      agentId,
+      params: { agentId },
+      workspaceId: "space",
+      theme: { colors },
+      host: { id: "local", label: "Local" },
+      layout: { compact, platform: "web" },
+      revision: 1,
+      openScreen() {},
+      navigation: { openAgent() {} },
+      tab: { id: "panel", state: undefined, setState() {}, setTitle() {}, setModified() {} },
+    }),
+  );
+}
+
+const root = createRoot(document.getElementById("root"));
+root.render(React.createElement(Harness));`,
+  };
+}
+
+async function managedBundle() {
+  if (managedBundlePromise) return managedBundlePromise;
+  managedBundlePromise = (async () => {
+    const site = await mkdtemp(path.join(tmpdir(), "paseo-managed-bundle-"));
+    const files = managedSiteFiles();
+    const pluginShim = path.join(site, "plugin-shim.ts");
+    const clientShim = path.join(site, "client-shim.tsx");
+    const uiShim = path.join(site, "ui-shim.tsx");
+    const entry = path.join(site, "entry.tsx");
+    await writeFile(pluginShim, files.pluginShim);
+    await writeFile(clientShim, files.clientShim);
+    await writeFile(uiShim, files.uiShim);
+    await writeFile(entry, files.entry);
+    const result = await build({
+      entryPoints: [entry],
+      outfile: path.join(site, "bundle.js"),
+      bundle: true,
+      write: false,
+      format: "iife",
+      platform: "browser",
+      jsx: "automatic",
+      absWorkingDir: managedRepoRoot,
+      nodePaths: [path.join(managedRepoRoot, "node_modules")],
+      alias: {
+        "@getpaseo/plugin/client/ui": uiShim,
+        "@getpaseo/plugin/client": clientShim,
+        "@getpaseo/plugin": pluginShim,
+        "react-native": "react-native-web",
+      },
+      define: { "process.env.NODE_ENV": '"development"' },
+      loader: { ".ts": "tsx", ".tsx": "tsx" },
+      logLevel: "silent",
+      sourcemap: false,
+    });
+    await rm(site, { recursive: true, force: true });
+    const output = result.outputFiles.find((file) => file.path.endsWith(".js"));
+    if (!output) throw new Error("Managed browser bundle was not generated.");
+    return output.text;
+  })();
+  return managedBundlePromise;
+}
+
+async function withManagedHarness(
+  page: Page,
+  options: {
+    mode?: "panel" | "canvas";
+    agentId?: string;
+    viewport?: { width: number; height: number };
+    locale?: string;
+    handler: (method: string, input: unknown) => Promise<unknown> | unknown;
+  },
+  run: (context: {
+    calls: Array<{ method: string; input: unknown }>;
+    site: string;
+    temp: string;
+    emit(method: string, event: unknown): Promise<void>;
+  }) => Promise<void>,
+) {
+  const bundle = await managedBundle();
+  const temp = await mkdtemp(path.join(tmpdir(), "paseo-managed-site-"));
+  const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>html,body{margin:0;padding:0;height:100%;background:#14161b;color:#fafafa;font-family:sans-serif}#root{height:100%}</style></head><body><div id="root"></div><script src="/bundle.js"></script></body></html>`;
+  await writeFile(path.join(temp, "index.html"), html);
+  await writeFile(path.join(temp, "bundle.js"), bundle);
+  const calls: Array<{ method: string; input: unknown }> = [];
+  const server = createServer((request, response) => {
+    const file = request.url === "/bundle.js" ? "bundle.js" : "index.html";
+    void readFile(path.join(temp, file)).then(
+      (body) => {
+        response.writeHead(200, {
+          "content-type": file.endsWith(".js") ? "text/javascript" : "text/html",
+          "cache-control": "no-store",
+        });
+        response.end(body);
+        return undefined;
+      },
+      () => {
+        response.writeHead(404);
+        response.end();
+        return undefined;
+      },
+    );
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("Managed site did not bind a port.");
+  const site = `http://127.0.0.1:${address.port}`;
+  console.info("Managed test site", site);
+  try {
+    page.on("pageerror", (error) => console.error(error.message));
+    const binding = "__paseoRpc_" + randomUUID();
+    await page.exposeFunction(binding, async (method: string, input: unknown) => {
+      calls.push({ method, input });
+      return options.handler(method, input);
+    });
+    await page.addInitScript(
+      ({ locale, origin, binding: rpcName }) => {
+        if (window.location.origin !== origin) return;
+        const runtime = window as unknown as Record<string, unknown>;
+        runtime.__locale = locale;
+        runtime.__paseoRpc = (...args: unknown[]) =>
+          (runtime[rpcName] as (...values: unknown[]) => unknown)(...args);
+      },
+      { locale: options.locale ?? "en", origin: site, binding },
+    );
+    await page.setViewportSize(options.viewport ?? { width: 1280, height: 900 });
+    const query = new URLSearchParams({ mode: options.mode ?? "panel" });
+    if (options.agentId) query.set("agent", options.agentId);
+    await page.goto(`${site}/?${query.toString()}`);
+    await run({
+      calls,
+      site,
+      temp,
+      emit: (method, event) =>
+        page.evaluate(
+          ([name, payload]) =>
+            (window as unknown as { __emit?: (m: string, e: unknown) => void }).__emit?.(
+              name,
+              payload,
+            ),
+          [method, event] as const,
+        ),
+    });
+  } finally {
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      server.closeAllConnections();
+    });
+    await rm(temp, { recursive: true, force: true });
+    console.info("Closed managed test site", site);
+  }
+}
+
+function managedBrowserView(overrides: Record<string, unknown> = {}) {
+  const ids = Array.from({ length: 10 }, () => randomUUID());
+  const documents = ids.map((id, index) => ({
+    documentId: id,
+    templateKey: `key:dir/flow-${index + 1}.py`,
+    name: `flow-${index + 1}`,
+    path: `dir/flow-${index + 1}.py`,
+    origin: "template",
+    dirty: index === 9,
+    updatedAt: index + 1,
+  }));
+  const templates = documents.map((document, index) => ({
+    templateKey: document.templateKey,
+    name: document.name,
+    path: document.path,
+    resolvedPath: document.path,
+    favorite: index === 1,
+    available: true,
+    runCount: index === 0 ? 100 : 0,
+  }));
+  return {
+    ids,
+    view: {
+      workspaceId: "space",
+      revision: 1,
+      templates,
+      documents,
+      openOrder: ids,
+      selectedDocumentId: ids[0],
+      counts: { unsaved: 1, running: 0, approval: 0, input: 0, failed: 0 },
+      history: [],
+      recent: [] as string[],
+      ...overrides,
+    },
+  };
+}
+
+type ManagedBrowserTemplate = Record<string, unknown> & {
+  templateKey: string;
+  path: string;
+  favorite: boolean;
+  available: boolean;
+  error?: string;
+  resolvedPath?: string;
+};
+
+interface ManagedBrowserView {
+  workspaceId: string;
+  revision: number;
+  templates: ManagedBrowserTemplate[];
+  documents: Array<Record<string, unknown> & { documentId: string; dirty?: boolean }>;
+  openOrder: string[];
+  selectedDocumentId?: string;
+  counts: Record<string, unknown>;
+  history: unknown[];
+}
+
+function bridgeDocumentOrigin(source: { kind: string; mode?: string }) {
+  if (source.kind === "history") return source.mode === "draft" ? "history-draft" : "history-view";
+  return source.kind === "current" ? "current" : "template";
+}
+
+function managedBridgeState(initial: Record<string, unknown>) {
+  const state = { view: initial as unknown as ManagedBrowserView };
+  const handler = (method: string, input: unknown) => {
+    const payload = (input ?? {}) as Record<string, unknown>;
+    if (method === "orchestration.workflow.manage.list") return state.view;
+    if (method === "orchestration.workflow.state.write") {
+      const removed = new Set((payload.removeDocuments as string[]) ?? []);
+      const incoming = payload.documents as ManagedBrowserView["documents"] | undefined;
+      const documents = (incoming ?? state.view.documents).filter(
+        (document) => !removed.has(document.documentId),
+      );
+      const requestedOrder = payload.openOrder as string[] | undefined;
+      const openOrder = (requestedOrder ?? state.view.openOrder).filter((id) =>
+        documents.some((document) => document.documentId === id),
+      );
+      const selected =
+        payload.selectedDocumentId === null
+          ? undefined
+          : ((payload.selectedDocumentId as string | undefined) ?? state.view.selectedDocumentId);
+      state.view = {
+        ...state.view,
+        revision: state.view.revision + 1,
+        documents,
+        openOrder,
+        ...(selected ? { selectedDocumentId: selected } : {}),
+        counts: {
+          ...state.view.counts,
+          unsaved: documents.filter((document: { dirty?: boolean }) => document.dirty).length,
+        },
+      };
+      return { state: state.view };
+    }
+    if (method === "orchestration.workflow.favorite.set") {
+      const previous = state.view;
+      const templates: ManagedBrowserTemplate[] = previous.templates.map((template) =>
+        template.templateKey === payload.templateKey
+          ? { ...template, favorite: Boolean(payload.favorite) }
+          : template,
+      );
+      state.view = { ...previous, revision: previous.revision + 1, templates };
+      return { state: state.view };
+    }
+    if (method === "orchestration.workflow.document.open") {
+      const source = payload.source as {
+        kind: string;
+        path?: string;
+        runId?: string;
+        mode?: string;
+      };
+      const id = randomUUID();
+      const docPath = source.path ?? "history.py";
+      const document = {
+        documentId: id,
+        templateKey: `key:${docPath}`,
+        name: docPath.replace(/\.py$/, "").split("/").at(-1),
+        path: docPath,
+        origin: bridgeDocumentOrigin(source),
+        dirty: false,
+      };
+      if (document.origin !== "history-view") {
+        state.view = {
+          ...state.view,
+          revision: state.view.revision + 1,
+          documents: [...state.view.documents, document],
+          openOrder: [...state.view.openOrder, id],
+          selectedDocumentId: id,
+        };
+      }
+      return {
+        documentId: id,
+        templateKey: document.templateKey,
+        path: docPath,
+        resolvedPath: docPath,
+        source: `print('${document.origin}')`,
+        digest: `digest-${document.origin}`,
+        origin: document.origin,
+        persisted: document.origin !== "history-view",
+        revision: state.view.revision,
+      };
+    }
+    if (method === "orchestration.workflow.document.read") {
+      const source = payload.source as { runId: string };
+      const rows = state.view.history as Array<{ path: string; runs: Array<{ runId: string }> }>;
+      const group = rows.find((g) => g.runs.some((item) => item.runId === source.runId));
+      if (!group) throw new Error("Unknown history entry");
+      return {
+        documentId: randomUUID(),
+        path: group.path,
+        source: "print('snapshot')",
+        digest: "snapshot",
+        origin: "history-view",
+      };
+    }
+    if (method === "orchestration.workflow.history.page") {
+      const groups = state.view.history as Array<{ templateKey: string; runs: unknown[] }>;
+      const entries = groups.find((group) => group.templateKey === payload.templateKey)?.runs ?? [];
+      return { entries, total: entries.length };
+    }
+    return {};
+  };
+  return { state, handler };
+}
+
+function managedRunTab(runId: string, request: string, overrides: Record<string, unknown> = {}) {
+  return {
+    runId,
+    request,
+    workflowName: request,
+    status: "running",
+    waitingForUser: false,
+    pendingCount: 0,
+    startedAt: 1,
+    writeConflict: false,
+    ...overrides,
+  };
+}
+
+interface CdpClient {
+  send(method: string, params?: Record<string, unknown>): Promise<unknown>;
+  detach(): Promise<void>;
+}
+
+async function managedTouchClient(page: Page): Promise<CdpClient> {
+  const client = await page.context().newCDPSession(page);
+  await client.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
+  return client;
+}
+
+async function managedTouchTap(page: Page, cdp: CdpClient, target: Locator) {
+  await target.scrollIntoViewIfNeeded().catch(() => undefined);
+  const box = await target.boundingBox();
+  if (!box) throw new Error("Missing managed touch target");
+  const x = box.x + box.width / 2;
+  const y = box.y + box.height / 2;
+  await cdp.send("Input.dispatchTouchEvent", {
+    type: "touchStart",
+    touchPoints: [{ x, y, id: 1, radiusX: 2, radiusY: 2, force: 1 }],
+  });
+  await page.waitForTimeout(35);
+  await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  await page.waitForTimeout(35);
+}
+
+interface ProductionCanvasSnapshot {
+  content: {
+    left: string;
+    top: string;
+    transform: string;
+    scale: number | null;
+    rect: { x: number; y: number; width: number; height: number } | null;
+  } | null;
+  cards: Array<{
+    id: string;
+    left: string;
+    top: string;
+    label: string | null;
+    selected: boolean;
+  }>;
+}
+
+async function managedProductionCanvas(page: Page): Promise<ProductionCanvasSnapshot | null> {
+  return page.evaluate(() => {
+    const canvas = document.querySelector<HTMLElement>('[data-testid="workflow-canvas"]');
+    if (!canvas) return null;
+    const content = Array.from(canvas.querySelectorAll<HTMLElement>("div")).find(
+      (element) =>
+        element.style.transform &&
+        element.style.transform.includes("scale(") &&
+        ["left top", "top left"].includes(element.style.transformOrigin),
+    );
+    const rect = content?.getBoundingClientRect();
+    const width = content ? Number.parseFloat(content.style.width) || content.offsetWidth : 0;
+    const cards = Array.from(canvas.querySelectorAll<HTMLElement>('[id^="workflow-card:"]')).map(
+      (element) => ({
+        id: element.id.slice("workflow-card:".length),
+        left: element.style.left,
+        top: element.style.top,
+        label: element.getAttribute("aria-label"),
+        selected:
+          element.getAttribute("aria-selected") === "true" ||
+          /49, 106, 216/.test(getComputedStyle(element).borderColor),
+      }),
+    );
+    return {
+      content: content
+        ? {
+            left: content.style.left,
+            top: content.style.top,
+            transform: content.style.transform,
+            scale: rect && width ? rect.width / width : null,
+            rect: rect ? { x: rect.x, y: rect.y, width: rect.width, height: rect.height } : null,
+          }
+        : null,
+      cards,
+    };
+  });
+}
+
+async function managedOpenProductionCanvas(page: Page) {
+  const canvasButton = page.getByRole("button", { name: "Canvas", exact: true });
+  const surface = page.getByTestId("workflow-canvas");
+  const expand = page.getByRole("button", { name: "Expand workflow graph" });
+  if (!(await surface.isVisible())) {
+    if (!(await expand.isVisible())) await canvasButton.click();
+    await expand.click();
+  }
+  await expect(surface).toBeVisible();
+  await expect
+    .poll(async () => (await managedProductionCanvas(page))?.cards.length ?? 0)
+    .toBeGreaterThanOrEqual(1);
+}
+
+function managedStructuredSource(label: string) {
+  return workflowSource({
+    version: 1,
+    nodes: [
+      {
+        kind: "user-input",
+        id: "review",
+        label: `${label} review`,
+        question: "Ready?",
+        output: "answer.json",
+      },
+      { kind: "end", id: "end", label: "Finish" },
+    ],
+  });
+}
+
+interface ScrollMetric {
+  scrollTop: number;
+  scrollLeft: number;
+  count: number;
+  ancestors: Array<{
+    tag: string;
+    id: string | null;
+    testId: string | null;
+    scrollTop: number;
+    scrollLeft: number;
+  }>;
+  window: { x: number; y: number };
+  canvas: {
+    content: ProductionCanvasSnapshot["content"];
+    cards: ProductionCanvasSnapshot["cards"];
+  } | null;
+}
+
+async function managedFindScrollable(page: Page, point: { x: number; y: number }) {
+  return page.evaluate(({ x, y }) => {
+    const describe = (element: Element) => ({
+      tag: element.tagName,
+      id: element.id || null,
+      testId: element.getAttribute("data-testid"),
+      role: element.getAttribute("role"),
+      className: typeof element.className === "string" ? element.className.slice(0, 80) : "",
+    });
+    const chain = document.elementsFromPoint(x, y) as HTMLElement[];
+    const target = chain.find((element) => {
+      const style = getComputedStyle(element);
+      return (
+        /(auto|scroll)/.test(style.overflowY) && element.scrollHeight > element.clientHeight + 8
+      );
+    });
+    if (!target) return null;
+    for (const element of document.querySelectorAll("[data-managed-scroll]"))
+      element.removeAttribute("data-managed-scroll");
+    target.setAttribute("data-managed-scroll", "target");
+    return {
+      hitChain: chain.slice(0, 8).map(describe),
+      target: describe(target),
+      scrollHeight: target.scrollHeight,
+      clientHeight: target.clientHeight,
+      rect: target.getBoundingClientRect().toJSON() as Record<string, number>,
+    };
+  }, point);
+}
+
+async function managedScrollMetrics(page: Page): Promise<ScrollMetric | null> {
+  return page.evaluate(() => {
+    const element = document.querySelector<HTMLElement>('[data-managed-scroll="target"]');
+    if (!element) return null;
+    const ancestors: Array<{
+      tag: string;
+      id: string | null;
+      testId: string | null;
+      scrollTop: number;
+      scrollLeft: number;
+    }> = [];
+    let parent = element.parentElement;
+    while (parent) {
+      ancestors.push({
+        tag: parent.tagName,
+        id: parent.id || null,
+        testId: parent.getAttribute("data-testid"),
+        scrollTop: parent.scrollTop,
+        scrollLeft: parent.scrollLeft,
+      });
+      parent = parent.parentElement;
+    }
+    const canvas = document.querySelector<HTMLElement>('[data-testid="workflow-canvas"]');
+    let canvasMetric: ScrollMetric["canvas"] = null;
+    if (canvas) {
+      const content = Array.from(canvas.querySelectorAll<HTMLElement>("div")).find(
+        (candidate) =>
+          candidate.style.transform &&
+          candidate.style.transform.includes("scale(") &&
+          ["left top", "top left"].includes(candidate.style.transformOrigin),
+      );
+      const rect = content?.getBoundingClientRect();
+      const width = content ? Number.parseFloat(content.style.width) || content.offsetWidth : 0;
+      const cards = Array.from(canvas.querySelectorAll<HTMLElement>('[id^="workflow-card:"]')).map(
+        (card) => ({
+          id: card.id.slice("workflow-card:".length),
+          left: card.style.left,
+          top: card.style.top,
+          label: card.getAttribute("aria-label"),
+          selected:
+            card.getAttribute("aria-selected") === "true" ||
+            /49, 106, 216/.test(getComputedStyle(card).borderColor),
+        }),
+      );
+      canvasMetric = {
+        content: content
+          ? {
+              left: content.style.left,
+              top: content.style.top,
+              transform: content.style.transform,
+              scale: rect && width ? rect.width / width : null,
+              rect: rect ? { x: rect.x, y: rect.y, width: rect.width, height: rect.height } : null,
+            }
+          : null,
+        cards,
+      };
+    }
+    return {
+      scrollTop: element.scrollTop,
+      scrollLeft: element.scrollLeft,
+      count: document.querySelectorAll('[data-managed-scroll="target"]').length,
+      ancestors,
+      window: { x: window.scrollX, y: window.scrollY },
+      canvas: canvasMetric,
+    };
+  });
+}
+
+async function managedTouchScroll(
+  page: Page,
+  cdp: CdpClient,
+  point: { x: number; y: number },
+  distance = 190,
+) {
+  const before = await managedScrollMetrics(page);
+  if (!before) throw new Error("Missing scrollable managed list");
+  const frames: ScrollMetric[] = [];
+  const phases: string[] = [];
+  await cdp.send("Input.dispatchTouchEvent", {
+    type: "touchStart",
+    touchPoints: [{ x: point.x, y: point.y, id: 1, radiusX: 2, radiusY: 2, force: 1 }],
+  });
+  const steps = 10;
+  for (let index = 1; index <= steps; index += 1) {
+    const y = point.y - (distance * index) / steps;
+    await cdp.send("Input.dispatchTouchEvent", {
+      type: "touchMove",
+      touchPoints: [{ x: point.x, y, id: 1, radiusX: 2, radiusY: 2, force: 1 }],
+    });
+    await page.waitForTimeout(16);
+    const metric = await managedScrollMetrics(page);
+    if (metric) {
+      frames.push(metric);
+      phases.push("move");
+    }
+  }
+  await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  let stable = 0;
+  let last = -1;
+  let ticks = 0;
+  while (ticks < 80 && stable < 6) {
+    await page.waitForTimeout(16);
+    const metric = await managedScrollMetrics(page);
+    if (!metric) break;
+    frames.push(metric);
+    phases.push("inertia");
+    if (metric.scrollTop === last) stable += 1;
+    else {
+      stable = 0;
+      last = metric.scrollTop;
+    }
+    ticks += 1;
+  }
+  const after = await managedScrollMetrics(page);
+  return { before, frames, phases, after, stableFrames: stable };
+}
+
+function managedScrollAssertEqual(frame: ScrollMetric, before: ScrollMetric) {
+  expect(frame.scrollLeft).toBe(before.scrollLeft);
+  expect(frame.window).toEqual(before.window);
+  expect(frame.canvas).toEqual(before.canvas);
+  expect(frame.ancestors.length).toBe(before.ancestors.length);
+  for (let index = 0; index < frame.ancestors.length; index += 1) {
+    expect(frame.ancestors[index]?.scrollTop).toBe(before.ancestors[index]?.scrollTop);
+    expect(frame.ancestors[index]?.scrollLeft).toBe(before.ancestors[index]?.scrollLeft);
+  }
+}
+
+interface CanvasDocState {
+  viewport?: { zoom: number; pan: { x: number; y: number } };
+  selection?: string | null;
+  note?: string;
+  nodes?: Array<{ id: string; label: string }>;
+}
+
+async function managedCanvasStates(page: Page): Promise<Record<string, CanvasDocState>> {
+  return JSON.parse((await page.getByTestId("canvas-state").textContent()) ?? "{}") as Record<
+    string,
+    CanvasDocState
+  >;
+}
+
+async function saveManagedEvidence(testInfo: TestInfo, name: string, data: unknown) {
+  const file = testInfo.outputPath(name + ".json");
+  const contents = JSON.stringify(data, null, 2);
+  await writeFile(file, contents, { flag: "wx" });
+  if ((await readFile(file, "utf8")) !== contents) throw new Error("Incomplete browser evidence");
+  await testInfo.attach(name, { path: file, contentType: "application/json" });
+}
+
+async function managedCanvasCards(page: Page) {
+  return page.evaluate(() =>
+    Array.from(
+      document.querySelectorAll<HTMLElement>(
+        '[data-testid="workflow-canvas"] [id^="workflow-card:"]',
+      ),
+      (element) => ({
+        id: element.id.slice("workflow-card:".length),
+        left: Number.parseFloat(element.style.left),
+        top: Number.parseFloat(element.style.top),
+        label: element.getAttribute("aria-label"),
+        text: element.textContent,
+      }),
+    ),
+  );
+}
+
+async function managedBlankCanvasPoint(page: Page, horizontalMargin = 16) {
+  const point = await page.evaluate((margin) => {
+    const surface = document.querySelector<HTMLElement>('[data-testid="workflow-canvas"]');
+    if (!surface) return null;
+    const rect = surface.getBoundingClientRect();
+    for (let y = rect.bottom - 14; y > rect.top + 20; y -= 24) {
+      for (let x = rect.left + margin; x < rect.right - margin; x += 28) {
+        const hit = document.elementFromPoint(x, y);
+        if (!(hit instanceof Element) || !surface.contains(hit)) continue;
+        if (hit.closest('[id^="workflow-card:"], [id^="workflow-branch:"]')) continue;
+        return { x, y };
+      }
+    }
+    return null;
+  }, horizontalMargin);
+  if (!point) throw new Error("No blank canvas point");
+  return point;
+}
+
+async function managedPointUnderAnchor(page: Page, point: { x: number; y: number }) {
+  return page.evaluate(({ x, y }) => {
+    const surface = document.querySelector<HTMLElement>('[data-testid="workflow-canvas"]');
+    if (!surface) return null;
+    const content = Array.from(surface.querySelectorAll<HTMLElement>("div")).find(
+      (element) => element.style.transform && element.style.transform.includes("scale("),
+    );
+    if (!content) return null;
+    const rect = content.getBoundingClientRect();
+    const width = Number.parseFloat(content.style.width) || content.offsetWidth;
+    const scale = rect.width / width;
+    return {
+      x: (x - rect.left) / scale,
+      y: (y - rect.top) / scale,
+      scale,
+      left: rect.left,
+      top: rect.top,
+    };
+  }, point);
+}
+
+async function managedWheelLog(page: Page) {
+  return page.evaluate(
+    () =>
+      (
+        window as unknown as {
+          __managedWheelLog?: Array<Record<string, unknown>>;
+        }
+      ).__managedWheelLog ?? [],
+  );
+}
+
+async function installManagedWheelLog(page: Page) {
+  await page.evaluate(() => {
+    const log: Array<Record<string, unknown>> = [];
+    (
+      window as unknown as { __managedWheelLog?: Array<Record<string, unknown>> }
+    ).__managedWheelLog = log;
+    window.addEventListener(
+      "wheel",
+      (event) => {
+        const target = event.target instanceof Element ? event.target : null;
+        log.push({
+          trusted: event.isTrusted,
+          deltaX: event.deltaX,
+          deltaY: event.deltaY,
+          ctrlKey: event.ctrlKey,
+          metaKey: event.metaKey,
+          clientX: event.clientX,
+          clientY: event.clientY,
+          testId: target?.getAttribute("data-testid") ?? null,
+          hitCanvas: Boolean(target?.closest('[data-testid="workflow-canvas"]')),
+          hitSidebar: Boolean(target?.closest('[data-testid="workflow-sidebar"]')),
+        });
+      },
+      { capture: true, passive: true },
+    );
+  });
+}
+
+test("loaded-manager-B01 1280×900 宽屏十标签", async ({ page }, testInfo) => {
+  const { ids, view } = managedBrowserView();
+  const bridge = managedBridgeState(view);
+  await withManagedHarness(
+    page,
+    { mode: "panel", viewport: { width: 1280, height: 900 }, handler: bridge.handler },
+    async ({ calls, emit }) => {
+      await expect(page.getByTestId("workflow-sidebar")).toBeVisible();
+      await expect(page.getByTestId(`workflow-document-tab-${ids[9]}`)).toBeVisible();
+      await page.getByTestId(`workflow-document-tab-${ids[8]}`).click();
+      await expect
+        .poll(() =>
+          calls.some(
+            (call) =>
+              call.method === "orchestration.workflow.state.write" &&
+              (call.input as { selectedDocumentId?: string }).selectedDocumentId === ids[8],
+          ),
+        )
+        .toBe(true);
+      await page.getByTestId(`workflow-document-tab-${ids[8]}`).focus();
+      await page.keyboard.press("ArrowRight");
+      await expect
+        .poll(() =>
+          calls.some(
+            (call) =>
+              call.method === "orchestration.workflow.state.write" &&
+              (call.input as { selectedDocumentId?: string }).selectedDocumentId === ids[9],
+          ),
+        )
+        .toBe(true);
+      await emit("orchestration.observe", {
+        runs: [managedRunTab(randomUUID(), "Background run")],
+      });
+      await page.setViewportSize({ width: 390, height: 844 });
+      await expect(page.getByTestId("workflow-name-button")).toBeVisible();
+      await expect(page.getByTestId("workflow-name-button")).toContainText("flow-10");
+      await page.getByTestId("workflow-name-button").click();
+      await expect(page.getByTestId("workflow-manager-sheet")).toBeVisible();
+      await page.getByRole("button", { name: "Open document dir/flow-9.py" }).first().click();
+      await expect
+        .poll(() =>
+          calls.some(
+            (call) =>
+              call.method === "orchestration.workflow.state.write" &&
+              (call.input as { selectedDocumentId?: string }).selectedDocumentId === ids[8],
+          ),
+        )
+        .toBe(true);
+      await page.getByTestId("workflow-name-button").click();
+      await page.getByRole("button", { name: "Close dir/flow-10.py" }).first().click();
+      await expect(page.getByTestId("workflow-close-confirm")).toBeVisible();
+      await page.getByRole("button", { name: "Keep editing" }).click();
+      await expect(page.getByTestId("workflow-close-confirm")).toBeHidden();
+      await page.getByRole("button", { name: "Close dir/flow-10.py" }).first().click();
+      await page.getByRole("button", { name: "Close tab" }).click();
+      await expect
+        .poll(() =>
+          calls.some(
+            (call) =>
+              call.method === "orchestration.workflow.state.write" &&
+              Array.isArray((call.input as { removeDocuments?: string[] }).removeDocuments) &&
+              (call.input as { removeDocuments?: string[] }).removeDocuments!.includes(ids[9]),
+          ),
+        )
+        .toBe(true);
+      await expect(page.getByRole("button", { name: /Run Background run/ })).toBeVisible();
+      expect(calls.filter((call) => /approve|cancel|launch/.test(call.method))).toHaveLength(0);
+      await capture(page, testInfo, "loaded-manager-B01");
+    },
+  );
+});
+
+async function exerciseCompactCanvas(
+  page: Page,
+  cdp: CdpClient,
+  calls: Array<{ method: string; input: unknown }>,
+  documentId: string,
+) {
+  await managedOpenProductionCanvas(page);
+  const initial = await managedProductionCanvas(page);
+  expect(initial?.content?.transform).toBeTruthy();
+  const writes = () => calls.filter((c) => c.method === "orchestration.workflow.state.write");
+  const start = writes().length;
+  await managedTouchTap(page, cdp, page.getByRole("button", { name: "Zoom in" }));
+  await expect
+    .poll(async () => (await managedProductionCanvas(page))?.content?.scale)
+    .toBeGreaterThan(initial!.content!.scale!);
+  await managedTouchTap(page, cdp, page.locator('[id="workflow-card:review"]'));
+  const saved = () =>
+    writes()
+      .slice(start)
+      .flatMap(
+        (c) =>
+          (
+            c.input as {
+              documents?: Array<{
+                documentId: string;
+                selection?: string;
+                viewport?: { zoom: number };
+              }>;
+            }
+          ).documents ?? [],
+      )
+      .find(
+        (doc) =>
+          doc.documentId === documentId &&
+          doc.selection === "review" &&
+          (doc.viewport?.zoom ?? 0) > 1,
+      );
+  await expect.poll(saved).toBeTruthy();
+  await expect
+    .poll(async () => (await managedProductionCanvas(page))?.cards.some((card) => card.selected))
+    .toBe(true);
+
+  return { initial, writes, saved };
+}
+
+interface CompactWheelFrame {
+  index: number;
+  at: number;
+  scrollTop: number;
+  scrollLeft: number;
+  sameList: boolean;
+  ancestors: number[][];
+  window: number[];
+  canvas: number[];
+}
+
+function checkCompactWheelFrames(frames: CompactWheelFrame[], releasedAt: number) {
+  const first = frames[0];
+  const last = frames.at(-1);
+  if (!first || !last || frames.length < 10) throw new Error("Missing wheel frames");
+  for (const [i, frame] of frames.entries()) {
+    if (frame.index !== i || !Number.isFinite(frame.at)) throw new Error("Missing wheel frames");
+    if (!frame.sameList) throw new Error("Wrong sheet list");
+    const previous = frames[i - 1];
+    if (previous && (frame.at <= previous.at || frame.scrollTop < previous.scrollTop))
+      throw new Error("Wheel frames out of order");
+    if (JSON.stringify(frame.ancestors) !== JSON.stringify(first.ancestors))
+      throw new Error("Ancestor scrolled");
+    expect(frame.scrollLeft).toBe(first.scrollLeft);
+    expect(frame.window).toEqual(first.window);
+    expect(frame.canvas).toEqual(first.canvas);
+  }
+  expect(last.scrollTop).toBeGreaterThan(first.scrollTop);
+  expect(frames.slice(-8).every((f) => f.at > releasedAt && f.scrollTop === last.scrollTop)).toBe(
+    true,
+  );
+}
+
+async function checkCompactWheelCollector(testInfo: TestInfo, name: string) {
+  const frames = Array.from({ length: 12 }, (_, at) => ({
+    index: at,
+    at,
+    sameList: true,
+    scrollTop: Math.min(at, 3) * 8,
+    scrollLeft: 0,
+    ancestors: [[0, 0]],
+    window: [0, 0],
+    canvas: [10, 30, 250, 300, 1.25],
+  }));
+  const file = name + "-collector";
+  await saveManagedEvidence(testInfo, file, { frames, releasedAt: 3 });
+  const sample = JSON.parse(await readFile(testInfo.outputPath(file + ".json"), "utf8"));
+  checkCompactWheelFrames(sample.frames, sample.releasedAt);
+  expect(() =>
+    checkCompactWheelFrames(
+      frames.filter((f) => f.index !== 2),
+      3,
+    ),
+  ).toThrow("Missing wheel frames");
+  expect(() =>
+    checkCompactWheelFrames(frames.with(2, { ...frames[2]!, sameList: false }), 3),
+  ).toThrow("Wrong sheet list");
+  expect(() =>
+    checkCompactWheelFrames(frames.with(2, { ...frames[2]!, ancestors: [[0, 1]] }), 3),
+  ).toThrow("Ancestor scrolled");
+}
+
+async function compactManagerWheel(
+  page: Page,
+  cdp: CdpClient,
+  testInfo: TestInfo,
+  name: string,
+  point: { x: number; y: number },
+  calls: Array<{ method: string; input: unknown }>,
+  snapshot: () => {
+    selectedDocumentId?: string;
+    documents: Record<string, unknown>[];
+    writes: number;
+  },
+) {
+  const hit = await managedFindScrollable(page, point);
+  if (!hit) throw new Error("Missing compact manager scroll target");
+  const list = page.locator(
+    '[data-testid="workflow-manager-sheet"] > [data-managed-scroll="target"]',
+  );
+  await expect(list).toHaveCount(1);
+  const deltas = [48, 32, 16, 8];
+  const distance = deltas.reduce((sum, dy) => sum + dy, 0);
+  expect(hit.scrollHeight - hit.clientHeight).toBeGreaterThan(distance);
+  await list.evaluate((el) => {
+    el.scrollTop = 0;
+  });
+  let stable = 0;
+  let stateBefore = structuredClone(snapshot());
+  await expect
+    .poll(
+      () => {
+        const next = structuredClone(snapshot());
+        stable = JSON.stringify(next) === JSON.stringify(stateBefore) ? stable + 1 : 0;
+        stateBefore = next;
+        return stable;
+      },
+      { intervals: [50] },
+    )
+    .toBeGreaterThanOrEqual(3);
+  expect(stateBefore.documents).toHaveLength(2);
+  expect(stateBefore.documents.every((doc) => typeof doc.source === "string")).toBe(true);
+  const callStart = calls.length;
+  const baseline = await managedScrollMetrics(page);
+  expect(baseline?.scrollTop).toBe(0);
+  expect(baseline?.canvas?.content?.scale).toBeGreaterThan(0);
+  const trace = await list.evaluateHandle((el, coords) => {
+    const sheet = el.parentElement!;
+    const surface = document.querySelector<HTMLElement>('[data-testid="workflow-canvas"]')!;
+    const graph = Array.from(surface.querySelectorAll<HTMLElement>("div")).find((item) =>
+      item.style.transform.includes("scale("),
+    );
+    if (!graph || !graph.offsetWidth || !el.contains(document.elementFromPoint(coords.x, coords.y)))
+      throw new Error("Missing canvas or wheel hit outside compact list");
+    const events: Array<{
+      at: number;
+      trusted: boolean;
+      deltaMode: number;
+      deltaX: number;
+      deltaY: number;
+      clientX: number;
+      clientY: number;
+      hitList: boolean;
+      hitSheet: boolean;
+    }> = [];
+    const onWheel = (event: WheelEvent) => {
+      const eventPath = event.composedPath();
+      events.push({
+        at: performance.now(),
+        trusted: event.isTrusted,
+        deltaMode: event.deltaMode,
+        deltaX: event.deltaX,
+        deltaY: event.deltaY,
+        clientX: event.clientX,
+        clientY: event.clientY,
+        hitList: eventPath.includes(el),
+        hitSheet: eventPath.includes(sheet),
+      });
+    };
+    const frames: CompactWheelFrame[] = [];
+    const sample = () => {
+      const ancestors = [];
+      for (let node = el.parentElement; node; node = node.parentElement)
+        ancestors.push([node.scrollLeft, node.scrollTop]);
+      const view = surface.getBoundingClientRect();
+      const content = graph.getBoundingClientRect();
+      return {
+        index: frames.length,
+        at: performance.now(),
+        scrollTop: el.scrollTop,
+        scrollLeft: el.scrollLeft,
+        sameList:
+          el.isConnected &&
+          el.parentElement === sheet &&
+          sheet.getAttribute("data-testid") === "workflow-manager-sheet" &&
+          document.querySelector('[data-managed-scroll="target"]') === el &&
+          surface.isConnected &&
+          surface.contains(graph),
+        ancestors,
+        window: [window.scrollX, window.scrollY],
+        canvas: [
+          view.x,
+          view.y,
+          view.width,
+          view.height,
+          content.x,
+          content.y,
+          content.width / graph.offsetWidth,
+        ],
+      };
+    };
+    let raf = 0;
+    const tick = () => {
+      frames.push(sample());
+      raf = requestAnimationFrame(tick);
+    };
+    window.addEventListener("wheel", onWheel, { capture: true, passive: true });
+    raf = requestAnimationFrame(tick);
+    return {
+      frames,
+      events,
+      stop() {
+        cancelAnimationFrame(raf);
+        window.removeEventListener("wheel", onWheel, true);
+      },
+    };
+  }, point);
+  try {
+    const frame = () =>
+      page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+    // Keep the settled pre-input frames in the same trace as the momentum tail.
+    for (let i = 0; i < 8; i++) await frame();
+    expect(snapshot()).toEqual(stateBefore);
+    const startedAt = await page.evaluate(() => performance.now());
+    for (const deltaY of deltas) {
+      await cdp.send("Input.dispatchMouseEvent", {
+        type: "mouseWheel",
+        ...point,
+        deltaX: 0,
+        deltaY,
+      });
+      await frame();
+    }
+    const { frames, events, releasedAt } = await trace.evaluate(async (log) => {
+      const inputEnd = performance.now();
+      for (let i = 0; i < 120; i++) {
+        await new Promise(requestAnimationFrame);
+        const tail = log.frames.slice(-8);
+        if (
+          tail.length === 8 &&
+          tail.every(
+            (f) =>
+              f.at > Math.max(inputEnd, log.events.at(-1)?.at ?? 0) &&
+              f.scrollTop === tail[0]!.scrollTop,
+          )
+        )
+          break;
+      }
+      log.stop();
+      return { frames: log.frames, events: log.events, releasedAt: inputEnd };
+    });
+    const stateAfter = structuredClone(snapshot());
+    const after = await managedScrollMetrics(page);
+    const during = calls.slice(callStart);
+    await saveManagedEvidence(testInfo, name, {
+      layer: "Chromium CDP simulated pixel wheel on compact manager ScrollView",
+      point,
+      hit,
+      deltas,
+      startedAt,
+      releasedAt,
+      events,
+      frames,
+      before: baseline,
+      after,
+      stateBefore,
+      stateAfter,
+      calls: during,
+    });
+    await capture(page, testInfo, name);
+    expect(events.length).toBeGreaterThan(0);
+    for (const event of events) {
+      expect(event).toMatchObject({
+        trusted: true,
+        hitList: true,
+        hitSheet: true,
+        deltaMode: 0,
+        deltaX: 0,
+      });
+      expect(event.deltaY).toBeGreaterThan(0);
+      expect(event.at).toBeGreaterThanOrEqual(startedAt);
+    }
+    expect(events.reduce((sum, e) => sum + e.deltaY, 0)).toBeCloseTo(distance);
+    checkCompactWheelFrames(frames, Math.max(releasedAt, events.at(-1)!.at));
+    const beforeInput = frames.filter((f) => f.at < startedAt);
+    expect(beforeInput.length).toBeGreaterThanOrEqual(6);
+    expect(beforeInput.every((f) => f.scrollTop === 0)).toBe(true);
+    expect(after?.scrollTop).toBe(frames.at(-1)!.scrollTop);
+    managedScrollAssertEqual(after!, baseline!);
+    expect(stateAfter).toEqual(stateBefore);
+    expect(
+      during.filter(({ method }) =>
+        /approve|cancel|launch|rerun|retry|input\.answer|state\.write/.test(method),
+      ),
+    ).toHaveLength(0);
+    return { before: baseline!, after: after!, stateAfter };
+  } finally {
+    await trace.evaluate((log) => log.stop());
+    await trace.dispose();
+    // The original touch branch must start at the same top edge, including after reload.
+    await list.evaluate((el) => {
+      el.scrollTop = 0;
+    });
+    await expect.poll(() => list.evaluate((el) => el.scrollTop)).toBe(0);
+  }
+}
+
+function checkCompactCanvasIsolation(
+  scrollEvidence: Awaited<ReturnType<typeof managedTouchScroll>>,
+  writeCount: number,
+  currentCount: number,
+  selected: string | undefined,
+  documentId: string,
+) {
+  expect(scrollEvidence.before?.canvas?.content?.transform).toBeTruthy();
+  expect(scrollEvidence.before?.canvas?.cards.some((card) => card.selected)).toBe(true);
+  expect(scrollEvidence.after?.canvas).toEqual(scrollEvidence.before?.canvas);
+  expect(currentCount).toBe(writeCount);
+  expect(selected).toBe(documentId);
+}
+
+test("loaded-manager-B02 390×844 直接加载触屏", async ({ page }, testInfo) => {
+  const { ids, view } = managedBrowserView();
+  const paths = [
+    ...Array.from({ length: 8 }, (_, index) => `alpha/flow-${index + 1}.py`),
+    ...Array.from({ length: 8 }, (_, index) => `beta/flow-${index + 1}.py`),
+  ];
+  view.templates = paths.map((templatePath, index) => ({
+    templateKey: `key:${templatePath}`,
+    name: templatePath.replace(/\.py$/, "").split("/").at(-1)!,
+    path: templatePath,
+    resolvedPath: templatePath,
+    favorite: index === 1,
+    available: true,
+    runCount: 0,
+  }));
+  view.documents = view.documents.slice(0, 2);
+  view.openOrder = [ids[0], ids[1]];
+  view.selectedDocumentId = ids[0];
+  view.recent = ["key:alpha/flow-2.py"];
+  view.counts = { unsaved: 0, running: 0, approval: 0, input: 0, failed: 0 };
+  const source = managedStructuredSource("Direct compact");
+  const bridge = managedBridgeState(view);
+  const stateOf = () => ({
+    ...bridge.state.view,
+    documents: bridge.state.view.documents.map((doc) => ({
+      source,
+      baseline: source,
+      digest: "compact",
+      owner: "agent",
+      ...doc,
+    })),
+  });
+  const handler = (method: string, input: unknown) => {
+    if (method === "orchestration.workflow.state.read") return { state: stateOf() };
+    if (method === "orchestration.workflow.state.write") {
+      const update = input as {
+        documents?: Array<{ documentId: string }>;
+        expectedRevision: number;
+      };
+      if (update.expectedRevision !== bridge.state.view.revision)
+        throw new Error("Unexpected document revision");
+      if (update.documents)
+        return bridge.handler(method, {
+          ...update,
+          documents: bridge.state.view.documents.map((doc) => ({
+            ...doc,
+            ...update.documents?.find((row) => row.documentId === doc.documentId),
+          })),
+        });
+    }
+    return bridge.handler(method, input);
+  };
+  await withManagedHarness(
+    page,
+    { mode: "panel", viewport: { width: 390, height: 844 }, handler },
+    async ({ calls }) => {
+      const cdp = await managedTouchClient(page);
+      try {
+        await expect(page.getByTestId("workflow-name-button")).toBeVisible();
+        await expect(page.getByTestId("workflow-name-button")).toContainText("flow-1");
+        const { initial, writes, saved } = await exerciseCompactCanvas(page, cdp, calls, ids[0]!);
+        await capture(page, testInfo, "b02-active-canvas");
+        await managedTouchTap(page, cdp, page.getByTestId("workflow-name-button"));
+        await expect(page.getByTestId("workflow-manager-sheet")).toBeVisible();
+        const sheet = page.getByTestId("workflow-manager-sheet");
+        const sheetBox = await sheet.boundingBox();
+        if (!sheetBox) throw new Error("Missing compact manager sheet");
+        const scrollPoint = {
+          x: sheetBox.x + sheetBox.width / 2,
+          y: sheetBox.y + sheetBox.height * 0.55,
+        };
+        const scrollInfo = await managedFindScrollable(page, scrollPoint);
+        expect(scrollInfo, "hit chain must expose a scrollable list").toBeTruthy();
+        expect(scrollInfo?.scrollHeight ?? 0).toBeGreaterThan(scrollInfo?.clientHeight ?? 0);
+        await checkCompactWheelCollector(testInfo, "b02");
+        const directWheel = await compactManagerWheel(
+          page,
+          cdp,
+          testInfo,
+          "b02-direct-wheel-scroll",
+          scrollPoint,
+          calls,
+          () => ({ ...stateOf(), writes: writes().length }),
+        );
+        expect(directWheel.after.scrollTop).toBeGreaterThan(directWheel.before.scrollTop);
+        expect(directWheel.stateAfter.selectedDocumentId).toBe(ids[0]);
+        const writeCount = writes().length;
+        const scrollEvidence = await managedTouchScroll(page, cdp, scrollPoint);
+        checkCompactCanvasIsolation(
+          scrollEvidence,
+          writeCount,
+          writes().length,
+          bridge.state.view.selectedDocumentId,
+          ids[0]!,
+        );
+        expect(scrollEvidence.after?.scrollTop ?? 0).toBeGreaterThan(
+          scrollEvidence.before?.scrollTop ?? 0,
+        );
+        expect(scrollEvidence.stableFrames).toBeGreaterThanOrEqual(1);
+        for (const [index, frame] of scrollEvidence.frames.entries()) {
+          if (index > 0) expect(frame.count).toBe(1);
+          managedScrollAssertEqual(frame, scrollEvidence.before!);
+        }
+        const scrollAfter = scrollEvidence.after!;
+        expect(scrollAfter.window).toEqual({ x: 0, y: 0 });
+        await saveManagedEvidence(testInfo, "b02-touch-scroll", {
+          layer: "synthetic browser touch via CDP Input.dispatchTouchEvent",
+          initial,
+          documentId: ids[0],
+          saved: saved(),
+          writesBefore: writeCount,
+          writesAfter: writes().length,
+          frames: scrollEvidence.frames,
+          hitChain: scrollInfo?.hitChain,
+          target: scrollInfo?.target,
+          point: scrollPoint,
+          phases: scrollEvidence.phases,
+          stableFrames: scrollEvidence.stableFrames,
+          before: scrollEvidence.before,
+          last: scrollEvidence.frames.at(-1),
+          after: scrollAfter,
+          frameCount: scrollEvidence.frames.length,
+        });
+        await capture(page, testInfo, "b02-touch-scroll");
+
+        // Last item after the scrolled list is reachable by touch.
+        const lastTemplate = "beta/flow-8.py";
+        await managedTouchTap(
+          page,
+          cdp,
+          page.getByRole("button", { name: `Open template ${lastTemplate}` }).first(),
+        );
+        await expect
+          .poll(() =>
+            calls.some(
+              (call) =>
+                call.method === "orchestration.workflow.document.open" &&
+                (call.input as { source?: { path?: string } }).source?.path === lastTemplate,
+            ),
+          )
+          .toBe(true);
+
+        // Directory navigation and back.
+        await managedTouchTap(page, cdp, page.getByRole("button", { name: "Open folder alpha" }));
+        await expect(page.getByTestId("workflow-current-folder")).toContainText("alpha");
+        await expect(
+          page.getByRole("button", { name: "Open template alpha/flow-1.py" }).first(),
+        ).toBeVisible();
+        await managedTouchTap(page, cdp, page.getByRole("button", { name: "Parent folder" }));
+        await expect(page.getByTestId("workflow-current-folder")).toContainText("Workspace");
+
+        // Global search by name and path, then clearing returns to the current directory.
+        const search = page.getByLabel("Search name or path");
+        await managedTouchTap(page, cdp, search);
+        await page.keyboard.type("flow-8");
+        await expect(
+          page.getByRole("button", { name: "Open template alpha/flow-8.py" }).first(),
+        ).toBeVisible();
+        await expect(
+          page.getByRole("button", { name: "Open template alpha/flow-1.py" }),
+        ).toHaveCount(0);
+        await page.keyboard.press("ControlOrMeta+a");
+        await page.keyboard.press("Backspace");
+        await expect(
+          page.getByRole("button", { name: "Open template alpha/flow-1.py" }).first(),
+        ).toBeVisible();
+
+        // Favorite through touch and open a recent template.
+        await managedTouchTap(
+          page,
+          cdp,
+          page.getByRole("button", { name: "Favorite beta/flow-3.py" }).first(),
+        );
+        await expect
+          .poll(() =>
+            calls.some(
+              (call) =>
+                call.method === "orchestration.workflow.favorite.set" &&
+                (call.input as { path?: string }).path === "beta/flow-3.py",
+            ),
+          )
+          .toBe(true);
+        await expect(
+          page.getByRole("button", { name: "Open template alpha/flow-2.py" }).first(),
+        ).toBeVisible();
+        await managedTouchTap(
+          page,
+          cdp,
+          page.getByRole("button", { name: "Open template alpha/flow-2.py" }).first(),
+        );
+        await expect
+          .poll(() =>
+            calls.some(
+              (call) =>
+                call.method === "orchestration.workflow.document.open" &&
+                (call.input as { source?: { path?: string } }).source?.path === "alpha/flow-2.py",
+            ),
+          )
+          .toBe(true);
+        expect(calls.filter((call) => /approve|cancel|launch/.test(call.method))).toHaveLength(0);
+        await capture(page, testInfo, "loaded-manager-B02");
+      } finally {
+        await cdp.detach();
+      }
+    },
+  );
+});
+
+test("loaded-manager-B03 触屏双文档合成触点", async ({ page }, testInfo) => {
+  await withManagedHarness(
+    page,
+    {
+      mode: "canvas",
+      viewport: { width: 390, height: 844 },
+      handler: () => ({}),
+    },
+    async () => {
+      const cdp = await managedTouchClient(page);
+      try {
+        await managedTouchTap(
+          page,
+          cdp,
+          page.getByRole("button", { name: "Expand workflow graph" }),
+        );
+        await expect(page.getByTestId("workflow-canvas")).toBeVisible();
+        await expect(page.getByText("Alpha sign-off").first()).toBeVisible();
+        await page.getByTestId("canvas-note").fill("doc-a edited text");
+        await managedTouchTap(page, cdp, page.locator('[id="workflow-card:alpha"]'));
+        await expect
+          .poll(async () => (await managedCanvasStates(page))["doc-a"]?.selection)
+          .toBe("alpha");
+        expect(await page.evaluate(() => window.scrollY)).toBe(0);
+        const initialA = (await managedCanvasStates(page))["doc-a"]!;
+        const initialB = (await managedCanvasStates(page))["doc-b"]!;
+        const initialCards = await managedCanvasCards(page);
+        const initialOrder = initialA.nodes?.map((node) => node.id) ?? [];
+        const pageScrollBefore = await page.evaluate(() => ({
+          x: window.scrollX,
+          y: window.scrollY,
+        }));
+
+        // Touch blank pan: only doc-a viewport pan changes, model coordinates stay fixed.
+        const blankPan = await managedBlankCanvasPoint(page);
+        await cdp.send("Input.dispatchTouchEvent", {
+          type: "touchStart",
+          touchPoints: [{ x: blankPan.x, y: blankPan.y, id: 1, radiusX: 2, radiusY: 2, force: 1 }],
+        });
+        for (let step = 1; step <= 8; step += 1) {
+          await cdp.send("Input.dispatchTouchEvent", {
+            type: "touchMove",
+            touchPoints: [
+              {
+                x: blankPan.x + (40 * step) / 8,
+                y: blankPan.y - (30 * step) / 8,
+                id: 1,
+                radiusX: 2,
+                radiusY: 2,
+                force: 1,
+              },
+            ],
+          });
+          await page.waitForTimeout(12);
+        }
+        await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+        await expect
+          .poll(async () => (await managedCanvasStates(page))["doc-a"]?.viewport?.pan.x)
+          .toBeGreaterThan(initialA.viewport?.pan.x ?? 0);
+        const afterPan = await managedCanvasStates(page);
+        const panDelta = {
+          x: afterPan["doc-a"]!.viewport!.pan.x - (initialA.viewport?.pan.x ?? 0),
+          y: afterPan["doc-a"]!.viewport!.pan.y - (initialA.viewport?.pan.y ?? 0),
+        };
+        expect(Math.abs(panDelta.x - 40)).toBeLessThanOrEqual(2);
+        expect(Math.abs(panDelta.y + 30)).toBeLessThanOrEqual(2);
+        expect(afterPan["doc-a"]?.viewport?.zoom).toBe(initialA.viewport?.zoom);
+        expect(afterPan["doc-b"]).toEqual(initialB);
+        expect(await managedCanvasCards(page)).toEqual(initialCards);
+        expect(afterPan["doc-a"]?.selection).toBe("alpha");
+        expect(afterPan["doc-a"]?.note).toBe("doc-a edited text");
+        expect(await page.evaluate(() => ({ x: window.scrollX, y: window.scrollY }))).toEqual(
+          pageScrollBefore,
+        );
+
+        // Two-finger pinch around the center preserves the model anchor and model coordinates.
+        const pinchPoint = await page.getByTestId("workflow-canvas").evaluate((surface) => {
+          const bounds = surface.getBoundingClientRect();
+          const first = surface
+            .querySelector('[id="workflow-card:alpha"]')!
+            .getBoundingClientRect();
+          const second = surface
+            .querySelector('[id="workflow-card:beta"]')!
+            .getBoundingClientRect();
+          const x = bounds.left + bounds.width / 2;
+          const y = (first.bottom + second.top) / 2;
+          for (const dx of [-40, 0, 40]) {
+            const hit = document.elementFromPoint(x + dx, y);
+            if (
+              !hit ||
+              !surface.contains(hit) ||
+              hit.closest('[id^="workflow-card:"], [id^="workflow-branch:"]')
+            )
+              throw new Error("Pinch must start in the visible gap between cards");
+          }
+          return { x, y };
+        });
+        const anchorBefore = await managedPointUnderAnchor(page, pinchPoint);
+        expect(anchorBefore).toBeTruthy();
+        const zoomBeforePinch = afterPan["doc-a"]!.viewport!.zoom;
+        await cdp.send("Input.dispatchTouchEvent", {
+          type: "touchStart",
+          touchPoints: [
+            { x: pinchPoint.x - 40, y: pinchPoint.y, id: 1, radiusX: 2, radiusY: 2, force: 1 },
+            { x: pinchPoint.x + 40, y: pinchPoint.y, id: 2, radiusX: 2, radiusY: 2, force: 1 },
+          ],
+        });
+        for (let step = 1; step <= 6; step += 1) {
+          const spread = 40 + (40 * step) / 6;
+          await cdp.send("Input.dispatchTouchEvent", {
+            type: "touchMove",
+            touchPoints: [
+              {
+                x: pinchPoint.x - spread,
+                y: pinchPoint.y,
+                id: 1,
+                radiusX: 2,
+                radiusY: 2,
+                force: 1,
+              },
+              {
+                x: pinchPoint.x + spread,
+                y: pinchPoint.y,
+                id: 2,
+                radiusX: 2,
+                radiusY: 2,
+                force: 1,
+              },
+            ],
+          });
+          await page.waitForTimeout(12);
+        }
+        await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+        await expect
+          .poll(async () => (await managedCanvasStates(page))["doc-a"]?.viewport?.zoom)
+          .not.toBe(zoomBeforePinch);
+        const afterPinch = await managedCanvasStates(page);
+        expect(afterPinch["doc-a"]!.viewport!.zoom).toBeGreaterThan(zoomBeforePinch!);
+        const anchorAfter = await managedPointUnderAnchor(page, pinchPoint);
+        expect(anchorAfter).toBeTruthy();
+        expect(Math.abs(anchorAfter!.x - anchorBefore!.x)).toBeLessThanOrEqual(4);
+        expect(Math.abs(anchorAfter!.y - anchorBefore!.y)).toBeLessThanOrEqual(4);
+        expect(await managedCanvasCards(page)).toEqual(initialCards);
+        expect(afterPinch["doc-b"]).toEqual(initialB);
+        expect(afterPinch["doc-a"]?.selection).toBe("alpha");
+        expect(afterPinch["doc-a"]?.note).toBe("doc-a edited text");
+        expect(await page.evaluate(() => ({ x: window.scrollX, y: window.scrollY }))).toEqual(
+          pageScrollBefore,
+        );
+
+        // Touch drag on an editable node changes only doc-a's node order.
+        const alphaBox = await page.locator('[id="workflow-card:alpha"]').boundingBox();
+        const betaBox = await page.locator('[id="workflow-card:beta"]').boundingBox();
+        if (!alphaBox || !betaBox) throw new Error("Missing workflow cards");
+        await capture(page, testInfo, "b03-before-drag");
+        const dragStart = {
+          x: alphaBox.x + alphaBox.width / 2,
+          y: alphaBox.y + alphaBox.height / 2,
+        };
+        const dragEnd = { x: betaBox.x + betaBox.width / 2, y: betaBox.y + betaBox.height / 3 };
+        await cdp.send("Input.dispatchTouchEvent", {
+          type: "touchStart",
+          touchPoints: [
+            { x: dragStart.x, y: dragStart.y, id: 1, radiusX: 2, radiusY: 2, force: 1 },
+          ],
+        });
+        for (let step = 1; step <= 8; step += 1) {
+          await cdp.send("Input.dispatchTouchEvent", {
+            type: "touchMove",
+            touchPoints: [
+              {
+                x: dragStart.x + ((dragEnd.x - dragStart.x) * step) / 8,
+                y: dragStart.y + ((dragEnd.y - dragStart.y) * step) / 8,
+                id: 1,
+                radiusX: 2,
+                radiusY: 2,
+                force: 1,
+              },
+            ],
+          });
+          await page.waitForTimeout(16);
+        }
+        await capture(page, testInfo, "b03-insertion");
+        await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+        await expect
+          .poll(async () =>
+            ((await managedCanvasStates(page))["doc-a"]?.nodes ?? [])
+              .map((node) => node.id)
+              .join(","),
+          )
+          .not.toBe(initialOrder.join(","));
+        const afterDrag = await managedCanvasStates(page);
+        const finalOrder = afterDrag["doc-a"]?.nodes?.map((node) => node.id) ?? [];
+        expect(new Set(finalOrder)).toEqual(new Set(initialOrder));
+        expect(afterDrag["doc-b"]).toEqual(initialB);
+        expect(afterDrag["doc-a"]?.selection).toBe("alpha");
+        expect(afterDrag["doc-a"]?.note).toBe("doc-a edited text");
+        expect(await page.evaluate(() => ({ x: window.scrollX, y: window.scrollY }))).toEqual(
+          pageScrollBefore,
+        );
+        if (finalOrder.join(",") !== "beta,alpha") throw new Error("Wrong insertion order");
+        await capture(page, testInfo, "b03-after-drag");
+        await saveManagedEvidence(testInfo, "b03-canvas-touch", {
+          initialA,
+          initialB,
+          afterPinch,
+          anchorBefore,
+          anchorAfter,
+          afterDrag,
+          dragStart,
+          dragEnd,
+        });
+        const docAExpected = afterDrag["doc-a"]!;
+        const finalCardsA = await managedCanvasCards(page);
+
+        await managedTouchTap(page, cdp, page.getByTestId("canvas-doc-b"));
+        await expect
+          .poll(async () => (await managedCanvasStates(page))["doc-b"]?.viewport?.zoom)
+          .toBe(initialB.viewport?.zoom);
+        expect((await managedCanvasStates(page))["doc-b"]).toEqual(initialB);
+        await expect(page.getByTestId("canvas-note")).toHaveValue("document note b");
+        await managedTouchTap(page, cdp, page.getByTestId("canvas-doc-a"));
+        await expect
+          .poll(async () => (await managedCanvasStates(page))["doc-a"]?.note)
+          .toBe("doc-a edited text");
+        const restoredA = await managedCanvasStates(page);
+        expect(restoredA["doc-a"]).toEqual(docAExpected);
+        expect(await managedCanvasCards(page)).toEqual(finalCardsA);
+        expect(await page.evaluate(() => ({ x: window.scrollX, y: window.scrollY }))).toEqual(
+          pageScrollBefore,
+        );
+        await saveManagedEvidence(testInfo, "b03-dual-doc-touch", {
+          layer: "synthetic browser touch via CDP Input.dispatchTouchEvent (not physical device)",
+          blankPan,
+          panDelta,
+          pinchPoint,
+          anchorBefore,
+          anchorAfter,
+          initialA,
+          initialB,
+          docAExpected,
+          restoredA,
+          initialCards,
+          finalCardsA,
+          pageScrollBefore,
+        });
+        await capture(page, testInfo, "loaded-manager-B03");
+      } finally {
+        await cdp.detach();
+      }
+    },
+  );
+});
+
+test("loaded-manager-B04 宽屏触控板合成滚动与缩放", async ({ page }, testInfo) => {
+  await withManagedHarness(
+    page,
+    {
+      mode: "canvas",
+      viewport: { width: 1280, height: 900 },
+      handler: () => ({}),
+    },
+    async () => {
+      await page.getByRole("button", { name: "Expand workflow graph" }).click();
+      const surface = page.getByTestId("workflow-canvas");
+      await expect(surface).toBeVisible();
+      await page.getByTestId("canvas-note").fill("note wheel a");
+      await page.locator('[id="workflow-card:alpha"]').click();
+      await expect
+        .poll(async () => (await managedCanvasStates(page))["doc-a"]?.selection)
+        .toBe("alpha");
+      await page.evaluate(() => window.scrollTo(0, 120));
+      await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(120);
+      await installManagedWheelLog(page);
+      const cdp = await page.context().newCDPSession(page);
+      try {
+        const initialA = (await managedCanvasStates(page))["doc-a"]!;
+        const initialB = (await managedCanvasStates(page))["doc-b"]!;
+        const initialCards = await managedCanvasCards(page);
+        const pageScrollBefore = await page.evaluate(() => ({
+          x: window.scrollX,
+          y: window.scrollY,
+        }));
+        const scrollPoint = await managedBlankCanvasPoint(page);
+        await page.mouse.move(scrollPoint.x, scrollPoint.y);
+        await page.mouse.wheel(40, 60);
+        await expect
+          .poll(async () => (await managedCanvasStates(page))["doc-a"]?.viewport?.pan.x)
+          .toBeLessThan(initialA.viewport?.pan.x ?? 0);
+        const afterWheel = await managedCanvasStates(page);
+        const wheelLog = await managedWheelLog(page);
+        expect(wheelLog.length).toBeGreaterThanOrEqual(1);
+        expect(wheelLog[0]).toMatchObject({
+          trusted: true,
+          deltaX: 40,
+          deltaY: 60,
+          hitCanvas: true,
+        });
+        expect(afterWheel["doc-a"]!.viewport!.pan.x - (initialA.viewport?.pan.x ?? 0)).toBeCloseTo(
+          -40,
+          0,
+        );
+        expect(afterWheel["doc-a"]!.viewport!.pan.y - (initialA.viewport?.pan.y ?? 0)).toBeCloseTo(
+          -60,
+          0,
+        );
+        expect(afterWheel["doc-a"]?.viewport?.zoom).toBe(initialA.viewport?.zoom);
+        expect(afterWheel["doc-b"]).toEqual(initialB);
+        expect(await managedCanvasCards(page)).toEqual(initialCards);
+        expect(await page.evaluate(() => ({ x: window.scrollX, y: window.scrollY }))).toEqual(
+          pageScrollBefore,
+        );
+
+        // Trusted Ctrl+wheel from the browser input channel is the trackpad pinch equivalent.
+        const pinchPoint = await managedBlankCanvasPoint(page, 110);
+        const anchorBefore = await managedPointUnderAnchor(page, pinchPoint);
+        const zoomBefore = afterWheel["doc-a"]!.viewport!.zoom;
+        const wheelsBefore = (await managedWheelLog(page)).length;
+        await cdp.send("Input.dispatchMouseEvent", {
+          type: "mouseWheel",
+          x: pinchPoint.x,
+          y: pinchPoint.y,
+          deltaX: 0,
+          deltaY: -60,
+          modifiers: 2,
+        });
+        await expect
+          .poll(async () => (await managedCanvasStates(page))["doc-a"]?.viewport?.zoom)
+          .not.toBe(zoomBefore);
+        const afterPinch = await managedCanvasStates(page);
+        const allWheels = await managedWheelLog(page);
+        expect(allWheels.length).toBeGreaterThan(wheelsBefore);
+        expect(allWheels.at(-1)).toMatchObject({
+          trusted: true,
+          ctrlKey: true,
+          deltaY: -60,
+          hitCanvas: true,
+        });
+        const anchorAfter = await managedPointUnderAnchor(page, pinchPoint);
+        expect(anchorAfter).toBeTruthy();
+        expect(Math.abs(anchorAfter!.x - anchorBefore!.x)).toBeLessThanOrEqual(2);
+        expect(Math.abs(anchorAfter!.y - anchorBefore!.y)).toBeLessThanOrEqual(2);
+        expect(await managedCanvasCards(page)).toEqual(initialCards);
+        expect(afterPinch["doc-b"]).toEqual(initialB);
+        expect(afterPinch["doc-a"]?.selection).toBe("alpha");
+        expect(afterPinch["doc-a"]?.note).toBe("note wheel a");
+        expect(await page.evaluate(() => ({ x: window.scrollX, y: window.scrollY }))).toEqual(
+          pageScrollBefore,
+        );
+        const expectedA = afterPinch["doc-a"]!;
+        const expectedCardsA = await managedCanvasCards(page);
+
+        // Save both documents' independent expectations before switching, then compare on return.
+        await page.getByTestId("canvas-doc-b").click();
+        await expect
+          .poll(async () => (await managedCanvasStates(page))["doc-b"]?.selection)
+          .toBe("beta");
+        expect((await managedCanvasStates(page))["doc-b"]).toEqual(initialB);
+        const blankB = await managedBlankCanvasPoint(page);
+        await page.mouse.move(blankB.x, blankB.y);
+        await page.mouse.wheel(-30, 20);
+        await expect
+          .poll(async () =>
+            JSON.stringify((await managedCanvasStates(page))["doc-b"]?.viewport?.pan),
+          )
+          .not.toBe(JSON.stringify(initialB.viewport?.pan));
+        const expectedB = (await managedCanvasStates(page))["doc-b"]!;
+        const expectedCardsB = await managedCanvasCards(page);
+        await page.getByTestId("canvas-doc-a").click();
+        await expect
+          .poll(async () => (await managedCanvasStates(page))["doc-a"]?.viewport?.zoom)
+          .toBe(expectedA.viewport?.zoom);
+        expect((await managedCanvasStates(page))["doc-a"]).toEqual(expectedA);
+        expect(await managedCanvasCards(page)).toEqual(expectedCardsA);
+        await page.getByTestId("canvas-doc-b").click();
+        await expect
+          .poll(async () => (await managedCanvasStates(page))["doc-b"]?.note)
+          .toBe("document note b");
+        expect((await managedCanvasStates(page))["doc-b"]).toEqual(expectedB);
+        expect(await managedCanvasCards(page)).toEqual(expectedCardsB);
+        const trustedWheels = await managedWheelLog(page);
+        expect(trustedWheels.every((entry) => entry.trusted === true)).toBe(true);
+        await saveManagedEvidence(testInfo, "b04-canvas-wheel-pinch", {
+          layer: "trusted Playwright mouse wheel and CDP Ctrl+wheel input (not physical trackpad)",
+          scrollPoint,
+          pinchPoint,
+          anchorBefore,
+          anchorAfter,
+          trustedWheels,
+          initialA,
+          initialB,
+          expectedA,
+          expectedB,
+          initialCards,
+          expectedCardsA,
+          expectedCardsB,
+          pageScrollBefore,
+        });
+        await capture(page, testInfo, "loaded-manager-B04-canvas");
+      } finally {
+        await cdp.detach();
+      }
+    },
+  );
+
+  const idA = randomUUID();
+  const idB = randomUUID();
+  const sourceA = managedStructuredSource("Wheel A");
+  const sourceB = managedStructuredSource("Wheel B");
+  const templates = Array.from({ length: 34 }, (_, index) => ({
+    templateKey: `key:extra/flow-${index + 1}.py`,
+    name: `flow-${index + 1}`,
+    path: `extra/flow-${index + 1}.py`,
+    resolvedPath: `extra/flow-${index + 1}.py`,
+    favorite: false,
+    available: true,
+    runCount: 0,
+  }));
+  const fullDocs = new Map<string, Record<string, unknown>>([
+    [
+      idA,
+      {
+        documentId: idA,
+        templateKey: "key:drafts/a.py",
+        owner: "agent",
+        name: "a",
+        path: "drafts/a.py",
+        resolvedPath: "drafts/a.py",
+        origin: "template",
+        source: sourceA,
+        digest: "digest-a",
+        baseline: sourceA,
+        dirty: false,
+        viewport: { zoom: 1, pan: { x: 0, y: 0 } },
+        updatedAt: 1,
+      },
+    ],
+    [
+      idB,
+      {
+        documentId: idB,
+        templateKey: "key:drafts/b.py",
+        owner: "agent",
+        name: "b",
+        path: "drafts/b.py",
+        resolvedPath: "drafts/b.py",
+        origin: "template",
+        source: sourceB,
+        digest: "digest-b",
+        baseline: sourceB,
+        dirty: false,
+        viewport: { zoom: 1, pan: { x: 0, y: 0 } },
+        updatedAt: 2,
+      },
+    ],
+  ]);
+  const summary = (doc: Record<string, unknown>) => ({
+    documentId: doc.documentId,
+    templateKey: doc.templateKey,
+    name: doc.name,
+    path: doc.path,
+    resolvedPath: doc.resolvedPath,
+    origin: doc.origin,
+    dirty: doc.dirty === true,
+    updatedAt: doc.updatedAt,
+  });
+  const state = {
+    revision: 1,
+    templates,
+    openOrder: [idA, idB] as string[],
+    selectedDocumentId: idA as string | undefined,
+    recent: [] as string[],
+  };
+  const stateOf = () => ({
+    workspaceId: "space",
+    revision: state.revision,
+    favorites: [],
+    documents: Array.from(
+      fullDocs.values(),
+      (doc) => Object.assign({}, doc, { owner: "agent" }) as Record<string, unknown>,
+    ),
+    openOrder: state.openOrder,
+    ...(state.selectedDocumentId ? { selectedDocumentId: state.selectedDocumentId } : {}),
+    recent: state.recent,
+  });
+  const viewOf = () => ({
+    workspaceId: "space",
+    revision: state.revision,
+    templates: state.templates,
+    documents: state.openOrder
+      .map((id) => fullDocs.get(id))
+      .filter((doc): doc is Record<string, unknown> => Boolean(doc))
+      .map(summary),
+    openOrder: state.openOrder,
+    ...(state.selectedDocumentId ? { selectedDocumentId: state.selectedDocumentId } : {}),
+    recent: state.recent,
+    counts: {
+      unsaved: [...fullDocs.values()].filter((doc) => doc.dirty === true).length,
+      running: 0,
+      approval: 0,
+      input: 0,
+      failed: 0,
+    },
+    history: [],
+  });
+  const writes: Array<Record<string, unknown>> = [];
+  const sidebarHandler = (method: string, input: unknown) => {
+    const payload = (input ?? {}) as Record<string, unknown>;
+    if (method === "orchestration.workflow.manage.list") return viewOf();
+    if (method === "orchestration.workflow.state.read") return { state: stateOf() };
+    if (method === "orchestration.workflow.state.write") {
+      writes.push(payload);
+      if (payload.expectedRevision !== state.revision)
+        throw new Error("Workflow management state changed. Reload it before saving.");
+      const removed = new Set((payload.removeDocuments as string[]) ?? []);
+      for (const id of removed) fullDocs.delete(id);
+      for (const doc of (payload.documents as Array<Record<string, unknown>> | undefined) ?? []) {
+        const id = String(doc.documentId);
+        fullDocs.set(id, { ...fullDocs.get(id), ...doc, owner: "agent" });
+      }
+      const ids = new Set(fullDocs.keys());
+      state.openOrder = ((payload.openOrder as string[]) ?? state.openOrder).filter((id) =>
+        ids.has(id),
+      );
+      const selected =
+        payload.selectedDocumentId === null
+          ? undefined
+          : ((payload.selectedDocumentId as string | undefined) ?? state.selectedDocumentId);
+      state.selectedDocumentId = selected && ids.has(selected) ? selected : undefined;
+      if (Array.isArray(payload.recent)) state.recent = payload.recent as string[];
+      state.revision += 1;
+      return { state: stateOf() };
+    }
+    return {};
+  };
+  await withManagedHarness(
+    page,
+    { mode: "panel", viewport: { width: 1280, height: 900 }, handler: sidebarHandler },
+    async ({ calls }) => {
+      await expect(page.getByTestId("workflow-sidebar")).toBeVisible();
+      await managedOpenProductionCanvas(page);
+      const initialA = await managedProductionCanvas(page);
+      expect(initialA?.content?.transform).toBeTruthy();
+      expect(initialA?.cards.length ?? 0).toBeGreaterThanOrEqual(1);
+      const writesBeforeA = writes.length;
+      await page.getByRole("button", { name: "Zoom in" }).click();
+      await expect
+        .poll(async () => (await managedProductionCanvas(page))?.content?.transform)
+        .not.toBe(initialA?.content?.transform);
+      await expect
+        .poll(() =>
+          writes.some(
+            (payload) =>
+              Array.isArray(payload.documents) &&
+              (payload.documents as Array<Record<string, unknown>>).some(
+                (doc) => doc.documentId === idA && doc.viewport !== undefined,
+              ),
+          ),
+        )
+        .toBe(true);
+      await page.locator('[id="workflow-card:review"]').click();
+      await expect
+        .poll(() =>
+          writes.some(
+            (payload) =>
+              Array.isArray(payload.documents) &&
+              (payload.documents as Array<Record<string, unknown>>).some(
+                (doc) => doc.documentId === idA && doc.selection === "review",
+              ),
+          ),
+        )
+        .toBe(true);
+      await page.waitForTimeout(80);
+      const expectedA = await managedProductionCanvas(page);
+      expect(writes.length).toBeGreaterThan(writesBeforeA);
+      expect(expectedA?.cards.some((card) => card.selected)).toBe(true);
+      const stateA = stateOf();
+
+      await page.getByTestId(`workflow-document-tab-${idB}`).click();
+      await expect.poll(async () => state.selectedDocumentId).toBe(idB);
+      await managedOpenProductionCanvas(page);
+      const beforeB = await managedProductionCanvas(page);
+      const writesBeforeB = writes.length;
+      await page.getByRole("button", { name: "Zoom in" }).click();
+      await expect
+        .poll(async () => (await managedProductionCanvas(page))?.content?.transform)
+        .not.toBe(beforeB?.content?.transform);
+      await expect
+        .poll(() =>
+          writes.some(
+            (payload) =>
+              Array.isArray(payload.documents) &&
+              (payload.documents as Array<Record<string, unknown>>).some(
+                (doc) => doc.documentId === idB && doc.viewport !== undefined,
+              ),
+          ),
+        )
+        .toBe(true);
+      await page.locator('[id="workflow-card:review"]').click();
+      await expect
+        .poll(() =>
+          writes.some(
+            (payload) =>
+              Array.isArray(payload.documents) &&
+              (payload.documents as Array<Record<string, unknown>>).some(
+                (doc) => doc.documentId === idB && doc.selection === "review",
+              ),
+          ),
+        )
+        .toBe(true);
+      await page.waitForTimeout(80);
+      const expectedB = await managedProductionCanvas(page);
+      expect(writes.length).toBeGreaterThan(writesBeforeB);
+      const stateB = stateOf();
+
+      await page.getByTestId(`workflow-document-tab-${idA}`).click();
+      await expect.poll(async () => stateOf().selectedDocumentId).toBe(idA);
+      await managedOpenProductionCanvas(page);
+      await expect
+        .poll(async () => (await managedProductionCanvas(page))?.content?.transform)
+        .toBe(expectedA?.content?.transform);
+      expect(await managedProductionCanvas(page)).toEqual(expectedA);
+      expect(stateOf().documents.find((doc) => doc.documentId === idA)).toMatchObject({
+        viewport: (
+          stateA.documents.find((doc) => doc.documentId === idA) as {
+            viewport?: unknown;
+          }
+        )?.viewport,
+        selection: "review",
+      });
+      await page.getByTestId(`workflow-document-tab-${idB}`).click();
+      await expect.poll(async () => stateOf().selectedDocumentId).toBe(idB);
+      await managedOpenProductionCanvas(page);
+      await expect
+        .poll(async () => (await managedProductionCanvas(page))?.content?.transform)
+        .toBe(expectedB?.content?.transform);
+      expect(await managedProductionCanvas(page)).toEqual(expectedB);
+
+      // Return to doc A and wheel the sidebar; real active canvas must stay isolated.
+      await page.getByTestId(`workflow-document-tab-${idA}`).click();
+      await expect.poll(async () => stateOf().selectedDocumentId).toBe(idA);
+      await managedOpenProductionCanvas(page);
+      await page.waitForTimeout(80);
+      const canvasBefore = await managedProductionCanvas(page);
+      expect(canvasBefore).toEqual(expectedA);
+      const writesBeforeWheel = writes.length;
+      const sidebarBox = await page.getByTestId("workflow-sidebar").boundingBox();
+      if (!sidebarBox) throw new Error("Missing sidebar");
+      await installManagedWheelLog(page);
+      const scrollInfo = await page.evaluate(
+        ({ x, y }) => {
+          const chain = document.elementsFromPoint(x, y) as HTMLElement[];
+          const describe = (element: Element) => ({
+            tag: element.tagName,
+            id: element.id || null,
+            testId: element.getAttribute("data-testid"),
+          });
+          const target = chain.find((element) => {
+            const style = getComputedStyle(element);
+            return (
+              /(auto|scroll)/.test(style.overflowY) &&
+              element.scrollHeight > element.clientHeight + 8
+            );
+          });
+          if (!target) return null;
+          for (const element of document.querySelectorAll("[data-managed-scroll]"))
+            element.removeAttribute("data-managed-scroll");
+          target.setAttribute("data-managed-scroll", "target");
+          return {
+            hitChain: chain.slice(0, 8).map(describe),
+            target: describe(target),
+            scrollHeight: target.scrollHeight,
+            clientHeight: target.clientHeight,
+          };
+        },
+        { x: sidebarBox.x + sidebarBox.width / 2, y: sidebarBox.y + sidebarBox.height / 2 },
+      );
+      expect(scrollInfo, "sidebar must be scrollable").toBeTruthy();
+      const before = await managedScrollMetrics(page);
+      expect(before?.canvas?.content).toBeTruthy();
+      expect(before?.canvas?.cards.length ?? 0).toBeGreaterThanOrEqual(1);
+      expect(before?.canvas?.cards.some((card) => card.selected)).toBe(true);
+      await page.mouse.move(
+        sidebarBox.x + sidebarBox.width / 2,
+        sidebarBox.y + sidebarBox.height / 2,
+      );
+      const frames: ScrollMetric[] = [];
+      for (let index = 0; index < 3; index += 1) {
+        await page.mouse.wheel(30, 70);
+        await page.waitForTimeout(50);
+        const frame = await managedScrollMetrics(page);
+        if (frame) frames.push(frame);
+      }
+      let stable = 0;
+      let last = -1;
+      for (let index = 0; index < 30 && stable < 5; index += 1) {
+        await page.waitForTimeout(16);
+        const frame = await managedScrollMetrics(page);
+        if (!frame) break;
+        frames.push(frame);
+        if (frame.scrollTop === last) stable += 1;
+        else {
+          stable = 0;
+          last = frame.scrollTop;
+        }
+      }
+      const after = await managedScrollMetrics(page);
+      expect(stable).toBeGreaterThanOrEqual(1);
+      expect(after?.scrollTop ?? 0).toBeGreaterThan(before?.scrollTop ?? 0);
+      expect(after?.scrollLeft).toBe(before?.scrollLeft);
+      expect(after?.window).toEqual(before?.window);
+      expect(after?.canvas).toEqual(before?.canvas);
+      for (const frame of frames) managedScrollAssertEqual(frame, before!);
+      const wheels = await managedWheelLog(page);
+      expect(wheels.length).toBeGreaterThanOrEqual(3);
+      expect(wheels.every((entry) => entry.trusted === true)).toBe(true);
+      expect(wheels.every((entry) => entry.hitSidebar === true)).toBe(true);
+      expect(writes.length).toBe(writesBeforeWheel);
+      expect(await managedProductionCanvas(page)).toEqual(canvasBefore);
+      expect(stateOf().documents.find((doc) => doc.documentId === idA)).toMatchObject({
+        viewport: (
+          stateA.documents.find((doc) => doc.documentId === idA) as {
+            viewport?: unknown;
+          }
+        )?.viewport,
+        selection: "review",
+      });
+      await saveEvidence(testInfo, "b04-sidebar-wheel", {
+        layer:
+          "trusted Playwright mouse wheel over real panel WorkflowEditor/WorkflowCanvas (not physical trackpad)",
+        hitChain: scrollInfo?.hitChain,
+        target: scrollInfo?.target,
+        before,
+        after,
+        frames,
+        stableFrames: stable,
+        wheels,
+        canvasBefore,
+        canvasAfter: await managedProductionCanvas(page),
+        writesBeforeWheel,
+        writesAfterWheel: writes.length,
+        documentId: idA,
+        stateA: stateA.documents.find((doc) => doc.documentId === idA),
+        stateB: stateB.documents.find((doc) => doc.documentId === idB),
+      });
+      expect(calls.filter((call) => /approve|cancel|launch/.test(call.method))).toHaveLength(0);
+      await capture(page, testInfo, "loaded-manager-B04-sidebar");
+    },
+  );
+});
+
+test("loaded-manager-B05 V5 百次及同名异路径", async ({ page }, testInfo) => {
+  const historyRuns = Array.from({ length: 100 }, (_, i) => ({
+    runId: i === 99 ? "run-earliest" : "run-" + i,
+    templateKey: "key:flow-v5/flow.py",
+    name: "flow",
+    path: "flow-v5/flow.py",
+    startedAt: 99 - i,
+    status: i % 2 === 0 ? "done" : "failed",
+    pendingCount: 0,
+  }));
+  const view = {
+    workspaceId: "space",
+    revision: 1,
+    templates: [
+      {
+        templateKey: "key:flow-v5/flow.py",
+        name: "flow",
+        path: "flow-v5/flow.py",
+        resolvedPath: "flow-v5/flow.py",
+        favorite: false,
+        available: true,
+        runCount: 100,
+      },
+      {
+        templateKey: "key:other/flow.py",
+        name: "flow",
+        path: "other/flow.py",
+        resolvedPath: "other/flow.py",
+        favorite: false,
+        available: true,
+        runCount: 1,
+      },
+    ],
+    documents: [],
+    openOrder: [],
+    counts: { unsaved: 0, running: 0, approval: 0, input: 0, failed: 0 },
+    history: [
+      {
+        templateKey: "key:flow-v5/flow.py",
+        name: "flow",
+        path: "flow-v5/flow.py",
+        runs: historyRuns,
+        total: 100,
+      },
+      {
+        templateKey: "key:other/flow.py",
+        name: "flow",
+        path: "other/flow.py",
+        runs: [
+          {
+            ...historyRuns[0],
+            runId: "run-other",
+            templateKey: "key:other/flow.py",
+            path: "other/flow.py",
+          },
+        ],
+        total: 1,
+      },
+    ],
+  };
+  const bridge = managedBridgeState(view);
+  const baseHandler = bridge.handler;
+  await withManagedHarness(
+    page,
+    {
+      mode: "panel",
+      viewport: { width: 1280, height: 900 },
+      handler: (method, input) => {
+        if (method === "orchestration.workflow.history.page") {
+          const payload = input as { templateKey: string; cursor?: string };
+          if (payload.templateKey !== "key:flow-v5/flow.py") return baseHandler(method, input);
+          return {
+            entries: payload.cursor ? historyRuns.slice(50) : historyRuns.slice(0, 50),
+            total: 100,
+            ...(payload.cursor ? {} : { nextCursor: "50" }),
+          };
+        }
+        return baseHandler(method, input);
+      },
+    },
+    async ({ calls }) => {
+      await expect(page.getByRole("button", { name: /Show runs flow-v5\/flow.py/ })).toBeVisible();
+      await expect(page.getByRole("button", { name: /Show runs other\/flow.py/ })).toBeVisible();
+      await page.getByRole("button", { name: /Show runs flow-v5\/flow.py/ }).click();
+      await expect(page.getByRole("button", { name: "Load more" })).toBeVisible();
+      await page.getByRole("button", { name: "Load more" }).click();
+      await expect(page.getByRole("button", { name: "View snapshot run-earliest" })).toBeVisible();
+      await page.getByRole("button", { name: "View snapshot run-earliest" }).first().click();
+      await expect(page.getByTestId("workflow-history-view")).toContainText("flow.py");
+      expect(calls.filter((call) => /approve|cancel/.test(call.method))).toHaveLength(0);
+      await page.getByRole("button", { name: "Open current file run-earliest" }).first().click();
+      await page
+        .getByRole("button", { name: "New draft from this version run-earliest" })
+        .first()
+        .click();
+      await expect
+        .poll(() =>
+          calls.some(
+            (call) =>
+              call.method === "orchestration.workflow.document.open" &&
+              (call.input as { source?: { mode?: string } }).source?.mode === "draft",
+          ),
+        )
+        .toBe(true);
+      await page.getByRole("button", { name: "Start workflow run-earliest" }).first().click();
+      await expect
+        .poll(() => calls.filter((call) => call.method === "orchestration.workflow.rerun").length)
+        .toBe(1);
+      expect(calls.filter((call) => /approve|cancel|launch/.test(call.method))).toHaveLength(0);
+      await capture(page, testInfo, "loaded-manager-B05");
+    },
+  );
+});
+
+test("loaded-manager-B06 授权不同的双会话与事件流", async ({ page }, testInfo) => {
+  const ownView = {
+    workspaceId: "space",
+    revision: 1,
+    templates: [
+      {
+        templateKey: "key:own.py",
+        name: "own",
+        path: "own.py",
+        resolvedPath: "own.py",
+        favorite: false,
+        available: true,
+        runCount: 0,
+      },
+    ],
+    documents: [
+      {
+        documentId: randomUUID(),
+        templateKey: "key:own.py",
+        name: "own",
+        path: "own.py",
+        origin: "template",
+        dirty: false,
+      },
+    ],
+    openOrder: [] as string[],
+    selectedDocumentId: undefined as string | undefined,
+    counts: { unsaved: 0, running: 0, approval: 0, input: 0, failed: 0 },
+    history: [],
+  };
+  ownView.openOrder = [ownView.documents[0]!.documentId];
+  ownView.selectedDocumentId = ownView.documents[0]!.documentId;
+  const bridge = managedBridgeState(ownView);
+  await withManagedHarness(
+    page,
+    {
+      mode: "panel",
+      viewport: { width: 1280, height: 900 },
+      agentId: "agent-a",
+      handler: bridge.handler,
+    },
+    async ({ calls, emit }) => {
+      await expect(page.getByTestId("workflow-sidebar")).toBeVisible();
+      const runInput = managedRunTab("run-input", "Needs input", {
+        waitingForUser: true,
+        waitingStatus: "input",
+        pendingCount: 1,
+      });
+      const runApproval = managedRunTab("run-approval", "Needs approval", {
+        waitingStatus: "approval",
+        pendingCount: 2,
+      });
+      const runFailed = managedRunTab("run-failed", "Failed work", { status: "failed" });
+      await emit("orchestration.observe", { runs: [runInput, runApproval, runFailed] });
+      await expect(page.getByTestId("workflow-counts")).toContainText("Awaiting reply 1");
+      await expect(page.getByTestId("workflow-counts")).toContainText("Awaiting approval 1");
+      await expect(page.getByTestId("workflow-counts")).toContainText("Failed 1");
+      await emit("orchestration.observe", { runs: [runInput, runApproval, runFailed] });
+      await expect(page.getByTestId("workflow-counts")).toContainText("Failed 1");
+      await page.getByRole("button", { name: /Run Needs input run-input/ }).click();
+      expect(calls.filter((call) => /approve|cancel|input.answer/.test(call.method))).toHaveLength(
+        0,
+      );
+      await emit("orchestration.observe", {
+        runs: [{ ...runApproval, status: "done", waitingStatus: undefined, pendingCount: 0 }],
+      });
+      await expect(page.getByTestId("workflow-counts")).toContainText("Awaiting approval 0");
+      await expect(page.getByText("SECRET_SCRIPT_MARKER")).toHaveCount(0);
+      await expect(page.getByText(/sharedDirectory/)).toHaveCount(0);
+      expect(await page.evaluate(() => window.scrollY)).toBe(0);
+      await capture(page, testInfo, "loaded-manager-B06");
+    },
+  );
+});
+
+test("loaded-manager-B07 别名换版与重开上下文", async ({ page }, testInfo) => {
+  const docId = randomUUID();
+  const buildView = (
+    version: "v5" | "v6",
+    documents: unknown[],
+    openOrder: string[],
+    selected?: string,
+    favorites: string[] = [],
+  ) => ({
+    workspaceId: "space",
+    revision: version === "v5" ? 1 : 4,
+    templates: [
+      {
+        templateKey: "key:flow-last/flow.py",
+        name: "flow",
+        path: "flow-last/flow.py",
+        resolvedPath: `flow-${version}/flow.py`,
+        versionDigest: version,
+        favorite: favorites.includes("key:flow-last/flow.py"),
+        available: true,
+        runCount: 0,
+      },
+    ],
+    documents,
+    openOrder,
+    ...(selected ? { selectedDocumentId: selected } : {}),
+    counts: { unsaved: 0, running: 0, approval: 0, input: 0, failed: 0 },
+    history: [],
+  });
+  const persisted = {
+    versionRevision: 0,
+    version: "v5" as "v5" | "v6",
+    documents: [] as Array<Record<string, unknown>>,
+    openOrder: [] as string[],
+    selected: undefined as string | undefined,
+    favorites: [] as string[],
+    source: "print('v5')",
+  };
+  const handler = (method: string, input: unknown) => {
+    const payload = (input ?? {}) as Record<string, unknown>;
+    if (method === "orchestration.workflow.manage.list") {
+      return buildView(
+        persisted.version,
+        persisted.documents,
+        persisted.openOrder,
+        persisted.selected,
+        persisted.favorites,
+      );
+    }
+    if (method === "orchestration.workflow.document.open") {
+      const source = payload.source as { kind: string; path?: string };
+      let version = persisted.version;
+      if (source.path !== "flow-last/flow.py" && source.path?.includes("v5")) version = "v5";
+      const id = docId;
+      if (version === "v5" && !persisted.documents.some((doc) => doc.documentId === docId)) {
+        persisted.documents.push({
+          documentId: id,
+          templateKey: "key:flow-last/flow.py",
+          name: "flow",
+          path: "flow-last/flow.py",
+          resolvedPath: "flow-v5/flow.py",
+          versionDigest: "v5",
+          origin: "template",
+          dirty: true,
+        });
+        persisted.openOrder = [id];
+        persisted.selected = id;
+      }
+      return {
+        documentId: id,
+        templateKey: "key:flow-last/flow.py",
+        path: "flow-last/flow.py",
+        resolvedPath: `flow-${version}/flow.py`,
+        versionDigest: version,
+        source: version === "v5" ? "print('v5')" : "print('v6')",
+        digest: `digest-${version}`,
+        origin: "template",
+        ...(version === "v6" ? { notice: "A newer workflow version is available." } : {}),
+        persisted: true,
+        revision: ++persisted.versionRevision,
+      };
+    }
+    if (method === "orchestration.workflow.state.write") {
+      return {
+        state: buildView(
+          persisted.version,
+          persisted.documents,
+          persisted.openOrder,
+          persisted.selected,
+          persisted.favorites,
+        ),
+      };
+    }
+    if (method === "orchestration.workflow.favorite.set") {
+      const key = payload.templateKey as string;
+      if (payload.favorite && !persisted.favorites.includes(key)) persisted.favorites.push(key);
+      if (!payload.favorite)
+        persisted.favorites = persisted.favorites.filter((item) => item !== key);
+      return {
+        state: buildView(
+          persisted.version,
+          persisted.documents,
+          persisted.openOrder,
+          persisted.selected,
+          persisted.favorites,
+        ),
+      };
+    }
+    return {};
+  };
+  await withManagedHarness(
+    page,
+    { mode: "panel", viewport: { width: 1280, height: 900 }, handler },
+    async ({ calls }) => {
+      await expect(
+        page.getByRole("button", { name: "Open template flow-last/flow.py" }),
+      ).toBeVisible();
+      await page.getByRole("button", { name: "Favorite flow-last/flow.py" }).first().click();
+      await expect
+        .poll(() => calls.some((call) => call.method === "orchestration.workflow.favorite.set"))
+        .toBe(true);
+      await page.getByRole("button", { name: "Open template flow-last/flow.py" }).first().click();
+      await expect(page.getByTestId(`workflow-document-tab-${docId}`)).toContainText("flow");
+      // Alias moves to V6; reload shows the version change notice while the draft stays v5.
+      persisted.version = "v6";
+      await page.reload();
+      await page.waitForFunction(() =>
+        Boolean((window as unknown as { __paseoRpc?: unknown }).__paseoRpc),
+      );
+      await expect(page.getByTestId(`workflow-document-tab-${docId}`)).toBeVisible();
+      await page.getByRole("button", { name: "Open template flow-last/flow.py" }).first().click();
+      await expect(page.getByTestId("workflow-version-notice")).toContainText(
+        "A newer workflow version is available",
+      );
+      const openCalls = calls.filter(
+        (call) => call.method === "orchestration.workflow.document.open",
+      );
+      expect(openCalls.length).toBeGreaterThanOrEqual(2);
+      const secondSource = openCalls.at(-1)?.input as { source?: { path?: string } };
+      expect(secondSource.source?.path).toBe("flow-last/flow.py");
+      // A second conversation in the same workspace does not inherit this owner's draft.
+      const other = managedBridgeState({
+        workspaceId: "space",
+        revision: 9,
+        templates: buildView("v6", [], [], undefined, persisted.favorites).templates,
+        documents: [],
+        openOrder: [],
+        counts: { unsaved: 0, running: 0, approval: 0, input: 0, failed: 0 },
+        history: [],
+      });
+      await capture(page, testInfo, "loaded-manager-B07");
+      expect(
+        other.handler("orchestration.workflow.manage.list", { agentId: "agent-b" }),
+      ).toMatchObject({
+        documents: [],
+      });
+    },
+  );
+});
+
+test("loaded-manager-B08 合成目录及失效源", async ({ page: browserPage }, testInfo) => {
+  const temp = await mkdtemp(path.join(tmpdir(), "paseo-managed-files-"));
+  await mkdirAsync(path.join(temp, "dir"), { recursive: true });
+  await writeFile(path.join(temp, "dir", "a.py"), "print('a original')");
+  await writeFile(path.join(temp, "dir", "b.py"), "print('b original')");
+  const view = {
+    workspaceId: "space",
+    revision: 1,
+    templates: [
+      {
+        templateKey: "key:dir/a.py",
+        name: "a",
+        path: "dir/a.py",
+        resolvedPath: "dir/a.py",
+        favorite: false,
+        available: true,
+        runCount: 1,
+      },
+      {
+        templateKey: "key:dir/b.py",
+        name: "b",
+        path: "dir/b.py",
+        resolvedPath: "dir/b.py",
+        favorite: false,
+        available: true,
+        runCount: 0,
+      },
+      {
+        templateKey: "key:missing.py",
+        name: "missing",
+        path: "missing.py",
+        resolvedPath: "missing.py",
+        favorite: false,
+        available: false,
+        error: "source missing",
+        runCount: 0,
+      },
+    ],
+    documents: [],
+    openOrder: [],
+    counts: { unsaved: 0, running: 0, approval: 0, input: 0, failed: 0 },
+    history: [
+      {
+        templateKey: "key:dir/a.py",
+        name: "a",
+        path: "dir/a.py",
+        runs: [
+          {
+            runId: "run-a",
+            templateKey: "key:dir/a.py",
+            name: "a",
+            path: "dir/a.py",
+            startedAt: 5,
+            status: "done",
+            pendingCount: 0,
+          },
+        ],
+        total: 1,
+      },
+    ],
+  };
+  const bridge = managedBridgeState(view);
+  const baseHandler = bridge.handler;
+  const confirmation = (action: string, filePath: string, target?: string) =>
+    createHash("sha256")
+      .update(JSON.stringify([action, filePath, target ?? null]))
+      .digest("hex");
+  const handler = async (method: string, input: unknown) => {
+    const payload = (input ?? {}) as Record<string, unknown>;
+    if (method === "orchestration.workflow.file.preview") {
+      const action = payload.action as string;
+      const file = payload.path as string;
+      const target = payload.targetPath as string | undefined;
+      const conflict = Boolean(
+        target && (await lstat(path.join(temp, target)).catch(() => undefined)),
+      );
+      return {
+        action,
+        path: file,
+        targetPath: target,
+        name: file.split("/").at(-1),
+        impact: action === "delete" ? "Delete impact" : "Save impact",
+        preservesHistory: true,
+        ...(conflict ? { conflict: true, error: "A workflow already exists at that path." } : {}),
+        confirmation: confirmation(action, file, target),
+      };
+    }
+    if (method === "orchestration.workflow.file.apply") {
+      const action = payload.action as string;
+      const file = payload.path as string;
+      const target = payload.targetPath as string | undefined;
+      if (action === "copy") {
+        if (await lstat(path.join(temp, target!)).catch(() => undefined))
+          throw new Error("A workflow already exists at that path.");
+        await copyFile(path.join(temp, file), path.join(temp, target!));
+      } else if (action === "rename") {
+        if (await lstat(path.join(temp, target!)).catch(() => undefined))
+          throw new Error("A workflow already exists at that path.");
+        await renameAsync(path.join(temp, file), path.join(temp, target!));
+      } else {
+        await unlinkAsync(path.join(temp, file));
+      }
+      const previous = bridge.state.view;
+      const templates: ManagedBrowserTemplate[] = previous.templates.map((template) => {
+        if (action === "delete" && template.path === file)
+          return { ...template, available: false, error: "source missing" };
+        if (action === "rename" && template.path === file)
+          return { ...template, path: target!, resolvedPath: target! };
+        return template;
+      });
+      bridge.state.view = { ...previous, revision: previous.revision + 1, templates };
+      return { path: target ?? file, previousPath: file, state: bridge.state.view };
+    }
+    return baseHandler(method, input);
+  };
+  try {
+    await withManagedHarness(
+      browserPage,
+      { mode: "panel", viewport: { width: 1280, height: 900 }, handler },
+      async ({ calls }) => {
+        const page = browserPage;
+        await expect(page.getByRole("button", { name: "Open template missing.py" })).toBeDisabled();
+        await expect(
+          page.getByRole("button", { name: "View snapshot run-a", exact: true }),
+        ).toHaveCount(0);
+        await page.getByRole("button", { name: /Show runs dir\/a.py/ }).click();
+        await expect(page.getByRole("button", { name: "View snapshot run-a" })).toBeVisible();
+        await page.getByRole("button", { name: "Save a copy dir/a.py" }).click();
+        await expect(page.getByTestId("workflow-file-dialog")).toBeVisible();
+        await page.getByLabel("New path").fill("dir/b.py");
+        await page.getByRole("button", { name: "Confirm" }).click();
+        await expect(page.getByTestId("workflow-file-dialog")).toContainText("already exists");
+        expect(await readFile(path.join(temp, "dir", "b.py"), "utf8")).toBe("print('b original')");
+        await page.getByLabel("New path").fill("dir/a-copy.py");
+        await page.getByRole("button", { name: "Confirm" }).click();
+        await expect
+          .poll(
+            () =>
+              calls.filter((call) => call.method === "orchestration.workflow.file.preview").length,
+          )
+          .toBeGreaterThanOrEqual(3);
+        await page.getByRole("button", { name: "Confirm" }).click();
+        await expect(page.getByTestId("workflow-file-dialog")).toBeHidden();
+        expect(await readFile(path.join(temp, "dir", "a-copy.py"), "utf8")).toBe(
+          "print('a original')",
+        );
+        expect(await readFile(path.join(temp, "dir", "a.py"), "utf8")).toBe("print('a original')");
+        // Cancel delete leaves the file; confirming removes only the target template.
+        await page.getByRole("button", { name: "Delete template dir/a.py" }).click();
+        await expect(page.getByTestId("workflow-file-dialog")).toContainText(
+          "Only this template file changes",
+        );
+        await page.getByRole("button", { name: "Cancel" }).click();
+        expect(await readFile(path.join(temp, "dir", "a.py"), "utf8")).toBe("print('a original')");
+        await page.getByRole("button", { name: "Delete template dir/a.py" }).click();
+        await page.getByRole("button", { name: "Confirm" }).click();
+        await expect(page.getByTestId("workflow-file-dialog")).toBeHidden();
+        await expect(lstat(path.join(temp, "dir", "a.py"))).rejects.toThrow();
+        expect(await readFile(path.join(temp, "dir", "b.py"), "utf8")).toBe("print('b original')");
+        // History remains accessible after template deletion.
+        await expect(page.getByRole("button", { name: "View snapshot run-a" })).toBeVisible();
+        expect(calls.filter((call) => /approve|cancel|launch/.test(call.method))).toHaveLength(0);
+        await capture(page, testInfo, "loaded-manager-B08");
+      },
+    );
+
+    // Active production canvas after rename through the real manager UI (simulated RPC).
+    const renameIdA = randomUUID();
+    const renameIdB = randomUUID();
+    const renameSourceA = managedStructuredSource("Rename A");
+    const renameSourceB = managedStructuredSource("Rename B");
+    const editedOnce = workflowSource({
+      version: 1,
+      nodes: [
+        {
+          kind: "user-input",
+          id: "review",
+          label: "Edited once",
+          question: "Ready?",
+          output: "answer.json",
+        },
+        { kind: "end", id: "end", label: "Finish" },
+      ],
+    });
+    const editedTwice = workflowSource({
+      version: 1,
+      nodes: [
+        {
+          kind: "user-input",
+          id: "review",
+          label: "Edited twice",
+          question: "Ready?",
+          output: "answer.json",
+        },
+        { kind: "end", id: "end", label: "Finish" },
+      ],
+    });
+    const renameFullDocs = new Map<string, Record<string, unknown>>([
+      [
+        renameIdA,
+        {
+          documentId: renameIdA,
+          templateKey: "key:a.py",
+          owner: "agent",
+          name: "a",
+          path: "a.py",
+          resolvedPath: "a.py",
+          sourceDirectory: "root-old",
+          versionDigest: "v1",
+          origin: "template",
+          source: renameSourceA,
+          digest: "digest-rename-a",
+          baseline: renameSourceA,
+          dirty: false,
+          viewport: { zoom: 1, pan: { x: 0, y: 0 } },
+          updatedAt: 1,
+        },
+      ],
+      [
+        renameIdB,
+        {
+          documentId: renameIdB,
+          templateKey: "key:other.py",
+          owner: "agent",
+          name: "other",
+          path: "other.py",
+          resolvedPath: "other.py",
+          sourceDirectory: "root-b",
+          versionDigest: "vb",
+          origin: "template",
+          source: renameSourceB,
+          digest: "digest-rename-b",
+          baseline: renameSourceB,
+          dirty: false,
+          viewport: { zoom: 1, pan: { x: 0, y: 0 } },
+          updatedAt: 2,
+        },
+      ],
+    ]);
+    const renameSummary = (doc: Record<string, unknown>) => ({
+      documentId: doc.documentId,
+      templateKey: doc.templateKey,
+      name: doc.name,
+      path: doc.path,
+      resolvedPath: doc.resolvedPath,
+      sourceDirectory: doc.sourceDirectory,
+      versionDigest: doc.versionDigest,
+      origin: doc.origin,
+      dirty: doc.dirty === true,
+      updatedAt: doc.updatedAt,
+    });
+    const renameState = {
+      revision: 1,
+      templates: [
+        {
+          templateKey: "key:a.py",
+          name: "a",
+          path: "a.py",
+          resolvedPath: "a.py",
+          favorite: false,
+          available: true,
+          runCount: 0,
+        },
+        {
+          templateKey: "key:other.py",
+          name: "other",
+          path: "other.py",
+          resolvedPath: "other.py",
+          favorite: false,
+          available: true,
+          runCount: 0,
+        },
+      ],
+      openOrder: [renameIdA, renameIdB] as string[],
+      selectedDocumentId: renameIdA as string | undefined,
+      recent: ["key:a.py"],
+    };
+    const renameStateOf = () => ({
+      workspaceId: "space",
+      revision: renameState.revision,
+      favorites: [],
+      documents: Array.from(
+        renameFullDocs.values(),
+        (doc) => Object.assign({}, doc, { owner: "agent" }) as Record<string, unknown>,
+      ),
+      openOrder: renameState.openOrder,
+      ...(renameState.selectedDocumentId
+        ? { selectedDocumentId: renameState.selectedDocumentId }
+        : {}),
+      recent: renameState.recent,
+    });
+    const renameViewOf = () => ({
+      workspaceId: "space",
+      revision: renameState.revision,
+      templates: renameState.templates,
+      documents: renameState.openOrder
+        .map((id) => renameFullDocs.get(id))
+        .filter((doc): doc is Record<string, unknown> => Boolean(doc))
+        .map(renameSummary),
+      openOrder: renameState.openOrder,
+      ...(renameState.selectedDocumentId
+        ? { selectedDocumentId: renameState.selectedDocumentId }
+        : {}),
+      recent: renameState.recent,
+      counts: {
+        unsaved: [...renameFullDocs.values()].filter((doc) => doc.dirty === true).length,
+        running: 0,
+        approval: 0,
+        input: 0,
+        failed: 0,
+      },
+      history: [],
+    });
+    const renameWrites: Array<Record<string, unknown>> = [];
+    const renameApplies: Array<Record<string, unknown>> = [];
+    const renameHandler = (method: string, input: unknown) => {
+      const payload = (input ?? {}) as Record<string, unknown>;
+      if (method === "orchestration.workflow.manage.list") return renameViewOf();
+      if (method === "orchestration.workflow.state.read") return { state: renameStateOf() };
+      if (method === "orchestration.workflow.state.write") {
+        renameWrites.push({ ...payload });
+        if (payload.expectedRevision !== renameState.revision)
+          throw new Error("Workflow management state changed. Reload it before saving.");
+        const removed = new Set((payload.removeDocuments as string[]) ?? []);
+        for (const id of removed) renameFullDocs.delete(id);
+        for (const doc of (payload.documents as Array<Record<string, unknown>> | undefined) ?? []) {
+          const id = String(doc.documentId);
+          renameFullDocs.set(id, {
+            ...renameFullDocs.get(id),
+            ...doc,
+            owner: "agent",
+          });
+        }
+        const ids = new Set(renameFullDocs.keys());
+        renameState.openOrder = ((payload.openOrder as string[]) ?? renameState.openOrder).filter(
+          (id) => ids.has(id),
+        );
+        const selected =
+          payload.selectedDocumentId === null
+            ? undefined
+            : ((payload.selectedDocumentId as string | undefined) ??
+              renameState.selectedDocumentId);
+        renameState.selectedDocumentId = selected && ids.has(selected) ? selected : undefined;
+        if (Array.isArray(payload.recent)) renameState.recent = payload.recent as string[];
+        renameState.revision += 1;
+        return { state: renameStateOf() };
+      }
+      if (method === "orchestration.workflow.file.preview") {
+        return {
+          action: payload.action,
+          path: payload.path,
+          targetPath: payload.targetPath,
+          name: String(payload.path).split("/").at(-1),
+          impact: "Rename impact",
+          preservesHistory: true,
+          confirmation: `confirm-rename-${String(payload.targetPath ?? "")}`,
+        };
+      }
+      if (method === "orchestration.workflow.file.apply") {
+        renameApplies.push({ ...payload });
+        if (payload.action !== "rename" || payload.path !== "a.py" || payload.targetPath !== "b.py")
+          throw new Error("Unexpected file action");
+        const doc = renameFullDocs.get(renameIdA)!;
+        renameFullDocs.set(renameIdA, {
+          ...doc,
+          path: "b.py",
+          name: "b",
+          templateKey: "key:b.py",
+          resolvedPath: "b.py",
+          sourceDirectory: "root-new",
+          versionDigest: "v2",
+        });
+        renameState.templates = renameState.templates.map((template) =>
+          template.path === "a.py"
+            ? {
+                ...template,
+                templateKey: "key:b.py",
+                name: "b",
+                path: "b.py",
+                resolvedPath: "b.py",
+              }
+            : template,
+        );
+        renameState.recent = renameState.recent.map((key) =>
+          key === "key:a.py" ? "key:b.py" : key,
+        );
+        renameState.revision += 1;
+        return {
+          path: "b.py",
+          previousPath: "a.py",
+          state: renameStateOf(),
+        };
+      }
+      return {};
+    };
+    type Calls = Array<{ method: string; input: unknown }>;
+    const steps = {
+      async rename(page: Page, calls: Calls) {
+        await expect(page.getByTestId("workflow-sidebar")).toBeVisible();
+        await managedOpenProductionCanvas(page);
+        const canvasInitial = await managedProductionCanvas(page);
+        expect(canvasInitial?.content?.transform).toBeTruthy();
+        const writesBeforeRename = renameWrites.length;
+        await page.getByRole("button", { name: "Zoom in" }).click();
+        await expect
+          .poll(async () => (await managedProductionCanvas(page))?.content?.transform)
+          .not.toBe(canvasInitial?.content?.transform);
+        await expect
+          .poll(() =>
+            renameWrites
+              .slice(writesBeforeRename)
+              .some(
+                (payload) =>
+                  Array.isArray(payload.documents) &&
+                  (payload.documents as Array<Record<string, unknown>>).some(
+                    (doc) => doc.documentId === renameIdA && doc.viewport !== undefined,
+                  ),
+              ),
+          )
+          .toBe(true);
+        await page.waitForTimeout(80);
+
+        await page.getByRole("button", { name: "Rename a.py" }).first().click();
+        await expect(page.getByTestId("workflow-file-dialog")).toBeVisible();
+        await page.getByLabel("New path").fill("b.py");
+        await page.getByRole("button", { name: "Confirm" }).click();
+        await expect
+          .poll(() =>
+            calls.some(
+              (call) =>
+                call.method === "orchestration.workflow.file.preview" &&
+                (call.input as { targetPath?: string }).targetPath === "b.py",
+            ),
+          )
+          .toBe(true);
+        await page.getByRole("button", { name: "Confirm" }).click();
+        await expect(page.getByTestId("workflow-file-dialog")).toBeHidden();
+        await expect
+          .poll(() => renameApplies.some((payload) => payload.targetPath === "b.py"))
+          .toBe(true);
+        await expect(page.getByTestId(`workflow-document-tab-${renameIdA}`)).toContainText("b");
+        await expect(page.getByTestId(`workflow-document-tab-${renameIdA}`)).not.toContainText(
+          "a.py",
+        );
+        await expect(page.getByRole("button", { name: "Open template a.py" })).toHaveCount(0);
+        // A renamed template appears in both Recent and the directory list.
+        const renamedButtons = page.getByRole("button", {
+          name: "Open template b.py",
+          exact: true,
+        });
+        await renamedButtons.nth(1).waitFor({ state: "visible" });
+        if ((await renamedButtons.count()) !== 2)
+          throw new Error("Expected recent and directory entries");
+        const rows = await renamedButtons.locator("..").all();
+        return rows;
+      },
+      async checkRows(rows: Locator[]) {
+        for (const page of rows) {
+          await expect(page.getByRole("button", { name: "Open template b.py" })).toBeVisible();
+        }
+      },
+      async editAndReopen(page: Page, calls: Calls) {
+        await page.waitForTimeout(80);
+        expect(renameFullDocs.get(renameIdA)).toMatchObject({
+          path: "b.py",
+          name: "b",
+          templateKey: "key:b.py",
+          resolvedPath: "b.py",
+          sourceDirectory: "root-new",
+          versionDigest: "v2",
+        });
+
+        // Current document: canvas operation and source edit after rename must keep new identity.
+        const writesBeforeCurrentOps = renameWrites.length;
+        const canvasAfterRename = await managedProductionCanvas(page);
+        await page.getByRole("button", { name: "Zoom in" }).click();
+        await expect
+          .poll(async () => (await managedProductionCanvas(page))?.content?.transform)
+          .not.toBe(canvasAfterRename?.content?.transform);
+        await expect
+          .poll(() =>
+            renameWrites
+              .slice(writesBeforeCurrentOps)
+              .some(
+                (payload) =>
+                  Array.isArray(payload.documents) &&
+                  (payload.documents as Array<Record<string, unknown>>).some(
+                    (doc) =>
+                      doc.documentId === renameIdA &&
+                      doc.path === "b.py" &&
+                      doc.viewport !== undefined,
+                  ),
+              ),
+          )
+          .toBe(true);
+        await page.waitForTimeout(80);
+        await page.getByRole("button", { name: "Python", exact: true }).click();
+        await page.getByLabel("Python source").fill(editedOnce);
+        await expect
+          .poll(() =>
+            renameWrites.some(
+              (payload) =>
+                Array.isArray(payload.documents) &&
+                (payload.documents as Array<Record<string, unknown>>).some(
+                  (doc) =>
+                    doc.documentId === renameIdA &&
+                    doc.path === "b.py" &&
+                    doc.source === editedOnce &&
+                    doc.dirty === true,
+                ),
+            ),
+          )
+          .toBe(true);
+        await page.waitForTimeout(80);
+
+        // Switch away and back; the other document stays untouched.
+        const otherBefore = JSON.stringify(renameFullDocs.get(renameIdB));
+        await page.getByTestId(`workflow-document-tab-${renameIdB}`).click();
+        await expect.poll(() => renameState.selectedDocumentId).toBe(renameIdB);
+        await expect(page.getByLabel("Python source")).toHaveValue(renameSourceB);
+        expect(JSON.stringify(renameFullDocs.get(renameIdB))).toBe(otherBefore);
+        await page.getByTestId(`workflow-document-tab-${renameIdA}`).click();
+        await expect.poll(() => renameState.selectedDocumentId).toBe(renameIdA);
+        await expect(page.getByLabel("Python source")).toHaveValue(editedOnce);
+        const writesBeforeBackOps = renameWrites.length;
+        await managedOpenProductionCanvas(page);
+        const canvasBack = await managedProductionCanvas(page);
+        expect(canvasBack?.content?.transform).toBeTruthy();
+        await page.getByRole("button", { name: "Zoom in" }).click();
+        await expect
+          .poll(async () => (await managedProductionCanvas(page))?.content?.transform)
+          .not.toBe(canvasBack?.content?.transform);
+        await page.locator('[id="workflow-card:review"]').click();
+        await expect
+          .poll(() =>
+            renameWrites
+              .slice(writesBeforeBackOps)
+              .some(
+                (payload) =>
+                  Array.isArray(payload.documents) &&
+                  (payload.documents as Array<Record<string, unknown>>).some(
+                    (doc) =>
+                      doc.documentId === renameIdA &&
+                      doc.path === "b.py" &&
+                      doc.selection === "review",
+                  ),
+              ),
+          )
+          .toBe(true);
+        await page.waitForTimeout(80);
+        await page.getByRole("button", { name: "Python", exact: true }).click();
+        await page.getByLabel("Python source").fill(editedTwice);
+        await expect
+          .poll(() =>
+            renameWrites
+              .slice(writesBeforeBackOps)
+              .some(
+                (payload) =>
+                  Array.isArray(payload.documents) &&
+                  (payload.documents as Array<Record<string, unknown>>).some(
+                    (doc) =>
+                      doc.documentId === renameIdA &&
+                      doc.path === "b.py" &&
+                      doc.source === editedTwice,
+                  ),
+              ),
+          )
+          .toBe(true);
+        await page.waitForTimeout(80);
+        expect(JSON.stringify(renameFullDocs.get(renameIdB))).toBe(otherBefore);
+
+        // Reopen and confirm new identity and dirty draft persist without old path resurrection.
+        await page.reload();
+        await expect(page.getByTestId("workflow-sidebar")).toBeVisible();
+        await expect(page.getByLabel("Python source")).toHaveValue(editedTwice);
+        await expect(page.getByTestId(`workflow-document-tab-${renameIdA}`)).toContainText("b");
+        await expect(page.getByRole("button", { name: "Open template a.py" })).toHaveCount(0);
+        expect(renameFullDocs.get(renameIdA)).toMatchObject({
+          path: "b.py",
+          name: "b",
+          templateKey: "key:b.py",
+          resolvedPath: "b.py",
+          sourceDirectory: "root-new",
+          versionDigest: "v2",
+          source: editedTwice,
+          dirty: true,
+        });
+        expect(JSON.stringify(renameFullDocs.get(renameIdB))).toBe(otherBefore);
+        const postRenameDocWrites = renameWrites
+          .slice(writesBeforeCurrentOps)
+          .filter(
+            (payload) =>
+              Array.isArray(payload.documents) &&
+              (payload.documents as Array<Record<string, unknown>>).some(
+                (doc) => doc.documentId === renameIdA,
+              ),
+          );
+        for (const payload of postRenameDocWrites) {
+          for (const doc of payload.documents as Array<Record<string, unknown>>) {
+            if (doc.documentId !== renameIdA) continue;
+            expect(doc).toMatchObject({
+              documentId: renameIdA,
+              path: "b.py",
+              name: "b",
+              templateKey: "key:b.py",
+              resolvedPath: "b.py",
+              sourceDirectory: "root-new",
+              versionDigest: "v2",
+            });
+          }
+        }
+        expect(
+          calls.filter((call) => /approve|cancel|launch|rerun/.test(call.method)),
+        ).toHaveLength(0);
+        await saveEvidence(testInfo, "b08-rename-active-canvas", {
+          layer: "simulated RPC bridge; real disk behavior verified by S04",
+          applyPayloads: renameApplies,
+          writePayloads: renameWrites,
+          finalDocument: renameFullDocs.get(renameIdA),
+          otherDocumentBefore: otherBefore,
+          otherDocumentAfter: JSON.stringify(renameFullDocs.get(renameIdB)),
+        });
+        await capture(page, testInfo, "loaded-manager-B08-rename");
+      },
+    };
+    await withManagedHarness(
+      browserPage,
+      { mode: "panel", viewport: { width: 1280, height: 900 }, handler: renameHandler },
+      async ({ calls }) => {
+        const rows = await steps.rename(browserPage, calls);
+        await steps.checkRows(rows);
+        await steps.editAndReopen(browserPage, calls);
+      },
+    );
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+});
+
+test("loaded-manager-B09 文档切换、编辑读回与触控滚动", async ({ page }, testInfo) => {
+  const id0 = randomUUID();
+  const id1 = randomUUID();
+  const source0 = managedStructuredSource("Doc Zero");
+  const source1 = managedStructuredSource("Doc One");
+  const editedSource = workflowSource({
+    version: 1,
+    nodes: [
+      {
+        kind: "user-input",
+        id: "review",
+        label: "Edited review",
+        question: "Ready?",
+        output: "answer.json",
+      },
+      { kind: "end", id: "end", label: "Finish" },
+    ],
+  });
+  const templates = Array.from({ length: 22 }, (_, index) => ({
+    templateKey: `key:extra/flow-${index + 1}.py`,
+    name: `flow-${index + 1}`,
+    path: `extra/flow-${index + 1}.py`,
+    resolvedPath: `extra/flow-${index + 1}.py`,
+    favorite: false,
+    available: true,
+    runCount: 0,
+  }));
+  const fullDocs = new Map<string, Record<string, unknown>>([
+    [
+      id0,
+      {
+        documentId: id0,
+        templateKey: "key:drafts/doc-0.py",
+        owner: "agent",
+        name: "doc-0",
+        path: "drafts/doc-0.py",
+        resolvedPath: "drafts/doc-0.py",
+        origin: "template",
+        source: source0,
+        digest: "digest-0",
+        baseline: source0,
+        dirty: false,
+        viewport: { zoom: 1, pan: { x: 0, y: 0 } },
+        updatedAt: 1,
+      },
+    ],
+    [
+      id1,
+      {
+        documentId: id1,
+        templateKey: "key:drafts/doc-1.py",
+        owner: "agent",
+        name: "doc-1",
+        path: "drafts/doc-1.py",
+        resolvedPath: "drafts/doc-1.py",
+        origin: "template",
+        source: source1,
+        digest: "digest-1",
+        baseline: source1,
+        dirty: false,
+        viewport: { zoom: 1, pan: { x: 0, y: 0 } },
+        updatedAt: 2,
+      },
+    ],
+  ]);
+  const summary = (doc: Record<string, unknown>) => ({
+    documentId: doc.documentId,
+    templateKey: doc.templateKey,
+    name: doc.name,
+    path: doc.path,
+    resolvedPath: doc.resolvedPath,
+    origin: doc.origin,
+    dirty: doc.dirty === true,
+    updatedAt: doc.updatedAt,
+  });
+  const state = {
+    revision: 1,
+    templates,
+    openOrder: [id0, id1] as string[],
+    selectedDocumentId: id0 as string | undefined,
+    recent: [] as string[],
+  };
+  const stateOf = () => ({
+    workspaceId: "space",
+    revision: state.revision,
+    favorites: [],
+    documents: Array.from(
+      fullDocs.values(),
+      (doc) => Object.assign({}, doc, { owner: "agent" }) as Record<string, unknown>,
+    ),
+    openOrder: state.openOrder,
+    ...(state.selectedDocumentId ? { selectedDocumentId: state.selectedDocumentId } : {}),
+    recent: state.recent,
+  });
+  const viewOf = () => ({
+    workspaceId: "space",
+    revision: state.revision,
+    templates: state.templates,
+    documents: state.openOrder
+      .map((id) => fullDocs.get(id))
+      .filter((doc): doc is Record<string, unknown> => Boolean(doc))
+      .map(summary),
+    openOrder: state.openOrder,
+    ...(state.selectedDocumentId ? { selectedDocumentId: state.selectedDocumentId } : {}),
+    recent: state.recent,
+    counts: {
+      unsaved: [...fullDocs.values()].filter((doc) => doc.dirty === true).length,
+      running: 0,
+      approval: 0,
+      input: 0,
+      failed: 0,
+    },
+    history: [],
+  });
+  const writes: Array<Record<string, unknown>> = [];
+  const handler = (method: string, input: unknown) => {
+    const payload = (input ?? {}) as Record<string, unknown>;
+    if (method === "orchestration.workflow.manage.list") return viewOf();
+    if (method === "orchestration.workflow.state.read") return { state: stateOf() };
+    if (method === "orchestration.workflow.state.write") {
+      writes.push(payload);
+      if (payload.expectedRevision !== state.revision)
+        throw new Error("Workflow management state changed. Reload it before saving.");
+      const removed = new Set((payload.removeDocuments as string[]) ?? []);
+      for (const id of removed) fullDocs.delete(id);
+      for (const doc of (payload.documents as Array<Record<string, unknown>> | undefined) ?? []) {
+        const id = String(doc.documentId);
+        fullDocs.set(id, { ...fullDocs.get(id), ...doc, owner: "agent" });
+      }
+      const ids = new Set(fullDocs.keys());
+      state.openOrder = ((payload.openOrder as string[]) ?? state.openOrder).filter((id) =>
+        ids.has(id),
+      );
+      const selected =
+        payload.selectedDocumentId === null
+          ? undefined
+          : ((payload.selectedDocumentId as string | undefined) ?? state.selectedDocumentId);
+      state.selectedDocumentId = selected && ids.has(selected) ? selected : undefined;
+      if (Array.isArray(payload.recent)) state.recent = payload.recent as string[];
+      state.revision += 1;
+      return { state: stateOf() };
+    }
+    return {};
+  };
+  await withManagedHarness(page, { viewport: WIDE, handler }, async ({ calls }) => {
+    const cdp = await managedTouchClient(page);
+    try {
+      await expect(page.getByTestId("workflow-sidebar")).toBeVisible();
+      const source = page.getByLabel("Python source");
+      await expect(source).toHaveValue(source0);
+      await source.fill(editedSource);
+      await expect
+        .poll(() =>
+          writes.some(
+            (payload) =>
+              Array.isArray(payload.documents) &&
+              (payload.documents as Array<Record<string, unknown>>).some(
+                (doc) => doc.documentId === id0 && doc.source === editedSource,
+              ),
+          ),
+        )
+        .toBe(true);
+      await page.waitForTimeout(80);
+      await page.getByTestId(`workflow-document-tab-${id1}`).click();
+      await expect.poll(async () => state.selectedDocumentId).toBe(id1);
+      await expect(source).toHaveValue(source1);
+      await page.getByTestId(`workflow-document-tab-${id0}`).click();
+      await expect.poll(async () => state.selectedDocumentId).toBe(id0);
+      await expect(source).toHaveValue(editedSource);
+
+      // Wide: mount the real production editor canvas and prove independent input/writeback.
+      await managedOpenProductionCanvas(page);
+      const initialCanvas = await managedProductionCanvas(page);
+      expect(initialCanvas?.content?.transform).toBeTruthy();
+      await page.getByRole("button", { name: "Zoom in" }).click();
+      await expect
+        .poll(async () => (await managedProductionCanvas(page))?.content?.transform)
+        .not.toBe(initialCanvas?.content?.transform);
+      await expect
+        .poll(() =>
+          writes.some(
+            (payload) =>
+              Array.isArray(payload.documents) &&
+              (payload.documents as Array<Record<string, unknown>>).some(
+                (doc) => doc.documentId === id0 && doc.viewport !== undefined,
+              ),
+          ),
+        )
+        .toBe(true);
+      await page.locator('[id="workflow-card:review"]').click();
+      await expect
+        .poll(() =>
+          writes.some(
+            (payload) =>
+              Array.isArray(payload.documents) &&
+              (payload.documents as Array<Record<string, unknown>>).some(
+                (doc) => doc.documentId === id0 && doc.selection === "review",
+              ),
+          ),
+        )
+        .toBe(true);
+      await page.waitForTimeout(80);
+      const wideCanvas = await managedProductionCanvas(page);
+      expect(wideCanvas?.cards.some((card) => card.selected)).toBe(true);
+
+      // Scenario A: wide -> compact, active production canvas remains isolated during touch scroll.
+      await page.setViewportSize(COMPACT);
+      await expect(page.getByTestId("workflow-name-button")).toBeVisible();
+      await managedTouchTap(page, cdp, page.getByTestId("workflow-name-button"));
+      const sheet = page.getByTestId("workflow-manager-sheet");
+      await expect(sheet).toBeVisible();
+      await page.waitForTimeout(100);
+      const sheetBox = await sheet.boundingBox();
+      if (!sheetBox) throw new Error("Missing compact manager sheet");
+      const scrollPoint = {
+        x: sheetBox.x + sheetBox.width / 2,
+        y: sheetBox.y + sheetBox.height * 0.55,
+      };
+      const scrollInfo = await managedFindScrollable(page, scrollPoint);
+      expect(scrollInfo, "hit chain must expose the real list scroll element").toBeTruthy();
+      expect(scrollInfo?.scrollHeight ?? 0).toBeGreaterThan(scrollInfo?.clientHeight ?? 0);
+      const baselineA = await managedScrollMetrics(page);
+      expect(baselineA?.canvas?.content).toBeTruthy();
+      expect(baselineA?.canvas?.cards.length ?? 0).toBeGreaterThanOrEqual(1);
+      expect(baselineA?.canvas?.cards.some((card) => card.selected)).toBe(true);
+      await checkCompactWheelCollector(testInfo, "b09");
+      const wheelState = () => ({ ...stateOf(), writes: writes.length });
+      const resizedWheel = await compactManagerWheel(
+        page,
+        cdp,
+        testInfo,
+        "b09-from-wide-wheel-scroll",
+        scrollPoint,
+        calls,
+        wheelState,
+      );
+      expect(resizedWheel.after.scrollTop).toBeGreaterThan(resizedWheel.before.scrollTop);
+      expect(resizedWheel.stateAfter.selectedDocumentId).toBe(id0);
+      const writesBeforeA = writes.length;
+      const scrollA = await managedTouchScroll(page, cdp, scrollPoint);
+      expect(scrollA.after?.scrollTop ?? 0).toBeGreaterThan(scrollA.before?.scrollTop ?? 0);
+      expect(scrollA.stableFrames).toBeGreaterThanOrEqual(1);
+      for (const [index, frame] of scrollA.frames.entries()) {
+        if (index > 0) expect(frame.count).toBe(1);
+        managedScrollAssertEqual(frame, scrollA.before!);
+      }
+      expect(scrollA.after?.canvas).toEqual(scrollA.before?.canvas);
+      expect(scrollA.after?.window).toEqual({ x: 0, y: 0 });
+      expect(writes.length).toBe(writesBeforeA);
+      expect(state.selectedDocumentId).toBe(id0);
+      await saveEvidence(testInfo, "b09-from-wide-touch-scroll", {
+        layer:
+          "synthetic browser touch via CDP Input.dispatchTouchEvent after wide->compact resize with real panel WorkflowEditor/WorkflowCanvas",
+        documentId: id0,
+        hitChain: scrollInfo?.hitChain,
+        target: scrollInfo?.target,
+        point: scrollPoint,
+        frames: scrollA.frames,
+        phases: scrollA.phases,
+        stableFrames: scrollA.stableFrames,
+        before: scrollA.before,
+        last: scrollA.frames.at(-1),
+        after: scrollA.after,
+        frameCount: scrollA.frames.length,
+        wideCanvas,
+        writesBeforeA,
+        writesAfterA: writes.length,
+      });
+      await capture(page, testInfo, "b09-from-wide-touch-scroll");
+
+      await page.setViewportSize(WIDE);
+      await expect(page.getByTestId("workflow-sidebar")).toBeVisible();
+      const activeTab = page.getByTestId(`workflow-document-tab-${id0}`);
+      await expect
+        .poll(async () => activeTab.evaluate((element) => getComputedStyle(element).borderColor))
+        .toContain("49, 106, 216");
+      const pythonButton = page.getByRole("button", { name: "Python", exact: true });
+      if (await pythonButton.isVisible().catch(() => false)) await pythonButton.click();
+      await expect(page.getByLabel("Python source")).toHaveValue(editedSource);
+
+      // Scenario B: narrow reopen, production canvas responds, then touch scroll stays isolated.
+      await page.setViewportSize(COMPACT);
+      await page.reload();
+      await expect(page.getByTestId("workflow-name-button")).toBeVisible();
+      await expect(page.getByLabel("Python source")).toHaveValue(editedSource);
+      await expect.poll(async () => state.selectedDocumentId).toBe(id0);
+      await managedOpenProductionCanvas(page);
+      const reopenInitial = await managedProductionCanvas(page);
+      expect(reopenInitial?.content?.transform).toBeTruthy();
+      const writesBeforeReopenInput = writes.length;
+      await page.getByRole("button", { name: "Zoom in" }).click();
+      await expect
+        .poll(async () => (await managedProductionCanvas(page))?.content?.transform)
+        .not.toBe(reopenInitial?.content?.transform);
+      await expect
+        .poll(() =>
+          writes
+            .slice(writesBeforeReopenInput)
+            .some(
+              (payload) =>
+                Array.isArray(payload.documents) &&
+                (payload.documents as Array<Record<string, unknown>>).some(
+                  (doc) => doc.documentId === id0 && doc.viewport !== undefined,
+                ),
+            ),
+        )
+        .toBe(true);
+      await expect
+        .poll(async () =>
+          (await managedProductionCanvas(page))?.cards.some((card) => card.selected),
+        )
+        .toBe(true);
+      await page.waitForTimeout(80);
+      await managedTouchTap(page, cdp, page.getByTestId("workflow-name-button"));
+      const sheetB = page.getByTestId("workflow-manager-sheet");
+      await expect(sheetB).toBeVisible();
+      await page.waitForTimeout(100);
+      const sheetBoxB = await sheetB.boundingBox();
+      if (!sheetBoxB) throw new Error("Missing reopened compact manager sheet");
+      const scrollPointB = {
+        x: sheetBoxB.x + sheetBoxB.width / 2,
+        y: sheetBoxB.y + sheetBoxB.height * 0.55,
+      };
+      const scrollInfoB = await managedFindScrollable(page, scrollPointB);
+      expect(scrollInfoB, "hit chain must expose the reopened list scroll element").toBeTruthy();
+      const baselineB = await managedScrollMetrics(page);
+      expect(baselineB?.canvas?.content).toBeTruthy();
+      expect(baselineB?.canvas?.cards.length ?? 0).toBeGreaterThanOrEqual(1);
+      expect(baselineB?.canvas?.cards.some((card) => card.selected)).toBe(true);
+      const reopenedWheel = await compactManagerWheel(
+        page,
+        cdp,
+        testInfo,
+        "b09-compact-reopen-wheel-scroll",
+        scrollPointB,
+        calls,
+        wheelState,
+      );
+      expect(reopenedWheel.after.scrollTop).toBeGreaterThan(reopenedWheel.before.scrollTop);
+      expect(reopenedWheel.stateAfter.selectedDocumentId).toBe(id0);
+      const writesBeforeB = writes.length;
+      const scrollB = await managedTouchScroll(page, cdp, scrollPointB);
+      expect(scrollB.after?.scrollTop ?? 0).toBeGreaterThan(scrollB.before?.scrollTop ?? 0);
+      expect(scrollB.stableFrames).toBeGreaterThanOrEqual(1);
+      for (const [index, frame] of scrollB.frames.entries()) {
+        if (index > 0) expect(frame.count).toBe(1);
+        managedScrollAssertEqual(frame, scrollB.before!);
+      }
+      expect(scrollB.after?.canvas).toEqual(scrollB.before?.canvas);
+      expect(scrollB.after?.window).toEqual({ x: 0, y: 0 });
+      expect(writes.length).toBe(writesBeforeB);
+      expect(state.selectedDocumentId).toBe(id0);
+      await saveEvidence(testInfo, "b09-compact-reopen-touch-scroll", {
+        layer:
+          "synthetic browser touch via CDP Input.dispatchTouchEvent on directly reopened compact panel with real WorkflowEditor/WorkflowCanvas",
+        documentId: id0,
+        hitChain: scrollInfoB?.hitChain,
+        target: scrollInfoB?.target,
+        point: scrollPointB,
+        frames: scrollB.frames,
+        phases: scrollB.phases,
+        stableFrames: scrollB.stableFrames,
+        before: scrollB.before,
+        last: scrollB.frames.at(-1),
+        after: scrollB.after,
+        frameCount: scrollB.frames.length,
+        writesBeforeB,
+        writesAfterB: writes.length,
+      });
+      await capture(page, testInfo, "b09-compact-reopen-touch-scroll");
+      expect(calls.filter((call) => /approve|cancel|launch|rerun/.test(call.method))).toHaveLength(
+        0,
+      );
+      await capture(page, testInfo, "loaded-manager-B09");
+    } finally {
+      await cdp.detach();
+    }
+  });
+});
+
+test("SequenceControls · 模拟触控板按压拖移手柄与像素滚动隔离", async ({ page }, testInfo) => {
+  test.setTimeout(120_000);
+  const plugin = "agent-orchestration";
+  const calls: { at: number; method: string; requestId: string; input: unknown }[] = [];
+  page.on("websocket", (socket) => {
+    const decode = createWsTextFrameDecoder();
+    socket.on("framesent", ({ payload }) => {
+      const text = decode(payload);
+      if (!text?.includes("plugin.rpc.invoke.request")) return;
+      const envelope = JSON.parse(text);
+      const request = envelope.message ?? envelope;
+      if (request.type !== "plugin.rpc.invoke.request" || request.pluginId !== plugin) return;
+      const { method, requestId, input } = request;
+      calls.push({ at: Date.now(), method, requestId, input });
+    });
+  });
+  const writes = () => calls.filter((call) => call.method === writeWorkflowManagementState.name);
+  await withOrchestrationPanel(page, async ({ repoPath, client, agentId }) => {
+    const file = "b-target.py";
+    const other = "a-sibling.py";
+    const source = workflowSource({
+      version: 1,
+      nodes: [
+        { kind: "user-input", id: "alpha", label: "Alpha", question: "First?", output: "a.json" },
+        { kind: "user-input", id: "beta", label: "Beta", question: "Second?", output: "b.json" },
+        { kind: "end", id: "end", label: "Finish" },
+      ],
+    });
+    await writeFile(path.join(repoPath, file), source);
+    await writeFile(path.join(repoPath, other), managedStructuredSource("Sibling"));
+    for (let i = 0; i < 16; i++)
+      await writeFile(path.join(repoPath, `list-${i}.py`), managedStructuredSource(String(i)));
+    const readState = async () =>
+      readWorkflowManagementState.output.parse(
+        await client.invokePluginRpc(plugin, readWorkflowManagementState.name, { agentId }),
+      ).state;
+    await runCommand(page, "Open orchestration");
+    const sidebar = page.getByTestId("workflow-sidebar");
+    for (const name of [other, file]) {
+      await sidebar.getByRole("button", { name: "Open template " + name, exact: true }).click();
+      await expect(
+        sidebar.getByRole("button", { name: "Open document " + name, exact: true }),
+      ).toBeVisible();
+      await expect
+        .poll(async () => {
+          const state = await readState();
+          return state.documents.find((doc) => doc.documentId === state.selectedDocumentId)?.path;
+        })
+        .toBe(name);
+      await expect(page.getByLabel("Python source")).toHaveValue(
+        name === file ? source : managedStructuredSource("Sibling"),
+      );
+    }
+    await managedOpenProductionCanvas(page);
+    const canvas = page.getByTestId("workflow-canvas");
+    await canvas.locator('[id="workflow-card:beta"]').click();
+    const handle = page.getByLabel("Drag to reorder", { exact: true });
+    await handle.scrollIntoViewIfNeeded();
+    await expect
+      .poll(async () => (await readState()).documents.find((doc) => doc.path === file)?.selection)
+      .toBe("beta");
+    const before = await readState();
+    const target = before.documents.find((doc) => doc.path === file)!;
+    const sibling = before.documents.find((doc) => doc.path === other)!;
+    expect(sibling.source).toBe(managedStructuredSource("Sibling"));
+    expect(target.source).toBe(source);
+    expect(target.documentId).toBe(before.selectedDocumentId);
+    expect(target.viewport).toBeDefined();
+    const writeCount = writes().length;
+    expect(writeCount).toBeGreaterThan(0);
+    expect(writes().at(-1)?.input).toMatchObject({
+      expectedRevision: before.revision - 1,
+      documents: [{ documentId: target.documentId, selection: "beta" }],
+    });
+    const start = await handle.evaluate((node) => {
+      const box = node.getBoundingClientRect();
+      const x = Math.round(box.x + box.width / 2);
+      const y = Math.round(box.y + box.height / 2);
+      return { x, y, hit: node.contains(document.elementFromPoint(x, y)) };
+    });
+    expect(start.hit).toBe(true);
+    const listPoint = await sidebar.evaluate((node) => {
+      const box = node.getBoundingClientRect();
+      return { x: Math.round(box.x + box.width / 2), y: Math.round(box.y + box.height / 2) };
+    });
+    const scroll = await managedFindScrollable(page, listPoint);
+    expect(scroll?.target.testId).toBe("workflow-sidebar");
+    const trace = await canvas.evaluateHandle((surface) => {
+      const list = document.querySelector<HTMLElement>('[data-managed-scroll="target"]')!;
+      const drag = document.querySelector('[aria-label="Drag to reorder"]')!;
+      const controller = new AbortController();
+      const events: {
+        type: string;
+        at: number;
+        trusted: boolean;
+        hit: boolean;
+        x: number;
+        y: number;
+        id?: number;
+        buttons?: number;
+        delta?: number;
+        mode?: number;
+      }[] = [];
+      for (const type of [
+        "pointerdown",
+        "pointermove",
+        "gotpointercapture",
+        "lostpointercapture",
+        "pointerup",
+        "pointercancel",
+        "wheel",
+      ]) {
+        window.addEventListener(
+          type,
+          (event) => {
+            if (!(event instanceof PointerEvent || event instanceof WheelEvent)) return;
+            const wheel = event instanceof WheelEvent;
+            events.push({
+              type,
+              at: performance.now(),
+              trusted: event.isTrusted,
+              hit: (wheel ? list : drag).contains(event.target as Node),
+              x: event.clientX,
+              y: event.clientY,
+              ...(wheel
+                ? { delta: event.deltaY, mode: event.deltaMode }
+                : { id: event.pointerId, buttons: event.buttons }),
+            });
+          },
+          { capture: true, signal: controller.signal },
+        );
+      }
+      function box(node: Element) {
+        const { x, y, width, height } = node.getBoundingClientRect();
+        return { x, y, width, height };
+      }
+      function sample() {
+        const ancestors = [];
+        for (const child of [surface, list]) {
+          for (let node = child.parentElement; node; node = node.parentElement)
+            ancestors.push([node.scrollLeft, node.scrollTop]);
+        }
+        const cards = Array.from(surface.querySelectorAll('[id^="workflow-card:"]'), (card) => ({
+          id: card.id.slice("workflow-card:".length),
+          ...box(card),
+        }));
+        const wires = Array.from(surface.querySelectorAll('[id^="workflow-wire:"]'), (wire) => ({
+          edge: wire.id.slice("workflow-wire:".length).split("|")[0],
+          ...box(wire),
+        }));
+        return {
+          at: performance.now(),
+          released: events.some((e) => e.type === "pointerup"),
+          preview: document.body.innerText.includes("Move before Alpha"),
+          viewport: {
+            surface: box(surface),
+            ancestors,
+            window: [scrollX, scrollY],
+            left: list.scrollLeft,
+          },
+          top: list.scrollTop,
+          cards,
+          wires,
+        };
+      }
+      const frames = [sample()];
+      let raf = 0;
+      function tick() {
+        frames.push(sample());
+        raf = requestAnimationFrame(tick);
+      }
+      raf = requestAnimationFrame(tick);
+      return {
+        frames,
+        events,
+        stop() {
+          cancelAnimationFrame(raf);
+          controller.abort();
+          return { frames, events };
+        },
+      };
+    });
+    const cdp = await page.context().newCDPSession(page);
+    const inputs: unknown[] = [];
+    const models = [before];
+    const pressureThreshold = 0.6;
+    const frame = () =>
+      page.evaluate(() => new Promise<number>((resolve) => requestAnimationFrame(resolve)));
+    // Simulate the pad's contact-to-host translation. Chromium sees the OS-level
+    // primary pointer and pixel wheel, never native trackpad hardware IDs.
+    interface Contact {
+      id: number;
+      x: number;
+      y: number;
+      pressure: number;
+    }
+    let pressed = false;
+    let previous: Contact[] = [];
+    async function feed(contacts: Contact[]) {
+      const [finger] = contacts;
+      const two = contacts.length === 2;
+      const down = !two && finger.pressure >= pressureThreshold;
+      let type: "mouseWheel" | "mouseMoved" | "mousePressed" | "mouseReleased" = "mouseMoved";
+      if (two) type = "mouseWheel";
+      else if (pressed !== down) type = down ? "mousePressed" : "mouseReleased";
+      const origin = two ? listPoint : start;
+      const deltaY = two
+        ? contacts.reduce((sum, contact, index) => sum + previous[index].y - contact.y, 0) / 2
+        : 0;
+      const command = {
+        type,
+        x: origin.x + (two ? 0 : finger.x - 50),
+        y: origin.y + (two ? 0 : finger.y - 70),
+        buttons: down ? 1 : 0,
+        ...(two
+          ? { deltaX: 0, deltaY }
+          : {
+              button: down || pressed ? ("left" as const) : ("none" as const),
+              clickCount: down !== pressed ? 1 : 0,
+            }),
+      } as const;
+      inputs.push({ at: await frame(), contacts, command });
+      await cdp.send("Input.dispatchMouseEvent", command);
+      pressed = down;
+      previous = contacts;
+    }
+    const preview = page.getByText("Move before Alpha", { exact: true });
+    try {
+      await feed([{ id: 1, x: 50, y: 70, pressure: 0.2 }]);
+      await feed([{ id: 1, x: 50, y: 70, pressure: 0.8 }]);
+      for (let y = 62; y >= 30; y -= 8) await feed([{ id: 1, x: 50, y, pressure: 0.8 }]);
+      await expect(preview).toBeVisible();
+      models.push(await readState());
+      expect(models.at(-1)).toEqual(before);
+      expect(writes()).toHaveLength(writeCount);
+      await feed([{ id: 1, x: 50, y: 30, pressure: 0 }]);
+      await expect(preview).toHaveCount(0);
+      await expect.poll(async () => (await readState()).revision).toBe(before.revision + 1);
+      const after = await readState();
+      models.push(after);
+      const updated = after.documents.find((doc) => doc.documentId === target.documentId)!;
+      const original = parseWorkflowSource(source)!;
+      expect(parseWorkflowSource(updated.source!)).toEqual({
+        ...original,
+        nodes: [original.nodes[1], original.nodes[0], original.nodes[2]],
+      });
+      expect(updated).toMatchObject({
+        path: file,
+        dirty: true,
+        selection: "beta",
+        viewport: target.viewport,
+      });
+      expect(after.documents.find((doc) => doc.documentId === sibling.documentId)).toEqual(sibling);
+      expect(after.selectedDocumentId).toBe(target.documentId);
+      expect(writes().slice(writeCount)).toHaveLength(1);
+      const write = writeWorkflowManagementState.input.parse(writes().at(-1)!.input);
+      expect(write).toEqual({
+        agentId,
+        workspaceId: before.workspaceId,
+        expectedRevision: before.revision,
+        documents: [updated],
+      });
+      const pair = (y: number) => [2, 3].map((id) => ({ id, x: id * 20, y, pressure: 0.2 }));
+      previous = pair(80);
+      inputs.push({ at: await frame(), contacts: previous, phase: "two-finger-contact" });
+      const top = await sidebar.evaluate((node) => node.scrollTop);
+      await expect(canvas.locator('[id^="workflow-card:"]').nth(1)).toHaveAttribute(
+        "id",
+        "workflow-card:beta",
+      );
+      for (let y = 64; y >= 0; y -= 16) await feed(pair(y));
+      inputs.push({ at: await frame(), contacts: [], phase: "lift" });
+      await expect.poll(() => sidebar.evaluate((node) => node.scrollTop)).toBeGreaterThan(top);
+      let stable = 0;
+      let last = top;
+      for (let i = 0; i < 90 && stable < 8; i++) {
+        await frame();
+        const current = await sidebar.evaluate((node) => node.scrollTop);
+        stable = current === last ? stable + 1 : 0;
+        last = current;
+      }
+      expect(stable).toBe(8);
+      models.push(await readState());
+      expect(models.at(-1)).toEqual(after);
+      expect(writes()).toHaveLength(writeCount + 1);
+      const { frames, events } = await trace.evaluate((log) => log.stop());
+      const downs = events.filter((event) => event.type === "pointerdown");
+      expect(downs).toHaveLength(1);
+      const down = downs[0];
+      expect(down).toMatchObject({ trusted: true, hit: true, x: start.x, y: start.y, buttons: 1 });
+      const pointer = events.filter((event) => event.id === down.id && event.trusted && event.hit);
+      expect(pointer.some((event) => event.type === "gotpointercapture")).toBe(true);
+      expect(
+        pointer.some(
+          (event) =>
+            event.type === "pointermove" && event.buttons === 1 && event.y === start.y - 40,
+        ),
+      ).toBe(true);
+      expect(pointer.filter((event) => event.type === "pointerup")).toMatchObject([
+        { y: start.y - 40, buttons: 0 },
+      ]);
+      expect(events.some((event) => event.type === "pointercancel")).toBe(false);
+      const wheels = events.filter((event) => event.type === "wheel");
+      expect(wheels.length).toBeGreaterThan(0);
+      expect(
+        wheels.every((event) => event.hit && event.trusted && event.mode === 0 && event.delta! > 0),
+      ).toBe(true);
+      expect(wheels.reduce((sum, event) => sum + event.delta!, 0)).toBeCloseTo(80);
+      const first = frames[0];
+      const final = frames.at(-1)!;
+      expect(first.cards.map((card) => card.id)).toEqual([
+        "shared-directory",
+        "alpha",
+        "beta",
+        "end",
+      ]);
+      expect(final.cards.map((card) => card.id)).toEqual([
+        "shared-directory",
+        "beta",
+        "alpha",
+        "end",
+      ]);
+      expect(frames.some((sample) => !sample.released && sample.preview)).toBe(true);
+      expect(final.top).toBeGreaterThan(first.top);
+      let committed = false;
+      for (const sample of frames) {
+        expect(sample.viewport).toEqual(first.viewport);
+        if (sample.at < wheels[0].at) expect(sample.top).toBe(first.top);
+        if (sample.released && sample.cards[1]?.id === "beta") committed = true;
+        if (sample.at >= wheels[0].at) {
+          expect(committed).toBe(true);
+          expect(sample.preview).toBe(false);
+        }
+        expect(sample.cards).toEqual(committed ? final.cards : first.cards);
+        expect(sample.wires).toEqual(committed ? final.wires : first.wires);
+      }
+      expect(final.cards).toEqual(
+        first.cards.map((card, index) => ({ ...card, id: final.cards[index].id })),
+      );
+      for (const state of [first, final]) {
+        const edges = state.cards
+          .slice(1)
+          .map((card, i) => `node:${state.cards[i].id}:out->node:${card.id}:in`);
+        expect([...new Set(state.wires.map((wire) => wire.edge))].sort()).toEqual(edges.toSorted());
+        for (const [i, edge] of edges.entries()) {
+          const from = state.cards[i];
+          const to = state.cards[i + 1];
+          const segments = state.wires.filter((wire) => wire.edge === edge);
+          expect(
+            segments.every(
+              (wire) => Math.abs(wire.x + wire.width / 2 - from.x - from.width / 2) <= 4,
+            ),
+          ).toBe(true);
+          expect(
+            Math.abs(Math.min(...segments.map((wire) => wire.y)) - from.y - from.height),
+          ).toBeLessThan(4);
+          expect(
+            Math.abs(Math.max(...segments.map((wire) => wire.y + wire.height)) - to.y),
+          ).toBeLessThan(4);
+        }
+      }
+    } finally {
+      const log = await trace.evaluate((record) => record.stop());
+      await saveEvidence(testInfo, "G14.trackpad", {
+        source:
+          "Synthetic pressure contacts → CDP primary pointer / two-finger centroid → pixel wheel",
+        pressureThreshold,
+        start,
+        listPoint,
+        scroll,
+        inputs,
+        calls,
+        writeCount,
+        models,
+        ...log,
+      });
+      await cdp.detach();
     }
   });
 });

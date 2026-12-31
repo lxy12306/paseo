@@ -55,8 +55,16 @@ const buildId = createHash("sha256")
   .update(script)
   .update(await readFile(import.meta.filename))
   .digest("hex");
+const defaultBrowser = existsSync(chromium.executablePath()) ? {} : { channel: "chrome" };
 const browser = await chromium.launch(
-  existsSync(chromium.executablePath()) ? {} : { channel: "chrome" },
+  process.env.CANVAS_QA_MAC_VSYNC === "1"
+    ? {
+        args: [
+          "--enable-features=CDPScreenshotNewSurface,ForceMacVSyncTimerForDebugging",
+          "--run-all-compositor-stages-before-draw",
+        ],
+      }
+    : defaultBrowser,
 );
 const results = {
   mode: "simulation",
@@ -641,8 +649,15 @@ async function simulate(touch) {
               dy: -18,
             });
             await point("touchMove", start.x, start.y - i * 18);
+            await page.evaluate(() => new Promise(requestAnimationFrame));
           }
-          await monitor.evaluate((handle) => handle.setPhase("after-touch-release"));
+          // Mark release on the browser event, not before the CDP round trip.
+          await monitor.evaluate((handle) => {
+            window.addEventListener("touchend", () => handle.setPhase("after-touch-release"), {
+              once: true,
+              capture: true,
+            });
+          });
           inputEvents.push({ kind: "touch-end", injected: false });
           await point("touchEnd");
         }
@@ -653,7 +668,8 @@ async function simulate(touch) {
         });
         const inputEndPhase = input === "wheel" ? "after-wheel-input" : "after-touch-release";
         const inputEndFrameIndex = frames.findIndex((frame) => frame.phase === inputEndPhase);
-        const inputEndTop = frames[inputEndFrameIndex >= 0 ? inputEndFrameIndex : 0].top;
+        assert.ok(inputEndFrameIndex >= 0, "Missing browser input end");
+        const inputEndTop = frames[inputEndFrameIndex].top;
         const settledTop = frames.at(-1).top;
         for (const frame of frames) assertCompactFrameStable(frame, start.state);
         const panelDelta = settledTop - start.state.top;
@@ -684,6 +700,16 @@ async function simulate(touch) {
           decayMonotonic = blockMax.every(
             (value, index) => index === 0 || value <= blockMax[index - 1] + 1,
           );
+        }
+        if (!decayMonotonic) {
+          record("compact-inertia-failure", {
+            entry,
+            input,
+            inputEvents,
+            stepResponses,
+            frames,
+            postDeltas,
+          });
         }
         assert.ok(decayMonotonic, "Compact inertia response did not decay or stop");
         const assertions = {
@@ -1417,7 +1443,7 @@ async function simulate(touch) {
     await checkCompactScroll("direct");
     await click(page.getByRole("button", { name: /^展开核对工作树/ }));
     await card("baseline").waitFor();
-    // V4's protected anti-idle preflight loop has two visible children:
+    // V5's protected anti-idle preflight loop has two visible children:
     // baseline and the folded preflight_ready condition. The loop's sequential
     // children render before the next top-level lead node. Assert the complete
     // expanded order, hierarchy, uniqueness and folding semantics.
@@ -1431,8 +1457,7 @@ async function simulate(touch) {
       "lead",
       "plan",
       "engineer",
-      "logic",
-      "compat",
+      "tester",
       "evidence",
       "cycle",
       "finish",
@@ -1494,8 +1519,7 @@ async function simulate(touch) {
         "lead",
         "plan",
         "engineer",
-        "logic",
-        "compat",
+        "tester",
         "evidence",
         "cycle",
         "finish",

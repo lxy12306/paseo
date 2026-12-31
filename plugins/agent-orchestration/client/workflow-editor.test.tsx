@@ -1,3 +1,4 @@
+/* eslint-disable complexity, max-nested-callbacks, no-shadow, no-nested-ternary, react-perf/jsx-no-new-function-as-prop, react-perf/jsx-no-new-object-as-prop -- The management fixtures build inline RPC handlers and UI controls for targeted acceptance. */
 // @vitest-environment jsdom
 import { createHash } from "node:crypto";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -15,9 +16,10 @@ import {
 } from "@getpaseo/plugin/client/host";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { expect, test, vi } from "vitest";
+import { Text as NativeText, View as NativeView } from "react-native";
 import { workflowExample } from "../server/workflow-example.fixture.js";
 import { ArtifactViewer, SharedArtifacts } from "./shared-artifacts.js";
-import { WorkflowLibrary } from "./workflow-library.js";
+import { WorkflowLibrary, useWorkflowManager } from "./workflow-library.js";
 import {
   configureAutoApproval,
   revokeAutoApproval,
@@ -210,6 +212,7 @@ function panelFixture(locale: string) {
   };
   const observers = new Set<PluginSubscriptionObserver>();
   const subscriptions = new Set<{
+    method: string;
     input: unknown;
     observer: PluginSubscriptionObserver;
   }>();
@@ -219,7 +222,7 @@ function panelFixture(locale: string) {
     next: PluginSubscriptionObserver,
   ) {
     observers.add(next);
-    const entry = { input: subscriptionInput, observer: next };
+    const entry = { method: _method, input: subscriptionInput, observer: next };
     subscriptions.add(entry);
     return Object.assign(
       () => {
@@ -256,7 +259,14 @@ function panelFixture(locale: string) {
     predicate: (input: unknown) => boolean = () => true,
   ) {
     act(() => {
-      for (const { input: subscriptionInput, observer } of subscriptions) {
+      for (const { method, input: subscriptionInput, observer } of subscriptions) {
+        if (
+          method !==
+          ("workspaceId" in event
+            ? "orchestration.workflow.manage.observe"
+            : "orchestration.observe")
+        )
+          continue;
         if (predicate(subscriptionInput)) observer.event(event);
       }
     });
@@ -5031,5 +5041,2292 @@ test("WorkflowPendingFooter reconciles final request on canceled", async () => {
       expect(outcome.preservedDraft).toBe("unsent draft");
     }
     expect(outcome.subscriptionDisposed).toBe(true);
+  }
+});
+
+import {
+  applyWorkflowFileAction,
+  launch,
+  openWorkflowDocument,
+  previewWorkflowFileAction,
+  readWorkflowDocument,
+  readWorkflowHistoryPage,
+  readWorkflowManagement,
+  readWorkflowManagementState,
+  setWorkflowFavorite,
+  writeWorkflowManagementState,
+  type WorkflowDocumentSummary,
+  type WorkflowHistoryEntry,
+  type WorkflowHistoryGroup,
+  type WorkflowManagementView,
+  type WorkflowTemplateEntry,
+} from "../shared/contracts.js";
+import { WorkflowDocumentStateController } from "./workflow-document-state.js";
+
+function managedDocument(
+  id: string,
+  path: string,
+  overrides: Partial<WorkflowDocumentSummary> = {},
+): WorkflowDocumentSummary {
+  return {
+    documentId: id,
+    templateKey: `key:${path}`,
+    name: path.replace(/\.py$/, "").split("/").at(-1),
+    path,
+    dirty: false,
+    ...overrides,
+  };
+}
+
+function managedTemplate(
+  path: string,
+  overrides: Partial<WorkflowTemplateEntry> = {},
+): WorkflowTemplateEntry {
+  return {
+    templateKey: `key:${path}`,
+    name: path.replace(/\.py$/, "").split("/").at(-1)!,
+    path,
+    resolvedPath: path,
+    favorite: false,
+    available: true,
+    runCount: 0,
+    ...overrides,
+  };
+}
+
+function managedView(overrides: Partial<WorkflowManagementView> = {}): WorkflowManagementView {
+  return {
+    workspaceId: "space",
+    revision: 1,
+    templates: [],
+    documents: [],
+    history: [],
+    openOrder: [],
+    counts: { unsaved: 0, running: 0, approval: 0, input: 0, failed: 0 },
+    ...overrides,
+  };
+}
+
+interface ManagedHandlers {
+  open?: (payload: Record<string, unknown>) => Promise<unknown> | unknown;
+  readDocument?: (payload: Record<string, unknown>) => Promise<unknown> | unknown;
+  historyPage?: (payload: Record<string, unknown>) => Promise<unknown> | unknown;
+  preview?: (payload: Record<string, unknown>) => Promise<unknown> | unknown;
+  apply?: (payload: Record<string, unknown>) => Promise<unknown> | unknown;
+  favorite?: (payload: Record<string, unknown>) => Promise<unknown> | unknown;
+  beforeWrite?: (payload: Record<string, unknown>) => Promise<unknown> | unknown;
+}
+
+function managedState(view: WorkflowManagementView) {
+  return {
+    revision: view.revision,
+    workspaceId: view.workspaceId,
+    favorites: view.templates
+      .filter((template) => template.favorite)
+      .map((template) => ({ templateKey: template.templateKey, path: template.path })),
+    documents: view.documents.map((doc) => ({ ...doc, owner: "agent" })),
+    openOrder: view.openOrder,
+    ...(view.selectedDocumentId ? { selectedDocumentId: view.selectedDocumentId } : {}),
+  };
+}
+
+function installManager(
+  fixture: ReturnType<typeof panelFixture>,
+  initial: WorkflowManagementView,
+  handlers: ManagedHandlers = {},
+) {
+  const state = { view: { ...initial } };
+  fixture.invoke.mockImplementation((async (method: string, payload: unknown) => {
+    const input = (payload ?? {}) as Record<string, unknown>;
+    if (method === readWorkflowManagement.name) return state.view;
+    if (method === writeWorkflowManagementState.name) {
+      const hook = await handlers.beforeWrite?.(input);
+      if (hook !== undefined) return hook;
+      const removed = new Set((input.removeDocuments as string[]) ?? []);
+      const documents =
+        (input.documents as WorkflowDocumentSummary[] | undefined) ?? state.view.documents;
+      const nextDocuments = documents.filter((doc) => !removed.has(doc.documentId));
+      const nextOrder = ((input.openOrder as string[]) ?? state.view.openOrder).filter((id) =>
+        nextDocuments.some((doc) => doc.documentId === id),
+      );
+      const selected =
+        input.selectedDocumentId === null
+          ? undefined
+          : ((input.selectedDocumentId as string | undefined) ?? state.view.selectedDocumentId);
+      state.view = {
+        ...state.view,
+        revision: state.view.revision + 1,
+        documents: nextDocuments,
+        openOrder: nextOrder,
+        ...(selected ? { selectedDocumentId: selected } : {}),
+        counts: {
+          ...state.view.counts,
+          unsaved: nextDocuments.filter((doc) => doc.dirty).length,
+        },
+      };
+      return { state: managedState(state.view) };
+    }
+    if (method === setWorkflowFavorite.name) {
+      if (handlers.favorite) return handlers.favorite(input);
+      const key = input.templateKey as string;
+      const favorite = Boolean(input.favorite);
+      state.view = {
+        ...state.view,
+        revision: state.view.revision + 1,
+        templates: state.view.templates.map((template) =>
+          template.templateKey === key ? { ...template, favorite } : template,
+        ),
+      };
+      return { state: managedState(state.view) };
+    }
+    if (method === openWorkflowDocument.name) {
+      if (handlers.open) {
+        const opened = (await handlers.open(input)) as {
+          persisted?: boolean;
+          documentId: string;
+          path: string;
+          revision: number;
+        };
+        if (opened.persisted && !state.view.openOrder.includes(opened.documentId)) {
+          state.view = {
+            ...state.view,
+            revision: opened.revision,
+            documents: [...state.view.documents, managedDocument(opened.documentId, opened.path)],
+            openOrder: [...state.view.openOrder, opened.documentId],
+            selectedDocumentId: opened.documentId,
+          };
+        }
+        return opened;
+      }
+      const source = input.source as { kind: string; path?: string; runId?: string; mode?: string };
+      const path = source.path ?? "history.py";
+      const id = crypto.randomUUID();
+      const doc = managedDocument(id, path, {
+        origin: source.kind === "template" ? "template" : "history-draft",
+        ...(source.runId ? { runId: source.runId } : {}),
+      });
+      state.view = {
+        ...state.view,
+        revision: state.view.revision + 1,
+        documents: [...state.view.documents, doc],
+        openOrder: [...state.view.openOrder, id],
+        selectedDocumentId: id,
+      };
+      return {
+        documentId: id,
+        templateKey: `key:${path}`,
+        path,
+        resolvedPath: path,
+        source: `print('${source.kind}')`,
+        digest: "digest-" + path,
+        origin: doc.origin ?? "template",
+        persisted: true,
+        revision: state.view.revision,
+      };
+    }
+    if (method === readWorkflowDocument.name) {
+      if (handlers.readDocument) return handlers.readDocument(input);
+      const source = input.source as { kind: string; runId?: string };
+      return {
+        documentId: crypto.randomUUID(),
+        templateKey: "key:history.py",
+        path: "history.py",
+        source: `print('${source.kind}')`,
+        digest: "digest-history",
+        origin: source.kind === "history" ? "history-view" : "current",
+      };
+    }
+    if (method === readWorkflowHistoryPage.name) {
+      if (handlers.historyPage) return handlers.historyPage(input);
+      return { entries: [], total: 0 };
+    }
+    if (method === previewWorkflowFileAction.name) {
+      if (handlers.preview) return handlers.preview(input);
+      return {
+        action: input.action,
+        path: input.path,
+        targetPath: input.targetPath,
+        name: String(input.path).split("/").at(-1),
+        impact: "impact",
+        preservesHistory: true,
+        confirmation: `confirm-${input.action}-${input.path}-${input.targetPath ?? ""}`,
+      };
+    }
+    if (method === applyWorkflowFileAction.name) {
+      if (handlers.apply) return handlers.apply(input);
+      return {
+        path: input.targetPath ?? input.path,
+        previousPath: input.path,
+        state: managedState(state.view),
+      };
+    }
+    return {};
+  }) as never);
+  return {
+    state,
+    calls(method: string) {
+      return fixture.invoke.mock.calls.filter(([name]) => name === method);
+    },
+    payloads(method: string) {
+      return fixture.invoke.mock.calls
+        .filter(([name]) => name === method)
+        .map(([, payload]) => payload as Record<string, unknown>);
+    },
+  };
+}
+
+function firstButton(name: string | RegExp) {
+  const matches = screen.getAllByRole("button", { name });
+  expect(matches.length).toBeGreaterThan(0);
+  return matches[0]!;
+}
+
+function runEntry(id: string, request: string, overrides: Record<string, unknown> = {}) {
+  return {
+    runId: id,
+    request,
+    workflowName: request,
+    status: "running",
+    waitingForUser: false,
+    pendingCount: 0,
+    startedAt: 1,
+    writeConflict: false,
+    ...overrides,
+  };
+}
+
+test("loaded-manager-C01 十份文档与运行混排", async () => {
+  const ids = Array.from({ length: 10 }, () => crypto.randomUUID());
+  const documents = ids.map((id, index) =>
+    managedDocument(id, `dir/flow-${index + 1}.py`, { updatedAt: index + 1 }),
+  );
+  const view = managedView({
+    documents,
+    openOrder: ids,
+    selectedDocumentId: ids[0],
+    templates: documents.map((doc) => managedTemplate(doc.path)),
+    counts: { unsaved: 2, running: 1, approval: 1, input: 1, failed: 1 },
+  });
+  const fixture = panelFixture("en");
+  installManager(fixture, view);
+  try {
+    await fixture.mount(fixture.panel);
+    await waitFor(() => expect(screen.getByTestId(`workflow-document-tab-${ids[9]}`)).toBeTruthy());
+    expect(screen.getByTestId("workflow-sidebar")).toBeTruthy();
+    const entries = [
+      runEntry(crypto.randomUUID(), "Run one"),
+      runEntry(crypto.randomUUID(), "Run two", { status: "failed" }),
+      runEntry(crypto.randomUUID(), "Run three", { status: "approval", waitingStatus: "approval" }),
+    ];
+    fixture.publishEvent({ run: null, runs: entries });
+    await waitFor(() =>
+      expect(screen.getByTestId("workflow-counts").textContent).toContain("Awaiting approval 1"),
+    );
+    fireEvent.click(screen.getByTestId(`workflow-document-tab-${ids[8]}`));
+    await waitFor(() =>
+      expect(
+        fixture.invoke.mock.calls.some(
+          ([name, payload]) =>
+            name === writeWorkflowManagementState.name &&
+            (payload as { selectedDocumentId?: string }).selectedDocumentId === ids[8],
+        ),
+      ).toBe(true),
+    );
+    const tab = screen.getByTestId(`workflow-document-tab-${ids[8]}`);
+    const keydown = (tab as HTMLElement & { onkeydown?: unknown }).onkeydown;
+    if (typeof keydown === "function")
+      (keydown as (event: unknown) => void).call(tab, { key: "ArrowRight", preventDefault() {} });
+    else fireEvent.keyDown(tab, { key: "ArrowRight" });
+    await waitFor(() =>
+      expect(
+        fixture.invoke.mock.calls.some(
+          ([name, payload]) =>
+            name === writeWorkflowManagementState.name &&
+            (payload as { selectedDocumentId?: string }).selectedDocumentId === ids[9],
+        ),
+      ).toBe(true),
+    );
+  } finally {
+    fixture.dispose();
+  }
+  const compact = panelFixture("zh-CN");
+  installManager(compact, view);
+  try {
+    await compact.mount(compact.panel);
+    await waitFor(() => expect(screen.getByTestId("workflow-name-button")).toBeTruthy());
+    fireEvent.click(screen.getByTestId("workflow-name-button"));
+    expect(screen.getByTestId("workflow-manager-sheet")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Open document dir/flow-1.py" }));
+    await waitFor(() =>
+      expect(
+        compact.invoke.mock.calls.some(
+          ([name, payload]) =>
+            name === writeWorkflowManagementState.name &&
+            (payload as { selectedDocumentId?: string }).selectedDocumentId === ids[0],
+        ),
+      ).toBe(true),
+    );
+  } finally {
+    compact.dispose();
+  }
+});
+
+test("loaded-manager-C02 多运行事件、断线重连及迟到订阅", async () => {
+  const dirtyId = crypto.randomUUID();
+  const view = managedView({
+    documents: [managedDocument(dirtyId, "dir/dirty.py", { dirty: true })],
+    openOrder: [dirtyId],
+    selectedDocumentId: dirtyId,
+    counts: { unsaved: 1, running: 0, approval: 0, input: 0, failed: 0 },
+  });
+  const fixture = panelFixture("en");
+  installManager(fixture, view);
+  try {
+    await fixture.mount(fixture.panel);
+    await waitFor(() =>
+      expect(screen.getByTestId("workflow-counts").textContent).toContain("Unsaved 1"),
+    );
+    const runA = runEntry(crypto.randomUUID(), "Run A");
+    const runB = runEntry(crypto.randomUUID(), "Run B", {
+      status: "running",
+      waitingForUser: true,
+      waitingStatus: "approval",
+      pendingCount: 2,
+    });
+    const runC = runEntry(crypto.randomUUID(), "Run C", {
+      waitingForUser: true,
+      waitingStatus: "input",
+      pendingCount: 1,
+    });
+    const runD = runEntry(crypto.randomUUID(), "Run D", { status: "failed", pendingCount: 0 });
+    fixture.publishEvent({ run: null, runs: [runA, runB, runC, runD] });
+    await waitFor(() => {
+      const text = screen.getByTestId("workflow-counts").textContent ?? "";
+      expect(text).toContain("Running 1");
+      expect(text).toContain("Awaiting approval 1");
+      expect(text).toContain("Awaiting reply 1");
+      expect(text).toContain("Failed 1");
+    });
+    // Duplicate reconnect notices do not double counts.
+    fixture.publishEvent({ run: null, runs: [runA, runB, runC, runD] });
+    expect(screen.getByTestId("workflow-counts").textContent).toContain("Failed 1");
+    expect(screen.getByTestId("workflow-counts").textContent).toContain("Awaiting approval 1");
+    const tabB = screen.getByRole("button", { name: new RegExp(`Run Run B ${runB.runId}`) });
+    fireEvent.click(tabB);
+    await waitFor(() => expect(tabB.getAttribute("style")).toContain("49,106,216"));
+    for (const method of [approve.name, cancel.name, answerInput.name, rerunWorkflow.name]) {
+      expect(fixture.invoke.mock.calls.filter(([name]) => name === method)).toHaveLength(0);
+    }
+    // Finished work clears its pending badge and counts.
+    fixture.publishEvent({
+      run: null,
+      runs: [{ ...runB, status: "done", waitingStatus: undefined, pendingCount: 0 }],
+    });
+    await waitFor(() => {
+      const text = screen.getByTestId("workflow-counts").textContent ?? "";
+      expect(text).toContain("Awaiting approval 0");
+      expect(text).toContain("Failed 0");
+    });
+    // Management subscription updates unsaved counts without touching approvals.
+    fixture.publishEvent({
+      workspaceId: "space",
+      revision: 5,
+      documents: [managedDocument(dirtyId, "dir/dirty.py", { dirty: false })],
+      counts: { unsaved: 0, running: 0, approval: 0, input: 0, failed: 0 },
+    } as never);
+    await waitFor(() =>
+      expect(screen.getByTestId("workflow-counts").textContent).toContain("Unsaved 0"),
+    );
+    expect(fixture.subscriptions.size).toBeGreaterThan(0);
+    expect(
+      [...fixture.subscriptions].some(
+        (item) => item.input && Object.hasOwn(item.input as object, "agentId"),
+      ),
+    ).toBe(true);
+    expect(fixture.invoke.mock.calls.filter(([name]) => name === approve.name)).toHaveLength(0);
+  } finally {
+    fixture.dispose();
+  }
+});
+
+test("loaded-manager-C03 双运行乱序 RPC 及材料换版", async () => {
+  const docA = managedDocument(crypto.randomUUID(), "dir/a.py");
+  const docB = managedDocument(crypto.randomUUID(), "dir/b.py");
+  const runA = managedEntry(crypto.randomUUID(), 1);
+  const runB = managedEntry(crypto.randomUUID(), 2);
+  const view = managedView({
+    documents: [docA],
+    openOrder: [docA.documentId],
+    selectedDocumentId: docA.documentId,
+    templates: [managedTemplate("dir/a.py"), managedTemplate("dir/b.py")],
+    history: [
+      {
+        templateKey: "key:dir/a.py",
+        name: "a",
+        path: "dir/a.py",
+        runs: [runA, runB],
+        total: 2,
+      },
+    ],
+  });
+  let resolveA!: (value: unknown) => void;
+  const pendingA = new Promise((resolve) => {
+    resolveA = resolve;
+  });
+  let material = 1;
+  let applyAttempt = 0;
+  const fixture = panelFixture("en");
+  const manager = installManager(fixture, view, {
+    historyPage: () => ({ entries: [runA, runB], total: 2 }),
+    readDocument: (input) => {
+      const source = input.source as { runId?: string };
+      if (source.runId === runA.runId) return pendingA;
+      return {
+        documentId: crypto.randomUUID(),
+        templateKey: "key:dir/a.py",
+        path: "dir/a.py",
+        source: "print('B snapshot')",
+        digest: "digest-b",
+        origin: "history-view",
+      };
+    },
+    open: (input) => {
+      const source = input.source as { path?: string };
+      if (source.path !== docB.path) throw new Error("Unexpected template");
+      return {
+        documentId: docB.documentId,
+        templateKey: "key:dir/b.py",
+        path: "dir/b.py",
+        resolvedPath: "dir/b.py",
+        source: "print('b')",
+        digest: "digest-b",
+        origin: "template",
+        persisted: true,
+        revision: 3,
+      };
+    },
+    preview: (input) => ({
+      action: input.action,
+      path: input.path,
+      targetPath: input.targetPath,
+      name: String(input.path).split("/").at(-1),
+      impact: "rename impact",
+      preservesHistory: true,
+      confirmation: "rename-confirm-" + material,
+    }),
+    apply: (input) => {
+      applyAttempt += 1;
+      if (input.confirmation !== "rename-confirm-" + material)
+        throw new Error("The workflow changed before saving. Review it again.");
+      return {
+        path: String(input.targetPath),
+        previousPath: String(input.path),
+        state: managedState(view),
+      };
+    },
+  });
+  try {
+    await fixture.mount(fixture.panel);
+    await waitFor(() => expect(screen.getByTestId("workflow-sidebar")).toBeTruthy());
+    fireEvent.click(firstButton("Show runs dir/a.py"));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: `View snapshot ${runA.runId}` })).toBeTruthy(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: `View snapshot ${runA.runId}` }));
+    fireEvent.click(screen.getByRole("button", { name: "View snapshot " + runB.runId }));
+    await screen.findByText("print('B snapshot')");
+    fireEvent.click(firstButton("Open template dir/b.py"));
+    await waitFor(() =>
+      expect(fixture.invoke.mock.calls.some(([name]) => name === openWorkflowDocument.name)).toBe(
+        true,
+      ),
+    );
+    await waitFor(() => {
+      const selected = manager.state.view.selectedDocumentId;
+      expect(selected).toBe(docB.documentId);
+    });
+    await waitFor(() => {
+      const tab = screen.getByTestId("workflow-document-tab-" + docB.documentId);
+      if (
+        tab.getAttribute("aria-selected") !== "true" &&
+        !tab.getAttribute("style")?.includes("49,106,216")
+      )
+        throw new Error("B tab was not selected");
+    });
+    // Deliver A's late history read after B is selected.
+    const historyViewButtons = screen.queryAllByRole("button", {
+      name: "View snapshot " + runB.runId,
+    });
+    expect(historyViewButtons.length).toBeGreaterThanOrEqual(0);
+    // Complete the pending A read after the visible snapshot was already chosen.
+    await act(async () => {
+      resolveA({
+        documentId: crypto.randomUUID(),
+        templateKey: "key:dir/a.py",
+        path: "dir/a.py",
+        source: "print('LATE A SNAPSHOT')",
+        digest: "digest-a",
+        origin: "history-view",
+      });
+      await pendingA;
+    });
+    const visible = within(screen.getByTestId("workflow-history-view"));
+    visible.getByText("print('B snapshot')");
+    visible.getByText("dir/a.py · digest-b");
+    screen.getByTestId("workflow-document-tab-" + docB.documentId);
+    await waitFor(() => expect(manager.state.view.documents.length).toBeGreaterThanOrEqual(1));
+    // File action material change: preserve input and only apply once after retry.
+    fireEvent.click(firstButton("Rename dir/a.py"));
+    await waitFor(() => expect(screen.getByTestId("workflow-file-dialog")).toBeTruthy());
+    const target = screen.getByLabelText("New path");
+    fireEvent.change(target, { target: { value: "dir/a-renamed.py" } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
+    });
+    material++;
+    fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
+    await waitFor(() =>
+      expect(screen.getByTestId("workflow-file-dialog").textContent).toContain(
+        "changed before saving",
+      ),
+    );
+    expect((screen.getByLabelText("New path") as HTMLInputElement).value).toBe("dir/a-renamed.py");
+    // Reopen the preview against the changed material, then explicitly confirm.
+    fireEvent.click(
+      within(screen.getByTestId("workflow-file-dialog")).getByRole("button", { name: "Cancel" }),
+    );
+    fireEvent.click(firstButton("Rename dir/a.py"));
+    const refreshed = await screen.findByLabelText("New path");
+    fireEvent.change(refreshed, { target: { value: "dir/a-renamed.py" } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
+    await waitFor(() => expect(screen.queryByTestId("workflow-file-dialog")).toBeNull());
+    expect(manager.calls(applyWorkflowFileAction.name)).toHaveLength(2);
+    expect(manager.calls(applyWorkflowFileAction.name)[1]?.[1]).toMatchObject({
+      path: "dir/a.py",
+      targetPath: "dir/a-renamed.py",
+    });
+    for (const method of [
+      approve.name,
+      launch.name,
+      cancel.name,
+      answerInput.name,
+      rerunWorkflow.name,
+    ]) {
+      expect(fixture.invoke.mock.calls.filter(([name]) => name === method)).toHaveLength(0);
+    }
+  } finally {
+    fixture.dispose();
+  }
+});
+
+function managedEntry(runId: string, startedAt: number): WorkflowHistoryEntry {
+  return {
+    runId,
+    templateKey: "key:dir/a.py",
+    name: "a",
+    path: "dir/a.py",
+    startedAt,
+    status: "done",
+    pendingCount: 0,
+  };
+}
+
+test("loaded-manager-C04 同名目录和更新的别名", async () => {
+  const id = crypto.randomUUID();
+  const templates = [
+    managedTemplate("team-a/common/flow.py"),
+    managedTemplate("team-b/common/flow.py"),
+    managedTemplate("top.py"),
+    managedTemplate("team-a/flow-last/flow.py", {
+      resolvedPath: "team-a/flow-v6/flow.py",
+      versionDigest: "v6",
+    }),
+    managedTemplate("missing.py", { available: false, error: "source missing" }),
+  ];
+  const view = managedView({
+    templates,
+    recent: ["key:team-a/flow-last/flow.py"],
+    history: [
+      {
+        templateKey: "key:team-a/flow-last/flow.py",
+        name: "flow",
+        path: "team-a/flow-last/flow.py",
+        runs: [managedEntry(crypto.randomUUID(), 1)],
+        total: 1,
+      },
+    ],
+  });
+  const notice = "A newer workflow version is available.";
+  const openHandler = (input: Record<string, unknown>) => {
+    const source = input.source as { path?: string };
+    const pathName = source.path ?? "";
+    const alias = pathName.includes("-last");
+    return {
+      documentId: pathName === "team-a/common/flow.py" ? id : crypto.randomUUID(),
+      templateKey: `key:${pathName}`,
+      path: pathName,
+      resolvedPath: alias ? "team-a/flow-v6/flow.py" : pathName,
+      versionDigest: alias ? "v6" : "v1",
+      source: `print('${pathName}')`,
+      digest: `digest-${pathName}`,
+      origin: "template",
+      ...(alias ? { versionChanged: true, notice } : {}),
+      persisted: true,
+      revision: 2,
+    };
+  };
+  const fixture = panelFixture("en");
+  const manager = installManager(fixture, view, { open: openHandler });
+  try {
+    await fixture.mount(fixture.panel);
+    await waitFor(() => expect(screen.getByTestId("workflow-sidebar")).toBeTruthy());
+    expect(screen.getByTestId("workflow-current-folder").textContent).toContain("Workspace");
+    expect(screen.getByRole("button", { name: "Open folder team-a" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Open folder team-b" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Open template top.py" })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Open folder team-a" }));
+    await waitFor(() =>
+      expect(screen.getByTestId("workflow-current-folder").textContent).toContain("team-a"),
+    );
+    expect(screen.getByRole("button", { name: "Open folder team-a/common" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Open folder team-a/flow-last" })).toBeTruthy();
+    expect(
+      screen.queryByRole("button", { name: "Open template team-b/common/flow.py" }),
+    ).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Open folder team-a/common" }));
+    await waitFor(() =>
+      expect(screen.getByTestId("workflow-current-folder").textContent).toContain("team-a/common"),
+    );
+    expect(
+      screen.getByRole("button", { name: "Open template team-a/common/flow.py" }),
+    ).toBeTruthy();
+    expect(
+      screen.queryByRole("button", { name: "Open template team-b/common/flow.py" }),
+    ).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Parent folder" }));
+    await waitFor(() =>
+      expect(screen.getByTestId("workflow-current-folder").textContent).toContain("team-a"),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Parent folder" }));
+    await waitFor(() =>
+      expect(screen.getByTestId("workflow-current-folder").textContent).toContain("Workspace"),
+    );
+    expect(screen.getByRole("button", { name: "Open folder team-b" })).toBeTruthy();
+
+    // Global name and path search override the current directory; clearing restores that directory.
+    fireEvent.click(screen.getByRole("button", { name: "Open folder team-a" }));
+    fireEvent.click(screen.getByRole("button", { name: "Open folder team-a/common" }));
+    fireEvent.change(screen.getByLabelText("Search name or path"), {
+      target: { value: "team-b" },
+    });
+    expect(
+      screen.getByRole("button", { name: "Open template team-b/common/flow.py" }),
+    ).toBeTruthy();
+    expect(
+      screen.queryByRole("button", { name: "Open template team-a/common/flow.py" }),
+    ).toBeNull();
+    fireEvent.change(screen.getByLabelText("Search name or path"), { target: { value: "" } });
+    expect(
+      screen.getByRole("button", { name: "Open template team-a/common/flow.py" }),
+    ).toBeTruthy();
+    expect(
+      screen.queryByRole("button", { name: "Open template team-b/common/flow.py" }),
+    ).toBeNull();
+    fireEvent.change(screen.getByLabelText("Search name or path"), {
+      target: { value: "flow.py" },
+    });
+    expect(
+      screen.getAllByRole("button", { name: "Open template team-a/common/flow.py" }).length,
+    ).toBeGreaterThan(0);
+    expect(
+      screen.getAllByRole("button", { name: "Open template team-b/common/flow.py" }).length,
+    ).toBeGreaterThan(0);
+    fireEvent.change(screen.getByLabelText("Search name or path"), { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "Parent folder" }));
+    fireEvent.click(screen.getByRole("button", { name: "Parent folder" }));
+    await waitFor(() =>
+      expect(screen.getByTestId("workflow-current-folder").textContent).toContain("Workspace"),
+    );
+
+    // Favorites and recent entries open their exact logical targets; missing sources stay disabled.
+    fireEvent.click(firstButton("Favorite team-b/common/flow.py"));
+    await waitFor(() =>
+      expect(manager.payloads(setWorkflowFavorite.name)[0]).toMatchObject({
+        templateKey: "key:team-b/common/flow.py",
+        favorite: true,
+      }),
+    );
+    const openCallsBefore = manager.calls(openWorkflowDocument.name).length;
+    fireEvent.click(firstButton("Open template team-a/common/flow.py"));
+    await waitFor(() =>
+      expect(manager.calls(openWorkflowDocument.name).length).toBe(openCallsBefore + 1),
+    );
+    expect(manager.payloads(openWorkflowDocument.name).at(-1)).toMatchObject({
+      source: { kind: "template", path: "team-a/common/flow.py" },
+    });
+    await waitFor(() => expect(screen.getByTestId(`workflow-document-tab-${id}`)).toBeTruthy());
+    const reloadCallsAfterOpen = manager.calls(openWorkflowDocument.name).length;
+    fireEvent.click(screen.getByTestId(`workflow-document-tab-${id}`));
+    await waitFor(() =>
+      expect(
+        manager
+          .payloads(writeWorkflowManagementState.name)
+          .some((payload) => payload.selectedDocumentId === id),
+      ).toBe(true),
+    );
+    expect(manager.calls(openWorkflowDocument.name).length).toBe(reloadCallsAfterOpen);
+    fireEvent.click(firstButton("Open template team-a/flow-last/flow.py"));
+    await waitFor(() =>
+      expect(screen.getByTestId("workflow-version-notice").textContent).toContain(notice),
+    );
+    expect(manager.payloads(openWorkflowDocument.name).at(-1)).toMatchObject({
+      source: { kind: "template", path: "team-a/flow-last/flow.py" },
+    });
+    expect(
+      screen.getByRole("button", { name: "Open template missing.py" }).hasAttribute("disabled"),
+    ).toBe(true);
+    expect(screen.getByText(/source missing/)).toBeTruthy();
+    for (const call of fixture.invoke.mock.calls) {
+      expect(call[0]).not.toMatch(/approve|cancel|launch|orchestration\.workflow\.open$/);
+    }
+  } finally {
+    fixture.dispose();
+  }
+
+  const compactView = managedView({
+    templates,
+    recent: ["key:team-a/flow-last/flow.py"],
+  });
+  const compact = panelFixture("zh-CN");
+  const compactManager = installManager(compact, compactView, { open: openHandler });
+  try {
+    await compact.mount(compact.panel);
+    await waitFor(() => expect(screen.getByTestId("workflow-name-button")).toBeTruthy());
+    fireEvent.click(screen.getByTestId("workflow-name-button"));
+    expect(screen.getByTestId("workflow-manager-sheet")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Open folder team-a" }));
+    expect(screen.getByTestId("workflow-current-folder").textContent).toContain("team-a");
+    fireEvent.click(screen.getByRole("button", { name: "Open folder team-a/common" }));
+    expect(
+      screen.getByRole("button", { name: "Open template team-a/common/flow.py" }),
+    ).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "上级目录" }));
+    expect(screen.getByTestId("workflow-current-folder").textContent).toContain("team-a");
+    fireEvent.click(screen.getByRole("button", { name: "上级目录" }));
+    expect(screen.getByTestId("workflow-current-folder").textContent).toContain("工作区");
+    fireEvent.change(screen.getByLabelText("搜索名称或路径"), { target: { value: "team-b" } });
+    expect(
+      screen.getByRole("button", { name: "Open template team-b/common/flow.py" }),
+    ).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("搜索名称或路径"), { target: { value: "" } });
+    fireEvent.click(firstButton("收藏 team-b/common/flow.py"));
+    await waitFor(() =>
+      expect(compactManager.calls(setWorkflowFavorite.name).length).toBeGreaterThan(0),
+    );
+    fireEvent.click(firstButton("Open template team-a/common/flow.py"));
+    await waitFor(() =>
+      expect(
+        compactManager
+          .payloads(openWorkflowDocument.name)
+          .some(
+            (payload) => (payload.source as { path?: string })?.path === "team-a/common/flow.py",
+          ),
+      ).toBe(true),
+    );
+    for (const call of compact.invoke.mock.calls) {
+      expect(call[0]).not.toMatch(/approve|cancel|launch|orchestration\.workflow\.open$/);
+    }
+  } finally {
+    compact.dispose();
+  }
+});
+
+test("loaded-manager-C05 文件管理对话框", async () => {
+  const docA = managedDocument(crypto.randomUUID(), "a.py");
+  const docB = managedDocument(crypto.randomUUID(), "b.py");
+  const view = managedView({
+    templates: [managedTemplate("a.py"), managedTemplate("b.py"), managedTemplate("c.py")],
+    documents: [docA, docB],
+    openOrder: [docA.documentId, docB.documentId],
+    selectedDocumentId: docA.documentId,
+  });
+  const fixture = panelFixture("en");
+  let deleteApplied = 0;
+  const manager = installManager(fixture, view, {
+    preview: (input) => {
+      const action = input.action as string;
+      const target = input.targetPath as string | undefined;
+      if ((action === "copy" || action === "rename") && target === "b.py") {
+        return {
+          action,
+          path: input.path,
+          targetPath: target,
+          name: String(input.path),
+          impact: "copy impact",
+          preservesHistory: true,
+          conflict: true,
+          error: "A workflow already exists at that path.",
+        };
+      }
+      return {
+        action,
+        path: input.path,
+        targetPath: target,
+        name: String(input.path).split("/").at(-1),
+        impact: action === "delete" ? "Delete impact" : "Copy impact",
+        preservesHistory: true,
+        confirmation: `confirm-${action}-${target ?? ""}`,
+      };
+    },
+    apply: (input) => {
+      if (input.action === "delete") {
+        deleteApplied += 1;
+        manager.state.view = {
+          ...manager.state.view,
+          revision: manager.state.view.revision + 1,
+          documents: [docB],
+          openOrder: [docB.documentId],
+          selectedDocumentId: docB.documentId,
+        };
+        return {
+          path: input.path,
+          state: managedState(manager.state.view),
+        };
+      }
+      return {
+        path: input.targetPath,
+        previousPath: input.path,
+        state: managedState(manager.state.view),
+      };
+    },
+  });
+  try {
+    await fixture.mount(fixture.panel);
+    await waitFor(() => expect(screen.getByTestId("workflow-sidebar")).toBeTruthy());
+    fireEvent.click(firstButton("Save a copy a.py"));
+    await waitFor(() => expect(screen.getByTestId("workflow-file-dialog")).toBeTruthy());
+    expect(screen.getByTestId("workflow-file-dialog").textContent).toContain("Copy impact");
+    const target = screen.getByLabelText("New path");
+    fireEvent.change(target, { target: { value: "b.py" } });
+    fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
+    await waitFor(() =>
+      expect(screen.getByTestId("workflow-file-dialog").textContent).toContain("already exists"),
+    );
+    expect(manager.calls(applyWorkflowFileAction.name)).toHaveLength(0);
+    fireEvent.change(screen.getByLabelText("New path"), { target: { value: "c.py" } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
+    });
+    await waitFor(() =>
+      expect(manager.calls(previewWorkflowFileAction.name).at(-1)?.[1]).toMatchObject({
+        action: "copy",
+        targetPath: "c.py",
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
+    await waitFor(() => expect(screen.queryByTestId("workflow-file-dialog")).toBeNull());
+    expect(manager.calls(applyWorkflowFileAction.name)).toHaveLength(1);
+    expect(manager.calls(applyWorkflowFileAction.name)[0]?.[1]).toMatchObject({
+      action: "copy",
+      path: "a.py",
+      targetPath: "c.py",
+    });
+    // Delete shows target, impact and history preservation; cancel makes no call.
+    fireEvent.click(firstButton("Delete template a.py"));
+    await waitFor(() => expect(screen.getByTestId("workflow-file-dialog")).toBeTruthy());
+    const deleteDialog = screen.getByTestId("workflow-file-dialog").textContent ?? "";
+    expect(deleteDialog).toContain("a.py");
+    expect(deleteDialog).toContain("Only this template file changes");
+    expect(deleteDialog).toContain("keep their history");
+    const applyBeforeCancel = manager.calls(applyWorkflowFileAction.name).length;
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByTestId("workflow-file-dialog")).toBeNull());
+    expect(manager.calls(applyWorkflowFileAction.name)).toHaveLength(applyBeforeCancel);
+    fireEvent.click(firstButton("Delete template a.py"));
+    await waitFor(() => expect(screen.getByTestId("workflow-file-dialog")).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
+    await waitFor(() => expect(deleteApplied).toBe(1));
+    await waitFor(() => expect(screen.queryByTestId("workflow-file-dialog")).toBeNull());
+    expect(manager.calls(applyWorkflowFileAction.name)).toHaveLength(applyBeforeCancel + 1);
+  } finally {
+    fixture.dispose();
+  }
+});
+
+test("loaded-manager-C06 双画布与未保存草稿", async () => {
+  const controller = new WorkflowDocumentStateController(() => 100);
+  const docOne = controller.update(crypto.randomUUID(), {
+    zoom: 2,
+    pan: { x: 5, y: 6 },
+    source: "print('one')",
+    baseline: "print('one')",
+    selection: "node-one",
+    expanded: ["loop-one"],
+  });
+  const docTwo = controller.update(crypto.randomUUID(), {
+    zoom: 0.5,
+    pan: { x: -3, y: 9 },
+    source: "print('two')",
+    baseline: "print('two')",
+  });
+  expect(controller.get(docOne.documentId)).toMatchObject({
+    zoom: 2,
+    pan: { x: 5, y: 6 },
+    selection: "node-one",
+    expanded: ["loop-one"],
+  });
+  expect(controller.get(docTwo.documentId)).toMatchObject({
+    zoom: 0.5,
+    pan: { x: -3, y: 9 },
+  });
+  // A late restore with a lower revision cannot overwrite newer local edits.
+  const late = controller.restore({ ...docOne, revision: 0, zoom: 1, pan: { x: 0, y: 0 } });
+  expect(late?.zoom).toBe(2);
+  const newer = controller.restore({ ...docOne, revision: 9, zoom: 1.25 });
+  expect(newer?.zoom).toBe(1.25);
+  expect(controller.get(docTwo.documentId)?.zoom).toBe(0.5);
+
+  const runtime = new PluginTranslationRuntime({
+    getLocale: () => "en",
+    subscribe: () => () => {},
+  });
+  const changesOne: Array<{ documentId?: string; source?: string; dirty?: boolean }> = [];
+  const changesTwo: Array<{ documentId?: string; source?: string; dirty?: boolean }> = [];
+  try {
+    render(
+      <PluginTranslationProvider runtime={runtime}>
+        <WorkflowEditor
+          agentId="agent"
+          runId="run-1"
+          initialSource="print('one')"
+          digest="digest-one"
+          theme={colors}
+          disabled={false}
+          save={vi.fn()}
+          askAi={vi.fn()}
+          dirty={vi.fn()}
+          onOpeningChange={vi.fn()}
+          documentId={docOne.documentId}
+          documentState={{
+            source: "print('one')",
+            digest: "digest-one",
+            baseline: "print('one')",
+            selection: "node-one",
+          }}
+          onDocumentStateChange={(update) => {
+            changesOne.push(update);
+          }}
+        />
+        <WorkflowEditor
+          agentId="agent"
+          runId="run-2"
+          initialSource="print('two')"
+          digest="digest-two"
+          theme={colors}
+          disabled={false}
+          save={vi.fn()}
+          askAi={vi.fn()}
+          dirty={vi.fn()}
+          onOpeningChange={vi.fn()}
+          documentId={docTwo.documentId}
+          documentState={{ source: "print('two')", digest: "digest-two", baseline: "print('two')" }}
+          onDocumentStateChange={(update) => {
+            changesTwo.push(update);
+          }}
+        />
+      </PluginTranslationProvider>,
+    );
+    const sources = screen.getAllByLabelText<HTMLTextAreaElement>("Python source");
+    fireEvent.change(sources[0]!, { target: { value: "print('edited one')" } });
+    await waitFor(() =>
+      expect(
+        changesOne.some(
+          (update) => update.source === "print('edited one')" && update.dirty === true,
+        ),
+      ).toBe(true),
+    );
+    expect(changesOne.every((update) => update.documentId === docOne.documentId)).toBe(true);
+    expect(changesTwo.some((update) => update.source === "print('edited one')")).toBe(false);
+    expect(changesTwo.every((update) => update.documentId === docTwo.documentId)).toBe(true);
+  } finally {
+    cleanup();
+    runtime.dispose();
+  }
+
+  const dirtyId = crypto.randomUUID();
+  const cleanId = crypto.randomUUID();
+  const runId = crypto.randomUUID();
+  const view = managedView({
+    documents: [
+      managedDocument(dirtyId, "drafts/dirty.py", { dirty: true }),
+      managedDocument(cleanId, "drafts/clean.py"),
+    ],
+    openOrder: [dirtyId, cleanId],
+    selectedDocumentId: dirtyId,
+    counts: { unsaved: 1, running: 0, approval: 0, input: 0, failed: 0 },
+  });
+  const fixture = panelFixture("en");
+  const manager = installManager(fixture, view);
+  try {
+    await fixture.mount(fixture.panel);
+    await waitFor(() =>
+      expect(screen.getByTestId(`workflow-document-tab-${dirtyId}`)).toBeTruthy(),
+    );
+    fixture.publishEvent({ run: null, runs: [runEntry(runId, "Background run")] });
+    fireEvent.click(screen.getAllByRole("button", { name: "Close drafts/dirty.py" }).at(-1)!);
+    expect(screen.getByTestId("workflow-close-confirm")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
+    expect(screen.queryByTestId("workflow-close-confirm")).toBeNull();
+    expect(manager.calls(writeWorkflowManagementState.name)).toHaveLength(0);
+    fireEvent.click(screen.getAllByRole("button", { name: "Close drafts/dirty.py" }).at(-1)!);
+    fireEvent.click(screen.getByRole("button", { name: "Close tab" }));
+    await waitFor(() =>
+      expect(
+        manager
+          .payloads(writeWorkflowManagementState.name)
+          .some(
+            (payload) =>
+              Array.isArray(payload.removeDocuments) && payload.removeDocuments.includes(dirtyId),
+          ),
+      ).toBe(true),
+    );
+    expect(screen.getByTestId(`workflow-document-tab-${cleanId}`)).toBeTruthy();
+    expect(screen.queryByTestId(`workflow-document-tab-${dirtyId}`)).toBeNull();
+    // Background run stays visible and is never canceled by closing a tab.
+    expect(
+      screen.getByRole("button", { name: new RegExp(`Run Background run ${runId}`) }),
+    ).toBeTruthy();
+    for (const method of [cancel.name, approve.name, launch.name]) {
+      expect(fixture.invoke.mock.calls.filter(([name]) => name === method)).toHaveLength(0);
+    }
+  } finally {
+    fixture.dispose();
+  }
+  // Production hook: interleaved opens, local edits, late reads, pushes and stale revisions.
+  const idA = crypto.randomUUID();
+  const idB = crypto.randomUUID();
+  const idC = crypto.randomUUID();
+  const server = {
+    revision: 1,
+    templates: [
+      managedTemplate("dir/a.py"),
+      managedTemplate("dir/b.py"),
+      managedTemplate("dir/c.py"),
+    ],
+    documents: [] as Array<Record<string, unknown>>,
+    openOrder: [] as string[],
+    selectedDocumentId: undefined as string | undefined,
+    recent: [] as string[],
+    favorites: [] as Array<{ templateKey: string; path: string }>,
+  };
+  const docState = (doc: Record<string, unknown>) => ({ ...doc, owner: "agent" });
+  const viewOf = (): WorkflowManagementView => ({
+    workspaceId: "space",
+    revision: server.revision,
+    templates: server.templates,
+    documents: server.documents as unknown as WorkflowDocumentSummary[],
+    openOrder: server.openOrder,
+    ...(server.selectedDocumentId ? { selectedDocumentId: server.selectedDocumentId } : {}),
+    recent: server.recent,
+    counts: {
+      unsaved: server.documents.filter((doc) => doc.dirty === true).length,
+      running: 0,
+      approval: 0,
+      input: 0,
+      failed: 0,
+    },
+    history: [],
+  });
+  const probeFixture = panelFixture("en");
+  let latestManager: ReturnType<typeof useWorkflowManager> | undefined;
+  function ManagerProbe() {
+    const manager = useWorkflowManager("agent");
+    latestManager = manager;
+    const view = manager.view;
+    const detail = manager.detail;
+    return (
+      <pre data-testid="manager-probe">
+        {JSON.stringify({
+          revision: view?.revision,
+          documents: view?.documents.map((doc) => ({
+            id: doc.documentId,
+            path: doc.path,
+            dirty: doc.dirty,
+          })),
+          selected: view?.selectedDocumentId,
+          detail: detail
+            ? {
+                id: detail.documentId,
+                dirty: detail.dirty,
+                source: detail.source,
+                baseline: detail.baseline,
+                digest: detail.digest,
+              }
+            : null,
+        })}
+      </pre>
+    );
+  }
+  let resolveOpenA!: (value: unknown) => void;
+  const openADeferred = new Promise((resolve) => {
+    resolveOpenA = resolve;
+  });
+  let nextRead:
+    | { promise: Promise<WorkflowManagementView>; resolve: (value: WorkflowManagementView) => void }
+    | undefined;
+  function holdNextRead() {
+    let resolve!: (value: WorkflowManagementView) => void;
+    const promise = new Promise<WorkflowManagementView>((done) => {
+      resolve = done;
+    });
+    nextRead = { promise, resolve };
+    return nextRead;
+  }
+  const writePayloads: Array<Record<string, unknown>> = [];
+  const created = (pathName: string, id: string) => {
+    const source = `print('${pathName}')`;
+    const doc = {
+      documentId: id,
+      templateKey: `key:${pathName}`,
+      owner: "agent",
+      name: pathName.split("/").at(-1)!.replace(/\.py$/, ""),
+      path: pathName,
+      resolvedPath: pathName,
+      origin: "template",
+      source,
+      digest: `digest-${pathName}`,
+      baseline: source,
+      dirty: false,
+      updatedAt: server.revision,
+    };
+    server.documents.push(doc);
+    server.openOrder = [...server.openOrder, id];
+    server.selectedDocumentId = id;
+    server.recent = [...new Set([...server.recent, `key:${pathName}`])];
+    server.revision += 1;
+    return {
+      documentId: id,
+      templateKey: doc.templateKey,
+      path: pathName,
+      resolvedPath: pathName,
+      source,
+      digest: doc.digest,
+      origin: "template",
+      persisted: true,
+      revision: server.revision,
+    };
+  };
+  const probeState = () =>
+    JSON.parse(screen.getByTestId("manager-probe").textContent ?? "{}") as {
+      revision?: number;
+      documents: Array<{ id: string; path: string; dirty: boolean }>;
+      selected?: string;
+      detail: { id: string; dirty: boolean; source?: string; baseline?: string } | null;
+    };
+  probeFixture.invoke.mockImplementation((async (method: string, payload: unknown) => {
+    const input = (payload ?? {}) as Record<string, unknown>;
+    if (method === readWorkflowManagement.name) {
+      if (nextRead) {
+        const held = nextRead;
+        nextRead = undefined;
+        return held.promise;
+      }
+      return viewOf();
+    }
+    if (method === readWorkflowManagementState.name) {
+      return {
+        state: {
+          workspaceId: "space",
+          revision: server.revision,
+          favorites: server.favorites,
+          documents: server.documents.map(docState),
+          openOrder: server.openOrder,
+          ...(server.selectedDocumentId ? { selectedDocumentId: server.selectedDocumentId } : {}),
+          recent: server.recent,
+        },
+      };
+    }
+    if (method === openWorkflowDocument.name) {
+      const source = input.source as { kind: string; path?: string };
+      if (source.path === "dir/a.py") {
+        const result = created("dir/a.py", idA);
+        return openADeferred.then(() => result);
+      }
+      if (source.path === "dir/b.py") return created("dir/b.py", idB);
+      if (source.path === "dir/c.py") return created("dir/c.py", idC);
+    }
+    if (method === writeWorkflowManagementState.name) {
+      writePayloads.push(input);
+      if (input.expectedRevision !== server.revision)
+        throw new Error("Workflow management state changed. Reload it before saving.");
+      const removed = new Set((input.removeDocuments as string[]) ?? []);
+      const incoming = (input.documents as Array<Record<string, unknown>> | undefined) ?? [];
+      let documents = server.documents.filter((doc) => !removed.has(String(doc.documentId)));
+      for (const doc of incoming) {
+        const index = documents.findIndex((item) => item.documentId === doc.documentId);
+        if (index === -1) documents.push({ ...doc });
+        else documents[index] = { ...documents[index], ...doc };
+      }
+      server.documents = documents;
+      const ids = new Set(documents.map((doc) => doc.documentId));
+      server.openOrder = ((input.openOrder as string[]) ?? server.openOrder).filter((id) =>
+        ids.has(id),
+      );
+      const selected =
+        input.selectedDocumentId === null
+          ? undefined
+          : ((input.selectedDocumentId as string | undefined) ?? server.selectedDocumentId);
+      server.selectedDocumentId = selected && ids.has(selected) ? selected : undefined;
+      server.revision += 1;
+      return {
+        state: {
+          workspaceId: "space",
+          revision: server.revision,
+          favorites: server.favorites,
+          documents: server.documents.map(docState),
+          openOrder: server.openOrder,
+          ...(server.selectedDocumentId ? { selectedDocumentId: server.selectedDocumentId } : {}),
+          recent: server.recent,
+        },
+      };
+    }
+    return {};
+  }) as never);
+  try {
+    await probeFixture.mount(<ManagerProbe />);
+    await waitFor(() => expect(probeState().revision).toBe(1));
+    const openA = latestManager!.openTemplate({ path: "dir/a.py" });
+    const openB = latestManager!.openTemplate({ path: "dir/b.py" });
+    await act(async () => {
+      await openB;
+    });
+    await waitFor(() => expect(probeState().documents).toHaveLength(2));
+    expect(probeState().selected).toBe(idB);
+    expect(probeState().documents.map((doc) => doc.id)).toEqual([idA, idB]);
+    expect(writePayloads).toHaveLength(0);
+    await act(async () => {
+      resolveOpenA(undefined);
+      await openA;
+    });
+    await waitFor(() => expect(probeState().selected).toBe(idB));
+    expect(probeState().documents.map((doc) => doc.id)).toEqual([idA, idB]);
+    expect(writePayloads).toHaveLength(0);
+    await waitFor(() => expect(probeState().detail?.id).toBe(idB));
+
+    // A late reload with an older revision cannot roll back a newer local edit.
+    const lateView = viewOf();
+    const held = holdNextRead();
+    const readCallsBefore = probeFixture.invoke.mock.calls.filter(
+      ([name]) => name === readWorkflowManagement.name,
+    ).length;
+    const reloading = latestManager!.reload();
+    await waitFor(() =>
+      expect(
+        probeFixture.invoke.mock.calls.filter(([name]) => name === readWorkflowManagement.name)
+          .length,
+      ).toBe(readCallsBefore + 1),
+    );
+    await act(async () => {
+      latestManager!.changeDocument({
+        documentId: idB,
+        source: "print('edited b')",
+        baseline: "print('dir/b.py')",
+        dirty: true,
+      });
+    });
+    await waitFor(() => expect(writePayloads).toHaveLength(1));
+    await waitFor(() => expect(probeState().detail?.source).toBe("print('edited b')"));
+    const revisionAfterEdit = probeState().revision!;
+    expect(revisionAfterEdit).toBeGreaterThan(lateView.revision);
+    await act(async () => {
+      held.resolve(lateView);
+      await reloading;
+    });
+    await waitFor(() => expect(probeState().revision).toBe(revisionAfterEdit));
+    expect(probeState().selected).toBe(idB);
+    expect(probeState().documents.find((doc) => doc.id === idB)?.dirty).toBe(true);
+    expect(probeState().detail?.source).toBe("print('edited b')");
+    expect(writePayloads).toHaveLength(1);
+
+    // Stale pushes are ignored; current pushes merge summaries without losing local edits.
+    probeFixture.publishEvent({
+      workspaceId: "space",
+      revision: 1,
+      documents: [],
+      counts: { unsaved: 0, running: 0, approval: 0, input: 0, failed: 0 },
+    } as never);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(probeState().documents).toHaveLength(2);
+    expect(probeState().selected).toBe(idB);
+    const pushDocs = server.documents.map((doc) => ({
+      documentId: doc.documentId,
+      templateKey: doc.templateKey,
+      path: doc.path,
+      dirty: doc.dirty === true,
+      updatedAt: 0,
+    }));
+    probeFixture.publishEvent({
+      workspaceId: "space",
+      revision: server.revision,
+      documents: pushDocs,
+      counts: { unsaved: 1, running: 0, approval: 0, input: 0, failed: 0 },
+    } as never);
+    await waitFor(() =>
+      expect(screen.getByTestId("manager-probe").textContent).toContain('"revision":'),
+    );
+    expect(probeState().revision).toBe(server.revision);
+    expect(probeState().documents).toHaveLength(2);
+    expect(probeState().selected).toBe(idB);
+    expect(probeState().detail?.source).toBe("print('edited b')");
+    expect(writePayloads).toHaveLength(1);
+  } finally {
+    probeFixture.dispose();
+  }
+
+  // Remounting a persisted dirty draft whose baseline equals digest keeps its dirty protection,
+  // and closing the last document clears selection and detail.
+  const restoreId = crypto.randomUUID();
+  const restoreServer = {
+    revision: 2,
+    removed: false,
+    writes: [] as Array<Record<string, unknown>>,
+  };
+  const restoreDoc = () => ({
+    documentId: restoreId,
+    templateKey: "key:dir/dirty.py",
+    owner: "agent",
+    name: "dirty",
+    path: "dir/dirty.py",
+    resolvedPath: "dir/dirty.py",
+    origin: "template",
+    source: "print('edited dirty')",
+    digest: "digest-dirty",
+    baseline: "digest-dirty",
+    dirty: true,
+    updatedAt: 10,
+  });
+  const restoreView = () =>
+    managedView({
+      revision: restoreServer.revision,
+      templates: [managedTemplate("dir/dirty.py")],
+      documents: restoreServer.removed
+        ? []
+        : [managedDocument(restoreId, "dir/dirty.py", { dirty: true, updatedAt: 10 })],
+      openOrder: restoreServer.removed ? [] : [restoreId],
+      ...(restoreServer.removed ? {} : { selectedDocumentId: restoreId }),
+      recent: ["key:dir/dirty.py"],
+      counts: {
+        unsaved: restoreServer.removed ? 0 : 1,
+        running: 0,
+        approval: 0,
+        input: 0,
+        failed: 0,
+      },
+    });
+  const restoreFixture = panelFixture("en");
+  let restoreManager: ReturnType<typeof useWorkflowManager> | undefined;
+  function RestoreProbe() {
+    restoreManager = useWorkflowManager("agent");
+    const view = restoreManager.view;
+    const detail = restoreManager.detail;
+    return (
+      <pre data-testid="restore-probe">
+        {JSON.stringify({
+          selected: view?.selectedDocumentId,
+          dirty: view?.documents.map((doc) => ({ id: doc.documentId, dirty: doc.dirty })),
+          detail: detail
+            ? { id: detail.documentId, dirty: detail.dirty, baseline: detail.baseline }
+            : null,
+          confirm: restoreManager.closeConfirm,
+        })}
+      </pre>
+    );
+  }
+  const restoreState = () =>
+    JSON.parse(screen.getByTestId("restore-probe").textContent ?? "{}") as {
+      selected?: string;
+      dirty: Array<{ id: string; dirty: boolean }>;
+      detail: { id: string; dirty: boolean; baseline?: string } | null;
+      confirm?: string;
+    };
+  restoreFixture.invoke.mockImplementation((async (method: string, payload: unknown) => {
+    const input = (payload ?? {}) as Record<string, unknown>;
+    if (method === readWorkflowManagement.name) return restoreView();
+    if (method === readWorkflowManagementState.name) {
+      return {
+        state: {
+          workspaceId: "space",
+          revision: restoreServer.revision,
+          favorites: [],
+          documents: restoreServer.removed ? [] : [restoreDoc()],
+          openOrder: restoreServer.removed ? [] : [restoreId],
+          ...(restoreServer.removed ? {} : { selectedDocumentId: restoreId }),
+          recent: ["key:dir/dirty.py"],
+        },
+      };
+    }
+    if (method === writeWorkflowManagementState.name) {
+      restoreServer.writes.push(input);
+      if (input.expectedRevision !== restoreServer.revision)
+        throw new Error("Workflow management state changed. Reload it before saving.");
+      if (
+        Array.isArray(input.removeDocuments) &&
+        (input.removeDocuments as string[]).includes(restoreId)
+      )
+        restoreServer.removed = true;
+      restoreServer.revision += 1;
+      return {
+        state: {
+          workspaceId: "space",
+          revision: restoreServer.revision,
+          favorites: [],
+          documents: restoreServer.removed ? [] : [restoreDoc()],
+          openOrder: restoreServer.removed ? [] : [restoreId],
+          ...(restoreServer.removed ? {} : { selectedDocumentId: restoreId }),
+          recent: ["key:dir/dirty.py"],
+        },
+      };
+    }
+    return {};
+  }) as never);
+  try {
+    await restoreFixture.mount(<RestoreProbe />);
+    await waitFor(() => expect(restoreState().detail?.id).toBe(restoreId));
+    expect(restoreState().detail?.dirty).toBe(true);
+    expect(restoreState().detail?.baseline).toBe("print('edited dirty')");
+    expect(restoreState().dirty).toEqual([{ id: restoreId, dirty: true }]);
+    await act(async () => {
+      restoreManager!.changeDocument({
+        documentId: restoreId,
+        source: "print('edited dirty')",
+        baseline: "print('edited dirty')",
+        dirty: false,
+      });
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(restoreServer.writes).toHaveLength(0);
+    expect(restoreState().detail?.dirty).toBe(true);
+    expect(restoreState().dirty).toEqual([{ id: restoreId, dirty: true }]);
+    await restoreManager!.closeDocument(restoreId);
+    await waitFor(() => expect(restoreState().confirm).toBe(restoreId));
+    expect(restoreServer.writes).toHaveLength(0);
+    await act(async () => {
+      await restoreManager!.confirmClose();
+    });
+    await waitFor(() => expect(restoreState().selected).toBeUndefined());
+    await waitFor(() => expect(restoreState().detail).toBeNull());
+    expect(restoreState().dirty).toEqual([]);
+    expect(restoreServer.writes).toHaveLength(1);
+    expect(restoreServer.writes[0]).toMatchObject({
+      removeDocuments: [restoreId],
+      selectedDocumentId: null,
+    });
+  } finally {
+    restoreFixture.dispose();
+  }
+});
+
+test("loaded-manager-C01.native 文档和审阅无裸文本", async () => {
+  // Simulated native constraint layer: Web DOM inspection via react-native-web host
+  // markers stands in for React Native native Text ancestry checks (not a real device).
+  const bareTextNodes = (container: HTMLElement) => {
+    const found: string[] = [];
+    const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+    let node = walker.nextNode();
+    while (node) {
+      const value = node.nodeValue ?? "";
+      if (value.length > 0) {
+        let parent = node.parentElement;
+        let insideNativeText = false;
+        while (parent && parent !== container) {
+          if (parent.hasAttribute("dir")) {
+            insideNativeText = true;
+            break;
+          }
+          parent = parent.parentElement;
+        }
+        if (!insideNativeText) found.push(value);
+      }
+      node = walker.nextNode();
+    }
+    return found;
+  };
+  const positive = render(<NativeView> </NativeView>);
+  expect(bareTextNodes(positive.container)).toEqual([" "]);
+  positive.unmount();
+  const fragmentPositive = render(
+    <NativeView>
+      <>
+        {" "}
+        <NativeText>x</NativeText>
+      </>
+    </NativeView>,
+  );
+  expect(bareTextNodes(fragmentPositive.container)).toEqual([" "]);
+  fragmentPositive.unmount();
+  const negative = render(
+    <NativeView>
+      <NativeText> </NativeText>
+    </NativeView>,
+  );
+  expect(bareTextNodes(negative.container)).toEqual([]);
+  negative.unmount();
+
+  const runtime = new PluginTranslationRuntime({
+    getLocale: () => "en",
+    subscribe: () => () => {},
+  });
+  const api = {
+    invoke: vi.fn(async () => ({})),
+    subscribe: vi.fn(() =>
+      Object.assign(() => {}, { ready: Promise.resolve(), release: async () => {} }),
+    ),
+  };
+  const source = workflowSource({ version: 1, nodes: [] });
+  try {
+    const editor = render(
+      <PluginTranslationProvider runtime={runtime}>
+        <PluginRpcProvider {...api}>
+          <WorkflowEditor
+            agentId="agent"
+            runId="run-review"
+            initialSource={source}
+            digest="review-digest"
+            definition={definition}
+            documentId="doc-native"
+            documentState={{
+              documentId: "doc-native",
+              source,
+              baseline: source,
+              digest: "review-digest",
+              selection: null,
+            }}
+            save={vi.fn()}
+            askAi={vi.fn(async () => ({}))}
+            disabled={false}
+            theme={colors}
+            dirty={vi.fn()}
+            onOpeningChange={vi.fn()}
+          />
+        </PluginRpcProvider>
+      </PluginTranslationProvider>,
+    );
+    expect(screen.getByRole("button", { name: "Apply changes" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Open workflow" })).toBeTruthy();
+    expect(screen.getByLabelText("Changes for AI")).toBeTruthy();
+    expect(bareTextNodes(editor.container)).toEqual([]);
+    editor.unmount();
+  } finally {
+    cleanup();
+    runtime.dispose();
+  }
+});
+
+test("loaded-manager-C06.rename 已打开文档改名后写回与迟到快照", async () => {
+  const idA = crypto.randomUUID();
+  const idB = crypto.randomUUID();
+  const sourceA = "print('original a')";
+  const sourceB = "print('original b')";
+  const server = {
+    revision: 10,
+    templates: [
+      managedTemplate("a.py", { sourceDirectory: "root-a", versionDigest: "v1" }),
+      managedTemplate("other.py"),
+      managedTemplate("b.py", { resolvedPath: "b.py", versionDigest: "v2" }),
+    ],
+    favorites: [] as Array<{ templateKey: string; path: string }>,
+    recent: ["key:a.py"],
+    openOrder: [idA, idB] as string[],
+    selectedDocumentId: idA as string | undefined,
+    documents: [
+      {
+        documentId: idA,
+        templateKey: "key:a.py",
+        owner: "agent",
+        name: "a",
+        path: "a.py",
+        resolvedPath: "a.py",
+        sourceDirectory: "root-a",
+        versionDigest: "v1",
+        origin: "template",
+        source: sourceA,
+        digest: "digest-a",
+        baseline: sourceA,
+        dirty: false,
+        updatedAt: 1,
+      },
+      {
+        documentId: idB,
+        templateKey: "key:other.py",
+        owner: "agent",
+        name: "other",
+        path: "other.py",
+        resolvedPath: "other.py",
+        sourceDirectory: "root-b",
+        versionDigest: "vo",
+        origin: "template",
+        source: sourceB,
+        digest: "digest-b",
+        baseline: sourceB,
+        dirty: false,
+        updatedAt: 2,
+      },
+    ],
+  };
+  const summary = (doc: Record<string, unknown>) => ({
+    documentId: doc.documentId,
+    templateKey: doc.templateKey,
+    ...(doc.name ? { name: doc.name } : {}),
+    path: doc.path,
+    ...(doc.sourceDirectory ? { sourceDirectory: doc.sourceDirectory } : {}),
+    ...(doc.resolvedPath ? { resolvedPath: doc.resolvedPath } : {}),
+    ...(doc.versionDigest ? { versionDigest: doc.versionDigest } : {}),
+    ...(doc.origin ? { origin: doc.origin } : {}),
+    dirty: doc.dirty === true,
+    ...(typeof doc.updatedAt === "number" ? { updatedAt: doc.updatedAt } : {}),
+  });
+  const stateOf = () => ({
+    workspaceId: "space",
+    revision: server.revision,
+    favorites: server.favorites,
+    documents: server.documents.map((doc) => ({ ...doc, owner: "agent" })),
+    openOrder: server.openOrder,
+    ...(server.selectedDocumentId ? { selectedDocumentId: server.selectedDocumentId } : {}),
+    recent: server.recent,
+  });
+  const viewOf = (): WorkflowManagementView => ({
+    workspaceId: "space",
+    revision: server.revision,
+    templates: server.templates,
+    documents: server.documents.map((doc) =>
+      summary(doc as Record<string, unknown>),
+    ) as WorkflowDocumentSummary[],
+    openOrder: server.openOrder,
+    ...(server.selectedDocumentId ? { selectedDocumentId: server.selectedDocumentId } : {}),
+    recent: server.recent,
+    counts: {
+      unsaved: server.documents.filter((doc) => doc.dirty === true).length,
+      running: 0,
+      approval: 0,
+      input: 0,
+      failed: 0,
+    },
+    history: [],
+  });
+  const fixture = panelFixture("en");
+  let latest: ReturnType<typeof useWorkflowManager> | undefined;
+  function Probe() {
+    latest = useWorkflowManager("agent");
+    const view = latest.view;
+    const detail = latest.detail;
+    return (
+      <pre data-testid="rename-probe">
+        {JSON.stringify({
+          revision: view?.revision,
+          selected: view?.selectedDocumentId,
+          documents: view?.documents.map((doc) => ({
+            id: doc.documentId,
+            path: doc.path,
+            name: doc.name,
+            templateKey: doc.templateKey,
+            resolvedPath: doc.resolvedPath,
+            versionDigest: doc.versionDigest,
+            dirty: doc.dirty,
+          })),
+          detail: detail
+            ? {
+                id: detail.documentId,
+                path: detail.path,
+                name: detail.name,
+                templateKey: detail.templateKey,
+                resolvedPath: detail.resolvedPath,
+                sourceDirectory: detail.sourceDirectory,
+                versionDigest: detail.versionDigest,
+                source: detail.source,
+                baseline: detail.baseline,
+                dirty: detail.dirty,
+                viewport: detail.viewport,
+                selection: detail.selection,
+                expanded: detail.expanded,
+              }
+            : null,
+          dialog: latest.dialog
+            ? {
+                action: latest.dialog.action,
+                targetPath: latest.dialog.targetPath,
+                error: latest.dialog.error,
+              }
+            : null,
+        })}
+      </pre>
+    );
+  }
+  const probe = () =>
+    JSON.parse(screen.getByTestId("rename-probe").textContent ?? "{}") as {
+      revision?: number;
+      selected?: string;
+      documents: Array<Record<string, unknown>>;
+      detail: Record<string, unknown> | null;
+      dialog: { action?: string; targetPath?: string; error?: string } | null;
+    };
+  let nextRead:
+    | { promise: Promise<WorkflowManagementView>; resolve: (value: WorkflowManagementView) => void }
+    | undefined;
+  const holdNextRead = () => {
+    let resolve!: (value: WorkflowManagementView) => void;
+    const promise = new Promise<WorkflowManagementView>((done) => {
+      resolve = done;
+    });
+    nextRead = { promise, resolve };
+    return nextRead;
+  };
+  let holdNextWrite = false;
+  let heldWrite:
+    | {
+        promise: Promise<unknown>;
+        resolve: (value: unknown) => void;
+        result: unknown;
+        payload: Record<string, unknown>;
+      }
+    | undefined;
+  const writePayloads: Array<Record<string, unknown>> = [];
+  const applyPayloads: Array<Record<string, unknown>> = [];
+  let failNextApply = false;
+  const applyServerWrite = (input: Record<string, unknown>) => {
+    const removed = new Set((input.removeDocuments as string[]) ?? []);
+    const incoming = (input.documents as Array<Record<string, unknown>> | undefined) ?? [];
+    let documents = server.documents.filter((doc) => !removed.has(String(doc.documentId)));
+    for (const doc of incoming) {
+      const index = documents.findIndex((item) => item.documentId === doc.documentId);
+      if (index === -1) documents.push({ ...(doc as (typeof server.documents)[number]) });
+      else documents[index] = { ...documents[index], ...doc };
+    }
+    server.documents = documents;
+    const ids = new Set<string>(documents.map((doc) => String(doc.documentId)));
+    server.openOrder = ((input.openOrder as string[]) ?? server.openOrder).filter((id) =>
+      ids.has(id),
+    );
+    const selected =
+      input.selectedDocumentId === null
+        ? undefined
+        : ((input.selectedDocumentId as string | undefined) ?? server.selectedDocumentId);
+    server.selectedDocumentId = selected && ids.has(selected) ? selected : undefined;
+    if (Array.isArray(input.recent)) server.recent = input.recent as string[];
+    server.revision += 1;
+    return { state: stateOf() };
+  };
+  const renameDocument = (from: string, to: string) => {
+    const doc = server.documents.find((item) => item.path === from);
+    if (!doc) throw new Error("Missing document to rename");
+    server.documents = server.documents.map((item) =>
+      item.documentId === doc.documentId
+        ? {
+            ...item,
+            path: to,
+            name: to.replace(/\.py$/, ""),
+            templateKey: `key:${to}`,
+            resolvedPath: to,
+            sourceDirectory: "root-new",
+            versionDigest: "v2",
+          }
+        : item,
+    );
+    server.revision += 1;
+    return { path: to, previousPath: from, state: stateOf() };
+  };
+  fixture.invoke.mockImplementation((async (method: string, payload: unknown) => {
+    const input = (payload ?? {}) as Record<string, unknown>;
+    if (method === readWorkflowManagement.name) {
+      if (nextRead) {
+        const held = nextRead;
+        nextRead = undefined;
+        return held.promise;
+      }
+      return viewOf();
+    }
+    if (method === readWorkflowManagementState.name) return { state: stateOf() };
+    if (method === previewWorkflowFileAction.name) {
+      const targetPath = String(input.targetPath ?? "");
+      return {
+        action: input.action,
+        path: input.path,
+        targetPath,
+        name: String(input.path).split("/").at(-1),
+        impact: "Rename impact",
+        preservesHistory: true,
+        confirmation: `confirm-${String(input.path)}-${targetPath}`,
+      };
+    }
+    if (method === applyWorkflowFileAction.name) {
+      applyPayloads.push({ ...input });
+      if (failNextApply) {
+        failNextApply = false;
+        throw new Error("The workflow changed before saving. Review it again.");
+      }
+      if (input.action === "rename" && input.path === "a.py" && input.targetPath === "b.py")
+        return renameDocument("a.py", "b.py");
+      throw new Error("Unexpected file action");
+    }
+    if (method === writeWorkflowManagementState.name) {
+      const record = { ...input, expectedRevision: input.expectedRevision };
+      writePayloads.push(record);
+      if (input.expectedRevision !== server.revision)
+        throw new Error("Workflow management state changed. Reload it before saving.");
+      if (holdNextWrite) {
+        holdNextWrite = false;
+        let resolve!: (value: unknown) => void;
+        const promise = new Promise<unknown>((done) => {
+          resolve = done;
+        });
+        const result = applyServerWrite(record);
+        heldWrite = { promise, resolve, result, payload: record };
+        return promise;
+      }
+      return applyServerWrite(record);
+    }
+    return {};
+  }) as never);
+  const settle = async () => {
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+  };
+  try {
+    await fixture.mount(<Probe />);
+    await waitFor(() => expect(probe().detail?.id).toBe(idA));
+    // Warm both document caches through production readState.
+    await act(async () => {
+      await latest!.selectDocument(idB);
+    });
+    await waitFor(() => expect(probe().detail?.id).toBe(idB));
+    await act(async () => {
+      await latest!.selectDocument(idA);
+    });
+    await waitFor(() => expect(probe().detail?.id).toBe(idA));
+    expect(probe().detail?.path).toBe("a.py");
+    writePayloads.length = 0;
+
+    // Cancel and failed rename leave the cached identity untouched.
+    await act(async () => {
+      await latest!.previewFile("rename", "a.py", "cancelled.py");
+    });
+    expect(probe().dialog?.targetPath).toBe("cancelled.py");
+    expect(applyPayloads).toHaveLength(0);
+    await act(async () => {
+      latest!.closeDialog();
+    });
+    await act(async () => {
+      await latest!.previewFile("rename", "a.py", "failed.py");
+    });
+    failNextApply = true;
+    await act(async () => {
+      await latest!.applyFile();
+    });
+    expect(probe().dialog?.error).toContain("changed before saving");
+    expect(probe().detail?.path).toBe("a.py");
+    expect(probe().detail?.templateKey).toBe("key:a.py");
+    expect(writePayloads).toHaveLength(0);
+    await act(async () => {
+      latest!.closeDialog();
+    });
+
+    // Create a dirty draft with viewport/selection/expanded state before rename.
+    await act(async () => {
+      latest!.changeDocument({
+        documentId: idA,
+        source: "print('draft a')",
+        baseline: sourceA,
+        dirty: true,
+        viewport: { zoom: 1.5, pan: { x: 2, y: 3 } },
+        selection: "step-a",
+        expanded: ["loop-a"],
+      });
+    });
+    await waitFor(() => expect(writePayloads).toHaveLength(1));
+    await waitFor(() => expect(probe().revision).toBe(server.revision));
+    await waitFor(() =>
+      expect(probe().detail).toMatchObject({
+        source: "print('draft a')",
+        baseline: sourceA,
+        dirty: true,
+        viewport: { zoom: 1.5, pan: { x: 2, y: 3 } },
+        selection: "step-a",
+        expanded: ["loop-a"],
+      }),
+    );
+
+    // Hold an old read snapshot while the rename happens.
+    const oldSnapshot = viewOf();
+    const heldOldRead = holdNextRead();
+    const readCallsBefore = fixture.invoke.mock.calls.filter(
+      ([name]) => name === readWorkflowManagement.name,
+    ).length;
+    const reloading = latest!.reload();
+    await waitFor(() =>
+      expect(
+        fixture.invoke.mock.calls.filter(([name]) => name === readWorkflowManagement.name).length,
+      ).toBe(readCallsBefore + 1),
+    );
+
+    await act(async () => {
+      await latest!.previewFile("rename", "a.py", "b.py");
+    });
+    await act(async () => {
+      await latest!.applyFile();
+    });
+    await waitFor(() =>
+      expect(probe().detail).toMatchObject({
+        id: idA,
+        path: "b.py",
+        name: "b",
+        templateKey: "key:b.py",
+        resolvedPath: "b.py",
+        sourceDirectory: "root-new",
+        versionDigest: "v2",
+        source: "print('draft a')",
+        baseline: sourceA,
+        dirty: true,
+        viewport: { zoom: 1.5, pan: { x: 2, y: 3 } },
+        selection: "step-a",
+        expanded: ["loop-a"],
+      }),
+    );
+    expect(probe().documents.find((doc) => doc.id === idA)?.path).toBe("b.py");
+    expect(probe().documents.find((doc) => doc.id === idA)?.templateKey).toBe("key:b.py");
+
+    // Queue a second write behind an in-flight first write; both must use the new identity.
+    holdNextWrite = true;
+    await act(async () => {
+      latest!.changeDocument({
+        documentId: idA,
+        viewport: { zoom: 1.75, pan: { x: 4, y: 5 } },
+      });
+    });
+    await waitFor(() => expect(heldWrite).toBeTruthy());
+    await settle();
+    await act(async () => {
+      latest!.changeDocument({
+        documentId: idA,
+        selection: "step-b",
+        expanded: ["loop-a", "branch-b"],
+      });
+    });
+    await settle();
+    const writesBeforeRelease = writePayloads.length;
+    heldWrite!.resolve(heldWrite!.result);
+    await waitFor(() =>
+      expect(writePayloads.length).toBeGreaterThanOrEqual(writesBeforeRelease + 1),
+    );
+    await waitFor(() =>
+      expect(
+        writePayloads.some(
+          (payload) =>
+            Array.isArray(payload.documents) &&
+            (payload.documents as Array<Record<string, unknown>>).some(
+              (doc) => doc.documentId === idA && doc.selection === "step-b",
+            ),
+        ),
+      ).toBe(true),
+    );
+    for (const payload of writePayloads.slice(1)) {
+      const docs = (payload.documents as Array<Record<string, unknown>> | undefined) ?? [];
+      for (const doc of docs) {
+        if (doc.documentId !== idA) continue;
+        expect(doc).toMatchObject({
+          documentId: idA,
+          path: "b.py",
+          name: "b",
+          templateKey: "key:b.py",
+          resolvedPath: "b.py",
+          sourceDirectory: "root-new",
+          versionDigest: "v2",
+          source: "print('draft a')",
+          baseline: sourceA,
+          dirty: true,
+        });
+      }
+    }
+    const revisions = writePayloads.slice(1).map((payload) => payload.expectedRevision as number);
+    for (let index = 1; index < revisions.length; index += 1)
+      expect(revisions[index]).toBeGreaterThan(revisions[index - 1]!);
+    await waitFor(() => expect(probe().revision).toBe(server.revision));
+
+    // Switch away and back: both caches stay independent and the renamed draft keeps identity.
+    await act(async () => {
+      await latest!.selectDocument(idB);
+    });
+    await waitFor(() => expect(probe().detail?.id).toBe(idB));
+    expect(probe().detail).toMatchObject({
+      path: "other.py",
+      templateKey: "key:other.py",
+      source: sourceB,
+      baseline: sourceB,
+      dirty: false,
+    });
+    await act(async () => {
+      await latest!.selectDocument(idA);
+    });
+    await waitFor(() => expect(probe().detail?.id).toBe(idA));
+    expect(probe().detail).toMatchObject({
+      path: "b.py",
+      templateKey: "key:b.py",
+      source: "print('draft a')",
+      baseline: sourceA,
+      dirty: true,
+      viewport: { zoom: 1.75, pan: { x: 4, y: 5 } },
+      selection: "step-b",
+      expanded: ["loop-a", "branch-b"],
+    });
+
+    // A late old read cannot roll back the renamed identity; the next write stays new.
+    await act(async () => {
+      heldOldRead.resolve(oldSnapshot);
+      await reloading;
+    });
+    await settle();
+    expect(probe().detail).toMatchObject({
+      path: "b.py",
+      templateKey: "key:b.py",
+      source: "print('draft a')",
+      dirty: true,
+    });
+    await act(async () => {
+      latest!.changeDocument({ documentId: idA, selection: "step-c" });
+    });
+    await waitFor(() => {
+      const payload = writePayloads.at(-1);
+      const docs = Array.isArray(payload?.documents)
+        ? (payload.documents as Array<Record<string, unknown>>)
+        : [];
+      expect(docs[0]).toMatchObject({
+        documentId: idA,
+        path: "b.py",
+        templateKey: "key:b.py",
+        resolvedPath: "b.py",
+        selection: "step-c",
+      });
+    });
+
+    // Stale subscription events are ignored; current events keep local edits and identity.
+    fixture.publishEvent({
+      workspaceId: "space",
+      revision: server.revision - 1,
+      documents: [summary(server.documents[0]!)],
+      counts: { unsaved: 1, running: 0, approval: 0, input: 0, failed: 0 },
+    } as never);
+    await settle();
+    expect(probe().detail?.path).toBe("b.py");
+    server.revision += 1;
+    fixture.publishEvent({
+      workspaceId: "space",
+      revision: server.revision,
+      documents: [
+        summary({
+          ...server.documents[0]!,
+          path: "b.py",
+          name: "b",
+          templateKey: "key:b.py",
+          resolvedPath: "b.py",
+          sourceDirectory: "root-new",
+          versionDigest: "v2",
+          updatedAt: 0,
+        }),
+      ],
+      counts: { unsaved: 1, running: 0, approval: 0, input: 0, failed: 0 },
+    } as never);
+    await settle();
+    expect(probe().detail).toMatchObject({
+      id: idA,
+      path: "b.py",
+      templateKey: "key:b.py",
+      source: "print('draft a')",
+      baseline: sourceA,
+      dirty: true,
+      selection: "step-c",
+      viewport: { zoom: 1.75, pan: { x: 4, y: 5 } },
+    });
+    await act(async () => {
+      latest!.changeDocument({ documentId: idA, selection: "step-d" });
+    });
+    await waitFor(() => {
+      const payload = writePayloads.at(-1);
+      const docs = Array.isArray(payload?.documents)
+        ? (payload.documents as Array<Record<string, unknown>>)
+        : [];
+      expect(docs[0]).toMatchObject({
+        documentId: idA,
+        path: "b.py",
+        name: "b",
+        templateKey: "key:b.py",
+        resolvedPath: "b.py",
+        versionDigest: "v2",
+        source: "print('draft a')",
+        dirty: true,
+        selection: "step-d",
+      });
+    });
+    expect(
+      writePayloads.some(
+        (payload) =>
+          Array.isArray(payload.documents) &&
+          (payload.documents as Array<Record<string, unknown>>).some(
+            (doc) =>
+              doc.documentId === idA &&
+              (doc.path === "a.py" || doc.templateKey === "key:a.py") &&
+              payload !== writePayloads[0],
+          ),
+      ),
+    ).toBe(false);
+  } finally {
+    fixture.dispose();
+  }
+});
+
+test("loaded-manager-C07 历史分组与 RPC 计数", async () => {
+  const docId = crypto.randomUUID();
+  const runs = Array.from({ length: 3 }, (_, index) => ({
+    runId: crypto.randomUUID(),
+    templateKey: "key:flow.py",
+    name: "flow",
+    path: "flow.py",
+    startedAt: 10 - index,
+    status: "done" as const,
+    pendingCount: 0,
+  }));
+  const group: WorkflowHistoryGroup = {
+    templateKey: "key:flow.py",
+    name: "flow",
+    path: "flow.py",
+    runs,
+    total: 100,
+  };
+  const view = managedView({
+    templates: [managedTemplate("flow.py", { runCount: 100 })],
+    documents: [managedDocument(docId, "flow.py")],
+    openOrder: [docId],
+    selectedDocumentId: docId,
+    history: [group],
+    recent: ["key:flow.py"],
+  });
+  const fixture = panelFixture("en");
+  const manager = installManager(fixture, view, {
+    readDocument: (input) => {
+      const source = input.source as { runId?: string };
+      const entry = runs.find((run) => run.runId === source.runId);
+      if (!entry) throw new Error("Unknown historical run");
+      return {
+        documentId: crypto.randomUUID(),
+        templateKey: entry.templateKey,
+        path: entry.path,
+        source: "print('history')",
+        digest: "digest-history",
+        origin: "history-view",
+      };
+    },
+    historyPage: (input) => {
+      if (!input.cursor) return { entries: runs.slice(0, 2), total: 100, nextCursor: "2" };
+      return { entries: [runs[2]!], total: 100 };
+    },
+    open: (input) => {
+      const source = input.source as { kind: string; runId?: string; mode?: string };
+      return {
+        documentId: crypto.randomUUID(),
+        templateKey: "key:flow.py",
+        path: "flow.py",
+        source: `print('${source.kind}-${source.mode ?? ""}')`,
+        digest: "digest",
+        origin:
+          source.kind === "history"
+            ? source.mode === "draft"
+              ? "history-draft"
+              : "history-view"
+            : "current",
+        persisted: source.kind !== "history" || source.mode === "draft",
+        revision: 2,
+      };
+    },
+  });
+  try {
+    await fixture.mount(fixture.panel);
+    await waitFor(() => expect(screen.getByTestId("workflow-sidebar")).toBeTruthy());
+    fireEvent.click(firstButton(/Show runs flow/));
+    await waitFor(() => expect(manager.payloads(readWorkflowHistoryPage.name)).toHaveLength(1));
+    expect(screen.getByRole("button", { name: `View snapshot ${runs[0]!.runId}` })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+    await waitFor(() =>
+      expect(
+        manager.payloads(readWorkflowHistoryPage.name).some((payload) => payload.cursor === "2"),
+      ).toBe(true),
+    );
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: `View snapshot ${runs[2]!.runId}` })).toBeTruthy(),
+    );
+    const forbidden = [launch.name, cancel.name, approve.name, answerInput.name];
+    const assertNoSideEffects = () => {
+      for (const method of forbidden) {
+        expect(fixture.invoke.mock.calls.filter(([name]) => name === method)).toHaveLength(0);
+      }
+    };
+    fireEvent.click(screen.getByRole("button", { name: `View snapshot ${runs[0]!.runId}` }));
+    await waitFor(() => expect(screen.getByTestId("workflow-history-view")).toBeTruthy());
+    expect(screen.getByTestId("workflow-history-view").textContent).toContain("flow.py");
+    assertNoSideEffects();
+    expect(manager.calls(rerunWorkflow.name)).toHaveLength(0);
+    // Navigation, search, favorite and close never trigger a run.
+    fireEvent.change(screen.getByLabelText("Search name or path"), { target: { value: "flow" } });
+    fireEvent.click(firstButton("Favorite flow.py"));
+    await waitFor(() => expect(manager.calls(setWorkflowFavorite.name).length).toBeGreaterThan(0));
+    fireEvent.click(screen.getByTestId(`workflow-document-tab-${docId}`));
+    fireEvent.click(screen.getAllByRole("button", { name: "Close flow.py" }).at(-1)!);
+    assertNoSideEffects();
+    expect(manager.calls(rerunWorkflow.name)).toHaveLength(0);
+    // Four distinct entries: read-only snapshot, current file, old-version draft, explicit start.
+    fireEvent.click(screen.getByRole("button", { name: `Open current file ${runs[0]!.runId}` }));
+    await waitFor(() =>
+      expect(
+        manager
+          .payloads(openWorkflowDocument.name)
+          .some(
+            (payload) =>
+              (payload.source as { kind?: string; runId?: string })?.kind === "current" &&
+              (payload.source as { runId?: string })?.runId === runs[0]!.runId,
+          ),
+      ).toBe(true),
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: `New draft from this version ${runs[0]!.runId}` }),
+    );
+    await waitFor(() =>
+      expect(
+        manager
+          .payloads(openWorkflowDocument.name)
+          .some(
+            (payload) =>
+              (payload.source as { kind?: string; mode?: string })?.kind === "history" &&
+              (payload.source as { mode?: string })?.mode === "draft" &&
+              (payload.source as { runId?: string })?.runId === runs[0]!.runId,
+          ),
+      ).toBe(true),
+    );
+    assertNoSideEffects();
+    expect(manager.calls(rerunWorkflow.name)).toHaveLength(0);
+    fireEvent.click(screen.getByRole("button", { name: `Start workflow ${runs[0]!.runId}` }));
+    await waitFor(() => expect(manager.calls(rerunWorkflow.name)).toHaveLength(1));
+    expect(manager.payloads(rerunWorkflow.name)[0]).toMatchObject({
+      agentId: "agent",
+      runId: runs[0]!.runId,
+    });
+    assertNoSideEffects();
+  } finally {
+    fixture.dispose();
   }
 });

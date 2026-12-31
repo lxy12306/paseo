@@ -9,6 +9,7 @@ import {
   mkdtempSync,
   openSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   rmSync,
   writeFileSync,
@@ -160,13 +161,48 @@ function inputs(task, row) {
   if (row.profile) assert.deepEqual(current.profile, row.profile);
 }
 
-async function runCase(context, task, row, adapter) {
-  const { packet, dir, signal, workerId } = context;
-  const { runId, node, round, pass, version, root } = packet;
-  inputs(task, row);
-  const executionId = randomUUID();
-  const record = path.join(dir, executionId);
-  mkdirSync(record, { mode: 0o700 });
+// Shared by acceptance and standalone regression adapters. A scratch folder
+// next to the record breaks the adapter's per-execution cleanup boundary.
+function privateDirectory(dir) {
+  assert.ok(
+    path.isAbsolute(dir) && realpathSync(dir) === dir,
+    "Expected a real absolute directory",
+  );
+  const stat = lstatSync(dir);
+  assert.ok(stat.isDirectory() && !(stat.mode & 0o077), "Expected an exclusive directory");
+  if (process.getuid) assert.equal(stat.uid, process.getuid());
+}
+
+function checkRecord(record) {
+  privateDirectory(record);
+  for (let dir = record; dir !== path.dirname(dir); dir = path.dirname(dir)) {
+    assert.ok(
+      dir !== realpathSync(process.cwd()) && !exists(path.join(dir, ".git")),
+      "Record inside checkout",
+    );
+  }
+}
+
+export function checkCaseEnvironment(record, env) {
+  checkRecord(record);
+  const home = path.dirname(env.HOME);
+  assert.equal(path.dirname(home), record, "Work root must be directly under the execution record");
+  assert.match(path.basename(home), /^work-[a-zA-Z0-9]{6}$/);
+  privateDirectory(home);
+  const dirs = [env.HOME, env.TMPDIR, env.PASEO_HOME, env.E2E_PASEO_HOME];
+  assert.equal(new Set(dirs).size, dirs.length, "Shared fixture directories");
+  for (const dir of dirs) {
+    assert.equal(path.dirname(dir), home, "Mixed fixture roots");
+    privateDirectory(dir);
+    assert.equal(readdirSync(dir).length, 0, "Occupied fixture directory");
+  }
+  return home;
+}
+
+export function createCaseEnvironment(record, executionId) {
+  assert.ok(typeof executionId === "string" && executionId.trim());
+  checkRecord(record);
+  assert.equal(readdirSync(record).length, 0, "Existing execution record");
   const home = mkdtempSync(path.join(record, "work-"));
   const env = {
     PATH: path.dirname(process.execPath) + path.delimiter + "/usr/bin:/bin:/usr/sbin:/sbin",
@@ -191,6 +227,18 @@ async function runCase(context, task, row, adapter) {
     mkdirSync(env[key], { mode: 0o700 });
   }
   env.TMP = env.TEMP = env.TMPDIR;
+  checkCaseEnvironment(record, env);
+  return { home, env };
+}
+
+async function runCase(context, task, row, adapter) {
+  const { packet, dir, signal, workerId } = context;
+  const { runId, node, round, pass, version, root } = packet;
+  inputs(task, row);
+  const executionId = randomUUID();
+  const record = path.join(dir, executionId);
+  mkdirSync(record, { mode: 0o700 });
+  const { home, env } = createCaseEnvironment(record, executionId);
   const identity = {
     ...row,
     runId,

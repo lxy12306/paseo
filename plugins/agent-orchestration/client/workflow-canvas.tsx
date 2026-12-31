@@ -1,6 +1,6 @@
 /* eslint-disable react-perf/jsx-no-new-function-as-prop, react-perf/jsx-no-new-array-as-prop, react-perf/jsx-no-new-object-as-prop -- The canvas positions graph primitives from its current document and viewport. */
 import { Icon } from "@getpaseo/plugin/client/ui";
-import { Fragment, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   PanResponder,
   Platform,
@@ -212,6 +212,20 @@ function cardColor(
   return colors.border;
 }
 
+export interface CanvasDocumentState {
+  documentId?: string;
+  expanded?: string[];
+  selection?: string | null;
+  viewport?: { zoom: number; pan: { x: number; y: number } };
+}
+
+export interface CanvasDocumentChange {
+  documentId?: string;
+  expanded?: string[];
+  selection?: string | null;
+  viewport?: { zoom: number; pan: { x: number; y: number } };
+}
+
 interface CanvasProps {
   nodes: WorkflowNode[];
   allowFreePan?: boolean;
@@ -222,6 +236,9 @@ interface CanvasProps {
   execution?: ExecutionNode[];
   runStatus?: Run["status"];
   reorder?(source: string, destination: string, commit: boolean): "before" | "after" | undefined;
+  documentId?: string;
+  documentState?: CanvasDocumentState;
+  onDocumentStateChange?(update: CanvasDocumentChange): void;
 }
 
 export const nodeIcons = {
@@ -271,11 +288,27 @@ function revealGraphPath(graph: ReturnType<typeof indexGraph>, expanded: Set<str
 }
 
 export function WorkflowCanvas(props: CanvasProps) {
-  const { nodes, colors, execution, runStatus } = props;
+  const { nodes, colors, execution, runStatus, documentState, onDocumentStateChange, documentId } =
+    props;
   const { t } = useWorkflowTranslation();
   const [open, setOpen] = useState(false);
-  const [expanded, setExpanded] = useState(new Set<string>());
-  const [focus, setFocus] = useState<{ id: string }>();
+  const [expanded, setExpanded] = useState(new Set<string>(documentState?.expanded ?? []));
+  const [focus, setFocus] = useState<{ id: string } | undefined>(() =>
+    documentState?.selection && !documentState.viewport
+      ? { id: documentState.selection }
+      : undefined,
+  );
+  const appliedDocument = useRef<string | undefined>(documentId);
+  useEffect(() => {
+    if (!documentId || appliedDocument.current === documentId) return;
+    appliedDocument.current = documentId;
+    setExpanded(new Set(documentState?.expanded ?? []));
+    setFocus(
+      documentState?.selection && !documentState.viewport
+        ? { id: documentState.selection }
+        : undefined,
+    );
+  }, [documentId, documentState?.expanded, documentState?.selection, documentState?.viewport]);
   const styles = useMemo(() => makeStyles(colors), [colors]);
   const graph = useMemo(() => indexGraph(nodes), [nodes]);
   const { steps } = graphActivity(execution, graph, expanded);
@@ -375,8 +408,12 @@ export function WorkflowCanvas(props: CanvasProps) {
           {...props}
           graph={graph}
           expanded={expanded}
-          setExpanded={setExpanded}
+          setExpanded={(next) => {
+            setExpanded(next);
+            onDocumentStateChange?.({ documentId, expanded: [...next] });
+          }}
           focus={focus}
+          onViewportChange={(viewport) => onDocumentStateChange?.({ documentId, viewport })}
         />
       )}
     </View>
@@ -452,6 +489,7 @@ function cardActivity(
   return { status, waiting };
 }
 
+// eslint-disable-next-line complexity -- the graph binds viewport gestures, selection and reorder
 function Graph({
   nodes,
   allowFreePan = false,
@@ -466,11 +504,15 @@ function Graph({
   expanded,
   setExpanded,
   focus,
+  documentId,
+  documentState,
+  onViewportChange,
 }: CanvasProps & {
   graph: ReturnType<typeof indexGraph>;
   expanded: Set<string>;
   setExpanded(next: Set<string>): void;
   focus?: { id: string };
+  onViewportChange?(viewport: { zoom: number; pan: Point }): void;
 }) {
   const { t } = useWorkflowTranslation();
   const layout = useMemo(() => layoutWorkflow(nodes, t, expanded), [nodes, t, expanded]);
@@ -485,8 +527,28 @@ function Graph({
   const canReorder = Boolean(reorder);
   const [size, setSize] = useState({ width: 0, height: 0 });
   const hasLayout = size.width > 0;
-  const [zoom, setZoom] = useState(1);
-  const [pan, setPan] = useState({ x: 0, y: 0 });
+  const [zoom, setZoom] = useState(() => documentState?.viewport?.zoom ?? 1);
+  const [pan, setPan] = useState<Point>(() => documentState?.viewport?.pan ?? { x: 0, y: 0 });
+  const appliedViewportDocument = useRef(documentId);
+  const syncingViewportDocument = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (!documentId || appliedViewportDocument.current === documentId) return;
+    appliedViewportDocument.current = documentId;
+    syncingViewportDocument.current = documentId;
+    setZoom(documentState?.viewport?.zoom ?? 1);
+    setPan(documentState?.viewport?.pan ?? { x: 0, y: 0 });
+  }, [documentId, documentState?.viewport]);
+  const viewportCallback = useRef(onViewportChange);
+  viewportCallback.current = onViewportChange;
+  useEffect(() => {
+    if (!documentId) return;
+    if (appliedViewportDocument.current !== documentId) return;
+    if (syncingViewportDocument.current === documentId) {
+      syncingViewportDocument.current = undefined;
+      return;
+    }
+    viewportCallback.current?.({ zoom, pan });
+  }, [documentId, pan, zoom]);
   const drag = useRef(pan);
   const surface = useRef<View>(null);
   const renderedZoom = useRef({ zoom, x: 0, y: 0, scale: 1 });
@@ -633,6 +695,9 @@ function Graph({
       const next = measureTouches(event);
       if (!touch || !next) return;
       const shift = { x: next.x - touch.x, y: next.y - touch.y };
+      // Separate touch targets can receive the same coordinates before React commits.
+      // A second, unit-scale update would overwrite the pending pinch.
+      if (!shift.x && !shift.y && next.span === touch.span) return;
       if (!moved && Math.hypot(shift.x, shift.y, next.span - touch.span) < 8) return;
       moved = true;
       event.preventDefault();
@@ -1219,6 +1284,7 @@ function makeStyles(colors: Colors) {
       borderRadius: 6,
     },
     controls: {
+      ...(Platform.OS === "web" && webPanStyle),
       padding: 10,
       flexWrap: "wrap",
       flexDirection: "row",

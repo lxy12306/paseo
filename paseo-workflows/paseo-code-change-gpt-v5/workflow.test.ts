@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import {
   mkdirSync,
@@ -14,13 +14,15 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  childLists,
   findWorkflowNode,
   parseWorkflowSource,
+  type WorkflowNode,
 } from "../../plugins/agent-orchestration/shared/workflow-definition.js";
 import { readWorkflowSourceFile } from "../../plugins/agent-orchestration/server/workflow.js";
 import { readWorkflowVersion } from "../../plugins/agent-orchestration/server/workflow-version.js";
 import { StructuredWorkflow } from "../../plugins/agent-orchestration/server/structured-workflow.js";
-import type { WorkflowStore } from "../../plugins/agent-orchestration/server/workflow-store.js";
+import { WorkflowStore } from "../../plugins/agent-orchestration/server/workflow-store.js";
 import type { Execution } from "../../plugins/agent-orchestration/server/execution.js";
 import { workflowSourceLimit } from "../../plugins/agent-orchestration/server/workflow-source-limit.js";
 
@@ -127,6 +129,79 @@ async function replay(report: object, artifact = "gate.json") {
 }
 
 describe("V5 compact handoff", () => {
+  it("gives scope consumers the same fixture terms as the launch form and access to its answer", () => {
+    const request = step("request");
+    if (request?.kind !== "approval") throw new Error("request");
+    const output = request.output;
+    const terms = request.question.split("\n").find((line) => line.startsWith("隔离夹具："));
+    expect(terms).toBeTruthy();
+    expect(request.onReject).toBe("stop");
+    function check(node: WorkflowNode) {
+      if (
+        node.kind === "agent-turn" &&
+        !["report", "local", "commit_local", "push_fork"].includes(node.id)
+      ) {
+        expect(node.inputs, node.id).toContain(output);
+        expect(node.prompt.split("\n"), node.id).toContain(terms);
+      }
+      for (const children of childLists(node)) children.forEach(check);
+    }
+    template.forEach(check);
+  });
+
+  it.each([
+    { change: "工作流管理", limits: "不修改已安装插件" },
+    { change: "工作流管理", fixture: "使用独占临时环境和合成数据" },
+    { change: "工作流管理", fixture: "即使临时宿主也禁止安装插件" },
+  ])(
+    "preserves the approved inputs when scope.md misstates fixture restrictions: %j",
+    async (values) => {
+      const request = step("request");
+      if (request?.kind !== "approval") throw new Error("request");
+      const dir = mkdtempSync(path.join(tmpdir(), "v5-request-"));
+      try {
+        const id = randomUUID();
+        const store = new WorkflowStore(dir);
+        const sharedDirectory = await store.createSharedDirectory(id);
+        const context = {
+          parent: { id: randomUUID(), cwd: dir },
+          run: {
+            id,
+            sharedDirectory,
+            mode: "workflow",
+            request: "fixture",
+            status: "running",
+            members: [],
+            posts: [],
+            definition: { version: 1, nodes: [request] },
+            execution: [
+              {
+                key: request.id,
+                nodeId: request.id,
+                label: request.label,
+                kind: request.kind,
+                status: "waiting",
+              },
+            ],
+          },
+          signal: new AbortController().signal,
+          publish() {},
+        } as unknown as Execution;
+        const answer = { approved: true, values, comment: "不允许热重载" };
+        await new StructuredWorkflow(context, store).answer(request.id, JSON.stringify(answer), {});
+        await store.write(id, "scope.md", "未逐项批准插件开关，需再次确认");
+        const reopened = new WorkflowStore(dir);
+        expect(JSON.parse(await reopened.read(id, request.output))).toEqual(answer);
+        expect((await reopened.load(id))?.run.execution?.[0]).toMatchObject({
+          status: "done",
+          decision: true,
+        });
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
   it("uses fresh ACP sessions for both reviewers when a second review follows a repair", async () => {
     const cycle = step("cycle");
     const reviews = step("reviews");
@@ -1124,6 +1199,22 @@ describe("V5 compact handoff", () => {
     };
     const rebuilt = invoke(input);
     expect(rebuilt).toMatchObject({ restored: ["c1", "c2", "c5"] });
+    const extra = { ...tasks[0], caseId: "new" };
+    const expanded = {
+      ...input,
+      required: [...required, "new"],
+      planRequired: ["new", ...required],
+      tasks: [...tasks, extra],
+      added: ["new"],
+    };
+    const merged = invoke(expanded);
+    expect(merged.required).toEqual(expanded.planRequired);
+    expect(merged.tasks[0]).toEqual(JSON.parse(JSON.stringify(extra)));
+    expect(merged.restored).toEqual(rebuilt.restored);
+    invoke({ ...expanded, added: [] }, 1);
+    invoke({ ...expanded, added: ["new", "c1"] }, 1);
+    invoke({ ...expanded, added: ["new", "new"] }, 1);
+    invoke({ ...expanded, tasks: [extra, ...tasks.slice(1)] }, 1);
     expect(
       invoke({ ...input, tasks: rebuilt.tasks, mode: "preflight", round: 1, pass: 1 }),
     ).toMatchObject({ execute: ["c1", "c2", "c5"] });
@@ -2100,6 +2191,126 @@ describe("V5 incremental verification", () => {
       cases: ["b", "missing"],
     });
     expect(focus(files)).toMatchObject({ paths: [], cases: ["missing"] });
+  });
+
+  it("aligns both sweep inputs to plan order without charging another execution", () => {
+    const required = ["child", "base", "other"];
+    const tasks = required.map(target);
+    const receipts = required.map(receipt);
+    const input = {
+      ...options,
+      mode: "sweep",
+      required,
+      tasks,
+      receipts,
+      confirmedReuse: receipts,
+    };
+    const canonical = run(input);
+    expect(canonical.proof).toMatch(/^[a-f0-9]{64}$/);
+    const reversed = {
+      ...input,
+      planRequired: required,
+      required: required.toReversed(),
+      tasks: [tasks[2], tasks[0], tasks[1]],
+    };
+    expect(run(reversed)).toEqual(canonical);
+    expect(run({ ...reversed, mode: "preflight" }).digest).toBe(
+      run({ ...input, mode: "preflight" }).digest,
+    );
+    expect(run({ ...reversed, tasks: tasks.slice(1) }).held).toEqual([
+      { caseId: "child", reason: "missing-target" },
+    ]);
+    for (const planRequired of [
+      ["child", "base"],
+      ["child", "base", "unknown"],
+      ["child", "base", "base"],
+    ]) {
+      expect(() => run({ ...reversed, planRequired })).toThrow(/inventory/i);
+    }
+  });
+
+  it("includes new and adjacent regression obligations once and preserves their sources", () => {
+    const input = {
+      ...options,
+      mode: "regression",
+      accepted: ["a"],
+      required: ["a", "b"],
+      added: ["b", "c"],
+      adjacent: ["c", "d"],
+      regressionCycle: 1,
+      version: "e".repeat(64),
+      tasks: ["c", "a", "b"].map(target),
+    };
+    const first = run(input);
+    expect(first).toMatchObject({ total: 4, held: [{ caseId: "d", reason: "missing-target" }] });
+    expect(first.proof).toBeUndefined();
+    expect(first.sources).toEqual({
+      a: ["accepted", "required"],
+      b: ["required", "added"],
+      c: ["added", "adjacent"],
+      d: ["adjacent"],
+    });
+    const ids = ["a", "b", "c", "d"];
+    const receipts = ids.map(receipt);
+    const all = run({
+      ...input,
+      tasks: ids.map(target).toReversed(),
+      receipts,
+      confirmedReuse: receipts,
+    });
+    expect(all.confirmed).toBe(4);
+    expect(
+      run({
+        ...input,
+        planRequired: ["a"],
+        tasks: ids.map(target),
+        receipts,
+        confirmedReuse: receipts,
+      }).proof,
+    ).toBe(all.proof);
+    expect(all.proof).toBe(
+      run({
+        ...input,
+        required: ids,
+        added: [],
+        adjacent: [],
+        tasks: ids.map(target),
+        receipts,
+        confirmedReuse: receipts,
+      }).proof,
+    );
+    expect(() => run({ ...input, tasks: [...input.tasks, target("c")] })).toThrow(
+      /Duplicate verification target/,
+    );
+  });
+
+  it("checks adapter work roots before registration and keeps probes out of results", () => {
+    const exercise = `
+      import { createCaseEnvironment, checkCaseEnvironment } from "./paseo-workflows/paseo-code-change-gpt-v5/scripts/run-batch.mjs";
+      import {mkdtempSync,mkdirSync,realpathSync,rmSync,symlinkSync,writeFileSync,readdirSync} from "node:fs";
+      import {tmpdir} from "node:os";
+      import assert from "node:assert/strict";
+      const root=mkdtempSync(realpathSync(tmpdir())+"/fixture-");
+      try {
+        const record=root+"/record";
+        mkdirSync(record,{mode:0o700});
+        const {home,env}=createCaseEnvironment(record,"synthetic");
+        assert.equal(checkCaseEnvironment(record,env),home);
+        assert.throws(()=>checkCaseEnvironment(root,env));
+        assert.throws(()=>checkCaseEnvironment(record,{...env,HOME:env.TMPDIR}));
+        symlinkSync(env.HOME,home+"/alias");
+        assert.throws(()=>checkCaseEnvironment(record,{...env,HOME:home+"/alias"}));
+        writeFileSync(env.HOME+"/data","occupied");
+        assert.throws(()=>checkCaseEnvironment(record,env));
+        assert.throws(()=>createCaseEnvironment(record,"repeat"));
+        assert.deepEqual(readdirSync(record),[home.split("/").at(-1)]);
+      } finally { rmSync(root,{recursive:true}); }
+    `;
+    const result = spawnSync(process.execPath, ["--input-type=module", "-e", exercise], {
+      cwd: root,
+      encoding: "utf8",
+    });
+    expect(result.status, result.stderr).toBe(0);
   });
 
   it("reuses checked acceptance in regression without hiding new, omitted or pending cases", async () => {

@@ -328,6 +328,28 @@ async function matchesPublishedVersion(
   );
 }
 
+// Fixed options are already visible in the approved template. Keep the
+// user's selection private in every proposed change, including new helpers.
+function publicationPolicy(
+  previous: { manifest: Manifest } | undefined,
+  privateText: readonly string[] = [],
+  privateChoices: readonly string[] = [],
+) {
+  const original = publicationChecks(privateText);
+  const proposed = privateChoices.length
+    ? publicationChecks([...privateText, ...privateChoices])
+    : original;
+  return {
+    original,
+    proposed,
+    forAsset<T extends keyof Reusable>(group: T, asset: Reusable[T][number]) {
+      return previous?.manifest[group].some((old) => isDeepStrictEqual(old, asset))
+        ? original
+        : proposed;
+    },
+  };
+}
+
 export async function publishWorkflowVersion(options: {
   workspace: string;
   sourcePath?: string;
@@ -341,6 +363,7 @@ export async function publishWorkflowVersion(options: {
   readScript(filename: string): Promise<string>;
   verifyTarget(directory: string): Promise<unknown>;
   privateText?: readonly string[];
+  privateChoices?: readonly string[];
   signal: AbortSignal;
 }) {
   const { workspace, sourcePath, source, before, after, signal } = options;
@@ -348,7 +371,6 @@ export async function publishWorkflowVersion(options: {
   const sourceChanged = publishedSource !== source;
   signal.throwIfAborted();
   verifyOptimizedSource(source, after.revisedSource);
-  const { checkPortableText, checkWorkflowSource } = publicationChecks(options.privateText ?? []);
   const updated = reusable(after);
   let verified = updated;
   // Inherited assets alone do not publish a summary-only review. A verified
@@ -371,6 +393,11 @@ export async function publishWorkflowVersion(options: {
 
   const parent = path.dirname(entry);
   const previous = await readWorkflowVersion(entry, source);
+  const { original, proposed, forAsset } = publicationPolicy(
+    previous,
+    options.privateText,
+    options.privateChoices,
+  );
   if (previous) {
     const old = previous.manifest;
     verified = {
@@ -429,14 +456,18 @@ export async function publishWorkflowVersion(options: {
       version,
       ...verified,
     };
-    checkWorkflowSource(publishedSource);
+    (sourceChanged ? proposed : original).checkWorkflowSource(publishedSource);
     // The directory repeats the checked source name with a generated version suffix.
-    checkPortableText(filename);
-    for (const { id, title, guidance, nodes } of manifest.lessons)
-      [id, title, guidance, ...(nodes ?? [])].forEach((value) => checkPortableText(value));
+    proposed.checkPortableText(filename);
+    for (const lesson of manifest.lessons) {
+      const { id, title, guidance, nodes } = lesson;
+      const checks = forAsset("lessons", lesson);
+      [id, title, guidance, ...(nodes ?? [])].forEach((value) => checks.checkPortableText(value));
+    }
     const helpers = new Map<string, string>();
     for (const script of manifest.scripts) {
       const { id, filename: helper, description, usage, nodes } = script;
+      const { checkPortableText } = forAsset("scripts", script);
       [id, helper, description, usage, ...(nodes ?? [])].forEach((value) =>
         checkPortableText(value),
       );

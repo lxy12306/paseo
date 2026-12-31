@@ -1,3 +1,4 @@
+/* eslint-disable complexity -- management state parsing normalizes optional legacy fields */
 import { createHash, randomUUID } from "node:crypto";
 import { constants, lstatSync, mkdirSync, renameSync, rmdirSync, unlinkSync } from "node:fs";
 import {
@@ -20,6 +21,9 @@ import {
   sharedCleanupStep,
   type ArtifactDirectory,
   type Run,
+  type WorkflowDocumentState,
+  type WorkflowFavorite,
+  type WorkflowManagementState,
 } from "../shared/contracts.js";
 import { artifactPath } from "../shared/workflow-definition.js";
 
@@ -669,6 +673,377 @@ export class WorkflowStore {
     return records
       .filter((item) => item !== undefined)
       .sort((a, b) => (a.run.startedAt ?? 0) - (b.run.startedAt ?? 0));
+  }
+
+  private managementFile() {
+    return path.join(this.root, "management.json");
+  }
+
+  private async readManagementFile(): Promise<{
+    format: 1;
+    workspaces: Record<
+      string,
+      {
+        revision: number;
+        favorites: WorkflowFavorite[];
+        owners: Record<
+          string,
+          {
+            openOrder: string[];
+            selectedDocumentId?: string;
+            documents: WorkflowDocumentState[];
+            recent?: string[];
+          }
+        >;
+      }
+    >;
+  }> {
+    const text = await readOwner(this.managementFile());
+    if (text === undefined) return { format: 1, workspaces: {} };
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch (error) {
+      throw new Error(
+        "Workflow management state is unreadable. The original file was preserved for repair.",
+        { cause: error },
+      );
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+      throw new Error("Workflow management state is invalid. The original file was preserved.");
+    const raw = parsed as { format?: unknown; workspaces?: unknown };
+    if (raw.format !== undefined && raw.format !== 1)
+      throw new Error(
+        "Workflow management state uses an unknown format. The original file was preserved.",
+      );
+    if (
+      raw.workspaces !== undefined &&
+      (typeof raw.workspaces !== "object" ||
+        raw.workspaces === null ||
+        Array.isArray(raw.workspaces))
+    )
+      throw new Error("Workflow management state is invalid. The original file was preserved.");
+    const workspaces: Awaited<ReturnType<WorkflowStore["readManagementFile"]>>["workspaces"] = {};
+    for (const [workspaceId, value] of Object.entries(
+      (raw.workspaces ?? {}) as Record<string, unknown>,
+    )) {
+      const entry =
+        value && typeof value === "object" && !Array.isArray(value)
+          ? (value as Record<string, unknown>)
+          : {};
+      const revision =
+        typeof entry.revision === "number" &&
+        Number.isInteger(entry.revision) &&
+        entry.revision >= 0
+          ? entry.revision
+          : 0;
+      const favorites = Array.isArray(entry.favorites)
+        ? entry.favorites.flatMap((item) => {
+            if (!item || typeof item !== "object") return [];
+            const f = item as Record<string, unknown>;
+            if (typeof f.templateKey !== "string" || typeof f.path !== "string") return [];
+            return [
+              {
+                templateKey: f.templateKey,
+                path: f.path,
+                ...(typeof f.name === "string" ? { name: f.name } : {}),
+                ...(typeof f.sourceDirectory === "string"
+                  ? { sourceDirectory: f.sourceDirectory }
+                  : {}),
+                ...(typeof f.updatedAt === "number" ? { updatedAt: f.updatedAt } : {}),
+              },
+            ];
+          })
+        : [];
+      const owners: (typeof workspaces)[string]["owners"] = {};
+      if (entry.owners && typeof entry.owners === "object" && !Array.isArray(entry.owners)) {
+        for (const [owner, ownerValue] of Object.entries(entry.owners as Record<string, unknown>)) {
+          const rawOwner =
+            ownerValue && typeof ownerValue === "object" && !Array.isArray(ownerValue)
+              ? (ownerValue as Record<string, unknown>)
+              : {};
+          const documents: WorkflowDocumentState[] = Array.isArray(rawOwner.documents)
+            ? (rawOwner.documents.flatMap((item) => {
+                if (!item || typeof item !== "object") return [];
+                const doc = item as Record<string, unknown>;
+                if (
+                  typeof doc.documentId !== "string" ||
+                  typeof doc.templateKey !== "string" ||
+                  typeof doc.path !== "string"
+                )
+                  return [];
+                return [
+                  {
+                    documentId: doc.documentId,
+                    templateKey: doc.templateKey,
+                    owner,
+                    path: doc.path,
+                    ...(typeof doc.name === "string" ? { name: doc.name } : {}),
+                    ...(typeof doc.sourceDirectory === "string"
+                      ? { sourceDirectory: doc.sourceDirectory }
+                      : {}),
+                    ...(typeof doc.resolvedPath === "string"
+                      ? { resolvedPath: doc.resolvedPath }
+                      : {}),
+                    ...(typeof doc.versionDigest === "string"
+                      ? { versionDigest: doc.versionDigest }
+                      : {}),
+                    ...(doc.origin === "template" ||
+                    doc.origin === "history-draft" ||
+                    doc.origin === "current" ||
+                    doc.origin === "history-view"
+                      ? { origin: doc.origin }
+                      : {}),
+                    ...(typeof doc.runId === "string" ? { runId: doc.runId } : {}),
+                    ...(typeof doc.source === "string" ? { source: doc.source } : {}),
+                    ...(typeof doc.digest === "string" ? { digest: doc.digest } : {}),
+                    ...(typeof doc.baseline === "string" ? { baseline: doc.baseline } : {}),
+                    dirty: doc.dirty === true,
+                    ...(doc.viewport &&
+                    typeof doc.viewport === "object" &&
+                    !Array.isArray(doc.viewport)
+                      ? { viewport: doc.viewport as WorkflowDocumentState["viewport"] }
+                      : {}),
+                    ...(typeof doc.selection === "string" ? { selection: doc.selection } : {}),
+                    ...(Array.isArray(doc.expanded)
+                      ? { expanded: doc.expanded.filter((v): v is string => typeof v === "string") }
+                      : {}),
+                    ...(typeof doc.updatedAt === "number" ? { updatedAt: doc.updatedAt } : {}),
+                  },
+                ];
+              }) as WorkflowDocumentState[])
+            : [];
+          owners[owner] = {
+            openOrder: Array.isArray(rawOwner.openOrder)
+              ? rawOwner.openOrder.filter((v): v is string => typeof v === "string")
+              : [],
+            ...(typeof rawOwner.selectedDocumentId === "string"
+              ? { selectedDocumentId: rawOwner.selectedDocumentId }
+              : {}),
+            documents,
+            ...(Array.isArray(rawOwner.recent)
+              ? { recent: rawOwner.recent.filter((v): v is string => typeof v === "string") }
+              : {}),
+          };
+        }
+      }
+      workspaces[workspaceId] = { revision, favorites, owners };
+    }
+    return { format: 1, workspaces };
+  }
+
+  private managementSnapshot(
+    data: Awaited<ReturnType<WorkflowStore["readManagementFile"]>>,
+    workspaceId: string,
+    owner: string,
+  ): WorkflowManagementState {
+    const workspace = data.workspaces[workspaceId] ?? { revision: 0, favorites: [], owners: {} };
+    const ownerState = workspace.owners[owner] ?? { openOrder: [], documents: [] };
+    const documents = ownerState.documents.map((doc) => ({ ...doc, owner }));
+    const openOrder = ownerState.openOrder.filter((id) =>
+      documents.some((doc) => doc.documentId === id),
+    );
+    return {
+      revision: workspace.revision,
+      workspaceId,
+      favorites: workspace.favorites,
+      documents,
+      openOrder,
+      ...(ownerState.selectedDocumentId &&
+      documents.some((doc) => doc.documentId === ownerState.selectedDocumentId)
+        ? { selectedDocumentId: ownerState.selectedDocumentId }
+        : {}),
+      ...(ownerState.recent ? { recent: ownerState.recent } : {}),
+    };
+  }
+
+  async readManagement(workspaceId: string, owner: string) {
+    return this.managementSnapshot(await this.readManagementFile(), workspaceId, owner);
+  }
+
+  async readManagementWorkspace(workspaceId: string) {
+    const data = await this.readManagementFile();
+    const workspace = data.workspaces[workspaceId] ?? { revision: 0, favorites: [], owners: {} };
+    return { revision: workspace.revision, favorites: workspace.favorites };
+  }
+
+  async updateManagementState(
+    workspaceId: string,
+    owner: string,
+    input: {
+      expectedRevision: number;
+      openOrder?: string[];
+      selectedDocumentId?: string | null;
+      documents?: WorkflowDocumentState[];
+      removeDocuments?: string[];
+      recent?: string[];
+    },
+  ) {
+    const file = this.managementFile();
+    return serialize(this.writes, file, async () => {
+      const data = await this.readManagementFile();
+      const workspace = (data.workspaces[workspaceId] ??= {
+        revision: 0,
+        favorites: [],
+        owners: {},
+      });
+      if (workspace.revision !== input.expectedRevision)
+        throw new Error("Workflow management state changed. Reload it before saving.");
+      const ownerState = (workspace.owners[owner] ??= { openOrder: [], documents: [] });
+      const removed = new Set(input.removeDocuments ?? []);
+      const documents = ownerState.documents.filter((doc) => !removed.has(doc.documentId));
+      for (const incoming of input.documents ?? []) {
+        if (incoming.owner !== owner)
+          throw new Error("A document belongs to another conversation.");
+        if (removed.has(incoming.documentId)) continue;
+        const index = documents.findIndex((doc) => doc.documentId === incoming.documentId);
+        const next = { ...incoming, owner };
+        if (index === -1) documents.push(next);
+        else documents[index] = next;
+      }
+      if (documents.length > 200) documents.splice(0, documents.length - 200);
+      const ids = new Set(documents.map((doc) => doc.documentId));
+      const openOrder = (input.openOrder ?? ownerState.openOrder).filter((id) => ids.has(id));
+      let selectedDocumentId =
+        input.selectedDocumentId === null
+          ? undefined
+          : (input.selectedDocumentId ?? ownerState.selectedDocumentId);
+      if (selectedDocumentId && !ids.has(selectedDocumentId)) selectedDocumentId = undefined;
+      const nextOwner = {
+        ...ownerState,
+        openOrder,
+        selectedDocumentId,
+        documents,
+        ...(input.recent ? { recent: input.recent.slice(-50) } : {}),
+      };
+      workspace.owners[owner] = nextOwner;
+      workspace.revision += 1;
+      await atomic(file, JSON.stringify(data), false);
+      return this.managementSnapshot(data, workspaceId, owner);
+    });
+  }
+
+  async setManagementFavorite(
+    workspaceId: string,
+    owner: string,
+    input: {
+      expectedRevision?: number;
+      templateKey: string;
+      favorite: boolean;
+      path?: string;
+      sourceDirectory?: string;
+      name?: string;
+    },
+  ) {
+    const file = this.managementFile();
+    return serialize(this.writes, file, async () => {
+      const data = await this.readManagementFile();
+      const workspace = (data.workspaces[workspaceId] ??= {
+        revision: 0,
+        favorites: [],
+        owners: {},
+      });
+      if (input.expectedRevision !== undefined && workspace.revision !== input.expectedRevision)
+        throw new Error("Workflow management state changed. Reload it before saving.");
+      const present = workspace.favorites.some((item) => item.templateKey === input.templateKey);
+      if (input.favorite && !present) {
+        workspace.favorites.push({
+          templateKey: input.templateKey,
+          path: input.path ?? input.templateKey,
+          ...(input.name ? { name: input.name } : {}),
+          ...(input.sourceDirectory ? { sourceDirectory: input.sourceDirectory } : {}),
+          updatedAt: Date.now(),
+        });
+      } else if (!input.favorite && present) {
+        workspace.favorites = workspace.favorites.filter(
+          (item) => item.templateKey !== input.templateKey,
+        );
+      }
+      workspace.revision += 1;
+      await atomic(file, JSON.stringify(data), false);
+      return this.managementSnapshot(data, workspaceId, owner);
+    });
+  }
+
+  async renameManagementPaths(
+    workspaceId: string,
+    owner: string,
+    previousPath: string,
+    nextPath: string,
+  ) {
+    const file = this.managementFile();
+    const previous = previousPath.split(path.sep).join("/");
+    const next = nextPath.split(path.sep).join("/");
+    const key = (value: string, sourceDirectory?: string) =>
+      JSON.stringify([workspaceId, sourceDirectory ?? "", value]);
+    const name = path.basename(next).replace(/\.py$/, "");
+    return serialize(this.writes, file, async () => {
+      const data = await this.readManagementFile();
+      const workspace = data.workspaces[workspaceId];
+      if (!workspace) return;
+      let changed = false;
+      const favorites: WorkflowFavorite[] = [];
+      for (const favorite of workspace.favorites) {
+        let updated = favorite;
+        if (favorite.path === previous) {
+          updated = {
+            ...favorite,
+            path: next,
+            templateKey: key(next, favorite.sourceDirectory),
+            name,
+          };
+          changed = true;
+        }
+        const existing = favorites.findIndex((item) => item.templateKey === updated.templateKey);
+        if (existing === -1) favorites.push(updated);
+        else favorites[existing] = updated;
+      }
+      workspace.favorites = favorites;
+      const ownerState = workspace.owners[owner];
+      if (ownerState) {
+        const keyChanges = new Map<string, string>();
+        for (const doc of ownerState.documents) {
+          if (doc.path !== previous && doc.resolvedPath !== previous) continue;
+          const oldKey = doc.templateKey || key(previous, doc.sourceDirectory);
+          const nextKey = key(next, doc.sourceDirectory);
+          keyChanges.set(oldKey, nextKey);
+          doc.path = next;
+          doc.name = name;
+          doc.templateKey = nextKey;
+          if (doc.resolvedPath === undefined || doc.resolvedPath === previous)
+            doc.resolvedPath = next;
+          changed = true;
+        }
+        if (ownerState.recent?.length) {
+          const plainOld = key(previous);
+          const plainNew = key(next);
+          const recent: string[] = [];
+          for (const item of ownerState.recent) {
+            const mapped = keyChanges.get(item) ?? (item === plainOld ? plainNew : item);
+            if (mapped !== item) changed = true;
+            if (!recent.includes(mapped)) recent.push(mapped);
+          }
+          ownerState.recent = recent;
+        }
+      }
+      if (!changed) return;
+      workspace.revision += 1;
+      await atomic(file, JSON.stringify(data), false);
+    });
+  }
+
+  async removeManagementFavoritePath(workspaceId: string, relativePath: string) {
+    const file = this.managementFile();
+    return serialize(this.writes, file, async () => {
+      const data = await this.readManagementFile();
+      const workspace = data.workspaces[workspaceId];
+      if (!workspace) return;
+      const next = workspace.favorites.filter((favorite) => favorite.path !== relativePath);
+      if (next.length === workspace.favorites.length) return;
+      workspace.favorites = next;
+      workspace.revision += 1;
+      await atomic(file, JSON.stringify(data), false);
+    });
   }
 
   async createSharedDirectory(runId: string) {
